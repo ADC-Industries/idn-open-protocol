@@ -120,7 +120,7 @@ pub(crate) fn browse(
                 Err(_) => return,
             },
             None => {
-                let Some((n, from)) = crate::server::recv(&socket, &mut buf) else {
+                let Some((n, from)) = idn_common::net::recv_or_wait(&socket, &mut buf) else {
                     continue;
                 };
                 let (Some(m), IpAddr::V4(from)) = (dns::parse(&buf[..n]), from.ip()) else {

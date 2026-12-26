@@ -78,7 +78,9 @@ impl CodecHub {
     }
 
     /// Adds a receiver's queue to the encoder for `key`, starting it if needed. The
-    /// receiver starts on a keyframe. None: its thread couldn't be started.
+    /// receiver starts on a keyframe. With [`max_encoders`](crate::codec::CodecOutput)
+    /// running, it joins one of them ([`EncKey::stands_in`]). None: none of them would do, or
+    /// its thread couldn't be started.
     pub(super) fn subscribe(
         self: &Arc<Self>,
         key: EncKey,
@@ -87,6 +89,11 @@ impl CodecHub {
         let mut slots = self.slots.lock_ok();
         let slot = match slots.iter().find(|s| s.key == key) {
             Some(s) => s.clone(),
+            None if slots.len() >= self.out.max_encoders.max(1) => slots
+                .iter()
+                .filter(|s| s.key.stands_in(&key))
+                .max_by_key(|s| s.key.closeness())
+                .cloned()?,
             None => {
                 let s = Arc::new(EncSlot {
                     key,
@@ -185,6 +192,31 @@ impl CodecHub {
                 encoding.frame(f);
             }
         }
+    }
+}
+
+impl EncKey {
+    /// Whether what this encoder makes will do for a receiver that asked for `asked`: the same
+    /// codec, no larger and no more pictures than it wants.
+    pub(super) fn stands_in(&self, asked: &EncKey) -> bool {
+        let fits = match (self.size, asked.size) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(a), Some(b)) => a.0 <= b.0 && a.1 <= b.1,
+        };
+        self.codec == asked.codec
+            && self.only == asked.only
+            && fits
+            && (self.low || !asked.low)
+            && self.every.unwrap_or(1) >= asked.every.unwrap_or(1)
+    }
+
+    /// Greater the more it gives: of the ones that fit, the greatest is the nearest.
+    fn closeness(&self) -> (bool, u64, std::cmp::Reverse<u32>) {
+        let area = self
+            .size
+            .map_or(u64::MAX, |(w, h)| u64::from(w) * u64::from(h));
+        (!self.low, area, std::cmp::Reverse(self.every.unwrap_or(1)))
     }
 }
 

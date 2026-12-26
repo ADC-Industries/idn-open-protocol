@@ -4,13 +4,13 @@
 //! a log, an error or `Debug`.
 
 use crate::framing::MAX_FROM_SERVER;
+use idn_voice_audio::data::{Joined, cut};
+pub(crate) use idn_voice_audio::data::{Joiner, id_ok, topic_ok};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fmt;
 use tokio::sync::mpsc;
 
-/// A topic at most, and an id of the app's at most, bytes.
-const MAX_NAME: usize = 64;
 /// Messages waiting for the connection at most.
 pub(crate) const QUEUE: usize = 32;
 
@@ -51,36 +51,6 @@ pub struct DataAnswer {
     /// The program's own word (`ok`, …).
     pub status: String,
     pub payload: Option<Payload>,
-}
-
-/// 1–64 bytes of `[A-Za-z0-9._/-]`.
-pub(crate) fn topic_ok(t: &str) -> bool {
-    (1..=MAX_NAME).contains(&t.len())
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-}
-
-/// 1–64 bytes.
-pub(crate) fn id_ok(id: &str) -> bool {
-    (1..=MAX_NAME).contains(&id.len())
-}
-
-/// `text` in slices of at most `size` bytes (at least 4: any one character fits), cut
-/// between characters.
-fn cut(text: &str, size: usize) -> Vec<&str> {
-    let size = size.max(4);
-    let mut out = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let mut at = rest.len().min(size);
-        while !rest.is_char_boundary(at) {
-            at -= 1;
-        }
-        let (piece, after) = rest.split_at(at);
-        out.push(piece);
-        rest = after;
-    }
-    out
 }
 
 /// The app-data messages a WebSocket's writer still has to send, one at a time, a long one
@@ -133,72 +103,26 @@ impl Outgoing {
     }
 }
 
-/// A message being joined from its pieces.
-struct Joining {
-    n: u64,
-    of: u64,
-    next: u64,
-    text: String,
-}
-
-/// Joins the server's pieces, one message at a time.
-#[derive(Default)]
-pub(crate) struct Joiner(Option<Joining>);
-
-impl Joiner {
-    /// The next `data_part`: the whole message once its last piece came. A piece out of
-    /// order, or one of another message before the last was whole, drops the unfinished
-    /// one (the first piece of another begins that one).
-    pub fn take(&mut self, part: &Value) -> Option<String> {
-        let unfinished = self.0.take();
-        let n = part["n"].as_u64()?;
-        let i = part["i"].as_u64()?;
-        let of = part["of"].as_u64()?;
-        let s = part["s"].as_str()?;
-        let mut j = match unfinished {
-            Some(j) if j.n == n => {
-                if j.next != i || j.of != of {
-                    return None;
-                }
-                j
-            }
-            _ if i == 0 && of > 0 => Joining {
-                n,
-                of,
-                next: 0,
-                text: String::new(),
-            },
-            _ => return None,
-        };
-        // (No longer than a message from the server may be at all.)
-        if j.text.len() + s.len() > MAX_FROM_SERVER {
-            return None;
-        }
-        j.text.push_str(s);
-        j.next += 1;
-        if j.next == j.of {
-            return Some(j.text);
-        }
-        self.0 = Some(j);
-        None
+/// The server's next `data_part`: the whole message once its last piece came. One that
+/// isn't a piece drops the unfinished message, as a piece out of order does.
+pub(crate) fn join(joiner: &mut Joiner, part: &Value) -> Option<String> {
+    let number = |k: &str| part[k].as_u64();
+    let (Some(n), Some(i), Some(of), Some(s)) =
+        (number("n"), number("i"), number("of"), part["s"].as_str())
+    else {
+        *joiner = Joiner::default();
+        return None;
+    };
+    // (No longer than a message from the server may be at all.)
+    match joiner.add(n, i, of, s, MAX_FROM_SERVER) {
+        Joined::Whole(text) => Some(text),
+        Joined::More | Joined::Dropped | Joined::TooLong => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_text_is_cut_between_characters_and_joins_again() {
-        // 1, 2, 3 and 4 bytes a character: cuts fall inside some at any size.
-        let text = "aé€😀".repeat(50);
-        for size in [4, 5, 7, 10, 64, 1000] {
-            let pieces = cut(&text, size);
-            assert!(pieces.iter().all(|p| !p.is_empty() && p.len() <= size));
-            assert_eq!(pieces.concat(), text, "{size}");
-        }
-        assert!(cut("", 10).is_empty());
-    }
 
     #[tokio::test]
     async fn a_long_message_goes_in_pieces_and_a_short_one_whole() {
@@ -221,7 +145,7 @@ mod tests {
                 assert_eq!((p["n"].as_u64(), p["i"].as_u64()), (Some(n), Some(i)));
                 assert!(p["s"].as_str().unwrap().len() <= 1024);
                 i += 1;
-                let whole = joiner.take(&p);
+                let whole = join(&mut joiner, &p);
                 if Some(i) == p["of"].as_u64() {
                     assert_eq!(whole.as_deref(), Some(long.as_str()));
                     break;
@@ -231,39 +155,51 @@ mod tests {
         }
     }
 
+    /// The cases the browser library's tests read too: what may be a topic and an id, how a
+    /// text is cut, what the pieces join to.
     #[test]
-    fn pieces_out_of_order_drop_the_unfinished_message() {
-        let p = |n: u32, i: u32, of: u32, s: &str| json!({"n": n, "i": i, "of": of, "s": s});
-        let mut j = Joiner::default();
-        // One missing: the rest of it is passed over.
-        assert_eq!(j.take(&p(1, 0, 3, "a")), None);
-        assert_eq!(j.take(&p(1, 2, 3, "c")), None);
-        assert_eq!(j.take(&p(1, 1, 3, "b")), None);
-        assert_eq!(j.take(&p(1, 2, 3, "c")), None);
-        // Another message before the last was whole: that one is joined.
-        assert_eq!(j.take(&p(2, 0, 2, "x")), None);
-        assert_eq!(j.take(&p(3, 0, 2, "y")), None);
-        assert_eq!(j.take(&p(3, 1, 2, "z")).as_deref(), Some("yz"));
-        // One that begins in the middle, one of no pieces, one that isn't a piece.
-        assert_eq!(j.take(&p(4, 1, 2, "x")), None);
-        assert_eq!(j.take(&p(5, 0, 0, "x")), None);
-        assert_eq!(j.take(&json!({"n": 6})), None);
-        assert_eq!(j.take(&p(7, 0, 1, "one")).as_deref(), Some("one"));
-        // Longer than any message from the server: dropped.
-        let half = "h".repeat(MAX_FROM_SERVER / 2 + 1);
-        assert_eq!(j.take(&p(8, 0, 2, &half)), None);
-        assert_eq!(j.take(&p(8, 1, 2, &half)), None);
+    fn app_data_of_the_shared_cases() {
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        let list = |v: &Value| v.as_array().unwrap().clone();
+        let rules = crate::rules::part("data");
+        for (kind, ok) in [
+            ("topics", topic_ok as fn(&str) -> bool),
+            ("ids", id_ok as fn(&str) -> bool),
+        ] {
+            for (which, want) in [("good", true), ("bad", false)] {
+                for t in list(&rules[kind][which]) {
+                    assert_eq!(ok(&text(&t)), want, "{kind}: {t}");
+                }
+            }
+        }
+        for c in list(&rules["cuts"]) {
+            let size = c["size"].as_u64().unwrap() as usize;
+            assert_eq!(json!(cut(&text(&c["text"]), size)), c["pieces"], "{c}");
+        }
+        for c in list(&rules["joins"]) {
+            let mut j = Joiner::default();
+            let got: Vec<Option<String>> = list(&c["pieces"])
+                .iter()
+                .map(|p| {
+                    let part = json!({"n": p[0], "i": p[1], "of": p[2], "s": p[3]});
+                    join(&mut j, &part)
+                })
+                .collect();
+            assert_eq!(json!(got), c["whole"], "{}", c["name"]);
+        }
     }
 
     #[test]
-    fn topics_and_ids_are_checked() {
-        for ok in ["a", "orders/new", "A-b_c.9", &"t".repeat(64)] {
-            assert!(topic_ok(ok), "{ok}");
-        }
-        for bad in ["", "a b", "é", "a:b", &"t".repeat(65)] {
-            assert!(!topic_ok(bad), "{bad}");
-        }
-        assert!(id_ok("é 1") && !id_ok("") && !id_ok(&"i".repeat(65)));
+    fn what_is_no_piece_or_too_long_drops_the_unfinished_message() {
+        let p = |n: u32, i: u32, of: u32, s: &str| json!({"n": n, "i": i, "of": of, "s": s});
+        let mut j = Joiner::default();
+        assert_eq!(join(&mut j, &p(6, 0, 2, "a")), None);
+        assert_eq!(join(&mut j, &json!({"n": 6})), None);
+        assert_eq!(join(&mut j, &p(6, 1, 2, "b")), None);
+        // Longer than any message from the server: dropped.
+        let half = "h".repeat(MAX_FROM_SERVER / 2 + 1);
+        assert_eq!(join(&mut j, &p(8, 0, 2, &half)), None);
+        assert_eq!(join(&mut j, &p(8, 1, 2, &half)), None);
     }
 
     #[test]

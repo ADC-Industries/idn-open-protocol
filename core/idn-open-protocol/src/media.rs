@@ -311,6 +311,118 @@ pub fn fowt_encode<C: AsRef<[f32]>>(channels: &[C]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// §2.4: the video message's extension header, each field at its offset.
+    #[test]
+    fn a_video_header_has_the_spec_s_bytes() {
+        let h = VideoHeader {
+            fourcc: *b"SHQ2",
+            width: 1920,
+            height: 540,
+            frame_rate_n: 30000,
+            frame_rate_d: 1001,
+            aspect_ratio: 1.5,
+            field_id: 2,
+            stream: 1,
+            timecode: 0x0102_0304_0506_0708,
+            timestamp: 0x1112_1314_1516_1718,
+            metadata: Some("<m/>".into()),
+        };
+        #[rustfmt::skip]
+        let mut want = vec![
+            b'S', b'H', b'Q', b'2',
+            0x80, 0x07, 0, 0, // 4: width
+            0x1c, 0x02, 0, 0, // 8: height
+            0x30, 0x75, 0, 0, // 12: frame rate, numerator
+            0xe9, 0x03, 0, 0, // 16: denominator
+            0x00, 0x00, 0xc0, 0x3f, // 20: aspect ratio, a float
+            2, 0, 0, 0, // 24: field id
+            1, 0, 0, 0, // 28: stream
+            0, 0, 0, 0, 0, 0, 0, 0, // 32: unknown, written 0
+            8, 7, 6, 5, 4, 3, 2, 1, // 40: timecode
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // 48: timestamp
+            b'<', b'm', b'/', b'>', 0, // 56: metadata, NUL
+        ];
+        assert_eq!(h.encode(), want);
+        // What the unknown bytes hold is ignored.
+        want[32..40].copy_from_slice(&[0xff, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(VideoHeader::parse(&want).unwrap(), h);
+    }
+
+    /// §2.5: the audio message's extension header, each field at its offset.
+    #[test]
+    fn an_audio_header_has_the_spec_s_bytes() {
+        let h = AudioHeader {
+            fourcc: *b"fowt",
+            samples: 1602,
+            channels: 2,
+            sample_rate: 48000,
+            timecode: 0x0102_0304_0506_0708,
+            timestamp: 0x1112_1314_1516_1718,
+            metadata: Some("<m/>".into()),
+        };
+        #[rustfmt::skip]
+        let want = [
+            b'f', b'o', b'w', b't',
+            0x42, 0x06, 0, 0, // 4: samples a channel
+            2, 0, 0, 0, // 8: channels
+            0x80, 0xbb, 0, 0, // 12: sample rate
+            8, 7, 6, 5, 4, 3, 2, 1, // 16: timecode
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // 24: timestamp
+            b'<', b'm', b'/', b'>', 0, // 32: metadata, NUL
+        ];
+        assert_eq!(h.encode(), want);
+        assert_eq!(AudioHeader::parse(&want).unwrap(), h);
+    }
+
+    /// §2.5: the scales, one a channel, then the active channels' samples interleaved: the
+    /// first of each channel, then the second of each.
+    #[test]
+    fn sixteen_bit_sound_is_interleaved() {
+        let chans = [vec![1.0f32, -1.0], vec![0.0, 1.0]];
+        #[rustfmt::skip]
+        let want = [
+            0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80, 0x3f, // both scales 1.0
+            0xff, 0x7f, 0x00, 0x00, // the first samples: 32767, 0
+            0x02, 0x80, 0xff, 0x7f, // the second: -32766, 32767
+        ];
+        assert_eq!(fowt_encode(&chans), want);
+        let h = AudioHeader {
+            fourcc: *b"fowt",
+            samples: 2,
+            channels: 2,
+            sample_rate: 48000,
+            timecode: 0,
+            timestamp: 0,
+            metadata: None,
+        };
+        let got = fowt_decode(&h, &want).unwrap();
+        assert_eq!(got.len(), 2);
+        for (got, want) in got.iter().flatten().zip(chans.iter().flatten()) {
+            assert!((got - want).abs() < 1e-4, "{got} for {want}");
+        }
+    }
+
+    /// A message of silent channels is a few bytes and names any size: 2^22 samples, all
+    /// channels together, are the most taken (128 channels of 32,768).
+    #[test]
+    fn a_sound_message_makes_a_bounded_number_of_samples() {
+        let h = |samples| AudioHeader {
+            fourcc: *b"fowt",
+            samples,
+            channels: 128,
+            sample_rate: 48000,
+            timecode: 0,
+            timestamp: 0,
+            metadata: None,
+        };
+        let scales = [0u8; 4 * 128];
+        assert_eq!(fowt_decode(&h(32_768), &scales).unwrap().len(), 128);
+        assert_eq!(
+            fowt_decode(&h(32_769), &scales),
+            Err(MediaError::BadAudioLength)
+        );
+    }
+
     #[test]
     fn video_header_roundtrip() {
         let h = VideoHeader {

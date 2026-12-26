@@ -110,7 +110,7 @@ fn an_unreadable_site_password_is_not_no_password() {
     let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: d.join("authority"),
-        passphrase: Some("users".into()),
+        passphrase: Some("users passphrase".into()),
     })
     .unwrap();
     std::fs::create_dir(d.join(crate::PASSWORD_FILE)).unwrap();
@@ -143,7 +143,7 @@ fn a_reset_goes_over_an_unreadable_site_password() {
     let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: d.join("authority"),
-        passphrase: Some("reset".into()),
+        passphrase: Some("reset passphrase".into()),
     })
     .unwrap();
     let nb = || token::not_before(&a.options(), "", ADMIN);
@@ -190,7 +190,7 @@ fn a_refused_user_change_withdraws_no_tokens() {
     let d = dir("refused-change");
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: d.join("authority"),
-        passphrase: Some("refused".into()),
+        passphrase: Some("refused passphrase".into()),
     })
     .unwrap();
     let u = Users::new(&d, None);
@@ -219,7 +219,7 @@ fn the_same_site_password_again_withdraws_nothing() {
     let d = dir("same-site-password");
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: d.join("authority"),
-        passphrase: Some("same".into()),
+        passphrase: Some("same passphrase".into()),
     })
     .unwrap();
     let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
@@ -251,7 +251,7 @@ fn a_site_password_set_while_stopped_withdraws_the_admins_tokens_at_the_start() 
     let d = dir("password-seen");
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: d.join("authority"),
-        passphrase: Some("seen".into()),
+        passphrase: Some("seen passphrase".into()),
     })
     .unwrap();
     let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();

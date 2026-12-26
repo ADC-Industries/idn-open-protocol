@@ -25,17 +25,19 @@
 //! Files in the program's folder, but for those: [`COPY_WORK`] (the copy's own).
 
 use crate::asked::{Act, Asked};
-use crate::backup::{self, BeforeRun, Stopping};
+use crate::backup::{self, BeforeRun, LeftOut, NotStarted, Stopping};
 use crate::folders::{self, Folder, Part, Parts};
 use crate::gate::Gate;
 use crate::restore::{self as engine, Ask, Host, Mode, Progress};
 use crate::sources::{self, Room, SourceCopy, Where};
 use crate::verify::{self, Only, Report};
 use crate::{Backup, Job, Plan, Storage};
+use idn_common::code::{Code, Refusal};
 use idn_common::epoch::secs as now;
 use idn_common::sync::LockOk as _;
 use idn_library::server::LibraryServer;
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -149,6 +151,13 @@ struct CopyHere {
     /// The last copy told to stop with none started after it, still ending: the next
     /// start waits for it.
     ending: Option<Stopping>,
+    /// How many copies in a row ended by a fault of their own, and when the one that did last
+    /// is started again.
+    deaths: u32,
+    again: Option<Instant>,
+    /// A copy is asked for now, to be given to the one there is once what is wanted was
+    /// followed ([`Runner::run_now_soon`]).
+    now_wanted: bool,
     /// The folders wanted with nothing to copy, each with why; the machine's folder, and the
     /// location's id.
     notes: Vec<(String, String)>,
@@ -186,6 +195,8 @@ impl What {
 struct At {
     /// A restore's: bytes fetched, the file on its way.
     restore: Progress,
+    /// Why a restore hasn't begun yet, once it has waited long ("" it has, or only just asked).
+    waiting: &'static str,
     /// A check's, and a list's: copies done, copies found, the copy now.
     check: (usize, usize, String),
 }
@@ -229,6 +240,8 @@ struct Inner {
     timing: Timing,
     gate: Arc<Gate>,
     storage: Arc<Storage>,
+    /// What was read of the files here at a look, for the restore after it.
+    sums: Arc<engine::Sums>,
     /// What is wanted read and followed by one thread at a time: an older answer never
     /// followed after a newer.
     following: Mutex<()>,
@@ -248,6 +261,61 @@ fn kept_value(file: &Path) -> Value {
         .flatten()
         .filter(Value::is_object)
         .unwrap_or(Value::Null)
+}
+
+/// The last restore kept in `dir`. One with no end ended with the program that ran it: said so,
+/// and kept so. (Nothing told of it, while what it owed stayed out of every copy.)
+fn kept_restore(dir: &Path) -> Value {
+    let file = dir.join(RESTORE_FILE);
+    let mut last = kept_value(&file);
+    if last["ended"] == 0 {
+        last["ended"] = json!(now());
+        last["error"] = json!(
+            "the program ended while it ran: run the restore again (what it still owes is left \
+             as it is in the copy until then)"
+        );
+        let kept = idn_common::fsutil::write_private(&file, last.to_string().as_bytes());
+        if let Err(e) = kept {
+            idn_open_protocol::log::log(&format!("cloud backup: {RESTORE_FILE}: {e}"));
+        }
+    }
+    last
+}
+
+/// `what` done, a panic in it logged and gone no further: the program's own code, called where
+/// one would end a thread that is needed on.
+fn guarded(what: &str, f: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(f)).is_err() {
+        idn_open_protocol::log::log(&format!("cloud backup: {what}: ended on an internal error"));
+    }
+}
+
+/// The slot of the job numbered `round`, freed when this is dropped, however its thread ends,
+/// with what is said of it at its end (`None`: nothing). (Left taken after a panic, it had every
+/// restore, check and list refused until the program was started again.)
+struct Ends {
+    me: Arc<Inner>,
+    round: u64,
+    last: Option<Value>,
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        let mut s = self.me.slot.lock_ok();
+        let ended = s.running.take_if(|r| r.round == self.round);
+        if let Some(r) = &ended
+            && let Some(last) = self.last.take()
+        {
+            match r.what {
+                What::Restore(_) => s.last_restore = last,
+                What::Check(_) => s.last_check = last,
+                What::Sources => s.last_sources = last,
+                What::SiteBackup => {}
+            }
+        }
+        drop(s);
+        self.me.ended.notify_all();
+    }
 }
 
 impl Runner {
@@ -274,10 +342,11 @@ impl Runner {
             timing,
             gate: Arc::default(),
             storage,
+            sums: Arc::default(),
             following: Mutex::default(),
             copy: Mutex::default(),
             slot: Mutex::new(Slot {
-                last_restore: kept_value(&dir.join(RESTORE_FILE)),
+                last_restore: kept_restore(dir),
                 last_check: kept_value(&dir.join(CHECK_FILE)),
                 ..Default::default()
             }),
@@ -323,11 +392,13 @@ impl Runner {
                     }
                     // (Not kept between looks: the runner may be dropped meanwhile.)
                     let Some(inner) = me.upgrade() else { return };
-                    inner.follow();
+                    guarded("what is to be copied", || inner.follow());
                     wait = look;
                 }
             });
         if let Err(e) = begun {
+            // (Asked again, it is tried again.)
+            self.0.looks.0.lock_ok().begun = false;
             self.0.program.log(&format!("cloud backup: {e}"));
         }
     }
@@ -389,9 +460,31 @@ impl Runner {
 
     /// Copies now, outside the hours too ([`Backup::run_now`]), if something is copied.
     pub fn run_now(&self) {
-        if let Some((_, b)) = &self.0.copy.lock_ok().running {
+        let dead = {
+            let c = self.0.copy.lock_ok();
+            let Some((_, b)) = &c.running else {
+                return;
+            };
             b.run_now();
+            b.is_dead()
+        };
+        // (Ended by a fault: another begins now, not once its wait is over.)
+        if dead {
+            self.run_now_soon();
         }
+    }
+
+    /// What is wanted followed soon, on the runner's own thread (once begun), and then a copy
+    /// now, outside the hours too, if something is copied: [`Runner::follow`] and
+    /// [`Runner::run_now`] for a caller that must not wait for a folder that doesn't answer.
+    pub fn run_now_soon(&self) {
+        {
+            let mut c = self.0.copy.lock_ok();
+            c.now_wanted = true;
+            // (One that ended by a fault is not waited for either.)
+            c.again = Some(Instant::now());
+        }
+        self.poke();
     }
 
     /// How the copy is doing, as [`Backup::status`] says it, first the folders wanted with
@@ -408,7 +501,8 @@ impl Runner {
             let notes = c.notes.iter().map(|(name, note)| {
                 json!({"name": name, "folder": "", "running": false, "held": false,
                     "last_ok": 0, "last_error": "", "location_failed": false, "failed_at": 0,
-                    "bytes": 0, "files": 0, "retry_at": 0, "warning": "", "note": note})
+                    "bytes": 0, "files": 0, "copied": 0, "copied_bytes": 0, "retry_at": 0,
+                    "warning": "", "note": note})
             });
             jobs.splice(0..0, notes);
         }
@@ -418,7 +512,7 @@ impl Runner {
     /// The look or restore `asked` begun, of the copy `from` names (a stop: the one
     /// running ended, [`ANSWER_WAIT`] at most). Refused while another job runs, and when what
     /// an earlier restore still owes can't be read now (a damaged list is made anew).
-    pub fn restore(&self, asked: &Asked, from: Source) -> Result<(), String> {
+    pub fn restore(&self, asked: &Asked, from: Source) -> Result<(), Refusal> {
         if asked.act == Act::Stop {
             self.stop_restore(ANSWER_WAIT);
             return Ok(());
@@ -438,11 +532,20 @@ impl Runner {
         let owed = engine::owed_file(&self.0.dir, &job.name);
         if let Some(l) = &library {
             // (With the recordings being made, left as they are.)
-            exclude.extend(engine::library_skips(l, &owed).map_err(|e| e.to_string())?);
+            exclude.extend(engine::library_skips(l, &owed)?);
         } else if asked.act != Act::Look {
             // (Asked before this restore writes its own in its place.)
-            engine::owed_before(&owed).map_err(|e| e.to_string())?;
+            engine::owed_before(&owed)?;
         }
+        // Its own copy, which what it owes is kept for: known where this plan is the one it is
+        // made by.
+        let own = plan.job_path(&folder);
+        let known = kept_plan || {
+            let c = self.0.copy.lock_ok();
+            c.running
+                .as_ref()
+                .is_some_and(|(_, b)| b.copies_to(&plan.location.id, &own))
+        };
         // (What this machine still owes, and what it sent, stay its own: only the folder
         // read is another's.)
         if !asked.from.is_empty() {
@@ -450,18 +553,29 @@ impl Runner {
         }
         let ask = Ask {
             base: plan.job_path(&folder),
+            own: known.then_some(own),
             location: plan.location,
             target: job.source,
             exclude,
             mode: asked.act.mode().unwrap_or(Mode::Merge),
             as_of: asked.as_of.clone(),
             owed: Some(owed),
+            known: engine::Known {
+                sums: self.0.sums.clone(),
+                library: library.clone(),
+                check_files: asked.check_files,
+            },
         };
         let asked = asked.clone();
         let what = What::Restore(asked.clone());
         let into = library.clone().filter(|_| asked.act != Act::Look);
         self.0
             .start(what, kept_plan, into, move |me, started, stop, at| {
+                if asked.act != Act::Look {
+                    // (With no end: one that the program doesn't outlive is told after it.)
+                    let begun = restore_json(&asked, started);
+                    guarded("a restore's beginning", || me.keep(RESTORE_FILE, &begun));
+                }
                 let last = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     me.restore(&asked, started, &ask, library.as_ref(), stop, at)
                 }))
@@ -471,9 +585,11 @@ impl Runner {
                     v["error"] = json!("the restore ended on an internal error");
                     v
                 });
-                me.program.log(&restore_line(&last));
-                me.keep(RESTORE_FILE, &last);
-                me.program.restored(&last);
+                guarded("a restore's end", || {
+                    me.program.log(&restore_line(&last));
+                    me.keep(RESTORE_FILE, &last);
+                    me.program.restored(&last);
+                });
                 last
             })?;
         Ok(())
@@ -482,7 +598,7 @@ impl Runner {
     /// The copies in the location of `plan` (those `only` names) checked: read back whole,
     /// nothing written there ([`verify::verify`]). When it began. Refused while another job
     /// runs.
-    pub fn check(&self, plan: &Plan, only: Only) -> Result<u64, String> {
+    pub fn check(&self, plan: &Plan, only: Only) -> Result<u64, Refusal> {
         let (location, folder) = (plan.location.clone(), plan.folder.clone());
         let what = What::Check(only.clone());
         let begun = self.0.start(what, true, None, move |me, _, stop, at| {
@@ -504,8 +620,10 @@ impl Runner {
             let last = report.to_json();
             // (One stopped is no result: neither kept nor said.)
             if !report.stopped {
-                me.keep(CHECK_FILE, &last);
-                me.program.checked(&report, &only);
+                guarded("a check's end", || {
+                    me.keep(CHECK_FILE, &last);
+                    me.program.checked(&report, &only);
+                });
             }
             last
         })?;
@@ -515,7 +633,7 @@ impl Runner {
     /// The copies at `from` listed ([`sources::list`]), those `only` names: waited for
     /// [`ANSWER_WAIT`] at most, then told by [`Runner::sources_state`]. Needs nothing
     /// wanted and nothing copied here. Refused while another job runs.
-    pub fn sources(&self, from: Where, only: Only) -> Result<(), String> {
+    pub fn sources(&self, from: Where, only: Only) -> Result<(), Refusal> {
         let what = What::Sources;
         let begun = self
             .0
@@ -572,7 +690,7 @@ impl Runner {
         machine: &str,
         as_of: Option<String>,
         into: &Path,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, Refusal> {
         let (tell, told) = std::sync::mpsc::channel();
         let (machine, into) = (machine.to_owned(), into.to_owned());
         self.0
@@ -582,31 +700,39 @@ impl Runner {
                     sources::site_backup(&me.storage, &from, &machine, as_of, &into, stop)
                 }));
                 let _ = tell.send(match got {
-                    Ok(r) => r.map_err(|e| from.location.remote.hide(&e.to_string())),
-                    Err(_) => Err("the fetch ended on an internal error".into()),
+                    Ok(r) => r.map_err(|e| {
+                        idn_storage::code_of(&e).why(from.location.remote.hide(&e.to_string()))
+                    }),
+                    Err(_) => Err(Code::Internal.why("the fetch ended on an internal error")),
                 });
                 Value::Null
             })?;
         told.recv()
-            .unwrap_or_else(|_| Err("the fetch ended before its end".into()))
+            .unwrap_or_else(|_| Err(Code::Internal.why("the fetch ended before its end")))
     }
 
     /// The items `ids` of the library being restored fetched before the others, in that
     /// order (a second call's in place of the first's); how many of them still come. An
     /// error names those the library doesn't list, and changes nothing.
-    pub fn restore_first(&self, ids: &[String]) -> Result<usize, String> {
+    pub fn restore_first(&self, ids: &[String]) -> Result<usize, Refusal> {
         let library = {
             let s = self.0.slot.lock_ok();
             let r = s
                 .running
                 .as_ref()
                 .filter(|r| r.what.is_restore())
-                .ok_or("no restore is running here")?;
+                .ok_or_else(|| Code::Conflict.why("no restore is running here"))?;
             r.library
                 .clone()
-                .ok_or("no library is being restored here")?
+                .ok_or_else(|| Code::Conflict.why("no library is being restored here"))?
         };
-        library.coming_first(ids)
+        library.coming_first(ids).map_err(|why| {
+            // (With items coming, it is an id the library doesn't know.)
+            match library.coming_now() {
+                Some(_) => Code::NotFound.why(why),
+                None => Code::Conflict.why(why),
+            }
+        })
     }
 
     /// The look or restore running told to stop, and waited for `most` at most. A check
@@ -645,10 +771,14 @@ impl Runner {
             .is_some_and(|r| matches!(&r.what, What::Restore(a) if a.act != Act::Look))
     }
 
-    /// `{"running": null | {"do", "job", "mode", "as_of", "started", "bytes", "file", "now"},
+    /// `{"running": null | {"do", "job", "mode", "as_of", "started", "waiting", "bytes", "file",
+    /// "now"},
     /// "last": null | {"do", "job", "mode", "as_of", "started", "ended", "stopped", "error",
     /// "preview", "days", "done"}}`; `"from"` and `"to"` too, where the restore was asked
-    /// with them. `"now"`: null, or the file on its way, `{"item", "file", "bytes", "of"}`: the
+    /// with them. `"waiting"`: "", or why it hasn't begun yet (a copy that doesn't end). An
+    /// `"error"` beside a `"done"`: the copy went away, and that was done before, or the
+    /// restore was refused at its start (the library's disk away), and nothing was. `"now"`:
+    /// null, or the file on its way, `{"item", "file", "bytes", "of"}`: the
     /// library's item it is of (null: of none), its bytes here so far and its size. A
     /// library's restore, running or ended, also has `"items"`
     /// ([`idn_library::ComingCounts::to_json`]); a look ended, `"room"`
@@ -661,6 +791,7 @@ impl Runner {
             };
             let at = r.at.lock_ok();
             let mut v = asked_json(a, r.started);
+            v["waiting"] = json!(at.waiting);
             v["bytes"] = json!(at.restore.bytes);
             v["file"] = json!(at.restore.file);
             v["now"] = match at.restore.now {
@@ -704,6 +835,17 @@ impl Drop for Runner {
     }
 }
 
+impl CopyHere {
+    /// The copy asked for "soon" given to the one there is; none: nothing is copied.
+    fn give_now(&mut self) {
+        if std::mem::take(&mut self.now_wanted)
+            && let Some((_, b)) = &self.running
+        {
+            b.run_now();
+        }
+    }
+}
+
 impl Inner {
     /// The looks ended, the copy and the job running told to stop: that one's number.
     fn end_all(&self) -> Option<u64> {
@@ -739,6 +881,7 @@ impl Inner {
                 // (None running: not followed yet, or no copy would read as none wanted.)
                 let mut c = self.copy.lock_ok();
                 c.followed = c.running.is_some();
+                c.give_now();
                 return;
             }
         };
@@ -763,8 +906,26 @@ impl Inner {
         c.machine = machine;
         c.location = location;
         if c.running.as_ref().map(|(k, _)| k) == key.as_ref() {
-            return;
+            if !c.running.as_ref().is_some_and(|(_, b)| b.is_dead()) {
+                c.give_now();
+                return;
+            }
+            // (Its thread ended by a fault: another in its place, later each time in a row.
+            // Taken for the copy that runs, it was the last one until the program was started
+            // again.)
+            let Some(at) = c.again else {
+                c.deaths += 1;
+                let wait = backup::retry_wait(c.deaths);
+                c.again = Some(Instant::now() + wait);
+                return;
+            };
+            if Instant::now() < at {
+                return;
+            }
+        } else {
+            c.deaths = 0;
         }
+        c.again = None;
         // (The old one told to stop, not waited for here, where the status waits for this
         // lock: the new one's own thread waits for its end.)
         let before = match c.running.take() {
@@ -773,7 +934,7 @@ impl Inner {
         };
         match (plan, key) {
             (Some(p), Some(key)) => {
-                let b = Backup::start_after(
+                let begun = Backup::start_after(
                     before,
                     self.dir.join(COPY_WORK),
                     p,
@@ -781,10 +942,22 @@ impl Inner {
                     self.storage.clone(),
                     self.gate.clone(),
                 );
-                c.running = Some((key, b));
+                match begun {
+                    Ok(b) => c.running = Some((key, b)),
+                    // (No thread to be had: not followed, so tried again at the next look.)
+                    Err(NotStarted { why, after }) => {
+                        c.ending = after;
+                        c.followed = false;
+                        idn_open_protocol::log::log(&format!(
+                            "cloud backup: the copy couldn't start: {why} (tried again)"
+                        ));
+                        return;
+                    }
+                }
             }
             _ => c.ending = before,
         }
+        c.give_now();
     }
 
     /// `what` begun on a thread of its own: `work` (given when it began, its stop and where
@@ -796,13 +969,13 @@ impl Inner {
         kept_plan: bool,
         library: Option<Arc<LibraryServer>>,
         work: impl FnOnce(&Inner, u64, &Arc<AtomicBool>, &Mutex<At>) -> Value + Send + 'static,
-    ) -> Result<(u64, u64), String> {
+    ) -> Result<(u64, u64), Refusal> {
         let mut s = self.slot.lock_ok();
         if s.stopped {
-            return Err("the program is stopping".into());
+            return Err(Code::NotRunning.why("the program is stopping"));
         }
         if let Some(r) = &s.running {
-            return Err(r.what.busy().into());
+            return Err(Code::Busy.why(r.what.busy()));
         }
         s.rounds += 1;
         let running = Running {
@@ -820,19 +993,14 @@ impl Inner {
         std::thread::Builder::new()
             .name("idn-cloud-job".into())
             .spawn(move || {
-                let last = work(&me, started, &stop, &at);
-                let mut s = me.slot.lock_ok();
-                let ended = s.running.take_if(|r| r.round == round);
-                match ended.as_ref().map(|r| &r.what) {
-                    Some(What::Restore(_)) => s.last_restore = last,
-                    Some(What::Check(_)) => s.last_check = last,
-                    Some(What::Sources) => s.last_sources = last,
-                    Some(What::SiteBackup) | None => {}
-                }
-                drop(s);
-                me.ended.notify_all();
+                let mut ends = Ends {
+                    me,
+                    round,
+                    last: None,
+                };
+                ends.last = Some(work(&ends.me, started, &stop, &at));
             })
-            .map_err(|e| format!("it couldn't start: {e}"))?;
+            .map_err(|e| Code::Internal.why(format!("it couldn't start: {e}")))?;
         s.running = Some(running);
         Ok((started, round))
     }
@@ -909,7 +1077,14 @@ impl Inner {
                 }
                 // The copy held until the restore ends: one under way ends first.
                 let hold = self.gate.hold();
-                while !hold.idle(HOLD_LOOK) && !stop.load(Ordering::Relaxed) {}
+                let asked_at = Instant::now();
+                while !hold.idle(HOLD_LOOK) && !stop.load(Ordering::Relaxed) {
+                    if asked_at.elapsed() >= backup::OLD_LATE {
+                        at.lock_ok().waiting = "the copy under way doesn't end (its folder or its \
+                             location doesn't answer): the restore begins when it has";
+                    }
+                }
+                at.lock_ok().waiting = "";
                 let (in_library, plain);
                 let host: &dyn Host = match library {
                     Some(l) => {
@@ -932,6 +1107,9 @@ impl Inner {
                     out["preview"] = done.preview.to_json();
                     out["stopped"] = json!(done.stopped);
                     out["done"] = done.to_json();
+                    if let Some(why) = done.error() {
+                        out["error"] = json!(ask.location.remote.hide(why));
+                    }
                 })
             }
         };
@@ -965,20 +1143,32 @@ fn growing_recordings(job: &Job) -> Vec<String> {
 }
 
 /// What is done before each job's run: what a restore here still owes stays as it is in
-/// the copy (the run fails when that can't be read or is damaged); a library's index written beside it as
-/// JSON; the recordings being made, a library's or a program's own, left to a later run; so is
+/// the copy, which the job then says (the run fails when that can't be read or is damaged); a
+/// library's index written beside it as JSON; a switcher's recordings left out when the library is set so; the recordings being
+/// made, a library's or a program's own, left to a later run; so is
 /// what the program says ([`Program::leave_out`]).
 fn before_run(dir: &Path, program: Arc<dyn Program>) -> BeforeRun {
     let dir = dir.to_owned();
     Arc::new(move |j: &Job| {
-        let mut rules = engine::owed_rules(&engine::owed_file(&dir, &j.name))?;
+        let owed = engine::owed_file(&dir, &j.name);
+        let mut rules = engine::owed_rules(&owed)?;
         rules.extend(program.leave_out(&j.name));
         if j.name == backup::LIBRARY_JOB {
-            backup::put_readable_index(&j.source, idn_library::index::readable_index(&j.source));
+            let index = idn_library::index::readable_index(&j.source);
+            if index
+                .as_ref()
+                .is_ok_and(|text| idn_library::index::switcher_recordings_left_out(text))
+            {
+                rules.extend(idn_library::recording::switcher_excludes());
+            }
+            backup::put_readable_index(&j.source, index);
             rules.extend(idn_library::recording::growing_excludes(&j.source));
         }
         rules.extend(growing_recordings(j));
-        Ok(rules)
+        Ok(LeftOut {
+            rules,
+            warning: engine::owed_warning(&owed),
+        })
     })
 }
 

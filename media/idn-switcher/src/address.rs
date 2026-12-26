@@ -40,7 +40,6 @@ pub(crate) fn hide_password(url: &str) -> String {
             mark: "***",
             keep_user: true,
             query_keys: Some(&SECRET_KEYS),
-            key_parts: 1,
         },
     )
 }
@@ -55,33 +54,37 @@ pub(crate) fn is_rtmp(url: &str) -> bool {
 /// The addresses in `v`'s [`ADDRESS_FIELDS`] that hold a secret, each with how it is shown,
 /// in their order (several in one field, separated by `|`, each on its own too).
 fn secrets_in(v: &Value) -> Vec<(String, String)> {
-    fn add(s: &str, out: &mut Vec<(String, String)>) {
-        if s.contains("://") {
-            let shown = hide_password(s);
-            if shown != s {
-                out.push((s.to_owned(), shown));
-            }
-        }
-    }
-    fn walk(v: &Value, address: bool, out: &mut Vec<(String, String)>) {
-        match v {
-            Value::String(s) if address => {
-                let s = s.trim();
-                add(s, out);
-                if s.contains('|') {
-                    s.split('|').for_each(|part| add(part.trim(), out));
-                }
-            }
-            Value::Array(a) => a.iter().for_each(|x| walk(x, address, out)),
-            Value::Object(m) => m
-                .iter()
-                .for_each(|(k, x)| walk(x, ADDRESS_FIELDS.contains(&k.as_str()), out)),
-            _ => {}
-        }
-    }
     let mut out = Vec::new();
-    walk(v, false, &mut out);
+    gather(v, false, &mut |s| {
+        add_secret(s, &mut out);
+        if s.contains('|') {
+            s.split('|')
+                .for_each(|part| add_secret(part.trim(), &mut out));
+        }
+    });
     out
+}
+
+/// `s` with how it is shown, if it is an address that holds a secret.
+fn add_secret(s: &str, out: &mut Vec<(String, String)>) {
+    if s.contains("://") {
+        let shown = hide_password(s);
+        if shown != s {
+            out.push((s.to_owned(), shown));
+        }
+    }
+}
+
+/// `f` over each text in `v`'s [`ADDRESS_FIELDS`]; `address`: whether `v` is in one.
+fn gather(v: &Value, address: bool, f: &mut impl FnMut(&str)) {
+    match v {
+        Value::String(s) if address => f(s.trim()),
+        Value::Array(a) => a.iter().for_each(|x| gather(x, address, f)),
+        Value::Object(m) => m
+            .iter()
+            .for_each(|(k, x)| gather(x, ADDRESS_FIELDS.contains(&k.as_str()), f)),
+        _ => {}
+    }
 }
 
 /// One address in a kept value: where it stands (a JSON pointer), whole, and whether it is
@@ -198,25 +201,95 @@ pub(crate) fn hide_in_text(text: &str, v: &Value) -> String {
 
 /// The addresses of `v`, read from the state with their secrets hidden and sent back in an
 /// edit, whole again as `was` has them: changing a title's text keeps its data's password.
-/// Several shown alike are taken in their order.
-pub(crate) fn whole_addresses(v: &mut Value, was: &Value) {
-    let mut found = secrets_in(was);
-    if found.is_empty() {
-        return;
+/// Several shown alike are taken in their order while as many come back as there were; with
+/// one of them gone or added nothing says which is which, and the error asks for it whole.
+/// (The one left got the secret of the one removed.)
+pub(crate) fn whole_addresses(v: &mut Value, was: &Value) -> Result<(), String> {
+    make_whole(v, was, true)
+}
+
+/// As [`whole_addresses`], for a part copied from anywhere in `was`: several shown alike are
+/// never told by their order.
+pub(crate) fn whole_copies(v: &mut Value, was: &Value) -> Result<(), String> {
+    make_whole(v, was, false)
+}
+
+fn make_whole(v: &mut Value, was: &Value, in_order: bool) -> Result<(), String> {
+    use std::collections::BTreeMap;
+    let all = secrets_in(was);
+    if all.is_empty() {
+        return Ok(());
     }
+    // (Each field as it stands, several addresses in it too, as the state shows it.)
+    let mut fields = Vec::new();
+    gather(was, false, &mut |s| {
+        let shown = hide_in_text(s, &serde_json::json!({ "url": s }));
+        if shown != s {
+            fields.push((s.to_owned(), shown));
+        }
+    });
+    let mut back = BTreeMap::<String, usize>::new();
+    gather(v, true, &mut |s| {
+        *back.entry(s.to_owned()).or_default() += 1
+    });
+    for (shown, n) in &back {
+        let kept = kept_as(&fields, &all, shown);
+        let alike = kept.iter().any(|w| *w != kept[0]);
+        if alike && !(in_order && kept.len() == *n) {
+            return Err(format!(
+                "{shown}: more than one address here is shown so: send this one whole"
+            ));
+        }
+    }
+    let mut taken = BTreeMap::<String, usize>::new();
     each_text(v, true, &mut |s, address| {
         if !address {
             return;
         }
-        let Some(k) = found.iter().position(|(_, shown)| shown == s.trim()) else {
-            return;
-        };
-        *s = found[k].0.clone();
-        // (The last one shown so stays for any more.)
-        if found[k + 1..].iter().any(|(_, shown)| *shown == found[k].1) {
-            found.remove(k);
+        let kept = kept_as(&fields, &all, s.trim());
+        let k = taken.entry(s.trim().to_owned()).or_default();
+        // (One address for any number of places, else one each, in their order.)
+        if let Some(whole) = kept.get(*k).or(kept.last()) {
+            *s = (*whole).to_owned();
         }
+        *k += 1;
     });
+    Ok(())
+}
+
+/// The addresses shown as `shown`, whole, in their order: whole `fields`, or, only where none
+/// is shown so, one of several in a field (among `all`).
+fn kept_as<'a>(
+    fields: &'a [(String, String)],
+    all: &'a [(String, String)],
+    shown: &str,
+) -> Vec<&'a str> {
+    let of = |list: &'a [(String, String)]| -> Vec<&'a str> {
+        let found = list.iter().filter(|f| f.1 == shown);
+        found.map(|f| f.0.as_str()).collect()
+    };
+    let kept = of(fields);
+    if kept.is_empty() { of(all) } else { kept }
+}
+
+/// A list's `items` sent back as the state shows them, each address whole again as the kept
+/// item (`was`) of the same `id` has it.
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn whole_items(items: &mut Value, was: &Value) {
+    for item in items.as_array_mut().into_iter().flatten() {
+        let Some(id) = item["id"].as_u64() else {
+            continue;
+        };
+        let mut kept = was.as_array().into_iter().flatten();
+        let whole = kept
+            .find(|w| w["id"].as_u64() == Some(id))
+            .and_then(|w| w["path"].as_str());
+        if let (Some(whole), Some(path)) = (whole, item["path"].as_str())
+            && path.trim() == hide_password(whole.trim())
+        {
+            item["path"] = Value::from(whole);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -340,13 +413,91 @@ mod tests {
         hide_addresses(&mut v);
         assert!(!v.to_string().contains("one") && !v.to_string().contains("two"));
         v["items"][2]["path"] = json!("c.mp4");
-        whole_addresses(&mut v, &was);
+        whole_addresses(&mut v, &was).unwrap();
         assert_eq!(v["items"][0], was["items"][0]);
         assert_eq!(v["items"][1], was["items"][1]);
         assert_eq!(v["items"][2]["path"], "c.mp4");
+        // One of them gone, or one more: nothing says whose the one left is.
+        for items in [
+            json!([{"path": "http://a:***@h/x.mp4"}]),
+            json!([was["items"][0], {"path": "http://a:***@h/x.mp4"}]),
+            json!([
+                {"path": "http://a:***@h/x.mp4"}, {"path": "http://a:***@h/x.mp4"},
+                {"path": "http://a:***@h/x.mp4"},
+            ]),
+        ] {
+            let mut v = json!({ "items": items });
+            let before = v.clone();
+            let e = whole_addresses(&mut v, &was).unwrap_err();
+            assert!(e.contains("send this one whole"), "{e}");
+            assert!(!e.contains("one@") && !e.contains("two@"), "{e}");
+            assert_eq!(v, before);
+        }
+        // Nor is a copy from anywhere told by the order; one address is one in any number of
+        // places.
+        let mut v = was.clone();
+        hide_addresses(&mut v);
+        assert!(whole_copies(&mut v, &was).is_err());
+        let one = json!({"items": [{"path": "http://a:one@h/x.mp4"}]});
+        let mut v = json!({"items": ["http://a:***@h/x.mp4", "http://a:***@h/x.mp4"]});
+        whole_copies(&mut v, &one).unwrap();
+        assert_eq!(
+            v,
+            json!({"items": ["http://a:one@h/x.mp4", "http://a:one@h/x.mp4"]})
+        );
+        // Several in one field.
+        let was_from = json!({"from": "http://a:one@h/1.png|http://a:two@h/2.png"});
+        let mut v = was_from.clone();
+        hide_addresses(&mut v);
+        assert_eq!(v["from"], "http://a:***@h/1.png|http://a:***@h/2.png");
+        whole_addresses(&mut v, &was_from).unwrap();
+        assert_eq!(v, was_from);
         // Another address stays as it was given.
         let mut v = json!({"items": [{"path": "http://a:***@other/x.mp4"}]});
-        whole_addresses(&mut v, &was);
+        whole_addresses(&mut v, &was).unwrap();
         assert_eq!(v["items"][0]["path"], "http://a:***@other/x.mp4");
+    }
+
+    /// A list's items are told apart by their ids, moved or with one of them gone.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn a_lists_items_keep_their_own_address_by_id() {
+        let was = json!([
+            {"id": 1, "path": "http://a:one@h/x.mp4"}, {"id": 2, "path": "http://a:two@h/x.mp4"},
+        ]);
+        let shown = "http://a:***@h/x.mp4";
+        let mut v = json!([{"id": 2, "path": shown}, {"id": 1, "path": shown}, "b.mp4"]);
+        whole_items(&mut v, &was);
+        assert_eq!(v, json!([was[1], was[0], "b.mp4"]));
+        let mut v = json!([{"id": 2, "path": shown}, {"id": 1, "path": "c.mp4"}, {"path": shown}]);
+        whole_items(&mut v, &was);
+        assert_eq!(
+            v,
+            json!([was[1], {"id": 1, "path": "c.mp4"}, {"path": shown}])
+        );
+    }
+
+    /// What the switcher hides of an address, the streams' side hides too, and the other way
+    /// round: both show a stream's target and its errors.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn both_rules_hide_the_same() {
+        use idn_ffmpeg::gateway::Destination;
+        for url in [
+            "rtmp://h.example/HUSH",
+            "RTMPS://h.example:443/HUSH/",
+            "rtmp://h.example/app/HUSH",
+            "rtmp://me:HUSH@h.example/app/HUSH?token=HUSH",
+            "srt://h.example:9000?mode=caller&passphrase=HUSH&streamid=HUSH",
+        ] {
+            let sides = [
+                hide_password(url),
+                Destination::Rtmp(url.to_owned()).describe(),
+            ];
+            for shown in sides {
+                assert!(!shown.contains("HUSH"), "{url}: {shown}");
+                assert!(shown.contains("h.example"), "{url}: {shown}");
+            }
+        }
     }
 }

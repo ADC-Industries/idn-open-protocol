@@ -54,10 +54,6 @@ fn entry(service: &Name, i: Instance) -> Entry {
     }
 }
 
-/// The interfaces are read again this often (a network card that comes up later, a laptop
-/// docked, a late DHCP address): one announced on from then on.
-const RESCAN_EVERY: Duration = Duration::from_secs(60);
-
 /// Everything is announced again this often, besides the announcements of a change.
 const REANNOUNCE_EVERY: Duration = Duration::from_secs(60);
 
@@ -90,7 +86,6 @@ impl ServiceAnnouncer {
                 shared_host: true,
                 repeats: 3,
                 reannounce: Some(REANNOUNCE_EVERY),
-                rescan: RESCAN_EVERY,
                 rules: Rules::SOURCES,
                 // As it always heard: every group the host joined.
                 own_groups_only: false,

@@ -70,7 +70,7 @@ pub(super) fn send(mut args: idn_open_protocol::cli::Args) {
     // The machine's IDN Node: its site identity, and (without --policy) its encoding
     // setting, else automatic.
     let node = (!no_node)
-        .then(|| idn_open_protocol::node::Node::connect("idn-codec").ok())
+        .then(|| idn_open_protocol::cli::node_to_send("idn-codec"))
         .flatten();
     let encoding = policy
         .or(idn_open_protocol::node::video::machine().encoding)

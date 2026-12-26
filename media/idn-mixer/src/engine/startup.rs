@@ -15,18 +15,20 @@ pub(super) fn desk_as_saved(
     n: usize,
     inputs: usize,
     outputs: usize,
+    unread: &mut UnreadFiles,
 ) -> (Desk, usize) {
-    // (Unreadable or not this build's: set aside and said, not saved over by the
-    // fresh desk a second later.)
-    let saved = cfg.state_dir.as_ref().and_then(|d| {
-        idn_common::fsutil::load_saved(&d.join(DESK_FILE), |b| {
-            serde_json::from_slice::<Settings>(b).ok()
-        })
-        .unwrap_or_else(|why| {
-            idn_open_protocol::log::log(&format!("mixer: the desk: {why}"));
-            None
-        })
-    });
+    // (Damaged or not this build's: set aside and said; one that can't be read: not saved
+    // over by the fresh desk a second later. Nor when how many channels it has can't be:
+    // it would be cut to those of this start.)
+    let dir = cfg.state_dir.as_deref();
+    let saved: Option<Settings> = held(
+        unread,
+        DESK_FILE,
+        load_state(dir, DESK_FILE, |b| serde_json::from_slice(b).ok().map(Some)),
+    );
+    if let Some(Err(why)) = dir.map(kept_channels) {
+        unread.entry(DESK_FILE).or_insert_with(|| at_restart(&why));
+    }
     // (Each checked on its own: an embedder's bad one doesn't throw the saved one away.)
     let valid = |b: &usize| crate::desk::BLOCKS.contains(b);
     let block = cfg
@@ -69,6 +71,23 @@ pub(super) fn desk_as_saved(
     (desk, block)
 }
 
+/// What was `read` of `file`, or nothing, and why noted in `unread`.
+fn taken<T: Default>(unread: &mut UnreadFiles, file: &'static str, read: Result<T, String>) -> T {
+    read.unwrap_or_else(|why| {
+        unread.insert(file, why);
+        T::default()
+    })
+}
+
+/// [`taken`], of a file only read at the start.
+fn held<T: Default>(unread: &mut UnreadFiles, file: &'static str, read: Result<T, String>) -> T {
+    taken(unread, file, read.map_err(|why| at_restart(&why)))
+}
+
+pub(super) fn at_restart(why: &str) -> String {
+    format!("{why}; it comes back when the desk starts again")
+}
+
 /// The desk's IDN output (its buses as a source), on `publisher`.
 pub(super) fn desk_output(
     publisher: &Publisher,
@@ -91,20 +110,15 @@ pub(super) fn desk_output(
     )
 }
 
-/// The saved snapshots, made what the desk's settings are made on loading (one that
-/// wasn't showed "changed" right after its recall).
+/// The saved snapshots ([`load_snapshots`]).
 pub(super) fn snapshots(
     cfg: &ConsoleConfig,
     n: usize,
     outputs: usize,
+    unread: &mut UnreadFiles,
 ) -> BTreeMap<String, Settings> {
-    cfg.state_dir
-        .as_ref()
-        .map(|d| load_snapshots(&d.join(SNAPSHOTS_FILE)))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(k, s)| (k, s.normalised(n, outputs)))
-        .collect()
+    let read = load_snapshots(cfg.state_dir.as_deref(), n, outputs);
+    taken(unread, SNAPSHOTS_FILE, read)
 }
 
 /// The site's tokens the desk takes: the embedder's, else checked with the Node's site
@@ -145,6 +159,8 @@ pub(super) fn shared(
     block: usize,
     out: Output,
     snapshots: BTreeMap<String, Settings>,
+    mut unread: UnreadFiles,
+    (mut files, aside_before): (state_files::StateFiles, &[(&'static str, String)]),
     input: &Arc<Mixer>,
     iem: iem_link::Hub,
     audit: &Arc<idn_web::audit::Audit>,
@@ -154,20 +170,38 @@ pub(super) fn shared(
     let iem_meter_hz = desk.settings().iem_meter_hz;
     let behind_ms = desk.settings().behind_ms;
     let rate = desk.rate_hz();
+    let dir = cfg.state_dir.as_deref();
+    let snapshot_order = taken(
+        &mut unread,
+        SNAPSHOT_ORDER_FILE,
+        load_state(dir, SNAPSHOT_ORDER_FILE, |b| serde_json::from_slice(b).ok()),
+    );
+    let presets = taken(
+        &mut unread,
+        PRESETS_FILE,
+        load_state(dir, PRESETS_FILE, |b| serde_json::from_slice(b).ok()),
+    );
+    let switchers = held(
+        &mut unread,
+        SWITCHERS_FILE,
+        load_state(dir, SWITCHERS_FILE, |b| serde_json::from_slice(b).ok()),
+    );
+    files.set_aside(aside_before, state_files::StateFiles::aside_in(dir));
     Arc::new(Shared {
         rate,
         desk: Mutex::new(desk),
         editing: Mutex::new(()),
         version: idn_common::sync::Version::at(1),
+        state_text: Mutex::new(None),
         snapshots: Mutex::new(snapshots),
-        snapshot_order: Mutex::new(load_state(
-            cfg.state_dir.as_deref(),
-            SNAPSHOT_ORDER_FILE,
-            |b| serde_json::from_slice(b).ok(),
-        )),
+        snapshot_order: Mutex::new(snapshot_order),
         out,
         stop: AtomicBool::new(false),
         unsaved: Mutex::default(),
+        unread: Mutex::new(unread),
+        files,
+        saving: Saving::default(),
+        starting: Mutex::new(()),
         late: AtomicU64::new(0),
         start_late: WorstLate::default(),
         behind: Behind::new(behind_ms),
@@ -197,9 +231,7 @@ pub(super) fn shared(
         net_audio: Mutex::new(None),
         out_dropped: AtomicU64::new(0),
         receiver: Mutex::new(None),
-        switchers: Mutex::new(load_state(cfg.state_dir.as_deref(), SWITCHERS_FILE, |b| {
-            serde_json::from_slice(b).ok()
-        })),
+        switchers: Mutex::new(switchers),
         switchers_here: Mutex::new(Default::default()),
         switchers_turn: Mutex::new(()),
         // The snapshot loaded when it last ran.
@@ -211,9 +243,7 @@ pub(super) fn shared(
                 .filter(|n| !n.is_empty()),
         ),
         locked: AtomicBool::new(false),
-        presets: Mutex::new(load_state(cfg.state_dir.as_deref(), PRESETS_FILE, |b| {
-            serde_json::from_slice(b).ok()
-        })),
+        presets: Mutex::new(presets),
         input_names: Mutex::new(Vec::new()),
         input_sources: Mutex::new(Vec::new()),
         #[cfg(test)]
@@ -303,7 +333,11 @@ pub(super) fn router(
     // Each route's lane lock to the Node, for its status and the Site Manager's.
     {
         let lanes = shared.lanes.clone();
-        rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
+        rx.lanes_from(move |tx| {
+            // (A statement of its own: the figures are read with the map let go.)
+            let lane = lanes.lock_ok().get(tx).cloned();
+            lane.map(|l| l.stats())
+        });
     }
     let routed = RoutedInputs {
         lanes: shared.lanes.clone(),
@@ -330,7 +364,7 @@ pub(super) fn router(
 /// What the router's callback keeps: each transmitter's lane and what is known of it.
 /// Called on the transmitters' lane threads; never waits on the desk.
 struct RoutedInputs {
-    lanes: Arc<Mutex<BTreeMap<String, Lane>>>,
+    lanes: Arc<Mutex<BTreeMap<String, Arc<Lane>>>>,
     heard: Arc<Mutex<BTreeMap<String, Instant>>>,
     talkers: Arc<Mutex<Talkers>>,
     arrivals: Arc<idn_open_protocol::audio::pace::Arrivals>,
@@ -389,7 +423,6 @@ impl RoutedInputs {
             b.audio.header.sample_rate,
             b.audio.received,
         );
-        let mut l = self.lanes.lock_ok();
         // The desk's own, unless the site sets the receiver's (§A.12).
         let want = b.latency_ms.unwrap_or(self.latency);
         // A program on this machine (shared memory, the ASIO driver)
@@ -425,24 +458,26 @@ impl RoutedInputs {
         // the others either way. The site's latency still wins.
         let here = b.audio.via == "machine";
         let adaptive = self.adaptive;
-        let lane = match l.get_mut(b.tx) {
-            Some(lane) => lane,
-            None => l.entry(b.tx.to_owned()).or_insert_with(|| {
-                self.input.lane(&LaneConfig {
-                    latency_ms: if adaptive && !here && b.latency_ms.is_none() {
-                        b.path.start_ms()
-                    } else {
-                        want
-                    },
-                    max_correction_ppm: 1000.0,
-                    adaptive,
-                    min_ms: if here { want } else { 2 },
-                    keep_start_level: false,
-                    extra_ms: 0,
-                    ..Default::default()
-                })
-            }),
-        };
+        // (The lane taken out and the map let go before the push: a status waited for the
+        // whole of it, and one put aside with the map held stopped every route.)
+        let known = self.lanes.lock_ok().get(b.tx).cloned();
+        let lane = known.unwrap_or_else(|| {
+            let lane = Arc::new(self.input.lane(&LaneConfig {
+                latency_ms: if adaptive && !here && b.latency_ms.is_none() {
+                    b.path.start_ms()
+                } else {
+                    want
+                },
+                max_correction_ppm: 1000.0,
+                adaptive,
+                min_ms: if here { want } else { 2 },
+                keep_start_level: false,
+                extra_ms: 0,
+                ..Default::default()
+            }));
+            self.lanes.lock_ok().insert(b.tx.to_owned(), lane.clone());
+            lane
+        });
         if adaptive {
             lane.follow_site(b.latency_ms);
         } else {
@@ -480,6 +515,7 @@ pub(super) struct Threads {
 /// has the first two only (it follows no switcher, reaches no X32, and has no room to
 /// feed back in), and its watch on a recording being made that it follows.
 pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Threads> {
+    crate::said::ready();
     let clock = {
         let shared = shared.clone();
         let input = input.clone();
@@ -507,7 +543,19 @@ pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Th
         let shared = shared.clone();
         std::thread::Builder::new()
             .name("idn-mixer-plugins".into())
-            .spawn(move || watch_plugins(&shared))?
+            // Started again after a panic, with what it remembered. (The desk played on, and
+            // from then on saved nothing until it stopped, told of no failure and started no
+            // plugin host again.)
+            .spawn(move || {
+                let mut seen = super::workers::Watched::new(&shared);
+                let beat = idn_common::heartbeat::Heartbeat::new();
+                idn_common::heartbeat::keep_running(
+                    "the desk's saving and watching thread",
+                    &shared.stop,
+                    &beat,
+                    || watch_plugins(&shared, &mut seen),
+                )
+            })?
     };
     if shared.cfg.offline {
         // A recording another desk is still making, followed (§M.36): its markers read

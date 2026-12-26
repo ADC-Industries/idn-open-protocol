@@ -9,7 +9,8 @@ impl ShqCache {
 
     /// The payload for `key`, encoded by `enc` the first time (outside the lock: other
     /// pictures are encoded meanwhile, and others asking for this one wait for it); no
-    /// key: encoded for this receiver alone.
+    /// key: encoded for this receiver alone. An empty payload (nothing could be encoded) is
+    /// not kept: a picture that stays keeps its key, and would stay black until it changed.
     pub(super) fn get_or_encode(
         &self,
         key: Option<CacheKey>,
@@ -34,16 +35,54 @@ impl ShqCache {
             }
         };
         // Outside the cache lock: other pictures are encoded meanwhile.
-        cell.get_or_init(|| {
-            self.encodes.fetch_add(1, Ordering::Relaxed);
-            Arc::new(enc())
-        })
-        .clone()
+        let payload = cell
+            .get_or_init(|| {
+                self.encodes.fetch_add(1, Ordering::Relaxed);
+                Arc::new(enc())
+            })
+            .clone();
+        if payload.is_empty() {
+            self.entries
+                .lock_ok()
+                .retain(|(_, c)| !Arc::ptr_eq(c, &cell));
+        }
+        payload
     }
 
     /// SpeedHQ pictures encoded so far.
     pub(super) fn encodes(&self) -> u64 {
         self.encodes.load(Ordering::Relaxed)
+    }
+}
+
+impl Sizes {
+    /// The smaller sizes an output's pictures are made in at once.
+    pub(super) const MOST: usize = 8;
+    /// A size nobody asked for this long makes room for another.
+    const KEPT: Duration = Duration::from_secs(5);
+
+    /// The size a receiver that asks for `asked` gets: that, while fewer than [`MOST`]
+    /// others are made; else the largest of those that is no larger, or the smallest.
+    ///
+    /// [`MOST`]: Self::MOST
+    pub(super) fn given(&self, asked: (u32, u32)) -> (u32, u32) {
+        let mut made = self.0.lock_ok();
+        made.retain(|(s, at)| *s == asked || at.elapsed() < Self::KEPT);
+        if let Some(m) = made.iter_mut().find(|(s, _)| *s == asked) {
+            m.1 = Instant::now();
+            return asked;
+        }
+        if made.len() < Self::MOST {
+            made.push((asked, Instant::now()));
+            return asked;
+        }
+        let area = |s: &(u32, u32)| u64::from(s.0) * u64::from(s.1);
+        let sizes = || made.iter().map(|(s, _)| *s);
+        sizes()
+            .filter(|s| s.0 <= asked.0 && s.1 <= asked.1)
+            .max_by_key(area)
+            .or_else(|| sizes().min_by_key(area))
+            .unwrap_or(asked)
     }
 }
 
@@ -126,9 +165,10 @@ impl SoundCache {
 
 /// Frames' numbers kept for this machine's rings by default (`IDN_MACHINE_NUMBERS`): a
 /// receiver's thread further behind than this many frames finds its frame unnumbered and
-/// leaves it out of the rings (stale). Only this process's memory: not part of the rings'
-/// shared layout.
-const RING_NUMBERS: usize = 1024;
+/// leaves it out of the rings (stale). More than the blocks that may wait for it
+/// ([`FrameQueue::SOUND`]: 1500 of 32 samples at 96 kHz). Only this process's memory: not
+/// part of the rings' shared layout.
+const RING_NUMBERS: usize = 2048;
 
 /// The fewest and the most `IDN_MACHINE_NUMBERS` may set (each look-up walks the table).
 const RING_NUMBERS_MIN: usize = 64;

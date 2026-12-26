@@ -16,7 +16,8 @@ pub(super) async fn machine_stream(
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let c = match require(&app, &h, link_needs("GET", "streams")) {
+    let need = link_needs("GET", "streams");
+    let c = match require(&app, &h, need) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -32,8 +33,16 @@ pub(super) async fn machine_stream(
         Ok(s) => s,
         Err(e) => return stream_refused(&e),
     };
+    let holder = Holder::of(&app, &h, need);
+    let sm = app.sm.clone();
+    // (Dropped with their right to it: both ends closed. It was asked at the opening only:
+    // somebody removed or made a viewer kept their way into the machine for as long as the
+    // stream carried something.)
     ws.on_upgrade(move |socket| async move {
-        let _ = idn_link::stream::splice_ws(&mut st, socket, &service).await;
+        tokio::select! {
+            _ = idn_link::stream::splice_ws(&mut st, socket, &service) => {}
+            why = holder.until_ended(&sm) => sm.stream_cut(&fp, &service, &user, &why.text),
+        }
     })
 }
 
@@ -143,18 +152,7 @@ pub(super) async fn machine_display(
 
 /// The answer for a stream that couldn't be opened or answered.
 fn stream_refused(e: &std::io::Error) -> Response {
-    let status = match e.kind() {
-        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-        std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
-        std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
-        std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
-        std::io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
-        _ => StatusCode::BAD_GATEWAY,
-    };
-    let code = match idn_common::code::code_of(e) {
-        // (The service behind the link, not this program.)
-        Code::Internal if status == StatusCode::BAD_GATEWAY => Code::OutsideFailed,
-        c => c,
-    };
+    let (status, code) = idn_link::stream::http_refusal(e);
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     idn_web::axum::refused(status, code, e)
 }

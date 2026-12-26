@@ -5,8 +5,10 @@ use idn_common::backoff::Backoff;
 
 impl Enrollment {
     /// Loads (or creates) this device's identity and starts talking to the authority in
-    /// the background. Fails only if the state directory can't be used or the server
-    /// address doesn't resolve.
+    /// the background. Fails only if the state directory can't be used. A server name that
+    /// can't be looked up is no failure: it is looked up again until it can, and the state
+    /// ([`TrustState::Error`], or not connected once enrolled) and
+    /// [`lookup_error`](Self::lookup_error) say so meanwhile.
     pub fn start(cfg: EnrollmentConfig) -> io::Result<Arc<Self>> {
         let site = cfg
             .passphrase
@@ -46,11 +48,7 @@ impl Enrollment {
         // No server: a membership held from its files alone (a machine that joined over
         // the link, §N.44): its certificate and the site's CA, revocations as the link
         // brings them ([`Enrollment::reload_crl`]), no connection to an authority.
-        let server = if cfg.discovery_server.trim().is_empty() {
-            None
-        } else {
-            Some(crate::discovery::ds::server_addr(&cfg.discovery_server)?)
-        };
+        let with_server = !cfg.discovery_server.trim().is_empty();
         let options_path = cfg.state_dir.join("options.xml");
         let e = Arc::new(Enrollment {
             node: None,
@@ -66,6 +64,8 @@ impl Enrollment {
             site: RwLock::new(site),
             creds: RwLock::new(None),
             state: Mutex::new(TrustState::Starting),
+            lookup_error: Mutex::new(None),
+            creds_unread: Mutex::new(None),
             events: Default::default(),
             sessions: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
@@ -107,20 +107,52 @@ impl Enrollment {
         });
         let _ = e.me.set(Arc::downgrade(&e));
         e.load_creds();
-        match server {
-            Some(server) => {
-                let weak = Arc::downgrade(&e);
-                std::thread::Builder::new()
-                    .name("idn-trust".into())
-                    .spawn(move || run(weak, server))?;
-            }
-            None if e.creds().is_some() => e.set(TrustState::Enrolled { connected: false }),
-            None if *e.state.lock_ok() == TrustState::Revoked => {}
-            None => e.set(TrustState::Error(
-                "no site certificate in its folder".into(),
-            )),
+        if with_server {
+            let weak = Arc::downgrade(&e);
+            std::thread::Builder::new()
+                .name("idn-trust".into())
+                .spawn(move || run(weak))?;
+        } else if e.creds().is_some() {
+            e.set(TrustState::Enrolled { connected: false });
+        } else if e.state() != TrustState::Revoked {
+            e.set(TrustState::Error(e.no_certificate()));
+            let weak = Arc::downgrade(&e);
+            std::thread::Builder::new()
+                .name("idn-trust-files".into())
+                .spawn(move || look_for_certificate(weak))?;
         }
         Ok(e)
+    }
+
+    /// What looking up the server's name gave: `why` it can't be, or `None` once it can.
+    /// Said once as it starts and once as it ends.
+    fn looked_up(&self, why: Option<&io::Error>) {
+        let server = &self.cfg.discovery_server;
+        let text = why.map(|e| format!("the site's server {server} can't be looked up: {e}"));
+        let was = std::mem::replace(&mut *self.lookup_error.lock_ok(), text.clone());
+        match (text, was) {
+            (Some(text), was) => {
+                if was.is_none() {
+                    crate::log::log(&format!("trust: {text}; looked up again until it can be"));
+                }
+                // (A certificate put in its folder meanwhile counts all the same.)
+                if self.creds().is_none() {
+                    self.load_creds();
+                }
+                if self.creds().is_some() {
+                    self.set(TrustState::Enrolled { connected: false });
+                } else if self.state() != TrustState::Revoked {
+                    self.set(TrustState::Error(text));
+                }
+            }
+            (None, Some(_)) => {
+                crate::log::log(&format!("trust: the site's server {server} is found now"));
+                if matches!(self.state(), TrustState::Error(_)) {
+                    self.set(TrustState::Starting);
+                }
+            }
+            (None, None) => {}
+        }
     }
 
     /// The revocation list in its folder (`crl.der`) read again: a membership held from
@@ -134,6 +166,16 @@ impl Enrollment {
             && let Ok(Some(crl)) = c.anchor.accept_crl(&der)
         {
             self.crl_taken(&c, &crl);
+        }
+    }
+
+    /// The site said over the machine's link that it revoked this device, whose certificate
+    /// it holds from its files: the membership ends as one named in the revocation list does
+    /// ([`TrustState::Revoked`]). Nothing without a certificate.
+    pub fn told_revoked(&self) {
+        if self.creds().is_some() {
+            self.forget_creds();
+            self.set(TrustState::Revoked);
         }
     }
 
@@ -230,15 +272,39 @@ const REFUSED_RETRY: Duration = Duration::from_secs(15);
 const RECONNECT: Duration = Duration::from_secs(3);
 const RECONNECT_JITTER: f64 = 2.0 / 3.0;
 
-fn run(weak: std::sync::Weak<Enrollment>, server: SocketAddr) {
+/// The waits before a server's name that couldn't be looked up is looked up again: from the
+/// first to the longest. (A machine switched on with its network, before the name server
+/// answers, is in its site seconds later.)
+const LOOKUP_AGAIN: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(60));
+
+fn run(weak: std::sync::Weak<Enrollment>) {
     // (Every machine of a site came back the same two seconds after its Site Manager
     // started again, all in one instant.)
     let mut reconnect = Backoff::new(RECONNECT, RECONNECT).jitter(RECONNECT_JITTER);
+    // The server's address, once its name was looked up (each connection looks a name up
+    // again by itself from then on).
+    let mut known: Option<SocketAddr> = None;
+    let mut lookups = Backoff::new(LOOKUP_AGAIN.0, LOOKUP_AGAIN.1);
     loop {
         let Some(e) = weak.upgrade() else { return };
         if e.stop.load(Ordering::Relaxed) {
             return;
         }
+        let Some(server) = known else {
+            let name = e.cfg.discovery_server.clone();
+            // (Not held through the lookup, which may take seconds: one let go of ends.)
+            drop(e);
+            let found = crate::discovery::ds::server_addr(&name);
+            let Some(e) = weak.upgrade() else { return };
+            e.looked_up(found.as_ref().err());
+            drop(e);
+            match found {
+                Ok(a) => known = Some(a),
+                Err(_) if !pause(&weak, lookups.next()) => return,
+                Err(_) => {}
+            }
+            continue;
+        };
         let wait = match e.creds() {
             Some(creds) => {
                 let r = e.session(server, creds);
@@ -340,5 +406,31 @@ fn run(weak: std::sync::Weak<Enrollment>, server: SocketAddr) {
         if !pause(&weak, wait) {
             return;
         }
+    }
+}
+
+/// How often a membership held from its files alone looks for its certificate again.
+const FILES_AGAIN: Duration = Duration::from_secs(3);
+
+/// The thread of a membership held from its files alone that has no certificate: looks in
+/// its folder until it does (or was revoked). (Looked at once, files that couldn't be read
+/// for a moment left the machine out of its site until a restart.)
+fn look_for_certificate(weak: std::sync::Weak<Enrollment>) {
+    loop {
+        std::thread::sleep(FILES_AGAIN);
+        let Some(e) = weak.upgrade() else { return };
+        if e.abandoned() {
+            return;
+        }
+        e.load_creds();
+        if e.creds().is_some() {
+            crate::log::log("trust: this device's certificate is in its folder now: enrolled");
+            e.set(TrustState::Enrolled { connected: false });
+            return;
+        }
+        if e.state() == TrustState::Revoked {
+            return;
+        }
+        e.set(TrustState::Error(e.no_certificate()));
     }
 }

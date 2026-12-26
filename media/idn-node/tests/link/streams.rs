@@ -7,12 +7,12 @@
 //! link gave (§L.4.8, §L.9.5).
 
 use crate::common;
-use common::{dir, free_tcp, wait};
+use common::{dir, free_tcp, link_config, serve_http, wait};
 
 use futures::{SinkExt, StreamExt};
 use idn_link::config::{ForwardConfig, ServiceConfig};
 use idn_link::stream::Class;
-use idn_node::link::client::{LinkClient, LinkConfig, runtime};
+use idn_node::link::client::{LinkClient, runtime};
 use idn_node::link::streams;
 use idn_site_manager::link::server::{Config, Listen, OffSite, Service, SiteManager, Target};
 use std::collections::BTreeMap;
@@ -51,20 +51,7 @@ impl Hub {
         };
         f(&mut cfg);
         let sm = rt.block_on(SiteManager::start(cfg)).unwrap();
-        let router = sm.router("test-key".into());
-        // Bound before anything may connect: a listener bound inside the task can come
-        // after the first caller.
-        let l = rt
-            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", http)))
-            .unwrap();
-        rt.spawn(async move {
-            axum::serve(
-                l,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
+        serve_http(&rt, &sm, http);
         Hub { rt, sm, http }
     }
 
@@ -76,15 +63,7 @@ impl Hub {
             .mint_token(None, tags, Duration::from_secs(60))
             .unwrap()
             .0;
-        let n = LinkClient::start(LinkConfig {
-            state_dir: d.join(name),
-            name: name.into(),
-            version: "test".into(),
-            sites: None,
-            settings: None,
-            carrier: None,
-        })
-        .unwrap();
+        let n = LinkClient::start(link_config(d.join(name), name)).unwrap();
         n.enrol(&token).unwrap();
         wait("linked", 20, || n.status().connected);
         n
@@ -413,17 +392,21 @@ fn the_application_and_another_machine_open_a_machines_service() {
         );
     });
 
-    // A second machine with the relay target's name: refused, not guessed between.
+    // A second machine takes the relay target's name: the relay stays the first one's.
     let twin = hub.join(&d.join("twin"), "STAGE-PC", "stage");
-    let e = runtime()
+    let mut st = runtime()
         .block_on(desk.open_stream("stage.who", Class::Normal))
-        .unwrap_err();
-    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{e}");
-    assert!(
-        e.to_string()
-            .contains("more than one machine has this name"),
-        "{e}"
-    );
+        .unwrap();
+    let said = runtime().block_on(async {
+        let mut s = String::new();
+        tokio::time::timeout(Duration::from_secs(10), st.read_to_string(&mut s))
+            .await
+            .unwrap()
+            .unwrap();
+        s
+    });
+    assert_eq!(said, "DESK-PC\n");
+    drop(st);
     twin.stop();
     desk.stop();
     stage.stop();

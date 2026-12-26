@@ -61,6 +61,17 @@ impl Worker {
             let _ = t.join();
         }
     }
+
+    /// As [`stop`](Self::stop), waiting at most `limit` ([`join_within`]): a thread still
+    /// in a call that doesn't return is left to end on its own. Whether it ended.
+    pub fn stop_within(&mut self, limit: Duration) -> bool {
+        self.stop.store(true, Ordering::Relaxed);
+        match self.thread.take() {
+            Some(t) if t.thread().id() != std::thread::current().id() => join_within(t, limit),
+            Some(_) => false,
+            None => true,
+        }
+    }
 }
 
 impl Drop for Worker {
@@ -114,6 +125,22 @@ mod tests {
             std::thread::spawn(|| 1),
             Duration::from_secs(20)
         ));
+    }
+
+    /// A worker in a call that doesn't return holds neither the stop nor the drop after it.
+    #[test]
+    fn a_worker_is_waited_for_within_the_limit() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let mut w = Worker::spawn("worker-hung", move |_| {
+            let _ = wait.recv();
+        })
+        .unwrap();
+        assert!(!w.stop_within(Duration::from_millis(30)));
+        assert!(w.stopping());
+        drop(w);
+        drop(go);
+        let mut w = Worker::spawn("worker-quick", |_| {}).unwrap();
+        assert!(w.stop_within(Duration::from_secs(20)));
     }
 
     /// The slot's lock is free while its thread is waited for: here the thread takes it

@@ -32,12 +32,20 @@ pub(crate) struct MintAsk {
 /// `POST /api/tokens {name?, tags?, hours?, waiting?}` (admins): an enrolment token minted
 /// by `by`; audited `token.mint`. `{token, id, name, tags, expires_ms, waiting}`: the
 /// token's text given this once. With `waiting`, the machine that joins with it only asks:
-/// it is a machine of the site once an administrator admits it ([`token_decide`]).
+/// it is a machine of the site once an administrator admits it ([`token_decide`]). A site
+/// with no address to give machines yet: 409. (Its token was minted all the same, and no
+/// machine could join with it: it says where to go, and it said nowhere.)
 pub(crate) async fn token_mint(
     sm: &SiteManager,
     ask: MintAsk,
     by: &str,
 ) -> Result<serde_json::Value, ApiError> {
+    if sm.public_urls().is_empty() {
+        return Err(ApiError::Conflict(
+            "the site has no address to give machines: set its public URLs, or turn a tunnel on"
+                .into(),
+        ));
+    }
     let hours = ask.hours.unwrap_or(24.0).clamp(0.01, 24.0 * 366.0);
     let MintAsk {
         name,

@@ -198,15 +198,16 @@ impl Wanted {
     }
 }
 
-/// The record kept in `dir` (none: empty); a file that can't be read said after
-/// `log_name` when there is one.
-pub(super) fn load_record(dir: &Path, log_name: Option<&str>) -> Record {
-    let v: Option<Value> =
-        idn_common::fsutil::load_json(&dir.join(WATCH_FILE)).unwrap_or_else(|e| {
-            crate::link::server::log_as(log_name, &format!("cloud backup: {e}"));
-            None
-        });
-    v.map(|v| Record::from_json(&v)).unwrap_or_default()
+/// The record kept in `dir` (none: empty); `None` while its file can't be read, which is said
+/// after `log_name` when there is one.
+pub(super) fn load_record(dir: &Path, log_name: Option<&str>) -> Option<Record> {
+    let v = idn_common::fsutil::read_or_busy(
+        &dir.join(WATCH_FILE),
+        |why| crate::link::server::log_as(log_name, &format!("cloud backup: {why}")),
+        |b| serde_json::from_slice::<Value>(b).ok(),
+    );
+    v.ok()
+        .map(|v| v.map(|v| Record::from_json(&v)).unwrap_or_default())
 }
 
 /// The record `v` kept in `dir`; a failure said after `log_name` when there is one.
@@ -618,29 +619,44 @@ pub(super) fn step(
 }
 
 impl State {
-    /// What the copies did, read once from [`WATCH_FILE`].
-    pub(super) fn cloud_record(&self) {
+    /// What the copies did, read once from [`WATCH_FILE`]; whether it is known. (While the
+    /// file can't be read it is tried again at the next look.)
+    pub(super) fn cloud_record(&self) -> bool {
         if self.cloud.running.lock_ok().record.is_some() {
-            return;
+            return true;
         }
         // (Read outside the lock, which the status waits for.)
-        let rec = load_record(&self.dir, self.log_name.as_deref());
+        let Some(rec) = load_record(&self.dir, self.log_name.as_deref()) else {
+            return false;
+        };
         self.cloud.running.lock_ok().record.get_or_insert(rec);
+        true
     }
 
     /// Every few seconds ([`State::cloud_poll`]): what the copies say now, here and on
     /// each machine, looked at ([`step`]); what changed is kept and said as events. `s` the
     /// settings now, `broken` why their location can't be used here, if it can't.
     pub(super) fn cloud_watch(&self, s: &Settings, broken: Option<&str>) {
-        self.cloud_record();
+        let known = self.cloud_record();
         if let Some(why) = broken {
             // (Said once an outage, by the location, whoever uses it.)
             let e = idn_rclone::place::told(idn_rclone::place::Trouble::Refused, why);
             self.storage.here.report_failed(&s.location, &e);
         }
+        // (Not known what was said before: looked at from none, each outage would be said
+        // again, and the copies' last finished runs written over.)
+        if !known {
+            return;
+        }
         // (One not in the list says nothing.)
         let listed = self.storage.here.locations().listed(&s.location);
-        let no_location = broken.filter(|_| listed.is_none());
+        // (Nor does one whose settings were damaged: said of the whole backup too, or it
+        // stayed off with no more than a line in the log.)
+        let no_location = if s.damaged {
+            Some(super::settings::DAMAGED)
+        } else {
+            broken.filter(|_| listed.is_none())
+        };
         let now = idn_common::epoch::secs();
         let own = self.authority.ca_fingerprint();
         let devices: Vec<(String, String)> = self
@@ -758,6 +774,19 @@ impl State {
 mod tests {
     use super::*;
     use crate::cloud::settings::NO_LOCATION;
+
+    /// A record that can't be read (a folder in its place) is not an empty one, which would be
+    /// saved over it.
+    #[test]
+    fn a_record_that_cant_be_read_is_not_none() {
+        let dir = idn_common::testing::TempDir::new("cloud-watch-unread");
+        let file = dir.join(WATCH_FILE);
+        std::fs::create_dir(&file).unwrap();
+        assert!(load_record(&dir, None).is_none());
+        assert!(file.is_dir());
+        std::fs::remove_dir(&file).unwrap();
+        assert!(load_record(&dir, None).is_some());
+    }
 
     #[test]
     fn a_library_with_no_files_is_not_a_copy_made() {

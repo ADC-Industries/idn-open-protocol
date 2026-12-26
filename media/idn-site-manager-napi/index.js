@@ -4,6 +4,7 @@
 // administration method is a request to the engine's own API (the sidecar's routes, in
 // process, no socket), so the rules, checks, audit and errors are the sidecar's.
 
+const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
@@ -42,7 +43,10 @@ function loadNative() {
 
 const native = loadNative();
 
-/** The code of a refusal known by its HTTP status alone (an answer with no `code` of its own). */
+/**
+ * The code of a refusal known by its HTTP status alone (an answer with no `code` of its own):
+ * the engine's own table (a test of the engine's holds the two together).
+ */
 function codeOfStatus(status) {
   const known = {
     401: 'not_signed_in',
@@ -50,12 +54,16 @@ function codeOfStatus(status) {
     404: 'not_found',
     408: 'timeout',
     409: 'conflict',
+    410: 'not_found',
     413: 'too_large',
+    421: 'not_allowed',
+    423: 'not_allowed',
     429: 'too_many',
     501: 'unsupported',
     502: 'outside_failed',
     503: 'not_running',
     504: 'timeout',
+    505: 'unsupported',
     507: 'no_room',
   };
   return known[status] || (status >= 400 && status < 500 ? 'bad_request' : 'internal');
@@ -119,11 +127,20 @@ class EventStream {
     return later(() => this.#native.next());
   }
 
+  /**
+   * Every message until the stream ends. Leaving the loop (`break`, an error in it) closes the
+   * stream. (It stayed open with nobody reading: Voice's app data waited for an answer that
+   * no one would give, until the object was collected.)
+   */
   async *[Symbol.asyncIterator]() {
-    for (;;) {
-      const m = await this.next();
-      if (m === null || m === undefined) return;
-      yield m;
+    try {
+      for (;;) {
+        const m = await this.next();
+        if (m === null || m === undefined) return;
+        yield m;
+      }
+    } finally {
+      this.close();
     }
   }
 
@@ -151,6 +168,27 @@ function query(params) {
     .map(([k, v]) => `${enc(k)}=${enc(String(v))}`)
     .join('&');
   return q ? `?${q}` : '';
+}
+
+/** What marks a BigInt's digits on their way through JSON.stringify: in no text of a caller's. */
+const WHOLE = `whole-${randomUUID()}:`;
+const WHOLE_TEXT = new RegExp(`"${WHOLE}(-?\\d+)"`, 'g');
+
+/**
+ * `value` as JSON text, as `JSON.stringify` writes it (a `Date` as its text, `toJSON` asked),
+ * and a BigInt as the whole number it is. Null for nothing. (Bodies went to the addon as
+ * values, which took a `Date` for an empty object.)
+ */
+function jsonText(value) {
+  if (value === undefined || value === null) return null;
+  let text;
+  try {
+    text = JSON.stringify(value, (_, v) => (typeof v === 'bigint' ? `${WHOLE}${v}` : v));
+  } catch (e) {
+    // (A value that holds itself, a toJSON that throws.)
+    throw new IdnError(0, `the body can't be written as JSON: ${e.message}`, null, 'bad_request');
+  }
+  return text === undefined ? null : text.replace(WHOLE_TEXT, '$1');
 }
 
 /** Headers that belong to one hop, never forwarded. */
@@ -200,6 +238,25 @@ const OPTIONS = {
   StoreOptions: ['url', 'schema', 'ca', 'migrate', 'key', 'keyOld'],
   DoorOptions: ['quicPublic', 'stun', 'handshakesPerSite', 'handshakes'],
   FeaturesChange: ['voice', 'messaging', 'data'],
+  OfferUpdateOptions: ['product', 'version', 'to', 'when', 'staged', 'downgrade'],
+  RequestOptions: ['text', 'file'],
+  StreamOptions: ['eventsAfter', 'stream', 'window'],
+  EventsOptions: ['after', 'limit'],
+  MintTokenOptions: ['name', 'tags', 'hours', 'waiting'],
+  LinkTestOptions: ['needUpKbps', 'needDownKbps'],
+  CommandOptions: ['timeoutS'],
+  RequestAnswer: ['status', 'payload', 'payloadB64'],
+  SendDownOptions: ['retain', 'qos', 'payloadB64'],
+  GetFileOptions: ['start', 'end'],
+  FileNameOptions: ['name'],
+  InboxOptions: ['after', 'limit'],
+  DeadLettersOptions: ['all'],
+  RemoveStorageLocationOptions: ['force'],
+  SiteChange: ['holdDays', 'remoteUnattended', 'linkNeed'],
+  UserChange: ['name', 'password', 'role'],
+  SnapshotOptions: ['voiceRecordings'],
+  AuditOptions: ['after', 'n'],
+  RestoreSnapshotOptions: ['replace'],
 };
 
 /**
@@ -251,13 +308,22 @@ class Endpoint {
     this.#native = now(() => new native.NativeEndpoint(options));
   }
 
-  /** A started endpoint. */
+  /**
+   * A started endpoint. One that can't start is closed before this rejects. (Nobody held it to
+   * close it: its runtime, and what it had opened, stayed until it was collected.)
+   */
   static async open(options) {
     const ep = new Endpoint(options);
-    await ep.start();
+    try {
+      await ep.start();
+    } catch (e) {
+      await ep.close().catch(() => {});
+      throw e;
+    }
     return ep;
   }
 
+  /** Once: after a failure close() it and make another. */
   async start() {
     this.#info = await later(() => this.#native.start());
     return this.#info;
@@ -265,13 +331,12 @@ class Endpoint {
 
   /** linkAddress / linkHost / linkPort, caFingerprint, dataDir, name, running, voice, version. */
   info() {
-    return this.#native.info();
+    return now(() => this.#native.info());
   }
 
-  /** Where the machines' link is served on loopback: { host, port }. */
+  /** Where the machines' link is served on loopback, as info() says it: `127.0.0.1:41234`. */
   get linkAddress() {
-    const i = this.#native.info();
-    return { host: i.linkHost, port: i.linkPort };
+    return this.info().linkAddress;
   }
 
   /**
@@ -279,12 +344,13 @@ class Endpoint {
    * when empty) for a 2xx status, else rejects with an IdnError carrying `status`.
    */
   async request(method, apiPath, body, opts = {}) {
+    known('RequestOptions', opts, 'request: ');
     const fromFile = opts.file !== undefined;
     if (fromFile) aFile('request', opts.file);
     const r = await later(() =>
       fromFile
         ? this.#native.requestFile(method, apiPath, opts.file)
-        : this.#native.request(method, apiPath, body ?? null, opts.text ?? null),
+        : this.#native.request(method, apiPath, jsonText(body), opts.text ?? null),
     );
     return this.#answer(r);
   }
@@ -299,7 +365,7 @@ class Endpoint {
   /**
    * A request as bytes both ways: `body` a Buffer (or a string, sent as UTF-8), `headers`
    * the caller's (not Authorization). Resolves to { status, headers, body: Buffer }
-   * whatever the status.
+   * whatever the status; an answer over 256 MiB is refused `too_large`.
    */
   requestRaw(method, apiPath, body, headers) {
     const bytes = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(String(body));
@@ -308,25 +374,33 @@ class Endpoint {
 
   // ---- the event stream (sidecar §SC.3)
 
-  /** { eventsAfter, stream, window }: the cursor the application kept, and its stream id. */
+  /**
+   * { eventsAfter, stream, window }: the cursor the application kept, and its stream id. One at
+   * a time: a second one ends the first.
+   */
   stream(opts = {}) {
+    known('StreamOptions', opts, 'stream: ');
     return new EventStream(
       now(() => this.#native.openStream(opts.eventsAfter ?? null, opts.stream ?? null, opts.window ?? null)),
     );
   }
 
   /** The journal over a plain call: { stream, events_reset, events }. */
-  events({ after = 0, limit } = {}) {
+  async events(opts = {}) {
+    known('EventsOptions', opts, 'events: ');
+    const { after = 0, limit } = opts;
     return this.request('GET', `/api/events${query({ after, limit })}`);
   }
 
   // ---- tokens (idn-site-manager.md §SM.4.4)
 
   /**
-   * { name?, tags?, hours?, waiting? } → { token, id, name, tags, expires_ms }. `waiting`:
-   * the machine that joins with it waits until admitMachine() or refuseMachine().
+   * { name?, tags?, hours?, waiting? } → { token, id, name, tags, expires_ms, waiting }.
+   * `waiting`: the machine that joins with it waits until admitMachine() or refuseMachine().
    */
-  mintToken({ name, tags, hours, waiting } = {}) {
+  async mintToken(opts = {}) {
+    known('MintTokenOptions', opts, 'mintToken: ');
+    const { name, tags, hours, waiting } = opts;
     return this.request('POST', '/api/tokens', { name, tags: tags ?? {}, hours, waiting: !!waiting });
   }
   tokens() {
@@ -375,7 +449,9 @@ class Endpoint {
    * A test of its link, answered at once; the result is in the machine's
    * `link.online.bandwidth.test` and a `site_link_tested` event.
    */
-  linkTest(fingerprint, { needUpKbps, needDownKbps } = {}) {
+  async linkTest(fingerprint, opts = {}) {
+    known('LinkTestOptions', opts, 'linkTest: ');
+    const { needUpKbps, needDownKbps } = opts;
     return this.request('POST', `/api/machines/${enc(fingerprint)}/link-test`, {
       need_up_kbps: needUpKbps,
       need_down_kbps: needDownKbps,
@@ -408,8 +484,10 @@ class Endpoint {
 
   // ---- commands (idn-site-manager.md §SM.6.3)
 
-  /** A command to a connected machine: { status, ok, payload }. */
-  command(fingerprint, type, payload, { timeoutS } = {}) {
+  /** A command to a connected machine: { status, ok, payload, payload_b64? }. */
+  async command(fingerprint, type, payload, opts = {}) {
+    known('CommandOptions', opts, 'command: ');
+    const { timeoutS } = opts;
     return this.request('POST', `/api/machines/${enc(fingerprint)}/command`, {
       type,
       payload: payload ?? null,
@@ -423,7 +501,9 @@ class Endpoint {
     return this.request('DELETE', `/api/commands/${enc(id)}`);
   }
   /** A machine's `request` event answered: `status` 0 is done; `payload`, or `payloadB64` as bytes. */
-  answerRequest(id, { status = 0, payload, payloadB64 } = {}) {
+  async answerRequest(id, answer = {}) {
+    known('RequestAnswer', answer, 'answerRequest: ');
+    const { status = 0, payload, payloadB64 } = answer;
     return this.request('POST', `/api/requests/${enc(id)}/answer`, {
       status,
       payload,
@@ -431,10 +511,13 @@ class Endpoint {
     });
   }
   /** Published on the machine's own MQTT broker, kept for it while it is away → { id }. */
-  sendDown(fingerprint, topic, payload, { retain = false, qos } = {}) {
+  async sendDown(fingerprint, topic, payload, opts = {}) {
+    known('SendDownOptions', opts, 'sendDown: ');
+    const { retain = false, qos, payloadB64 } = opts;
     return this.request('POST', `/api/machines/${enc(fingerprint)}/to`, {
       topic,
       payload: payload ?? null,
+      payload_b64: payloadB64,
       retain,
       qos,
     });
@@ -454,7 +537,9 @@ class Endpoint {
     return this.request('GET', '/api/files');
   }
   /** A kept file as a Buffer, whole or its bytes `start` to `end` (both counted in). */
-  async getFile(id, { start, end } = {}) {
+  async getFile(id, opts = {}) {
+    known('GetFileOptions', opts, 'getFile: ');
+    const { start, end } = opts;
     const part = start === undefined && end === undefined ? null : { Range: `bytes=${start ?? 0}-${end ?? ''}` };
     const r = await this.requestRaw('GET', `/api/files/${enc(id)}`, null, part);
     if (r.status >= 200 && r.status < 300) return r.body;
@@ -467,15 +552,19 @@ class Endpoint {
     return this.#answer({ status: r.status, body });
   }
   /** The file at path `file` kept as `id`, streamed from disk → { id, name, size, sha256 }. */
-  async putFile(id, file, { name } = {}) {
+  async putFile(id, file, opts = {}) {
     aFile('putFile', file);
+    known('FileNameOptions', opts, 'putFile: ');
+    const { name } = opts;
     return this.request('PUT', `/api/files/${enc(id)}${query({ name })}`, null, { file });
   }
   removeFile(id) {
     return this.request('DELETE', `/api/files/${enc(id)}`);
   }
   /** A kept file offered to one machine, which fetches it → { id }. */
-  offerFile(fingerprint, file, { name } = {}) {
+  async offerFile(fingerprint, file, opts = {}) {
+    known('FileNameOptions', opts, 'offerFile: ');
+    const { name } = opts;
     return this.request('POST', `/api/machines/${enc(fingerprint)}/files`, { file, name });
   }
 
@@ -485,7 +574,10 @@ class Endpoint {
   screens() {
     return this.request('GET', '/api/screens');
   }
-  /** { control?, notify?, … } → { session, width, height, ticket, ws }. */
+  /**
+   * { control?, notify?, … } → { session, width, height, ticket, ws }: `ws` is the path of the
+   * session's WebSocket, which handleUpgrade() takes, once, within 60 s.
+   */
   startScreen(fingerprint, options = {}) {
     return this.request('POST', `/api/machines/${enc(fingerprint)}/screen`, options);
   }
@@ -498,7 +590,10 @@ class Endpoint {
 
   // ---- the inbox and dead letters (idn-site-manager.md §SM.6.5)
 
-  inbox({ after = 0, limit } = {}) {
+  /** The items waiting, each as the stream gives it (without `msg`). */
+  async inbox(opts = {}) {
+    known('InboxOptions', opts, 'inbox: ');
+    const { after = 0, limit } = opts;
     return this.request('GET', `/api/inbox${query({ after, limit })}`);
   }
   inboxDone(seq) {
@@ -507,7 +602,9 @@ class Endpoint {
   inboxReject(seq, code, reason) {
     return this.request('POST', `/api/inbox/${seq}/reject`, { code, reason: reason ?? '' });
   }
-  deadLetters({ all = false } = {}) {
+  async deadLetters(opts = {}) {
+    known('DeadLettersOptions', opts, 'deadLetters: ');
+    const { all = false } = opts;
     return this.request('GET', `/api/dead-letters${query({ all })}`);
   }
   deadLetter(n) {
@@ -517,7 +614,7 @@ class Endpoint {
   refuse(id, code, reason) {
     return this.request('POST', '/api/dead-letters', { id, code, reason: reason ?? '' });
   }
-  /** Back into the inbox, as it was, with `retry` = n. */
+  /** Back into the inbox, as it was, with `retry` how many times it was sent again. */
   retryDeadLetter(n) {
     return this.request('POST', `/api/dead-letters/${n}/retry`);
   }
@@ -549,16 +646,18 @@ class Endpoint {
   /** { name, remote, limit?, id? } → { ok, id, location }. The application's own call:
    * any folder and any rclone remote (`request()` is held to `storageFolders`). */
   async addStorageLocation(location) {
-    return this.#answer(await later(() => this.#native.storageRequest('POST', '/api/storage', location)));
+    return this.#answer(await later(() => this.#native.storageRequest('POST', '/api/storage', jsonText(location) ?? 'null')));
   }
   /** The fields given; a sign-in left out stays. Another place while it is in use: `moved`. */
   async changeStorageLocation(id, change) {
     return this.#answer(
-      await later(() => this.#native.storageRequest('PUT', `/api/storage/${enc(id)}`, change)),
+      await later(() => this.#native.storageRequest('PUT', `/api/storage/${enc(id)}`, jsonText(change) ?? 'null')),
     );
   }
   /** Refused while something uses it; `force`: removed all the same. */
-  removeStorageLocation(id, { force } = {}) {
+  async removeStorageLocation(id, opts = {}) {
+    known('RemoveStorageLocationOptions', opts, 'removeStorageLocation: ');
+    const { force } = opts;
     return this.request('DELETE', `/api/storage/${enc(id)}${query({ force })}`);
   }
   testStorageLocation(id) {
@@ -583,19 +682,15 @@ class Endpoint {
   }
   /**
    * { product, version, to: 'all' | 'machine:<fp>' | 'tag:<k>=<v>' | [fp, …], when: 'now' |
-   * 'restart', staged }. `staged` (the default): one machine first, the others once it is
-   * well; `false`: all at once. Another option is refused: one left unread that says which
+   * 'restart', staged, downgrade }. `staged` (the default): one machine first, the others once
+   * it is well; `false`: all at once. `downgrade`: also to a machine with a newer version
+   * installed, which refuses it otherwise. Another option is refused: one left unread that says which
    * machines would send the update to all of them.
    */
   async offerUpdate(opts) {
-    anObject('offerUpdate', opts, ['product', 'version', 'to', 'when', 'staged']);
-    const { product, version, to = 'all', when = 'now', staged = true, ...others } = opts;
-    const [other] = Object.keys(others);
-    if (other !== undefined) {
-      const why = `offerUpdate: unknown option \`${other}\`, expected one of: product, version, to, when, staged`;
-      throw new IdnError(0, why, null, 'bad_request');
-    }
-    return this.request('POST', '/api/updates', { product, version, to, when, staged });
+    known('OfferUpdateOptions', opts, 'offerUpdate: ');
+    const { product, version, to = 'all', when = 'now', staged = true, downgrade = false } = opts;
+    return this.request('POST', '/api/updates', { product, version, to, when, staged, downgrade });
   }
   /** Stops the staged update under way: the machines not sent it yet aren't. */
   stopUpdate() {
@@ -623,7 +718,9 @@ class Endpoint {
     return this.request('GET', '/api/site');
   }
   /** { holdDays?, remoteUnattended?, linkNeed? }: those given are changed. */
-  setSite({ holdDays, remoteUnattended, linkNeed } = {}) {
+  async setSite(change = {}) {
+    known('SiteChange', change, 'setSite: ');
+    const { holdDays, remoteUnattended, linkNeed } = change;
     return this.request('PUT', '/api/site', {
       hold_days: holdDays,
       remote_unattended: remoteUnattended,
@@ -635,7 +732,7 @@ class Endpoint {
   }
   /** { name, password?, role? }: made, or what is given changed. */
   async setUser(user) {
-    anObject('setUser', user, ['name', 'password', 'role']);
+    known('UserChange', user, 'setUser: ');
     const { name, password, role } = user;
     return this.request('POST', '/api/users', { name, password, role });
   }
@@ -658,10 +755,14 @@ class Endpoint {
    * A consistent copy of the state folder, into one of `snapshotDirs` (sidecar §SC.4);
    * `voiceRecordings: false` leaves Voice's recordings out.
    */
-  snapshot(dir, { voiceRecordings } = {}) {
+  async snapshot(dir, opts = {}) {
+    known('SnapshotOptions', opts, 'snapshot: ');
+    const { voiceRecordings } = opts;
     return this.request('POST', '/api/snapshot', { path: dir, voice_recordings: voiceRecordings });
   }
-  audit({ after = 0, n } = {}) {
+  async audit(opts = {}) {
+    known('AuditOptions', opts, 'audit: ');
+    const { after = 0, n } = opts;
     return this.request('GET', `/api/audit${query({ after, n })}`);
   }
 
@@ -684,6 +785,13 @@ class Endpoint {
     return later(() => this.#native.setFeatures(change));
   }
   /**
+   * The other origins (`https://app.example.com`) whose pages may use Voice, in place of those
+   * listed until now, until Voice stops; `not_running` when Voice doesn't run.
+   */
+  setVoiceOrigins(origins) {
+    return later(() => this.#native.setVoiceOrigins(origins));
+  }
+  /**
    * The answer to a `voice.data` notice (its body's `request`), once; `not_found` when it
    * came too late or was answered already.
    */
@@ -702,24 +810,28 @@ class Endpoint {
   // ---- the machines' link from the application's own HTTP server
 
   /**
-   * Hands a WebSocket upgrade for `/idn/link` (or, with `voice`, `/voice/ws`) to this
+   * Hands a WebSocket upgrade for `/idn/link` (or, with `voice`, `/voice/ws`), or for a
+   * screen session's pictures (startScreen()'s `ws`), to this
    * endpoint: the request's head is written to the engine's loopback port as it came
    * (with X-Forwarded-For carrying the client, and X-Forwarded-Proto `https` when it came
    * over this server's own TLS), and both sockets are joined once the engine has
-   * switched protocols. Any other answer is passed on and the connection ended. For
-   * Node's `server.on('upgrade', …)`.
+   * switched protocols. Any other answer is passed on and the connection ended; an endpoint
+   * that doesn't run is a 503. For Node's `server.on('upgrade', …)`.
    */
   handleUpgrade(req, socket, head) {
     // Gone before it was handed over: its 'close' doesn't come again.
     if (socket.destroyed) return;
-    const { host, port } = this.linkAddress;
+    const { linkHost: host, linkPort: port } = this.info();
+    this.#handed.add(socket);
+    socket.once('close', () => this.#handed.delete(socket));
     if (!port) {
-      socket.destroy();
+      socket.on('error', () => socket.destroy());
+      refuseUpgrade(socket, NOT_RUNNING);
       return;
     }
     const upstream = net.connect({ host, port });
-    this.#handed.add(socket);
-    socket.once('close', () => this.#handed.delete(socket));
+    // Whether any of an answer was written to the client.
+    let answered = false;
     // An error cuts both; one side closing ends the other gracefully, so what is still
     // buffered for it (a slow client's last frames) is written first, 10 s at most.
     const end = () => {
@@ -731,7 +843,16 @@ class Endpoint {
       s.end();
       setTimeout(() => s.destroy(), 10_000).unref();
     };
-    upstream.on('error', end);
+    upstream.on('error', (e) => {
+      if (answered || !socket.writable) {
+        end();
+        return;
+      }
+      // (The client was cut without a word, as if its own network had failed.)
+      answered = true;
+      refuseUpgrade(socket, unanswered(e));
+      upstream.destroy();
+    });
     socket.on('error', end);
     upstream.on('close', () => endGently(socket));
     socket.on('close', () => (upstream.connecting ? upstream.destroy() : endGently(upstream)));
@@ -739,20 +860,15 @@ class Endpoint {
       upstream.setNoDelay(true);
       if (typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
       let headText = `${req.method} ${req.url} HTTP/1.1\r\n`;
-      let forwarded = '';
       for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
         const name = req.rawHeaders[i];
         const value = req.rawHeaders[i + 1];
-        if (/^x-forwarded-for$/i.test(name)) {
-          forwarded = forwarded ? `${forwarded}, ${value}` : value;
-          continue;
-        }
-        if (/^x-forwarded-proto$/i.test(name)) continue;
+        // (Both given below, with what this server adds.)
+        if (/^x-forwarded-(for|proto)$/i.test(name)) continue;
         if (/[\r\n]/.test(name) || /[\r\n]/.test(value)) continue;
         headText += `${name}: ${value}\r\n`;
       }
-      const peer = req.socket && req.socket.remoteAddress;
-      const xff = [forwarded, peer].filter(Boolean).join(', ');
+      const xff = forwardedFor(req);
       if (xff) headText += `X-Forwarded-For: ${xff}\r\n`;
       const proto = forwardedProto(req);
       if (proto && !/[\r\n]/.test(proto)) headText += `X-Forwarded-Proto: ${proto}\r\n`;
@@ -770,6 +886,7 @@ class Endpoint {
           return;
         }
         upstream.off('data', onAnswer);
+        answered = true;
         if (/^HTTP\/1\.[01] 101[ \r]/.test(got.subarray(0, 16).toString('latin1'))) {
           socket.write(got);
           if (head && head.length) upstream.write(head);
@@ -801,17 +918,31 @@ class Endpoint {
   /**
    * Hands a plain HTTP request for `/voice/…` (Voice's API, with `voice`) to this
    * endpoint's loopback port and its answer back, headers as handleUpgrade() sends them.
-   * For Node's `server.on('request', …)` or a framework's raw `req` / `res`.
+   * For Node's `server.on('request', …)` or a framework's raw `req` / `res`, before any body
+   * parser: a request whose body was read already is answered 500.
    */
   handleRequest(req, res) {
     // Gone before it was handed over: its 'close' doesn't come again.
     if (res.destroyed) return;
-    const { host, port } = this.linkAddress;
+    const { linkHost: host, linkPort: port } = this.info();
     this.#answering.add(res);
     res.once('close', () => this.#answering.delete(res));
+    const refuse = ({ status, error, code }) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error, code }));
+    };
     if (!port) {
-      res.writeHead(503, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'the endpoint is not running', code: 'not_running' }));
+      refuse(NOT_RUNNING);
+      return;
+    }
+    // (The endpoint waited for the bytes the headers promise until the client gave up.)
+    const promised = Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'] !== undefined;
+    if (promised && req.readableEnded) {
+      refuse({
+        status: 500,
+        error: "the request's body was read before handleRequest(): call it before any body parser",
+        code: 'internal',
+      });
       return;
     }
     const headers = {};
@@ -836,10 +967,9 @@ class Endpoint {
       // waited for the rest, and the application's server for it.
       pipeline(answer, res, () => {});
     });
-    upstream.on('error', () => {
+    upstream.on('error', (e) => {
       if (!res.headersSent) {
-        res.writeHead(502, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'the endpoint did not answer', code: 'timeout' }));
+        refuse(unanswered(e));
       } else {
         res.destroy();
       }
@@ -867,6 +997,26 @@ class Endpoint {
     await Promise.all([...[...this.#handed].map(endNow), ...[...this.#answering].map(endAnswer)]);
     return answer;
   }
+}
+
+/** What a request handed to an endpoint that doesn't run is answered. */
+const NOT_RUNNING = { status: 503, error: 'the endpoint is not running', code: 'not_running' };
+
+/** What a handed-over request is answered when the connection to the engine failed with `e`. */
+function unanswered(e) {
+  return e && e.code === 'ECONNREFUSED'
+    ? NOT_RUNNING
+    : { status: 502, error: 'the endpoint did not answer', code: 'outside_failed' };
+}
+
+/** Answers the upgrade on `socket` with a refusal, and ends the connection (within 1 s). */
+function refuseUpgrade(socket, { status, error, code }) {
+  const body = JSON.stringify({ ok: false, error, code });
+  socket.end(
+    `HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nContent-Type: application/json\r\n` +
+      `Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+  );
+  setTimeout(() => socket.destroy(), CLOSE_FLUSH_MS).unref();
 }
 
 /** The most a handed-over socket's last bytes are waited for when the endpoint closes. */
@@ -918,7 +1068,9 @@ function endAnswer(res) {
 }
 
 /** A snapshot back into a stopped endpoint's state folder (sidecar §SC.4.2). */
-function restoreSnapshot(from, dataDir, { replace = false } = {}) {
+async function restoreSnapshot(from, dataDir, opts = {}) {
+  known('RestoreSnapshotOptions', opts, 'restoreSnapshot: ');
+  const { replace = false } = opts;
   return later(() => native.restoreSnapshot(from, dataDir, replace));
 }
 

@@ -52,9 +52,10 @@ impl Worker {
     }
 
     /// The policy checks of a link session (§E.11.4): sticky secure and the key memory in
-    /// mode `open`, sticky records and revocation tracking in modes `s1`/`s2`. Gives the
-    /// source's key in mode `open`, to check by the name the source announces
-    /// (`ndi_identify`), not by the address it was reached at.
+    /// mode `open`, sticky records in the other modes, and the session tracked in modes
+    /// `s2` and `pair` (a revocation or an unlink ends it). Gives the source's key in mode
+    /// `open`, to check by the name the source announces (`ndi_identify`), not by the
+    /// address it was reached at.
     pub(super) fn link_policy(
         &self,
         l: &crate::link::LinkClient,
@@ -82,8 +83,14 @@ impl Worker {
                 if let Some(sc) = &self.cfg.secure {
                     crate::secure::remember_peer(sc, c, &source);
                 }
-                if let crate::secure::Creds::Device(_, e) = c {
-                    e.track_session(&l.peer_cert, sock, true)?; // a revocation ends it (§E.10.6)
+                match c {
+                    // A revocation ends it (§E.10.6).
+                    crate::secure::Creds::Device(_, e) => {
+                        e.track_session(&l.peer_cert, sock, true)?;
+                    }
+                    // Removing the link ends it (§E.28).
+                    crate::secure::Creds::Pair(_, _, Some(lease)) => lease.track(sock),
+                    _ => {}
                 }
                 self.stat(|s| s.key_changed = false);
                 Ok(None)
@@ -652,15 +659,26 @@ impl Worker {
         for f in pre {
             let _ = tx.send(Incoming::Tcp(id, Ok(Some(f))));
         }
-        std::thread::spawn(move || {
-            loop {
-                let r = read_frame(&mut reader, &Limits::default());
-                let end = !matches!(r, Ok(Some(_)));
-                if tx.send(Incoming::Tcp(id, r)).is_err() || end {
-                    return;
+        // (For sound alone: real-time as the input's own thread, which doesn't pass it on.)
+        let sound_only = !self.cfg.receive_video;
+        std::thread::Builder::new()
+            .name("idn-control-in".into())
+            .spawn(move || {
+                if sound_only {
+                    idn_common::rt::audio_this_thread_quick();
                 }
-            }
-        });
+                let mut pause = idn_common::pause::Pause::new();
+                loop {
+                    if sound_only {
+                        pause.turn();
+                    }
+                    let r = read_frame(&mut reader, &Limits::default());
+                    let end = !matches!(r, Ok(Some(_)));
+                    if tx.send(Incoming::Tcp(id, r)).is_err() || end {
+                        return;
+                    }
+                }
+            })?;
         Ok(id)
     }
 
@@ -727,10 +745,12 @@ impl Worker {
             )
             .then(|| r#" x_idn_audio_ms="5""#.to_owned()),
             // The audio channels this input wants (§E.21.1).
-            self.cfg
-                .audio_channels
-                .as_deref()
-                .map(|l| format!(r#" x_idn_channels="{}""#, crate::ext::channel_list(l))),
+            self.cfg.audio_channels.as_deref().map(|l| {
+                format!(
+                    r#" x_idn_channels="{}""#,
+                    crate::ext::channels_wanted(Some(l))
+                )
+            }),
             // Compressed video, if this input takes it (§E.18.2), and AAC sound with it
             // (§E.19.2).
             self.cfg

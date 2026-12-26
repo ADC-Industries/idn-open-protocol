@@ -66,18 +66,29 @@ class IdnIemTalkback private constructor(private var handle: Long) : AutoCloseab
         f(handle)
     }
 
-    /** Push-to-talk pressed: the microphone opens and the talk starts. */
+    /**
+     * Push-to-talk pressed: the microphone opens and the talk starts.
+     *
+     * Throws an [IdnIemException] when it can't (catch it: in a touch listener it would end
+     * the app): kind `microphone` (not opened: `RECORD_AUDIO` not granted, or taken),
+     * `not_allowed` (this user may not talk there), `closed`. The microphone is not left
+     * open then.
+     */
     fun press() = call { nativePress(it) }
 
-    /** Push-to-talk released: the talk ends and the microphone is let go. */
+    /** Push-to-talk released: the talk ends and the microphone is let go. Call it for
+     *  `ACTION_CANCEL` as for `ACTION_UP`, or the microphone stays open. Throws only when
+     *  closed. */
     fun release() = call { nativeRelease(it) }
 
-    /** With the app's own microphone: the talk started and ended around [feed]. */
+    /** With the app's own microphone: the talk started and ended around [feed]. Throws an
+     *  [IdnIemException] of kind `not_allowed` or `closed`. */
     fun talkStart() = call { nativeTalkStart(it) }
 
     fun talkStop() = call { nativeTalkStop(it) }
 
-    /** The library's microphone on or off, apart from the talk. */
+    /** The library's microphone on or off, apart from the talk. Throws an
+     *  [IdnIemException] of kind `microphone` (not opened) or `closed`. */
     fun micStart() = call { nativeMicStart(it) }
 
     fun micStop() = call { nativeMicStop(it) }
@@ -91,7 +102,9 @@ class IdnIemTalkback private constructor(private var handle: Long) : AutoCloseab
     fun status(): JSONObject = JSONObject(call { nativeStatus(it) } ?: "{}")
 
     /** Events (`{"type": "connected" | "ready" | "talking" | "refused" | "lost" |
-     *  "closed" | "error", …}`) on a thread of the library's; null: none. */
+     *  "closed" | "error" | "mic", …}`) on a thread of the library's; null: none. `mic`:
+     *  the library's microphone was lost and can't be opened again (`on` false, `why`), or
+     *  is back or was let go meanwhile (`on` true). */
     fun setListener(l: ((JSONObject) -> Unit)?) {
         listener = l
         if (l != null && events == null) {

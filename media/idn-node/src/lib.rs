@@ -7,6 +7,7 @@
 #![recursion_limit = "256"]
 
 #[doc(hidden)]
+pub mod asker;
 pub mod awake;
 pub mod cloud;
 #[doc(hidden)]

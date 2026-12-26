@@ -14,11 +14,12 @@ pub(super) fn api_keys_in(dir: &std::path::Path) -> Result<Vec<Value>, SiteError
         Ok(b) => serde_json::from_slice(&b)
             .map_err(|e| unread(format!("{}: can't be read: {e}", path.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(unread(format!("{}: {e}", path.display()))),
+        // (There, and not readable now: tried again later.)
+        Err(e) => Err(Code::Busy.why(format!("{}: {e}", path.display()))),
     }
 }
 
-/// Our own fault: the keys' file can't be read or written.
+/// Our own fault: the keys' file is damaged, or can't be written.
 fn unread(why: String) -> SiteError {
     Code::Internal.why(why)
 }
@@ -36,6 +37,55 @@ pub(super) fn key_name(v: &Value) -> Result<&str, SiteError> {
         return Err(format!("name: 1 to {MAX_KEY_NAME} characters").into());
     }
     Ok(name)
+}
+
+/// The named API keys' last uses are written into their file at most this often, and at the
+/// stop: what a Site Manager that ends without a stop loses of them.
+pub(crate) const KEY_USE_SAVE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The named API keys' last uses not in their file yet. (Each use wrote the whole file, and
+/// had the state folder looked through for its store.)
+#[derive(Default)]
+pub(crate) struct KeyUses {
+    /// By key id: when (seconds since 1970), and the machine.
+    unsaved: std::collections::BTreeMap<String, (u64, String)>,
+    /// When the first of them came, or their last write failed.
+    since: Option<std::time::Instant>,
+}
+
+impl KeyUses {
+    /// Key `id` used on `machine` at `at`.
+    fn note(&mut self, id: &str, machine: &str, at: u64) {
+        self.unsaved.insert(id.to_owned(), (at, machine.to_owned()));
+        self.since.get_or_insert_with(std::time::Instant::now);
+    }
+
+    /// The keys in `list` with these uses.
+    fn put_in(&self, list: &mut [Value]) {
+        for k in list {
+            let Some((at, machine)) = k["id"].as_str().and_then(|id| self.unsaved.get(id)) else {
+                continue;
+            };
+            if k["last_used"].as_u64().is_none_or(|t| t <= *at) {
+                k["last_used"] = json!(at);
+                k["last_machine"] = json!(machine);
+            }
+        }
+    }
+
+    /// `list` was written: the uses in it (and those of keys not in it) are done with; one
+    /// that came meanwhile waits for the next write.
+    fn written(&mut self, list: &[Value]) {
+        self.unsaved.retain(|id, (at, machine)| {
+            list.iter().any(|k| {
+                let used = k["last_used"].as_u64();
+                k["id"] == id.as_str()
+                    && (used.is_none_or(|t| t < *at)
+                        || (used == Some(*at) && k["last_machine"] != machine.as_str()))
+            })
+        });
+        self.since = (!self.unsaved.is_empty()).then(std::time::Instant::now);
+    }
 }
 
 /// The "not before" options of the revoked keys still within their life (kept).
@@ -63,7 +113,7 @@ pub(super) fn key_stopped(authority: &idn_authority::Authority, id: &str) -> boo
 /// a backup taken between the two writes, or a store put back from before the revoke,
 /// holds a key listed as revoked that still works. Done at each
 /// start. Returns how many were stopped.
-pub(crate) fn mend_revoked_keys(
+pub(super) fn mend_revoked_keys(
     authority: &idn_authority::Authority,
     dir: &std::path::Path,
 ) -> Result<usize, String> {
@@ -84,6 +134,22 @@ pub(crate) fn mend_revoked_keys(
         mended += 1;
     }
     Ok(mended)
+}
+
+/// The start's step for [`mend_revoked_keys`] (every way a Site Manager starts), what was
+/// done said with `say`.
+pub(crate) fn stop_revoked_keys_at_start(
+    authority: &idn_authority::Authority,
+    dir: &std::path::Path,
+    say: &(dyn Fn(String) + Send + Sync),
+) {
+    match mend_revoked_keys(authority, dir) {
+        Ok(0) => {}
+        Ok(n) => say(format!(
+            "{n} revoked API key(s) were not stopped in the store: stopped now"
+        )),
+        Err(e) => say(format!("the revoked API keys could not be checked: {e}")),
+    }
 }
 
 /// A restore's note ([`idn_open_protocol::backup::mark_renew`]) that says the backup's API
@@ -170,7 +236,8 @@ pub(super) const LOGINS_OFF_FILE: &str = "logins-off.pending";
 /// machines and API keys are not touched.
 pub fn mark_logins_off(dir: &std::path::Path) -> std::io::Result<()> {
     let path = dir.join(LOGINS_OFF_FILE);
-    idn_common::fsutil::write_private(&path, b"")?;
+    // (Not empty: an empty one is done, [`crate::files::says`].)
+    idn_common::fsutil::write_private(&path, b"pending\n")?;
     // (Written as root: the service's, so it can take it away.)
     crate::give_dir_owner(dir, &path)?;
     crate::files::changed(dir);
@@ -186,8 +253,7 @@ pub(crate) fn switch_off_logins(
     authority: &idn_authority::Authority,
     dir: &std::path::Path,
 ) -> Result<bool, String> {
-    let mark = dir.join(LOGINS_OFF_FILE);
-    if !mark.exists() {
+    if !crate::files::says(dir, LOGINS_OFF_FILE) {
         return Ok(false);
     }
     authority
@@ -197,8 +263,7 @@ pub(crate) fn switch_off_logins(
             &(idn_common::epoch::secs() + 1).to_string(),
         )
         .map_err(|e| e.to_string())?;
-    std::fs::remove_file(&mark).map_err(|e| format!("{}: {e}", mark.display()))?;
-    crate::files::changed(dir);
+    crate::files::end(dir, LOGINS_OFF_FILE).map_err(|e| format!("{LOGINS_OFF_FILE}: {e}"))?;
     Ok(true)
 }
 
@@ -262,9 +327,13 @@ impl State {
         self.dir.join(API_KEYS_FILE)
     }
 
-    /// The named API keys ([`api_keys_in`]).
+    /// The named API keys ([`api_keys_in`]), with their last uses not written yet.
     pub(super) fn api_keys_checked(&self) -> Result<Vec<Value>, SiteError> {
-        api_keys_in(&self.dir)
+        // (The file read under the uses' lock: not between their write and their going.)
+        let uses = self.key_uses.lock_ok();
+        let mut list = api_keys_in(&self.dir)?;
+        uses.put_in(&mut list);
+        Ok(list)
     }
 
     /// The application's link API key (`IDN_API_KEY`, else `<dir>/api.key`, [`crate::link::api_key`])
@@ -302,10 +371,17 @@ impl State {
     }
 
     pub(super) fn store_api_keys(&self, list: &[Value]) -> Result<(), SiteError> {
+        self.write_api_keys(list)?;
+        crate::files::changed(&self.dir);
+        Ok(())
+    }
+
+    /// The keys' file written; the site's store isn't told ([`crate::files::changed`]).
+    fn write_api_keys(&self, list: &[Value]) -> Result<(), SiteError> {
         let data = serde_json::to_vec_pretty(list).map_err(|e| unread(e.to_string()))?;
         idn_common::fsutil::write_private(&self.api_keys_path(), &data)
             .map_err(|e| unread(format!("saving the API keys: {e}")))?;
-        crate::files::changed(&self.dir);
+        self.key_uses.lock_ok().written(list);
         Ok(())
     }
 
@@ -429,17 +505,37 @@ impl State {
     }
 
     /// A named API key used on `machine` (idn-node.md §N.42): its `last_used` (seconds
-    /// since 1970) and `last_machine`.
+    /// since 1970) and `last_machine`. Kept in memory, written by
+    /// [`save_key_uses`](Self::save_key_uses) or with the next change of the keys.
     pub(crate) fn key_used(&self, id: &str, machine: &str) {
+        self.key_uses
+            .lock_ok()
+            .note(id, machine, idn_common::epoch::secs());
+    }
+
+    /// The keys' last uses written into their file: those waiting [`KEY_USE_SAVE`], or with
+    /// `stopping` all of them (what is changed in the folder is sent to the site's store
+    /// after everything has stopped). Not written: said, and tried again as long after.
+    pub(crate) fn save_key_uses(&self, stopping: bool) {
+        let due = |since: std::time::Instant| stopping || since.elapsed() >= KEY_USE_SAVE;
+        if !self.key_uses.lock_ok().since.is_some_and(due) {
+            return;
+        }
         let _one = self.keys_lock.lock_ok();
-        let Ok(mut list) = self.api_keys_checked() else {
-            return;
-        };
-        let Some(k) = list.iter_mut().find(|k| k["id"] == id) else {
-            return;
-        };
-        k["last_used"] = json!(idn_common::epoch::secs());
-        k["last_machine"] = json!(machine);
-        let _ = self.store_api_keys(&list);
+        let saved = self.api_keys_checked().and_then(|list| match stopping {
+            // (No key: nothing to write, no file made for it.)
+            _ if list.is_empty() => {
+                self.key_uses.lock_ok().written(&list);
+                Ok(())
+            }
+            true => self.write_api_keys(&list),
+            false => self.store_api_keys(&list),
+        });
+        if let Err(e) = saved {
+            self.key_uses.lock_ok().since = Some(std::time::Instant::now());
+            self.log_named(&format!(
+                "site manager: the API keys' last uses not saved: {e}"
+            ));
+        }
     }
 }

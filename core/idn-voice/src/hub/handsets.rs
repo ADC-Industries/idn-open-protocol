@@ -2,8 +2,9 @@
 //! enrolled once with a code; their records. Signing in and resuming are in `signin`,
 //! drivers in `drivers`, the SOS button in `sos`, the enrolment try limiter in `enrol`.
 
-use super::{Hub, now_ms};
+use super::{Hub, now_ms, unkept};
 use crate::model::{AtExpiry, Handset, valid_name};
+use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::hash::sha256_hex;
 use idn_open_protocol::random;
@@ -15,6 +16,8 @@ use std::time::Duration;
 // model::Settings.)
 /// What a handset's credential starts with: `idnv1.<handset id>.<secret>`.
 pub const CREDENTIAL_PREFIX: &str = "idnv1.";
+/// Why an enrolment code is refused.
+const WRONG_CODE: &str = "wrong or expired code";
 /// Handsets a site keeps at most.
 const MAX_HANDSETS: usize = 1000;
 
@@ -56,6 +59,15 @@ fn check_expiry(expires_ms: Option<i64>, now: i64) -> Result<(), String> {
 /// Why a handset past its expiry isn't given a credential or reinstated.
 const PAST_EXPIRY: &str = "this handset's expiry has passed: clear it or move it first";
 
+fn no_such() -> Refusal {
+    Code::NotFound.why("no such handset")
+}
+
+/// Why nothing is done for `key`, no handset of the site.
+pub(super) fn no_handset(key: &str) -> Refusal {
+    Code::NotFound.why(format!("no handset {}", key.trim()))
+}
+
 fn new_id() -> String {
     format!("h{}", random::token_b32(5))
 }
@@ -96,25 +108,24 @@ impl Hub {
         handset_id(&hs, key).map(|id| hs[&id].clone())
     }
 
-    /// Changes handset `key` with `f`, stored before it is kept (the record's lock held
-    /// throughout, so two changes don't undo each other).
+    /// Changes handset `key` with `f`, stored before it is kept (the records' lock held
+    /// throughout, so two changes don't undo each other; `hs` let go for the write, so
+    /// signing in never waits for the store).
     fn handset_update(
         &self,
         key: &str,
-        f: impl FnOnce(&mut Handset) -> Result<(), String>,
-    ) -> Result<Handset, String> {
+        f: impl FnOnce(&mut Handset) -> Result<(), Refusal>,
+    ) -> Result<Handset, Refusal> {
         let _records = self.records.lock_ok();
-        let mut hs = self.hs.lock_ok();
-        let id = handset_id(&hs, key).ok_or_else(|| format!("no handset {}", key.trim()))?;
-        let mut h = hs[&id].clone();
+        let mut h = self.handset_find(key).ok_or_else(|| no_handset(key))?;
         f(&mut h)?;
-        self.store.put_handset(&h).map_err(|e| e.to_string())?;
-        hs.insert(id, h.clone());
+        self.store.put_handset(&h).map_err(unkept)?;
+        self.hs.lock_ok().insert(h.id.clone(), h.clone());
         Ok(h)
     }
 
     /// A new handset, not enrolled yet.
-    pub fn handset_add(&self, name: &str) -> Result<Handset, String> {
+    pub fn handset_add(&self, name: &str) -> Result<Handset, Refusal> {
         self.handset_add_expiring(name, None, AtExpiry::Revoke)
     }
 
@@ -125,19 +136,21 @@ impl Hub {
         name: &str,
         expires_ms: Option<i64>,
         at_expiry: AtExpiry,
-    ) -> Result<Handset, String> {
+    ) -> Result<Handset, Refusal> {
         check_expiry(expires_ms, now_ms())?;
         let name = name.trim();
         if !valid_name(name) {
             return Err("a handset's name: 1 to 64 characters".into());
         }
         let _records = self.records.lock_ok();
-        let mut hs = self.hs.lock_ok();
-        if hs.values().any(|h| h.name.eq_ignore_ascii_case(name)) {
-            return Err("there is a handset of that name".into());
-        }
-        if hs.len() >= MAX_HANDSETS {
-            return Err(format!("{MAX_HANDSETS} handsets at most"));
+        {
+            let hs = self.hs.lock_ok();
+            if hs.values().any(|h| h.name.eq_ignore_ascii_case(name)) {
+                return Err("there is a handset of that name".into());
+            }
+            if hs.len() >= MAX_HANDSETS {
+                return Err(format!("{MAX_HANDSETS} handsets at most").into());
+            }
         }
         let h = Handset {
             id: new_id(),
@@ -155,15 +168,15 @@ impl Hub {
             expires_ms,
             at_expiry,
         };
-        self.store.put_handset(&h).map_err(|e| e.to_string())?;
-        hs.insert(h.id.clone(), h.clone());
+        self.store.put_handset(&h).map_err(unkept)?;
+        self.hs.lock_ok().insert(h.id.clone(), h.clone());
         Ok(h)
     }
 
     /// A one-time enrolment code for handset `key`, working for `valid` (the API: the
     /// site's `code_hours`), `code_length` characters; one made before stops working. Only
     /// its hash is kept.
-    pub fn handset_code(&self, key: &str, valid: Duration) -> Result<(Handset, String), String> {
+    pub fn handset_code(&self, key: &str, valid: Duration) -> Result<(Handset, String), Refusal> {
         let code = new_code(self.settings().code_length as usize);
         let hash = sha256_hex(bare_code(&code).as_bytes());
         let now = now_ms();
@@ -181,8 +194,8 @@ impl Hub {
 
     /// A new credential for handset `key` at once (a program provisioning it, no code):
     /// the one before stops working and its sessions end.
-    pub fn handset_issue(&self, key: &str) -> Result<(Handset, String), String> {
-        let id = self.handset_find(key).ok_or("no such handset")?.id;
+    pub fn handset_issue(&self, key: &str) -> Result<(Handset, String), Refusal> {
+        let id = self.handset_find(key).ok_or_else(no_such)?.id;
         let cred = new_credential(&id);
         let hash = sha256_hex(cred.as_bytes());
         let now = now_ms();
@@ -203,7 +216,7 @@ impl Hub {
 
     /// Enrolment with a code (once, within its time): the handset and its new credential.
     /// An earlier credential of that handset stops working, its sessions end.
-    pub fn handset_enrol(&self, code: &str, device: &str) -> Result<(Handset, String), String> {
+    pub fn handset_enrol(&self, code: &str, device: &str) -> Result<(Handset, String), Refusal> {
         let given = sha256_hex(bare_code(code).as_bytes());
         let now = now_ms();
         let id = {
@@ -220,7 +233,7 @@ impl Hub {
             }
             hit
         }
-        .ok_or("wrong or expired code")?;
+        .ok_or_else(|| Code::CodeWrong.why(WRONG_CODE))?;
         let cred = new_credential(&id);
         let hash = sha256_hex(cred.as_bytes());
         let device: String = device
@@ -232,7 +245,7 @@ impl Hub {
         let h = self.handset_update(&id, |h| {
             // (Used meanwhile by another try with the same code: once only.)
             if h.code_sha256.is_empty() || !same(&h.code_sha256, &given) {
-                return Err("wrong or expired code".into());
+                return Err(Code::CodeWrong.why(WRONG_CODE));
             }
             if expired(h, now) {
                 return Err("this handset has expired".into());
@@ -249,12 +262,12 @@ impl Hub {
         Ok((h, cred))
     }
 
-    pub fn handset_rename(&self, key: &str, name: &str) -> Result<Handset, String> {
+    pub fn handset_rename(&self, key: &str, name: &str) -> Result<Handset, Refusal> {
         let name = name.trim().to_owned();
         if !valid_name(&name) {
             return Err("a handset's name: 1 to 64 characters".into());
         }
-        let me = self.handset_find(key).ok_or("no such handset")?;
+        let me = self.handset_find(key).ok_or_else(no_such)?;
         if self
             .hs
             .lock_ok()
@@ -272,8 +285,10 @@ impl Hub {
     }
 
     /// Revoked: its credential and any code stop working, its sessions end at once. The
-    /// credential's hash is kept: [`Self::handset_reinstate`] makes it work again.
-    pub fn handset_revoke(&self, key: &str) -> Result<Handset, String> {
+    /// credential's hash is kept: [`Self::handset_reinstate`] makes it work again. `Err` of
+    /// [`Code::Internal`]: the store didn't take it, and the handset is as it was, signed in
+    /// too (to be revoked again).
+    pub fn handset_revoke(&self, key: &str) -> Result<Handset, Refusal> {
         let h = self.handset_update(key, |h| {
             h.revoked = true;
             h.code_sha256.clear();
@@ -287,7 +302,7 @@ impl Hub {
     /// A revoked handset active again with the credential it had: no new enrolment. Not
     /// one never enrolled (a new code then), nor one past its expiry (cleared or moved
     /// first).
-    pub fn handset_reinstate(&self, key: &str) -> Result<Handset, String> {
+    pub fn handset_reinstate(&self, key: &str) -> Result<Handset, Refusal> {
         let now = now_ms();
         self.handset_update(key, |h| {
             if h.secret_sha256.is_empty() {
@@ -312,7 +327,7 @@ impl Hub {
         key: &str,
         expires_ms: Option<Option<i64>>,
         at_expiry: Option<AtExpiry>,
-    ) -> Result<Handset, String> {
+    ) -> Result<Handset, Refusal> {
         if let Some(e) = expires_ms {
             check_expiry(e, now_ms())?;
         }
@@ -329,8 +344,10 @@ impl Hub {
 
     /// Handsets past their expiry: revoked (their sessions end) or removed, as each says;
     /// audited `voice.handset.expired`. From the clean-up. The store is written with `hs` let
-    /// go: signing in never waits for it.
-    pub(super) fn handset_expire(&self) {
+    /// go: signing in never waits for it. The sessions end whether the store takes it or
+    /// not; not `write`: they alone. `Some`: why the store didn't take it.
+    pub(super) fn handset_expire(&self, mut write: bool) -> Option<std::io::Error> {
+        let mut failed = None;
         let now = now_ms();
         let due: Vec<String> = self
             .hs
@@ -348,12 +365,19 @@ impl Hub {
                     continue;
                 };
                 let at = h.at_expiry;
-                match at {
+                if at == AtExpiry::Revoke && h.revoked {
+                    continue;
+                }
+                if !write {
+                    self.handset_end(&id, "this handset expired");
+                    continue;
+                }
+                // (Written before its session is told: who hears the end finds it so.)
+                let done = match at {
                     AtExpiry::Delete => self.store.remove_handset(&id).map(|()| {
                         self.hs.lock_ok().remove(&id);
                         h
                     }),
-                    AtExpiry::Revoke if h.revoked => continue,
                     AtExpiry::Revoke => {
                         h.revoked = true;
                         h.code_sha256.clear();
@@ -363,31 +387,31 @@ impl Hub {
                             h
                         })
                     }
-                }
+                };
+                self.handset_end(&id, "this handset expired");
+                done
             };
             match done {
-                Ok(h) => {
-                    self.handset_end(&h.id, "this handset expired");
-                    self.host.audit(
-                        "voice",
-                        "voice.handset.expired",
-                        json!({"handset": h.id, "name": h.name, "action": h.at_expiry, "expires_ms": h.expires_ms}),
-                    );
-                }
-                Err(e) => crate::log_as(
-                    self.log_name.as_deref(),
-                    &format!("voice: handset {id} past its expiry not changed: {e}"),
+                Ok(h) => self.host.audit(
+                    "voice",
+                    "voice.handset.expired",
+                    json!({"handset": h.id, "name": h.name, "action": h.at_expiry, "expires_ms": h.expires_ms}),
                 ),
+                Err(e) => {
+                    failed = Some(e);
+                    write = false;
+                }
             }
         }
+        failed
     }
 
     /// Its talk in `channel` switched on or off: off, a talk of it there ends at once and
     /// it stays in the channel listening (`may_talk` false); on, it talks there again as
     /// the channel lets it. Kept with the handset, across its sessions.
-    pub fn handset_talk(&self, key: &str, channel: u32, on: bool) -> Result<Handset, String> {
+    pub fn handset_talk(&self, key: &str, channel: u32, on: bool) -> Result<Handset, Refusal> {
         if !self.st.lock_ok().channels.contains_key(&channel) {
-            return Err("no such channel".into());
+            return Err(Code::NotFound.why("no such channel"));
         }
         let h = self.handset_update(key, |h| {
             h.talk_off.retain(|c| *c != channel);
@@ -401,15 +425,12 @@ impl Hub {
         Ok(h)
     }
 
-    pub fn handset_remove(&self, key: &str) -> Result<Handset, String> {
-        let h = self.handset_find(key).ok_or("no such handset")?;
+    pub fn handset_remove(&self, key: &str) -> Result<Handset, Refusal> {
+        let h = self.handset_find(key).ok_or_else(no_such)?;
         {
             let _records = self.records.lock_ok();
-            let mut hs = self.hs.lock_ok();
-            self.store
-                .remove_handset(&h.id)
-                .map_err(|e| e.to_string())?;
-            hs.remove(&h.id);
+            self.store.remove_handset(&h.id).map_err(unkept)?;
+            self.hs.lock_ok().remove(&h.id);
         }
         self.handset_end(&h.id, "this handset was removed");
         Ok(h)

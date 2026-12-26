@@ -62,6 +62,13 @@ fn open(ident: Option<&str>) -> io::Result<Card<openpgp_card::state::Open>> {
     }
 }
 
+/// The ident of the card `ident`, or of the only one plugged in.
+pub fn ident(ident: Option<&str>) -> io::Result<String> {
+    let mut c = open(ident)?;
+    let tx = c.transaction().map_err(err)?;
+    Ok(tx.application_identifier().map_err(err)?.ident())
+}
+
 /// The 32 bytes of an Ed25519 public key as the card gives it (with or without the 0x40).
 fn ed25519(p: &PublicKeyMaterial) -> io::Result<[u8; 32]> {
     let PublicKeyMaterial::E(e) = p else {

@@ -102,6 +102,15 @@ impl Link {
         }
     }
 
+    /// Ends the link for want of room: the peer reads it as busy ([`crate::busy`]) and
+    /// tries again soon (on the WebSocket it only sees the link end).
+    pub fn close_busy(&self) {
+        match &self.inner {
+            Inner::Quic(c, _) => c.close(idn_nat::door::BUSY.into(), b"busy: try again"),
+            Inner::Mux(m) => m.close(),
+        }
+    }
+
     /// [`close`](Self::close), then waits up to `within` for the close to have gone out
     /// (QUIC: the machine's endpoint idle; the WebSocket: its close sent): for a program
     /// about to exit, whose peer would otherwise notice only when the link times out.
@@ -207,6 +216,55 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
             self.counts.sent.fetch_add(*n as u64, Ordering::Relaxed);
         }
         r
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// A byte stream that ends with an error once more than `left` bytes were read from it.
+struct AtMost<T> {
+    io: T,
+    left: u64,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for AtMost<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.io).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &r {
+            let n = (buf.filled().len() - before) as u64;
+            match self.left.checked_sub(n) {
+                Some(left) => self.left = left,
+                None => return std::task::Poll::Ready(Err(err("more sent than a join needs"))),
+            }
+        }
+        r
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for AtMost<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
     }
 
     fn poll_flush(
@@ -430,8 +488,14 @@ fn quic_link(conn: quinn::Connection, ep: Option<quinn::Endpoint>) -> Link {
 /// (idn-nat.md §NAT.6), whose socket STUN and hole punching share (idn-link.md §L.4.4).
 pub struct QuicServer {
     door: Arc<idn_nat::door::Door>,
-    /// Links whose handshake finished.
-    links: tokio::sync::Mutex<mpsc::Receiver<idn_nat::door::Arrival>>,
+    /// Links and joins whose handshake finished.
+    links: tokio::sync::Mutex<Arrivals>,
+}
+
+/// What the door hands the machine link's two services.
+struct Arrivals {
+    links: mpsc::Receiver<idn_nat::door::Arrival>,
+    joins: mpsc::Receiver<idn_nat::door::Arrival>,
 }
 
 /// What a machine link may hold once it is known to be one: its streams (no one-way
@@ -443,6 +507,21 @@ const LINK_LIMITS: idn_nat::door::Limits = idn_nat::door::Limits {
     receive_window: 32 << 20,
     send_window: 32 << 20,
 };
+
+/// What a join may hold, whose client nobody vouched for yet: the one stream it asks on,
+/// and little more ahead than the longest ask. (It had an enrolled machine's limits, so
+/// anyone who reached the door could fill the Site Manager's memory.)
+const JOIN_LIMITS: idn_nat::door::Limits = idn_nat::door::Limits {
+    idle_timeout: None,
+    bi_streams: 1,
+    uni_streams: 0,
+    receive_window: 64 << 10,
+    send_window: 256 << 10,
+};
+
+/// The bytes a join on the WebSocket may send in all, inside its TLS: twice the
+/// longest ask.
+const JOIN_BYTES: u64 = 128 << 10;
 
 impl QuicServer {
     /// The machine link on `door`, presenting `creds`' certificate with the site CA `ca_der`
@@ -456,6 +535,14 @@ impl QuicServer {
         ca_der: Vec<u8>,
         site: Option<String>,
     ) -> QuicServer {
+        let (join_creds, join_ca) = (creds.clone(), ca_der.clone());
+        let joins = door.add(idn_nat::door::Service {
+            name: "machine join",
+            tls: Box::new(move || crate::tls::join_tls(&join_creds, &join_ca)),
+            site: site.clone(),
+            tls_changes: Some(idn_nat::door::TlsChanges::new()),
+            limits: Box::new(|| JOIN_LIMITS),
+        });
         let links = door.add(idn_nat::door::Service {
             name: "machine link",
             tls: Box::new(move || crate::tls::door_tls(&creds, &ca_der)),
@@ -467,7 +554,7 @@ impl QuicServer {
         });
         QuicServer {
             door,
-            links: tokio::sync::Mutex::new(links),
+            links: tokio::sync::Mutex::new(Arrivals { links, joins }),
         }
     }
 
@@ -490,10 +577,19 @@ impl QuicServer {
         self.door.punch(to, window);
     }
 
-    /// The next link; `None` once the door closed. (TLS proved who the machine is, or
-    /// its token will inside: no longer counted against the door's handshakes.)
+    /// The next link, or a machine joining ([`crate::tls::ALPN_JOIN`]); `None` once the
+    /// door closed. (TLS proved who a machine is, so it is no longer counted against the
+    /// door's handshakes; a join is counted by its server from here, among the joins.)
     pub async fn accept(&self) -> Option<Link> {
-        let a = self.links.lock().await.recv().await?;
+        let a = {
+            let mut q = self.links.lock().await;
+            let Arrivals { links, joins } = &mut *q;
+            tokio::select! {
+                Some(a) = links.recv() => a,
+                Some(a) = joins.recv() => a,
+                else => return None,
+            }
+        };
         drop(a.counted);
         Some(quic_link(a.conn, None))
     }
@@ -655,8 +751,20 @@ pub async fn accept_ws(
     let peer_certs = conn
         .peer_certificates()
         .map(|c| c.iter().map(|c| c.clone().into_owned()).collect());
+    // (Bounded here, for a client nobody vouched for: the session's own windows are an
+    // enrolled machine's.)
+    let mux = match alpn == crate::tls::ALPN_JOIN {
+        true => {
+            let io = AtMost {
+                io: tls,
+                left: JOIN_BYTES,
+            };
+            Mux::start(io, yamux::Mode::Server, counts)
+        }
+        false => Mux::start(tls, yamux::Mode::Server, counts),
+    };
     Ok(Link {
-        inner: Inner::Mux(Mux::start(tls, yamux::Mode::Server, counts)),
+        inner: Inner::Mux(mux),
         alpn,
         peer_certs,
         transport: "websocket",
@@ -883,8 +991,8 @@ impl Mux {
 #[cfg(test)]
 mod tests {
     use super::{
-        Counted, Counts, QUIC_IDLE_DEFAULT, by_route, check_url, first_to_answer, quic_idle_from,
-        quic_keep_alive, ws_host_port,
+        AtMost, Counted, Counts, JOIN_BYTES, QUIC_IDLE_DEFAULT, by_route, check_url,
+        first_to_answer, quic_idle_from, quic_keep_alive, ws_host_port,
     };
     use std::io;
     use std::net::SocketAddr;
@@ -908,6 +1016,24 @@ mod tests {
         a.read_exact(&mut got).await.unwrap();
         assert_eq!(counts.sent.load(Ordering::Relaxed), 1000);
         assert_eq!(counts.received.load(Ordering::Relaxed), 300);
+    }
+
+    /// A join on the WebSocket is cut off once it sent more than any join takes: the session
+    /// above would keep what nobody reads.
+    #[tokio::test]
+    async fn a_join_sends_only_so_much() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (io, mut far) = tokio::io::duplex(1 << 20);
+        let mut near = AtMost {
+            io,
+            left: JOIN_BYTES,
+        };
+        let mut all = vec![0u8; JOIN_BYTES as usize];
+        far.write_all(&all).await.unwrap();
+        near.read_exact(&mut all).await.unwrap();
+        near.write_all(b"answer").await.unwrap();
+        far.write_all(b"more").await.unwrap();
+        assert!(near.read_u8().await.is_err());
     }
 
     /// A name's address that never answers, or fails at once, doesn't keep the next from

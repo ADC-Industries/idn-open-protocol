@@ -62,12 +62,13 @@ impl Service {
     pub(super) fn cmd_stinger(&self, c: &Call<'_>) -> Result<Value, String> {
         let v = c.v;
         let n = v["n"].as_u64().ok_or("n: 1 to 8")? as usize;
-        // By id or label, as the other commands take an input (a cue's label comes as the
-        // `id`); one that names no input is an error, not an emptied slot.
+        // By id or label, as the other commands take an input; one that names no input is an
+        // error, not an emptied slot.
         let input = match &v["input"] {
-            Value::Null if v["id"].is_null() => None,
+            Value::Null => None,
             Value::Number(_) => Some(c.id("input")?),
-            Value::Null | Value::String(_) => Some(c.id("id")?),
+            // (Read as an `id`: that is what may be a label.)
+            Value::String(_) => Some(c.id("id")?),
             _ => return Err("input: an input's id or label, or null to empty the slot".into()),
         };
         let slot = input.map(|input| crate::Stinger {

@@ -2,6 +2,7 @@
 //! WAV writer, and (where the machine has it) the `ffmpeg` program.
 
 use super::*;
+use crate::testkit::read_wav;
 use idn_common::testing::TempDir;
 
 const RATE: u32 = 48_000;
@@ -28,15 +29,6 @@ fn sine(freq: f64, db: f32, seconds: f64, rate: u32) -> Vec<f32> {
     (0..(seconds * f64::from(rate)) as usize)
         .map(|k| (a * (std::f64::consts::TAU * freq * k as f64 / f64::from(rate)).sin()) as f32)
         .collect()
-}
-
-/// A WAV read back whole, planar.
-fn read_wav(p: &Path) -> (u32, Vec<Vec<f32>>) {
-    let mut w = crate::record::WavIn::open(p).unwrap();
-    let mut out = vec![Vec::new(); usize::from(w.channels)];
-    let n = w.frames as usize;
-    assert_eq!(w.read(n, &mut out).unwrap(), n);
-    (w.rate, out)
 }
 
 fn job(plan: Plan, format: Format) -> Job<'static> {
@@ -453,4 +445,58 @@ fn encoded_with_tags_and_chapters() {
         Some(idn_common::ffmpeg::NOT_FOUND),
         "{e}"
     );
+}
+
+/// The encoder is started with what it is given to do, and every secret of IDN's taken out
+/// of its environment.
+#[test]
+fn the_encoder_isnt_given_idns_secrets() {
+    use idn_common::switches::{ALL, Kind};
+    let cmd = encoder(Path::new("ffmpeg"), vec!["-y".into()]);
+    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-y"]);
+    let taken: Vec<_> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_str().unwrap(), v.is_none()))
+        .collect();
+    let mut secrets = ALL.iter().filter(|s| s.kind == Kind::Secret);
+    assert!(secrets.all(|s| taken.contains(&(s.name, true))));
+}
+
+/// An encoder that takes no sound is stopped by a cancel, though the export's thread waits
+/// in a write to it (nothing ended it, nor the desk's stop), and leaves no file.
+#[cfg(unix)]
+#[test]
+fn a_cancel_ends_an_encoder_that_hangs() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new("mixer-encoder-hangs");
+    let program = dir.join("encoder.sh");
+    std::fs::write(&program, "#!/bin/sh\nexec sleep 600\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let job = Job {
+        plan: Plan::AS_IT_IS,
+        fades: Default::default(),
+        format: Format::Flac,
+        tags: &[],
+        chapters: &[],
+        ffmpeg: Some(&program),
+    };
+    let dst = dir.join("main.flac");
+    let (watch, cancel) = (Watch::default(), AtomicBool::new(false));
+    let began = Instant::now();
+    std::thread::scope(|s| {
+        let _end = watch.ending();
+        s.spawn(|| watch.run(&cancel));
+        let mut out = Stream::open(&dst, RATE, 2, u64::from(RATE) * 60, &job, &watch).unwrap();
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let sound = vec![0.1f32; 4096];
+        // (Its pipe is full after a few of these.)
+        let ended = (0..1000).find_map(|_| out.write(&[&sound, &sound], 4096).err());
+        assert!(ended.is_some_and(|e| e.contains("ffmpeg stopped")));
+    });
+    assert!(began.elapsed() < Duration::from_secs(60));
+    let left = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(left, 1, "the program alone");
 }

@@ -9,6 +9,7 @@
 //! event (watch.rs).
 
 use crate::machines::{LinkSide, LinkSides};
+use crate::watch::clock_unlocked;
 use idn_authority::{EnrolledDevice, NodeReport};
 use idn_web::problems::problem;
 use serde_json::{Value, json};
@@ -111,6 +112,15 @@ pub(crate) fn site_link_problem(machine: &str, l: &LinkSide) -> Option<Value> {
     ))
 }
 
+/// The limits a machine is over (what one machine may take of the Site Manager), each as a
+/// problem of its own name.
+fn limit_problems<'a>(machine: &'a str, l: &'a LinkSide) -> impl Iterator<Item = Value> + 'a {
+    l.over_limits.iter().map(move |event| {
+        let text = crate::link::server::limit_text(event);
+        problem(event, "warning", &format!("{machine}: {text}"), json!({}))
+    })
+}
+
 /// The problems of `machine` from its report (none: it isn't reporting, see `offline`).
 pub(crate) fn machine_problems(
     machine: &str,
@@ -154,11 +164,7 @@ pub(crate) fn machine_problems(
     }
     // The site clock running and not locked.
     if let Some(c) = e.child("clock")
-        && !matches!(
-            c.attr("state"),
-            Some("off" | "error" | "machine" | "master") | None
-        )
-        && c.attr("locked") != Some("true")
+        && clock_unlocked(c)
     {
         out.push(problem(
             "clock_unlocked",
@@ -231,6 +237,7 @@ pub(crate) fn rollup(
         // Its link to the Site Manager slow, however it reports.
         if let Some(l) = link {
             problems.extend(site_link_problem(&machine, l));
+            problems.extend(limit_problems(&machine, l));
         }
         if let Some(p) = problems.iter().find(|p| p["problem"] == "version_mismatch") {
             mismatched.push(json!({

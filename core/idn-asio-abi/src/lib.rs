@@ -13,7 +13,9 @@
 // `extern "system"` (stdcall) is not; a driver or host built so would crash in every
 // call. Only 64-bit Windows, where the two are one, is supported.
 #[cfg(all(windows, target_pointer_width = "32"))]
-compile_error!("the ASIO interface is built for 64-bit Windows only (32-bit ASIO calls use thiscall)");
+compile_error!(
+    "the ASIO interface is built for 64-bit Windows only (32-bit ASIO calls use thiscall)"
+);
 
 use std::ffi::{c_char, c_long, c_ulong, c_void};
 
@@ -495,5 +497,112 @@ mod tests {
             assert_eq!(std::mem::size_of::<AsioTime>(), 176);
             assert_eq!(std::mem::offset_of!(AsioTime, time_info), 32);
         }
+    }
+
+    /// asio-interface.md §A.2: the driver's 24 methods in their order, each one pointer
+    /// further on. (A program calls them by their place, not by name.)
+    #[test]
+    fn the_methods_are_in_their_order() {
+        use std::mem::offset_of;
+        let places = [
+            offset_of!(DriverVtbl, query_interface),
+            offset_of!(DriverVtbl, add_ref),
+            offset_of!(DriverVtbl, release),
+            offset_of!(DriverVtbl, init),
+            offset_of!(DriverVtbl, get_driver_name),
+            offset_of!(DriverVtbl, get_driver_version),
+            offset_of!(DriverVtbl, get_error_message),
+            offset_of!(DriverVtbl, start),
+            offset_of!(DriverVtbl, stop),
+            offset_of!(DriverVtbl, get_channels),
+            offset_of!(DriverVtbl, get_latencies),
+            offset_of!(DriverVtbl, get_buffer_size),
+            offset_of!(DriverVtbl, can_sample_rate),
+            offset_of!(DriverVtbl, get_sample_rate),
+            offset_of!(DriverVtbl, set_sample_rate),
+            offset_of!(DriverVtbl, get_clock_sources),
+            offset_of!(DriverVtbl, set_clock_source),
+            offset_of!(DriverVtbl, get_sample_position),
+            offset_of!(DriverVtbl, get_channel_info),
+            offset_of!(DriverVtbl, create_buffers),
+            offset_of!(DriverVtbl, dispose_buffers),
+            offset_of!(DriverVtbl, control_panel),
+            offset_of!(DriverVtbl, future),
+            offset_of!(DriverVtbl, output_ready),
+        ];
+        let pointer = std::mem::size_of::<usize>();
+        for (k, at) in places.into_iter().enumerate() {
+            assert_eq!(at, k * pointer, "method {k}");
+        }
+        assert_eq!(offset_of!(Driver, vtbl), 0);
+    }
+
+    /// asio-interface.md §A.1: the structures' fields and the host's callbacks in their
+    /// order.
+    #[test]
+    fn the_fields_are_in_their_order() {
+        use std::mem::offset_of;
+        let long = std::mem::size_of::<c_long>();
+        let pointer = std::mem::size_of::<usize>();
+        assert_eq!(
+            [
+                offset_of!(Callbacks, buffer_switch),
+                offset_of!(Callbacks, sample_rate_did_change),
+                offset_of!(Callbacks, asio_message),
+                offset_of!(Callbacks, buffer_switch_time_info),
+            ],
+            [0, pointer, 2 * pointer, 3 * pointer]
+        );
+        assert_eq!(
+            [
+                offset_of!(ClockSource, index),
+                offset_of!(ClockSource, associated_channel),
+                offset_of!(ClockSource, associated_group),
+                offset_of!(ClockSource, is_current_source),
+                offset_of!(ClockSource, name),
+            ],
+            [0, long, 2 * long, 3 * long, 4 * long]
+        );
+        assert_eq!(
+            [
+                offset_of!(ChannelInfo, channel),
+                offset_of!(ChannelInfo, is_input),
+                offset_of!(ChannelInfo, is_active),
+                offset_of!(ChannelInfo, channel_group),
+                offset_of!(ChannelInfo, sample_type),
+                offset_of!(ChannelInfo, name),
+            ],
+            [0, long, 2 * long, 3 * long, 4 * long, 5 * long]
+        );
+        assert_eq!(offset_of!(BufferInfo, is_input), 0);
+        assert_eq!(offset_of!(BufferInfo, channel_num), long);
+        assert_eq!(
+            offset_of!(BufferInfo, buffers),
+            (2 * long).next_multiple_of(pointer)
+        );
+        // Four 8-byte values, then the flags.
+        assert_eq!(
+            [
+                offset_of!(TimeInfo, speed),
+                offset_of!(TimeInfo, system_time),
+                offset_of!(TimeInfo, sample_position),
+                offset_of!(TimeInfo, sample_rate),
+                offset_of!(TimeInfo, flags),
+                offset_of!(TimeInfo, reserved),
+            ],
+            [0, 8, 16, 24, 32, 32 + long]
+        );
+        assert_eq!(
+            [
+                offset_of!(TimeCode, speed),
+                offset_of!(TimeCode, time_code_samples),
+                offset_of!(TimeCode, flags),
+                offset_of!(TimeCode, future),
+            ],
+            [0, 8, 16, 16 + long]
+        );
+        assert_eq!(offset_of!(AsioTime, reserved), 0);
+        assert_eq!(offset_of!(AsioTime, time_info), 4 * long);
+        assert!(offset_of!(AsioTime, time_code) > offset_of!(AsioTime, time_info));
     }
 }

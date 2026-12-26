@@ -158,7 +158,7 @@ fn transmit_pages_and_names() {
     let n2 = answer(&mut d, &req(op::TX_NAMES, &[0, 1, 0, 33, 0, 40]))
         .reply
         .unwrap();
-    let names = crate::inventory::parse_tx_names(&n2).unwrap();
+    let names = crate::inventory::parse_tx_names(&n2, 33).unwrap();
     assert_eq!(names.len(), 8);
     assert_eq!(names[0], (33, "TX 33".to_owned()));
 }
@@ -242,6 +242,23 @@ fn subscribing_from_netaudios_batch() {
         })
     );
     assert_eq!(d.rx[0].status, status::UNRESOLVED);
+    // Names a rename wouldn't take, but another device may have (D6 §6.1).
+    for name in ["-X 1", "X 1:", " X 1"] {
+        let mut b = b.clone();
+        b.truncate(52 - 10);
+        b.extend_from_slice(name.as_bytes());
+        b.extend_from_slice(b"\0infsrc\0");
+        // (The device's name follows the channel's.)
+        let device = (52 + name.len() + 1) as u16;
+        b[6..8].copy_from_slice(&device.to_be_bytes());
+        let a = answer(&mut d, &req(op::SUBSCRIBE, &b));
+        assert_eq!(result(a.reply.as_ref().unwrap()), OK, "{name:?}");
+        let sub = d.rx[0].subscription.as_ref().unwrap();
+        assert_eq!(
+            (sub.channel.as_str(), sub.device.as_str()),
+            (name, "infsrc")
+        );
+    }
     // D6 §6.1.7's remove of RX 1.
     let rm = [
         0x27, 0xFF, 0x00, 0x10, 0x00, 0x06, 0x30, 0x14, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,

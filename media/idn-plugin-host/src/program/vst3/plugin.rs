@@ -547,27 +547,31 @@ impl Plugin for Vst3 {
         self.to_audio.set(id, v);
     }
 
-    fn save(&mut self) -> Vec<u8> {
+    fn save(&mut self) -> Result<Vec<u8>, String> {
         // The component's state, with its length, then the controller's; either empty
-        // when it keeps none (not what it may have half written).
+        // when it keeps none (not implemented).
+        let refused = |r: tresult| format!("it couldn't save its settings (result {r})");
         let mut out = Vec::new();
         let (s, sp) = stream_with(&[]);
         // SAFETY: our stream, alive past the call; the plugin's live objects, on the main thread.
-        let comp = if unsafe { self.component.getState(sp.as_ptr()) } == kResultOk {
-            s.data.borrow().clone()
-        } else {
-            Vec::new()
+        let comp = match unsafe { self.component.getState(sp.as_ptr()) } {
+            r if r == kResultOk => s.data.borrow().clone(),
+            r if r == kNotImplemented => Vec::new(),
+            r => return Err(refused(r)),
         };
         out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
         out.extend_from_slice(&comp);
         if let Some(c) = &self.controller {
             let (s, sp) = stream_with(&[]);
             // SAFETY: as above.
-            if unsafe { c.getState(sp.as_ptr()) } == kResultOk {
-                out.extend_from_slice(&s.data.borrow());
+            match unsafe { c.getState(sp.as_ptr()) } {
+                r if r == kResultOk => out.extend_from_slice(&s.data.borrow()),
+                // (Some that keep none say so with a plain "no".)
+                r if r == kNotImplemented || r == kResultFalse => {}
+                r => return Err(refused(r)),
             }
         }
-        out
+        Ok(out)
     }
 
     fn load(&mut self, state: &[u8]) -> Result<(), String> {

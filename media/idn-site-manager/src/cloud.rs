@@ -96,11 +96,6 @@ impl Cloud {
     }
 }
 
-/// The runner's refusal to begin a job: another runs, or it is stopping.
-fn busy(why: String) -> SiteError {
-    Code::Busy.why(why)
-}
-
 impl State {
     /// `cloud_backup {on?, location?, folder?, from_hour?, to_hour?, keep_days?,
     /// hold_back_percent?, leftover_hours?, site?, library?, recordings?, settings?,
@@ -158,8 +153,7 @@ impl State {
             Planned::Off => return Err(Code::Conflict.why("cloud backup is off")),
             Planned::Broken(why) => return Err(why),
         }
-        self.cloud.runner.follow();
-        self.cloud.runner.run_now();
+        self.cloud.runner.run_now_soon();
         self.cloud
             .running
             .lock_ok()

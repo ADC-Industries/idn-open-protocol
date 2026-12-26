@@ -10,13 +10,12 @@ pub(super) const DESTINATIONS_FILE: &str = "destinations.json";
 /// At most this many.
 const MAX_DESTINATIONS: usize = 32;
 
-/// The saved list; one that can't be read is set aside (not written over by the next
-/// save: every destination and stream key lost) and said why.
+/// The saved list; one that can't be read is an error (never written over by the next save:
+/// every destination and stream key lost).
 fn load_checked(store: &store::Store) -> Result<Vec<Value>, String> {
-    idn_common::fsutil::load_saved(&store.path(DESTINATIONS_FILE), |b| {
-        serde_json::from_slice::<Vec<Value>>(b).ok()
-    })
-    .map(Option::unwrap_or_default)
+    store
+        .read::<Vec<Value>>(DESTINATIONS_FILE)
+        .map(Option::unwrap_or_default)
 }
 
 /// The list saved in place of the one there, by the save under way: held across a change's
@@ -41,10 +40,7 @@ impl Service {
     /// The saved list, for reading only: none when it can't be read (logged).
     fn destinations(&self) -> Arc<Value> {
         self.store.shown(DESTINATIONS_FILE, |store| {
-            Value::Array(load_checked(store).unwrap_or_else(|e| {
-                idn_open_protocol::log::log(&format!("switcher: the stream destinations: {e}"));
-                Vec::new()
-            }))
+            Value::Array(load_checked(store).unwrap_or_default())
         })
     }
 
@@ -69,6 +65,7 @@ impl Service {
         // Checked as stream_add checks it: a key or a size it would refuse isn't saved for
         // later.
         known_fields("stream_add", &body, STREAM_ADD_FIELDS, STREAM_ADD_HINTS)
+            .and_then(|()| one_target(&body))
             .and_then(|()| stream_size(&body))
             .map_err(|e| format!("body: {e}"))?;
         let saving = self.store.saving();
@@ -123,7 +120,8 @@ impl Service {
 
     /// `go_live {ids: [..]}`: each saved destination started as `stream_add` starts it;
     /// answers `{started: {id: stream id}, errors: {id: why}}`. One that runs already isn't
-    /// started again (a platform given one key twice can refuse both streams).
+    /// started again (a platform given one key twice can refuse both streams). The streams
+    /// first, then the recordings: a disk slow to answer holds up no stream.
     pub(super) fn go_live(&self, v: &Value) -> Result<Value, String> {
         let mut ids: Vec<&str> = v["ids"]
             .as_array()
@@ -136,8 +134,15 @@ impl Service {
         ids.retain(|id| seen.insert(*id));
         let _starting = self.starting.lock_ok();
         let list = self.destinations();
+        // (The file can't be read now: not that there is no such destination.)
+        self.store.known(DESTINATIONS_FILE)?;
         let find = |id: &str| list.as_array()?.iter().find(|d| d["id"] == id);
         let (mut started, mut errors) = (serde_json::Map::new(), serde_json::Map::new());
+        // (`false`, a stream, comes first; else as given.)
+        ids.sort_by_key(|&id| {
+            let target = find(id).and_then(|d| d["body"]["url"].as_str());
+            target.is_none_or(str::is_empty)
+        });
         for id in ids {
             match find(id) {
                 None => {

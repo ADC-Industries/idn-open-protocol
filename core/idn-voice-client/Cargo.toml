@@ -48,8 +48,3 @@ idn-voice-audio = { path = "../idn-voice-audio", features = ["message"] }
 # The link listener's key in the QUIC server tests (built for idn-voice anyway).
 idn-open-protocol = { path = "../idn-open-protocol" }
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
-
-[features]
-# Tests against Voice's own QUIC listener (idn-voice/1 on the link, built beside this
-# crate on 2026-11-26): on once both compile together (tests/all/quic_server.rs).
-quic-server-tests = []

@@ -217,15 +217,7 @@ fn dns_name(h: &str) -> bool {
 
 /// `s` for a query string: unreserved characters as they are, the rest `%XX`.
 fn enc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            o.push(b as char);
-        } else {
-            o.push_str(&format!("%{b:02X}"));
-        }
-    }
-    o
+    idn_common::text::percent_encode(s, "")
 }
 
 /// An address worth putting in public DNS: not private, carrier-grade NAT, loopback,
@@ -445,7 +437,8 @@ async fn dns_now(hosts: &[String]) -> (Option<Vec<Ipv4Addr>>, Option<Vec<Ipv6Add
 
 /// The state file a Site Manager from before kept in its folder `dir`, moved into the
 /// site's store `store` ([`crate::site_state::move_file`]). Its old rule kept: one that
-/// can't be read is set aside and the updater starts afresh (it sends the names again).
+/// is damaged is set aside and the updater starts afresh (it sends the names again); so it
+/// does while one can't be read, which stays where it is.
 pub(crate) fn move_state_in(
     store: &idn_store::Store,
     dir: &Path,
@@ -464,6 +457,11 @@ pub(crate) fn move_state_in(
         log_name,
     )
     .map(drop)
+    .or_else(|e| match idn_common::code::code_of(&e) {
+        // (Said; only the names are sent once more.)
+        idn_common::code::Code::Busy => Ok(()),
+        _ => Err(e),
+    })
 }
 
 /// What was last sent for settings `s`, from the store (`dir`: where a row that can't be

@@ -8,8 +8,11 @@ Cubase, Ableton Live, vMix, …), with no sound card and no kernel driver.
   route them anywhere in the IDN Site Manager's routing matrix (or `idn route`).
 - Its **inputs** are a routable receiver of the same name on this machine's IDN Node:
   whatever is routed to it plays there (each transmitter through its own buffer and drift
-  correction; by site time where the site clock runs). Without a Node running, the
-  outputs still work and the inputs are silent.
+  correction; by site time where the site clock runs).
+- Both come with the **Node**. While it doesn't answer, the program runs with silent inputs and
+  its outputs are not on the network (nothing is sent unencrypted; a line in the log says so);
+  they join by themselves once it answers, also while the program plays. On a machine without
+  a Node, set `IDN_NODE=off` in the program's environment: outputs only, unencrypted.
 - 16 inputs and 16 outputs by default (up to 64 each), 44.1, 48, 88.2 and 96 kHz, 32-bit
   float, buffers of 32 to 2048 frames (preferred 256). The driver's own high-priority
   thread is the clock.

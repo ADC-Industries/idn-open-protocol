@@ -309,9 +309,19 @@ pub type HostInstaller =
 /// hosted Node runs.
 static HOST_INSTALLER: std::sync::RwLock<Option<Arc<HostInstaller>>> = std::sync::RwLock::new(None);
 
-/// Sets what installs the host program's releases, in place of what was set before (a host
-/// that starts its Node again in the process says it again with what is its now; the first
-/// one stayed for good). Kept over a stop of the Node; called only while one runs.
+/// Sets what installs the host program's releases ([`crate::host::Config::product`]): `f` is
+/// given the release's manifest and its package for this system, downloaded and checked.
+///
+/// - `Ok` from it: the release is installed (`done`). `Err`: it isn't (`failed`, with the
+///   error's text); a panic counts as one.
+/// - An installer that replaces the running program doesn't return: it ends the process, and
+///   the next start decides by [`crate::host::Config::product_version`] (changed: `done`; the
+///   same: `failed`).
+/// - Set it before [`crate::host::start`]: a release kept for the next start is handed to `f`
+///   inside that call, which waits for it. With none set by then the release stays kept, for
+///   a later start.
+///
+/// It takes the place of what was set before, and is kept over a stop of the Node.
 pub fn on_host_release(
     f: impl Fn(&release::Manifest, &Path) -> io::Result<()> + Send + Sync + 'static,
 ) {
@@ -440,18 +450,22 @@ pub fn check_proof(
 
 /// An offer of a release (not a rollback), checked ([`check_proof`]) and refused when its
 /// version is the one installed now (the kept releases' last, or the carrier's
-/// registered version): nothing to install.
+/// registered version): nothing to install. One older than the version here (the
+/// carrier's registered, else the kept releases' last) is refused unless the offer asks
+/// for a `downgrade`: an old release still kept went back in by mistake.
 pub fn check_new(
     state: &Path,
     proof: &Value,
     track: Option<&str>,
+    downgrade: bool,
 ) -> io::Result<(Manifest, release::Package)> {
     let (m, p) = check_proof(state, proof, track)?;
     let registered = match host() {
         Some(h) => h.version,
         None => carrier(state).map(|c| c.version).unwrap_or_default(),
     };
-    if up::installed_version(state).as_deref() == Some(m.version.as_str())
+    let installed = up::installed_version(state);
+    if installed.as_deref() == Some(m.version.as_str())
         || (!registered.is_empty() && registered == m.version)
     {
         return Err(bad(format!(
@@ -459,17 +473,40 @@ pub fn check_new(
             m.product, m.version
         )));
     }
+    let here = match registered.is_empty() {
+        true => installed.unwrap_or_default(),
+        false => registered,
+    };
+    if !downgrade && !here.is_empty() && is_older(&m.version, &here) {
+        return Err(bad(format!(
+            "{} {} is older than {here}, the version installed here: offer it as a downgrade \
+             (`downgrade`) to go back to it",
+            m.product, m.version
+        )));
+    }
     Ok((m, p))
 }
 
+/// Whether version `a` is older than `b` ([`release::compare_versions`]); two that differ
+/// only in their build metadata (after a `+`) or a leading `v` are neither.
+fn is_older(a: &str, b: &str) -> bool {
+    let plain = |v: &str| {
+        let v = v.split_once('+').map_or(v, |(v, _)| v);
+        v.strip_prefix('v').unwrap_or(v).to_owned()
+    };
+    release::compare_versions(&plain(a), &plain(b)).is_lt()
+}
+
 /// The `<update>` the Site Manager sends over the trust connection, checked
-/// ([`check_new`]).
+/// ([`check_new`]); its attribute `downgrade` "true": also when it is older than what is
+/// installed.
 pub fn check_offer(
     state: &Path,
     e: &Element,
     track: Option<&str>,
 ) -> io::Result<(Manifest, release::Package)> {
-    check_new(state, &proof_of(e), track)
+    let downgrade = e.attr("downgrade") == Some("true");
+    check_new(state, &proof_of(e), track, downgrade)
 }
 
 /// The signed release an offer carried (`manifest`, `signature`, base64).
@@ -479,7 +516,7 @@ pub fn proof_of(e: &Element) -> Value {
 
 /// The pieces of an offer's package from the Site Manager at `host` (a server as set:
 /// its port left out) over the trust connection's way, HTTPS to its panel's port (the
-/// offer's `port`) with the offer's one-time `token`. A port that isn't one is refused.
+/// offer's `port`) with the offer's `token` as `Authorization: Bearer`. A port that isn't one is refused.
 pub fn pieces_from_site_manager(
     host: &str,
     e: &Element,
@@ -506,10 +543,10 @@ pub fn pieces_from_site_manager(
         m.version,
         release::platform()
     );
-    let token = e.attr("token").unwrap_or("").to_owned();
+    let headers = piece_headers(e.attr("token").unwrap_or(""));
     Ok(move |offset: u64, len: usize| -> io::Result<Vec<u8>> {
-        let url = piece_url(&base, offset, len, &token);
-        match idn_web::httpc::request("GET", &url, &[], None, true, Duration::from_secs(60))? {
+        let url = piece_url(&base, offset, len);
+        match idn_web::httpc::request("GET", &url, &headers, None, true, Duration::from_secs(60))? {
             (200, b) => Ok(b),
             (s, b) => Err(refused(
                 Code::OutsideFailed,
@@ -519,20 +556,15 @@ pub fn pieces_from_site_manager(
     })
 }
 
-/// The URL of one piece at `base`: the offer's token percent-encoded in the query (pasted
-/// as it came, one with `&` or `#` in it would have ended the query).
-fn piece_url(base: &str, offset: u64, len: usize, token: &str) -> String {
-    let token: String = token
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-    format!("{base}?offset={offset}&len={len}&token={token}")
+/// The URL of one piece at `base`. The offer's token is never in it ([`piece_headers`]): an
+/// address is named in errors and logs.
+fn piece_url(base: &str, offset: u64, len: usize) -> String {
+    format!("{base}?offset={offset}&len={len}")
+}
+
+/// The headers a piece is asked with: the offer's token.
+fn piece_headers(token: &str) -> [(String, String); 1] {
+    [("Authorization".into(), format!("Bearer {token}"))]
 }
 
 /// How the trust connection's way fetches a package: in the largest pieces the Site
@@ -569,6 +601,9 @@ pub struct OfferWay {
     pub tell: Box<dyn Fn(&Progress) + Send>,
     /// A line for the log.
     pub log: Box<dyn Fn(&str) + Send>,
+    /// Whether the Node stopped: the fetch ends at its next piece then, and a package that
+    /// is whole is kept for the next start rather than installed now.
+    pub stopped: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// An update being fetched, by the Node's state folder, until it is handed over (the files
@@ -620,11 +655,22 @@ pub fn run_offer(state: &Path, service: bool, offer: Offer, way: OfferWay) -> io
         now,
     } = offer;
     let OfferWay {
-        piece,
+        mut piece,
         fetch,
         tell,
         log,
+        stopped,
     } = way;
+    let going = stopped.clone();
+    let piece = move |offset: u64, len: usize| {
+        if going() {
+            return Err(refused(
+                Code::NotRunning,
+                "the Node stopped while the package was fetched: offer it again",
+            ));
+        }
+        piece(offset, len)
+    };
     std::thread::Builder::new()
         .name("idn-node-update".into())
         .spawn(move || {
@@ -651,8 +697,12 @@ pub fn run_offer(state: &Path, service: bool, offer: Offer, way: OfferWay) -> io
             // Handed to the carrier, or kept for the next start: from here the files say
             // how it goes (a refusal left "installing" for good, every next offer refused
             // as one in progress).
+            let now = now && !stopped();
             let r = got.and_then(|pkg| {
                 if now {
+                    // (Said before: a hosting program's installer works on this thread, for
+                    // minutes perhaps, and the update was said to be downloading all along.)
+                    say(progress("installing", &m.version, "", 100));
                     install(&state, &m, &pkg, &proof, service, false)
                 } else {
                     stage(&state, &m.version, &pkg, &proof)
@@ -709,7 +759,16 @@ pub fn install(
             )
         })?;
         let at = up::begin_install(state, &m.version, package, proof, &host_mark(&h), rollback)?;
-        return match f(m, &at) {
+        // (A panic of the host's installer is a failed install: it ended this thread, and the
+        // update stayed as under way.)
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(m, &at)))
+            .unwrap_or_else(|_| {
+                Err(refused(
+                    Code::Internal,
+                    "the hosting program's installer panicked",
+                ))
+            });
+        return match done {
             Ok(()) => up::install_done(state, &m.version, rollback),
             Err(e) => {
                 let _ = up::install_failed(state, &m.version, &e.to_string());
@@ -767,8 +826,13 @@ pub fn rollback(state: &Path, service: bool) -> io::Result<()> {
 /// version, as its installer registered it in [`CARRIER_FILE`] before the service
 /// started, or the hosting program's, and IDN's build changed: it went in), then an
 /// update staged for this start is handed to the carrier (checked again, and its package
-/// against the signed manifest: the carrier may have changed since).
+/// against the signed manifest: the carrier may have changed since). While what installs it
+/// isn't known (a host that hasn't called [`on_host_release`] yet, a carrier's file that
+/// can't be read now) it stays staged, for the next start; so does one whose install couldn't
+/// begin for something that may pass, for [`up::INSTALL_TRIES`] starts.
 pub fn at_start(state: &Path, service: bool) {
+    // (What an earlier Node in this process last fetched.)
+    forget_fetching(state);
     let now = match host() {
         Some(h) => Some(host_mark(&h)),
         None => carrier(state).map(|c| mark(&c)),
@@ -788,6 +852,19 @@ pub fn at_start(state: &Path, service: bool) {
         ));
     }
     up::sweep_downloads(state);
+    let not_known = match host() {
+        Some(_) => host_installer().is_none(),
+        None => carrier(state).is_none() && state.join(CARRIER_FILE).exists(),
+    };
+    if not_known {
+        if from_files(state).is_some_and(|p| p.state == "staged") {
+            idn_common::log::log_or_stderr(
+                "idn-node: an update is staged, and nothing here installs it yet: kept for the \
+                 next start (a hosting program sets its installer before it starts the Node)",
+            );
+        }
+        return;
+    }
     let Some(s) = up::take_staged(state) else {
         return;
     };
@@ -796,8 +873,18 @@ pub fn at_start(state: &Path, service: bool) {
         install(state, &m, &s.package, &s.proof, service, false)
     });
     if let Err(e) = r {
-        let _ = up::install_failed(state, &s.version, &e.to_string());
-        idn_common::log::log_or_stderr(&format!("idn-node: the update staged for this start: {e}"));
+        // (A signature or a package that doesn't check out won't at the next start; a disk or
+        // a file that can't be used now may.)
+        let for_good = e.raw_os_error().is_none() && e.kind() != io::ErrorKind::StorageFull;
+        let again = up::staged_failed(state, &s.version, &e.to_string(), for_good);
+        idn_common::log::log_or_stderr(&format!(
+            "idn-node: the update staged for this start: {e}{}",
+            if again {
+                ": tried again at the next start"
+            } else {
+                ""
+            }
+        ));
     }
 }
 
@@ -851,17 +938,52 @@ mod tests {
         assert!(first_time(&state, Some(bad)));
     }
 
-    /// The offer's token goes in the piece's query encoded; a plain one as it is.
+    /// The offer's token goes in a piece's `Authorization` header, never in its address; an
+    /// error says nothing of it.
     #[test]
-    fn the_token_is_encoded_in_the_piece_url() {
+    fn the_token_is_sent_in_a_header() {
+        use std::io::{Read as _, Write as _};
         assert_eq!(
-            piece_url("https://sm:29200/release/p/1.0/linux", 0, 8, "0aF9-_.~"),
-            "https://sm:29200/release/p/1.0/linux?offset=0&len=8&token=0aF9-_.~"
+            piece_url("https://sm:29200/release/p/1.0/linux", 16, 8),
+            "https://sm:29200/release/p/1.0/linux?offset=16&len=8"
         );
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/release/p/1.0/linux", l.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let (mut got, mut b) = (Vec::new(), [0u8; 1024]);
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut b).unwrap();
+                assert!(n > 0, "the request's end");
+                got.extend_from_slice(&b[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            String::from_utf8(got).unwrap()
+        });
+        let ask = |url: &str, token: &str| {
+            idn_web::httpc::request(
+                "GET",
+                url,
+                &piece_headers(token),
+                None,
+                true,
+                Duration::from_secs(10),
+            )
+        };
         assert_eq!(
-            piece_url("https://sm/r", 16, 8, "a&offset=9#x y"),
-            "https://sm/r?offset=16&len=8&token=a%26offset%3D9%23x%20y"
+            ask(&piece_url(&base, 0, 2), "s3cret").unwrap(),
+            (200, b"ok".to_vec())
         );
+        let asked = asked.join().unwrap();
+        let (line, headers) = asked.split_once("\r\n").unwrap();
+        assert_eq!(line, "GET /release/p/1.0/linux?offset=0&len=2 HTTP/1.1");
+        assert!(headers.contains("Authorization: Bearer s3cret\r\n"));
+        // Not reached (nothing listens there now), and a token no header can hold.
+        for token in ["s3cret", "s3cret\r\nX: 1"] {
+            let e = ask(&piece_url(&base, 0, 2), token).unwrap_err();
+            assert!(!e.to_string().contains("s3cret"), "{e}");
+        }
     }
 
     #[test]
@@ -963,9 +1085,40 @@ mod tests {
         check_proof(&state, &beta, None).unwrap();
         // The carrier registered at 1.0: an offer of 1.0 refused, 2.0.0 taken.
         let same = offer(&dir, &key, "example-player", "1.0");
-        let e = check_new(&state, &same, None).unwrap_err();
-        assert!(e.to_string().contains("installed here already"), "{e}");
-        check_new(&state, &offer(&dir, &key, "example-player", "2.0.0"), None).unwrap();
+        for downgrade in [false, true] {
+            let e = check_new(&state, &same, None, downgrade).unwrap_err();
+            assert!(e.to_string().contains("installed here already"), "{e}");
+        }
+        let newer = offer(&dir, &key, "example-player", "2.0.0");
+        check_new(&state, &newer, None, false).unwrap();
+    }
+
+    /// An older release than the one here is refused unless the offer asks for a
+    /// downgrade, on either way it comes.
+    #[test]
+    fn an_older_release_is_refused_unless_a_downgrade_is_asked_for() {
+        let dir = tmp("older");
+        let state = dir.join("state");
+        let key = dir.join("carrier.key");
+        let public = release::keygen(&key, None).unwrap();
+        set_carrier(&state, Some(&carrier_of("example-player", &public))).unwrap();
+        // (The carrier registered at 1.0.)
+        let old = offer(&dir, &key, "example-player", "0.9.0");
+        let e = check_new(&state, &old, None, false).unwrap_err();
+        assert!(e.to_string().contains("is older than 1.0"), "{e}");
+        assert_eq!(code_of(&e), Code::Conflict);
+        let (m, _) = check_new(&state, &old, None, true).unwrap();
+        assert_eq!(m.version, "0.9.0");
+        let sent = Element::new("update")
+            .with_attr("manifest", old["manifest"].as_str().unwrap())
+            .with_attr("signature", old["signature"].as_str().unwrap());
+        assert!(check_offer(&state, &sent, None).is_err());
+        check_offer(&state, &sent.with_attr("downgrade", "true"), None).unwrap();
+        // Numbers as numbers, a pre-release before its release, build metadata no older.
+        assert!(is_older("1.9.0", "1.10.0"));
+        assert!(is_older("1.0.0-beta1", "1.0.0"));
+        assert!(!is_older("1.0.0+a", "1.0.0+b"));
+        assert!(!is_older("v1.0.0", "1.0.0") && !is_older("1.0.0", "v1.0.0"));
     }
 
     /// While a new offer is fetched, its progress is what is said, not the result an
@@ -985,7 +1138,7 @@ mod tests {
         };
         assert_eq!(said(), ("failed".into(), "1.5.0".into()));
         let proof = offer(&dir, &key, "example-player", "2.0.0");
-        let (manifest, package) = check_new(&state, &proof, None).unwrap();
+        let (manifest, package) = check_new(&state, &proof, None, false).unwrap();
         // The Site Manager's piece doesn't come until the test lets it fail.
         let (fail, failed) = std::sync::mpsc::channel::<()>();
         let (told_tx, told) = std::sync::mpsc::channel();
@@ -1011,6 +1164,7 @@ mod tests {
                     let _ = told_tx.send(p.state.clone());
                 }),
                 log: Box::new(|_: &str| {}),
+                stopped: Arc::new(|| false),
             },
         )
         .unwrap();
@@ -1022,6 +1176,166 @@ mod tests {
         assert_eq!(said(), ("failed".into(), "2.0.0".into()));
         forget_fetching(&state);
         assert_eq!(said(), ("failed".into(), "1.5.0".into()));
+    }
+
+    /// An offer of this system's package in the test's folder, fetched from there.
+    fn offer_from_folder(dir: &Path, key: &Path, version: &str) -> (Offer, OfferWay) {
+        let proof = offer(dir, key, "example-player", version);
+        let m = up::verify_proof(&proof, &[release::key_file_info(key).unwrap().1]).unwrap();
+        let package = m.package(&release::platform()).cloned().unwrap();
+        let bytes = std::fs::read(dir.join(format!("pkg-{version}"))).unwrap();
+        let offer = Offer {
+            manifest: m,
+            package,
+            proof,
+            now: true,
+        };
+        let way = OfferWay {
+            piece: Box::new(move |offset: u64, len: usize| -> io::Result<Vec<u8>> {
+                let from = (offset as usize).min(bytes.len());
+                Ok(bytes[from..(from + len).min(bytes.len())].to_vec())
+            }),
+            fetch: up::FetchOptions::default(),
+            tell: Box::new(|_: &Progress| {}),
+            log: Box::new(|_: &str| {}),
+            stopped: Arc::new(|| false),
+        };
+        (offer, way)
+    }
+
+    /// A hosting program's install is said to be installing while it runs; its installer's
+    /// panic is a failed install; an update staged for a start with no installer set stays
+    /// staged, and one offered as the Node stops is staged.
+    /// (One test: the host and its installer are the process's.)
+    #[test]
+    fn a_hosting_programs_installs() {
+        let dir = tmp("host-install");
+        let key = dir.join("carrier.key");
+        let public = release::keygen(&key, None).unwrap();
+        let place = |n: &str| {
+            let state = dir.join(n);
+            std::fs::create_dir_all(&state).unwrap();
+            state
+        };
+        let wait = |state: &Path, want: &str| {
+            idn_common::testing::wait_for(want, Duration::from_secs(20), || {
+                progress_now(state).is_some_and(|p| p.state == want)
+            });
+        };
+        set_host(
+            Some("example-player".into()),
+            Some(public),
+            Some("1.0".into()),
+        );
+        // Staged before any installer is set: kept at the start.
+        let late = place("late");
+        *HOST_INSTALLER.write_ok() = None;
+        let pkg = dir.join("late.bin");
+        std::fs::write(&pkg, b"the application").unwrap();
+        let proof = offer(&dir, &key, "example-player", "2.0.0");
+        stage(&late, "2.0.0", &pkg, &proof).unwrap();
+        at_start(&late, false);
+        assert_eq!(from_files(&late).unwrap().state, "staged");
+        // Installing while the host's installer works.
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        let going = Mutex::new(going);
+        on_host_release(move |_, _| {
+            let _ = going.lock_ok().recv();
+            Ok(())
+        });
+        let state = place("now");
+        let (o, way) = offer_from_folder(&dir, &key, "2.1.0");
+        run_offer(&state, false, o, way).unwrap();
+        wait(&state, "installing");
+        assert!(fetching(&state).is_none());
+        go.send(()).unwrap();
+        wait(&state, "done");
+        // A panic: failed, and another offer is taken.
+        on_host_release(|_, _| panic!("the test's installer"));
+        let state = place("panic");
+        let (o, way) = offer_from_folder(&dir, &key, "2.2.0");
+        run_offer(&state, false, o, way).unwrap();
+        wait(&state, "failed");
+        assert!(progress_now(&state).unwrap().error.contains("panicked"));
+        idn_common::testing::wait_for("the next offer's turn", Duration::from_secs(20), || {
+            take_busy(&state).is_ok()
+        });
+        // The Node stopping once the package is whole: kept for the next start.
+        let state = place("stopping");
+        let (o, mut way) = offer_from_folder(&dir, &key, "2.3.0");
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut piece = way.piece;
+        let set = stopped.clone();
+        way.piece = Box::new(move |offset, len| {
+            let b = piece(offset, len);
+            set.store(true, std::sync::atomic::Ordering::Relaxed);
+            b
+        });
+        way.stopped = Arc::new(move || stopped.load(std::sync::atomic::Ordering::Relaxed));
+        run_offer(&state, false, o, way).unwrap();
+        wait(&state, "staged");
+        // Staged, and its installer known now: handed over at the start.
+        on_host_release(|_, _| Ok(()));
+        at_start(&late, false);
+        assert_eq!(from_files(&late).unwrap().state, "done");
+        clear_host();
+        *HOST_INSTALLER.write_ok() = None;
+    }
+
+    /// A package changed on the disk after it was checked, staged for the next start or kept
+    /// for a way back, is never handed to the carrier; unchanged, it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_changed_on_the_disk_is_not_installed() {
+        let dir = tmp("changed-package");
+        let state = dir.join("state");
+        let key = dir.join("carrier.key");
+        let public = release::keygen(&key, None).unwrap();
+        let ran = dir.join("ran");
+        let c = Carrier {
+            run: format!("cp {{package}} {}", ran.display()),
+            ..carrier_of("example-player", &public)
+        };
+        set_carrier(&state, Some(&c)).unwrap();
+        let right: &[u8] = b"the application";
+        let wrong: &[u8] = b"the applicatioN";
+        let handed_over = || {
+            idn_common::testing::wait_for("the carrier's command", Duration::from_secs(20), || {
+                std::fs::read(&ran).is_ok_and(|b| b == right)
+            });
+            std::fs::remove_file(&ran).unwrap();
+        };
+        // Staged, and changed before the start.
+        let proof = offer(&dir, &key, "example-player", "2.0.0");
+        let pkg = dir.join("download.bin");
+        std::fs::write(&pkg, wrong).unwrap();
+        stage(&state, "2.0.0", &pkg, &proof).unwrap();
+        at_start(&state, false);
+        // (A command started would have made it `installing`.)
+        assert_eq!(from_files(&state).unwrap().state, "failed");
+        assert!(!ran.exists());
+        std::fs::write(&pkg, right).unwrap();
+        stage(&state, "2.0.0", &pkg, &proof).unwrap();
+        at_start(&state, false);
+        assert_eq!(from_files(&state).unwrap().state, "installing");
+        handed_over();
+        up::install_done(&state, "2.0.0", false).unwrap();
+        // A later release in; the one before it changed where it is kept.
+        std::thread::sleep(Duration::from_millis(20));
+        let proof = offer(&dir, &key, "example-player", "2.1.0");
+        let pkg = dir.join("download2.bin");
+        std::fs::write(&pkg, right).unwrap();
+        up::begin_install(&state, "2.1.0", &pkg, &proof, "2.0.0", false).unwrap();
+        up::install_done(&state, "2.1.0", false).unwrap();
+        let kept = up::previous(&state).unwrap();
+        assert_eq!(kept.version, "2.0.0");
+        std::fs::write(&kept.package, wrong).unwrap();
+        assert!(rollback(&state, false).is_err());
+        assert_eq!(from_files(&state).unwrap().state, "done");
+        assert!(!ran.exists());
+        std::fs::write(&kept.package, right).unwrap();
+        rollback(&state, false).unwrap();
+        handed_over();
     }
 
     #[test]

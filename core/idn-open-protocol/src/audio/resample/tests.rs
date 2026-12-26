@@ -1,4 +1,3 @@
-
 /// A channel's output is the same whether the others are resampled with it or left
 /// out (the vendored rubato walks only the active channels: vendor/README.md).
 #[test]

@@ -1,7 +1,8 @@
 //! The index's files: a snapshot ([`super::INDEX_FILE`]) and a journal of what changed
 //! since ([`JOURNAL_FILE`]), each record the whole state then of one item, set, alias,
 //! holder's marks or setting (or that it went), or a holder's marks added or taken away,
-//! or the parts of one set that changed ([`set_parts`]). The journal is read after the
+//! or the parts of one set that changed ([`set_parts`]), or what of the items kept aside
+//! changed ([`gone_part`]). The journal is read after the
 //! snapshot, in order, at every load, and folded into the snapshot once long
 //! ([`FOLD_LINES`], [`FOLD_BYTES`]), at the first write after a load that read one, and at
 //! the library's close.
@@ -33,6 +34,13 @@
 //! whole is); one gone (its parts read over a snapshot written after it went) is passed
 //! over, the record that took it away coming later.
 //!
+//! The items kept aside (gone, or expected back from a copy) are one list, in the order they
+//! were put there. Of a long one what changed is written: those that left it, and those put
+//! at its end. An item named there is taken out of the list wherever it is and, if put, added
+//! at its end, so read again over a newer snapshot the list ends the same too: an item named
+//! is where its last record put it, any other as the snapshot has it. (A restore of a large
+//! library wrote the whole list of what it still expected at every look at the folder.)
+//!
 //! What was written is kept beside the index ([`Written`]): a write compares the index
 //! with it and writes only what differs. (Not an embedded database: those aren't safe on
 //! a network share, where a library may live.)
@@ -47,9 +55,10 @@ use super::{
     Unneeded,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The journal's file in the library's [`META_DIR`].
 pub const JOURNAL_FILE: &str = "index.log";
@@ -61,10 +70,13 @@ pub const INDEX_MAGIC: &[u8; 8] = b"IDNINDX1";
 pub const JOURNAL_MAGIC: &[u8; 8] = b"IDNJRNL1";
 /// The journal is folded into the snapshot once it has this many records…
 const FOLD_LINES: usize = 5_000;
-/// …or this many bytes.
+/// …or this many bytes; of a large library, once it is half as long as the snapshot, and as
+/// many more records with it ([`Written::long`]).
 const FOLD_BYTES: u64 = 2 * 1024 * 1024;
 /// A record longer than this is damage, not a record.
 const MAX_RECORD: usize = 1 << 30;
+/// How long after a fold that failed (a full disk) the next one is tried.
+const FOLD_AGAIN: Duration = Duration::from_secs(60);
 
 /// `v` as a framed record: its length and CRC-32 (each 4 bytes, little-endian), then its
 /// CBOR.
@@ -225,10 +237,15 @@ pub(crate) struct Written {
     aliases: BTreeMap<String, String>,
     marks: BTreeMap<String, BTreeSet<String>>,
     meta: Value,
-    gone: VecDeque<(Entry, u64, bool)>,
+    gone: Gone,
     /// The journal's lines and bytes.
     lines: usize,
     bytes: u64,
+    /// The snapshot's bytes (0: not known).
+    snapshot: u64,
+    /// The journal is long, and couldn't be folded into the snapshot: not tried again until
+    /// then.
+    fold_after: Option<Instant>,
     /// The next write's records joined into one where their kinds differ
     /// ([`Index::save_as_one`]).
     pub(super) together: bool,
@@ -252,9 +269,21 @@ impl Written {
             gone: ix.gone.clone(),
             lines: 0,
             bytes: 0,
+            snapshot: 0,
             unreadable: false,
+            fold_after: None,
             together: false,
         }
+    }
+
+    /// Whether the journal is to be folded into the snapshot. (A large library's was at the
+    /// same length as a small one's, its whole index written again and again while many items
+    /// changed.)
+    fn long(&self) -> bool {
+        let bytes = FOLD_BYTES.max(self.snapshot / 2);
+        let lines = (FOLD_LINES as u64).saturating_mul(bytes) / FOLD_BYTES;
+        (self.lines as u64 >= lines || self.bytes >= bytes)
+            && self.fold_after.is_none_or(|t| Instant::now() >= t)
     }
 
     /// The files as just read by [`Index::load`] (`ix.written`), taken as what they hold
@@ -319,6 +348,8 @@ impl Index {
     pub(crate) fn read_anew(&self) -> io::Result<Index> {
         let mut now = Index::load(&self.dir)?;
         now.gone_kept_s = self.gone_kept_s;
+        now.stop = self.stop.clone();
+        now.shares_apart = self.shares_apart;
         // (As at the library's open: what a stop left in the trash unlisted.)
         now.take_in_aside_note();
         now.seq = now.seq.max(self.seq) + 1;
@@ -332,6 +363,11 @@ impl Written {
     /// Whether it says what the files hold (`false`: nothing read or written yet).
     pub(super) fn is_known(&self) -> bool {
         self.known
+    }
+    /// Whether nothing was ever read or written. (Not so after a write that failed, which
+    /// leaves what was there before.)
+    pub(super) fn never_read(&self) -> bool {
+        !self.is_known() && self.items.is_empty() && self.trash.is_empty()
     }
     pub(super) fn items(&self) -> &BTreeMap<String, Entry> {
         &self.items
@@ -348,6 +384,60 @@ impl Written {
     pub(super) fn marks(&self) -> &BTreeMap<String, BTreeSet<String>> {
         &self.marks
     }
+}
+
+/// Items kept aside, as the index lists them ([`Index::gone`]).
+type Gone = VecDeque<(Entry, u64, bool)>;
+
+/// What of the items kept aside `now` differs from `was`: `{"gone_part": {"out": [ids],
+/// "put": [as in "gone"]}}`, those of `was` that are no more there or are otherwise, and those
+/// new or otherwise, at the end of the list in their order. The whole list (`{"gone"}`) when
+/// that doesn't say it: one with an id in it twice, one put elsewhere than at the end, or one
+/// changed in more than half of it.
+fn gone_part(now: &Gone, was: &Gone) -> Value {
+    let whole = || json!({ "gone": super::store::gone_json(now) });
+    let by_id = |l: &Gone| -> HashMap<String, usize> {
+        l.iter()
+            .enumerate()
+            .map(|(n, (e, ..))| (e.id.clone(), n))
+            .collect()
+    };
+    let (is, had) = (by_id(now), by_id(was));
+    if is.len() != now.len() || had.len() != was.len() {
+        return whole();
+    }
+    // (Those of `was` still as they were, which `now` must begin with, in their order.)
+    let mut kept = 0;
+    let mut out = Vec::new();
+    for g in was {
+        match is.get(&g.0.id) {
+            Some(n) if now[*n] == *g => {
+                if *n != kept {
+                    return whole();
+                }
+                kept += 1;
+            }
+            _ => out.push(g.0.id.as_str()),
+        }
+    }
+    let put = now.len() - kept;
+    if (out.len() + put) * 2 > now.len() {
+        return whole();
+    }
+    json!({ "gone_part": {"out": out, "put": super::store::gone_json(now.range(kept..))} })
+}
+
+/// A [`gone_part`] record's `v` taken into `gone`: whether it was one.
+fn take_gone_part(gone: &mut Gone, v: &Value) -> bool {
+    let (Some(_), Some(_)) = (v["out"].as_array(), v["put"].as_array()) else {
+        return false;
+    };
+    let put = super::store::gone_from(&v["put"]);
+    let mut named: HashSet<String> = super::strings(&v["out"]).into_iter().collect();
+    named.extend(put.iter().map(|(e, ..)| e.id.clone()));
+    gone.retain(|(e, ..)| !named.contains(&e.id));
+    gone.extend(put);
+    true
 }
 
 fn journal_path(ix: &Index) -> PathBuf {
@@ -406,7 +496,7 @@ struct Undo {
     aliases: Option<BTreeMap<String, String>>,
     marks: Option<BTreeMap<String, BTreeSet<String>>>,
     meta: Option<Value>,
-    gone: Option<VecDeque<(Entry, u64, bool)>>,
+    gone: Option<Gone>,
 }
 
 impl Undo {
@@ -702,7 +792,10 @@ fn write_whole(ix: &Index, sets: &Sets) -> io::Result<()> {
         ix.dir.join(META_DIR).join(OLD_JOURNAL_FILE),
     ] {
         match std::fs::remove_file(gone) {
-            Ok(()) => {}
+            // (On the disk before a new journal is begun.)
+            Ok(()) => {
+                let _ = idn_common::fsutil::sync_dir(&ix.dir.join(META_DIR));
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -714,10 +807,26 @@ fn write_whole(ix: &Index, sets: &Sets) -> io::Result<()> {
     Ok(())
 }
 
-/// Writes `ix` (with `sets` as its sets): its changes as journal lines, or (`whole`, or
-/// the journal long, or nothing known of the files) the whole snapshot with the journal
-/// removed. Refused, nothing written, when the library's folder has other index files than
-/// those last read or written ([`FolderNow`]).
+/// Whether [`save`] would write anything of `ix`, a share's part (which has no sets), whose
+/// files hold `w`.
+pub(super) fn differs(ix: &Index, w: &Written) -> bool {
+    !w.known
+        || w.long()
+        || ix.items != w.items
+        || ix.trash != w.trash
+        || ix.replaced != w.replaced
+        || ix.unneeded != w.unneeded
+        || ix.aliases != w.aliases
+        || ix.marks != w.marks
+        || ix.gone != w.gone
+        || ix.meta_json() != w.meta
+}
+
+/// Writes `ix` (with `sets` as its sets): its changes as journal lines, or (nothing known of
+/// the files) the whole snapshot with the journal removed; the journal is folded into the
+/// snapshot after that when it is long, or for `whole`. (The change first: with a disk too
+/// full for a whole snapshot it was in no file.) Refused, nothing written, when the library's
+/// folder has other index files than those last read or written ([`FolderNow`]).
 pub(super) fn save(ix: &Index, sets: &Sets, whole: bool) -> io::Result<()> {
     let mut w = ix.written.borrow_mut();
     let together = std::mem::take(&mut w.together);
@@ -726,21 +835,79 @@ pub(super) fn save(ix: &Index, sets: &Sets, whole: bool) -> io::Result<()> {
     {
         return Err(io::Error::other(why));
     }
-    std::fs::create_dir_all(ix.dir.join(META_DIR))?;
+    // The index's own folder is made for a new library alone. One whose files were seen
+    // there has it: missing now, its disk went since the look above, and made here the
+    // index was written into the empty folder its disk is mounted on.
+    let meta = ix.dir.join(META_DIR);
+    if w.seen
+        .as_ref()
+        .is_some_and(|seen| seen.0.iter().any(Option::is_some))
+    {
+        if !meta.is_dir() {
+            return Err(io::Error::other(
+                FolderNow::Gone.refusal(&ix.dir).unwrap_or_default(),
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(&meta)?;
+    }
     // (What changed in the sets since the last write: what this one looks at. Taken, so
     // a write that fails from here on leaves the files unknown: the next one is whole.)
     let touched = sets.take_touched();
-    if whole || !w.known || w.lines >= FOLD_LINES || w.bytes >= FOLD_BYTES {
-        w.known = false;
-        let wrote = write_whole(ix, sets);
-        if wrote.is_ok() {
-            let seen = w.seen.take();
-            *w = Written::of(ix, sets);
-            w.seen = seen;
-        }
-        w.see_again(&ix.dir);
+    let wrote = if w.known {
+        append_changes(ix, sets, &mut w, together, touched)
+    } else {
+        Ok(())
+    };
+    if w.known && !whole && !w.long() {
         return wrote;
     }
+    if wrote.is_err() && !whole {
+        return wrote;
+    }
+    if w.unreadable {
+        // (Only what could be read goes on: the rest is kept for a person, not written over.)
+        let journal = journal_path(ix);
+        if journal.is_file() {
+            idn_common::fsutil::copy_aside(&journal)?;
+        }
+        w.unreadable = false;
+    }
+    // (With the changes in the journal, a snapshot that can't be written loses nothing.)
+    let kept = w.known;
+    w.known = false;
+    let wrote = write_whole(ix, sets);
+    if wrote.is_ok() {
+        let seen = w.seen.take();
+        *w = Written::of(ix, sets);
+        w.seen = seen;
+        w.snapshot = snapshot_len(ix);
+    } else {
+        w.known = kept;
+        w.fold_after = Some(Instant::now() + FOLD_AGAIN);
+    }
+    w.see_again(&ix.dir);
+    match wrote {
+        Err(e) if kept && !whole => {
+            idn_open_protocol::log::log(&format!(
+                "library: {}: the journal not folded into it, tried again later: {e}",
+                ix.file().display()
+            ));
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+/// What of `ix` differs from what its files hold (`w`, brought up to it) added to the
+/// journal, the sets as [`diff_sets`] takes them.
+fn append_changes(
+    ix: &Index,
+    sets: &Sets,
+    w: &mut Written,
+    together: bool,
+    touched: BTreeMap<String, Touch>,
+) -> io::Result<()> {
     let mut undo = Undo::default();
     let mut out: Vec<Value> = Vec::new();
     // (Before the items: a write cut short never leaves an item without its object's key
@@ -849,7 +1016,9 @@ pub(super) fn save(ix: &Index, sets: &Sets, whole: bool) -> io::Result<()> {
         undo.meta = Some(std::mem::replace(&mut w.meta, meta));
     }
     if ix.gone != w.gone {
-        out.push(json!({ "gone": ix.gone_json() }));
+        // (After the items: a write cut short between them leaves an item that is back still
+        // expected too, never one that is neither.)
+        out.push(gone_part(&ix.gone, &w.gone));
         undo.gone = Some(std::mem::replace(&mut w.gone, ix.gone.clone()));
     }
     if out.is_empty() {
@@ -882,13 +1051,18 @@ pub(super) fn save(ix: &Index, sets: &Sets, whole: bool) -> io::Result<()> {
         // (What the files hold is unknown now: the next write is whole. What they held
         // before is kept: a share read again meanwhile isn't taken as having this. The
         // sets' copies aren't put back: nothing reads them before that whole write.)
-        undo.put_back(&mut w);
+        undo.put_back(w);
         w.known = false;
     }
     wrote?;
     w.lines += out.len();
     w.bytes += text.len() as u64;
     Ok(())
+}
+
+/// The length of `ix`'s snapshot (0: none, or not known).
+fn snapshot_len(ix: &Index) -> u64 {
+    std::fs::metadata(ix.file()).map_or(0, |m| m.len())
 }
 
 /// How many lines `ix`'s journal holds.
@@ -983,6 +1157,7 @@ pub(super) fn replay(ix: &mut Index, old: bool, seen: FilesSeen) -> io::Result<(
     ix.sets.loaded();
     let mut w = Written::of(ix, &ix.sets);
     w.seen = Some(seen);
+    w.snapshot = snapshot_len(ix);
     w.unreadable = old || unreadable.get();
     if !old {
         w.lines = lines;
@@ -1168,6 +1343,7 @@ fn take_op(ix: &mut Index, op: &str, x: &Value, parted: &mut BTreeSet<String>) -
             ix.seq = n;
         }
         "gone" => ix.take_gone(x),
+        "gone_part" => return take_gone_part(&mut ix.gone, x),
         _ => return false,
     }
     true

@@ -33,7 +33,7 @@ fn value_at<'a>(v: &'a Value, keys: &[String]) -> Option<&'a Value> {
 
 /// `log`'s moves (in recording time, over the settings `base`) as they fall on `list`'s
 /// timeline.
-pub fn warp(base: &Value, log: &Log, list: &EditList, g: &dyn Ground) -> Log {
+pub fn warp(base: &Value, log: Log, list: &EditList, g: &dyn Ground) -> Log {
     let lanes: BTreeSet<Lane> = list.regions.iter().map(|r| r.lane).collect();
     // The leaves the moves set, by the lane they go with.
     let mut leaves: BTreeMap<Lane, BTreeSet<Keys>> = BTreeMap::new();
@@ -42,6 +42,8 @@ pub fn warp(base: &Value, log: &Log, list: &EditList, g: &dyn Ground) -> Log {
             leaves.entry(lane_of(&k, &lanes)).or_default().insert(k);
         }
     }
+    let rate = log.rate;
+    let base_file = log.base.clone();
     let player = Player::new(base.clone(), log);
     let mut out: Vec<Move> = Vec::new();
     for (lane, keys) in &leaves {
@@ -75,8 +77,8 @@ pub fn warp(base: &Value, log: &Log, list: &EditList, g: &dyn Ground) -> Log {
     // (Stable: those at one sample stay in their order.)
     out.sort_by_key(|m| m.at);
     Log {
-        rate: log.rate,
-        base: log.base.clone(),
+        rate,
+        base: base_file,
         moves: out,
     }
 }
@@ -142,8 +144,8 @@ mod tests {
 
     #[test]
     fn a_new_list_keeps_the_moves_where_they_are() {
-        let w = warp(&base(), &log(), &list(&[]), &ground());
-        let (a, b) = (Player::new(base(), &log()), Player::new(base(), &w));
+        let w = warp(&base(), log(), &list(&[]), &ground());
+        let (a, b) = (Player::new(base(), log()), Player::new(base(), w));
         for t in [0, 9_999, 10_000, 29_999, 30_000, 50_000, 60_000, 99_999] {
             assert_eq!(a.at(t), b.at(t), "at {t}");
         }
@@ -157,7 +159,7 @@ mod tests {
             json!({"op": "split", "at": 40_000, "lanes": [1]}),
             json!({"op": "move", "region": "r4", "at": 70_000}),
         ]);
-        let p = Player::new(base(), &warp(&base(), &log(), &l, &ground()));
+        let p = Player::new(base(), warp(&base(), log(), &l, &ground()));
         assert_eq!(fader(&p, 0, 15_000), -1.0);
         // (In the gap it left: held from the region before.)
         assert_eq!(fader(&p, 0, 30_000), -1.0);
@@ -181,8 +183,7 @@ mod tests {
         let l = list(&[
             json!({"op": "delete", "from": 40_000, "to": 55_000, "lanes": "all", "ripple": true}),
         ]);
-        let w = warp(&base(), &log(), &l, &ground());
-        let p = Player::new(base(), &w);
+        let p = Player::new(base(), warp(&base(), log(), &l, &ground()));
         assert_eq!(p.at(39_999)["main"]["fader"], 0.0);
         assert_eq!(p.at(40_000)["main"]["fader"], -5.0);
         assert_eq!(fader(&p, 0, 44_999), -3.0);

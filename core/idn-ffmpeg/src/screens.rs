@@ -3,10 +3,12 @@
 //! or the arrangement changes). A screen source keeps the display's `id`; the capture and
 //! the remote control's pointer find where that display is now.
 //!
-//! - Windows: the default adapter's DXGI outputs, in Desktop Duplication's order (what
-//!   `ddagrab`'s `output_idx` counts); each one's monitor device path (its EDID maker and
-//!   product, and the connector) for the id, the name Windows shows for it (DisplayConfig's
-//!   friendly name, from its EDID), and its current mode.
+//! - Windows: every graphics adapter's DXGI outputs, the default adapter's first, in
+//!   Desktop Duplication's order (what `ddagrab`'s `output_idx` counts); each one's monitor
+//!   device path (its EDID maker and product, and the connector) for the id, the name
+//!   Windows shows for it (DisplayConfig's friendly name, from its EDID), and its current
+//!   mode. Those of another adapter ([`Display::adapter`]) are listed and can't be
+//!   captured: `ddagrab`'s device is the default adapter's.
 //! - Linux (X11): xrandr's monitors in their order (the primary first), by connector
 //!   (`DP-1`), the EDID's name from the kernel where it gives one, and the current mode.
 //!
@@ -33,6 +35,21 @@ pub struct Display {
     /// Its refresh rate (Hz), when known.
     pub hz: Option<u32>,
     pub primary: bool,
+    /// The graphics adapter it is on, in Windows' order (0 the default one, whose displays
+    /// can be captured; always 0 elsewhere).
+    pub adapter: u32,
+}
+
+impl Display {
+    /// Why it can't be captured here; `None`: it can.
+    pub fn not_captured(&self) -> Option<String> {
+        (self.adapter > 0).then(|| {
+            format!(
+                "{} ({}) is on another graphics adapter than the main one: it can't be captured here",
+                self.name, self.id
+            )
+        })
+    }
 }
 
 /// FNV-1a, 64 bits: a short, stable id from a device path.
@@ -89,14 +106,33 @@ fn windows_displays() -> windows::core::Result<Vec<Display>> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     // SAFETY: COM calls on interfaces this function owns; the descriptions are copied out.
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
-    // The default adapter's outputs: what ddagrab duplicates (its device is the default
+    // The default adapter's outputs are what ddagrab duplicates (its device is that
     // adapter's), in its order.
     // SAFETY: as above.
-    let adapter = unsafe { factory.EnumAdapters1(0)? };
+    let first = unsafe { factory.EnumAdapters1(0)? };
     let names = friendly_names();
     let mut out = Vec::new();
-    let mut j = 0u32;
+    adapter_displays(&first, 0, &names, &mut out);
+    let mut n = 1u32;
     // SAFETY: as above.
+    while let Ok(a) = unsafe { factory.EnumAdapters1(n) } {
+        adapter_displays(&a, n, &names, &mut out);
+        n += 1;
+    }
+    Ok(out)
+}
+
+/// Adapter `n`'s displays added to `out`: the default one's (0) at their place in its own
+/// order, the others' after all those there.
+#[cfg(windows)]
+fn adapter_displays(
+    adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+    n: u32,
+    names: &[(String, String)],
+    out: &mut Vec<Display>,
+) {
+    let mut j = 0u32;
+    // SAFETY: COM calls on an interface the caller holds; the descriptions are copied out.
     while let Ok(o) = unsafe { adapter.EnumOutputs(j) } {
         j += 1;
         // SAFETY: as above.
@@ -106,6 +142,10 @@ fn windows_displays() -> windows::core::Result<Vec<Display>> {
         if !d.AttachedToDesktop.as_bool() {
             continue;
         }
+        let position = match n {
+            0 => j,
+            _ => out.iter().map(|d| d.position).max().unwrap_or(0) + 1,
+        };
         let connector = wstr(&d.DeviceName);
         let r = d.DesktopCoordinates;
         let (path, plain) = monitor_path(&connector);
@@ -120,7 +160,7 @@ fn windows_displays() -> windows::core::Result<Vec<Display>> {
             .map(|(_, n)| n.clone())
             .filter(|n| !n.is_empty())
             .or(plain.filter(|n| !n.is_empty() && n != "Generic PnP Monitor"))
-            .unwrap_or_else(|| format!("Display {j}"));
+            .unwrap_or_else(|| format!("Display {position}"));
         out.push(Display {
             id: format!(
                 "mon:{}",
@@ -128,16 +168,16 @@ fn windows_displays() -> windows::core::Result<Vec<Display>> {
             ),
             name,
             connector,
-            position: j,
+            position,
             x: r.left,
             y: r.top,
             width,
             height,
             hz: (hz > 1).then_some(hz),
             primary: r.left == 0 && r.top == 0,
+            adapter: n,
         });
     }
-    Ok(out)
 }
 
 /// The monitor's device interface path on `\\.\DISPLAYn` (its identity: maker, product,
@@ -257,6 +297,7 @@ fn x11_displays() -> Vec<Display> {
                 height: m.height,
                 hz: refresh_of(&current, &connector),
                 primary: m.primary,
+                adapter: 0,
             }
         })
         .collect()
@@ -343,6 +384,31 @@ mod tests {
         assert_eq!(short_hash(p).len(), 12);
         assert_ne!(short_hash(p), short_hash(&p.replace("UID4353", "UID4354")));
         assert!(is_id("mon:0123456789ab") && is_id("x11:DP-1") && !is_id("2") && !is_id(":0"));
+    }
+
+    /// A display of another adapter says why it can't be captured, by its name and id.
+    #[test]
+    fn another_adapters_display_is_not_captured() {
+        let mut d = Display {
+            id: "mon:0123456789ab".into(),
+            name: "LG ULTRAGEAR".into(),
+            connector: r"\\.\DISPLAY3".into(),
+            position: 3,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            hz: Some(60),
+            primary: false,
+            adapter: 0,
+        };
+        assert_eq!(d.not_captured(), None);
+        d.adapter = 1;
+        let why = d.not_captured().unwrap();
+        assert!(
+            why.starts_with("LG ULTRAGEAR (mon:0123456789ab) is on another"),
+            "{why}"
+        );
     }
 
     #[test]

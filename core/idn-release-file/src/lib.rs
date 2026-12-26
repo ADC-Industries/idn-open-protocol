@@ -913,7 +913,8 @@ impl Store {
 
     /// The releases kept that check out: by product, then newest first (by version,
     /// [`compare_versions`]; the same version by its signed time). A file that doesn't
-    /// check out is left out of the list, not removed.
+    /// check out is left out of the list, not removed, and said in the log once for each
+    /// reason. (It was missing from the list without a word.)
     pub fn list(&self) -> Vec<Release> {
         let mut v: Vec<Release> = Vec::new();
         for d in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
@@ -927,10 +928,25 @@ impl Store {
                 let Ok(n) = e.file_name().into_string() else {
                     continue;
                 };
-                if let Some(version) = n.strip_suffix(".idnrelease")
-                    && let Ok(r) = self.open(&product, version)
-                {
-                    v.push(r);
+                let Some(version) = n.strip_suffix(".idnrelease") else {
+                    continue;
+                };
+                let path = e.path();
+                match self.open(&product, version) {
+                    Ok(r) => {
+                        idn_common::log::file_trouble(&path, None);
+                        v.push(r);
+                    }
+                    // (Removed since the folder was read.)
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        if idn_common::log::file_trouble(&path, Some(&e.to_string())) {
+                            idn_common::log::log(&format!(
+                                "releases: {} is left out: {e}",
+                                path.display()
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -990,10 +1006,18 @@ impl Store {
                 return Err(e);
             }
         };
-        if let Some(d) = to.parent() {
-            std::fs::create_dir_all(d)?;
-        }
+        let folder = to.parent().unwrap_or(&self.dir);
+        std::fs::create_dir_all(folder)?;
+        // (Its bytes on the disk before its name: a power cut just after an upload left a file
+        // of the right name with nothing in it, in place of the one before.)
+        idn_common::fsutil::sync_file(from)?;
         std::fs::rename(from, &to)?;
+        // (There from here on: a folder that can't be synced doesn't undo that.)
+        for d in [folder, &self.dir] {
+            if let Err(e) = idn_common::fsutil::sync_dir(d) {
+                idn_common::log::log(&format!("releases: {}: {e}", d.display()));
+            }
+        }
         Ok(m)
     }
 

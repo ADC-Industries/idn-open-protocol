@@ -1,42 +1,16 @@
 use super::*;
-use crate::engine::OfflineConfig;
-use idn_common::pcm::Pcm;
+use crate::testkit::{self, offline};
 use idn_common::testing::TempDir;
-use idn_common::wav::WavWriter;
 
 const RATE: u32 = 48_000;
 
 /// A recording `name` in `root` of two mono tracks (`session.json` naming them in order),
 /// three seconds each: a tone, and `second` when given.
 fn recording(root: &Path, name: &str, second: Option<Vec<f32>>) -> PathBuf {
-    let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
     let n = 3 * RATE as usize;
     let tone: Vec<f32> = (0..n).map(|k| 0.25 * (k as f32 * 0.05).sin()).collect();
     let other = second.unwrap_or_else(|| tone.iter().map(|x| x * 0.5).collect());
-    for (file, t) in ["01 Pastor.wav", "02 Keys.wav"].iter().zip([&tone, &other]) {
-        let mut w = WavWriter::create(&dir.join(file), Pcm::F32, 1, RATE).unwrap();
-        w.write(t).unwrap();
-        w.sync().unwrap();
-    }
-    let session = json!({"rate": RATE, "started": "2026-01-01 10:00:00", "tracks": [
-        {"channel": 1, "name": "Pastor", "input": 1, "file": "01 Pastor.wav"},
-        {"channel": 2, "name": "Keys", "input": 2, "file": "02 Keys.wav"},
-    ]});
-    std::fs::write(dir.join("session.json"), session.to_string()).unwrap();
-    dir
-}
-
-fn offline(root: &Path, dir: &Path, edit: Option<&str>) -> Console {
-    Console::start_offline(OfflineConfig {
-        recording: dir.to_owned(),
-        state_dir: Some(root.join("state")),
-        exports: Some(root.join("exports")),
-        mdns: Some(false),
-        edit: edit.map(str::to_owned),
-        ..Default::default()
-    })
-    .unwrap()
+    testkit::recording(root, name, RATE, [&tone, &other])
 }
 
 /// The newest event `name` the desk told, when there is one.

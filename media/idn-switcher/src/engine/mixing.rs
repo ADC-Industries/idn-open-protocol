@@ -784,6 +784,7 @@ mod following_tests {
                     position,
                     running: true,
                     follow: true,
+                    dropped: Default::default(),
                 };
                 let mut drawer = SceneDrawer::default();
                 let at = (Instant::now(), prog);

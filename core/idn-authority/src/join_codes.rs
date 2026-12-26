@@ -98,11 +98,16 @@ impl Authority {
 
     /// The exchange proved the code `used` (single use: gone); the others it ran against
     /// get their try back. `false`: the code was gone already (another exchange used it,
-    /// or it was cancelled), so this one may not enrol.
+    /// or it was cancelled), so this one may not enrol. When that can't be written, the
+    /// code is good again, its try taken: nobody joined with it.
     pub(super) fn code_matched(&self, used: u64, others: &[u64]) -> io::Result<bool> {
         let there = self.0.joins.lock_ok().codes.matched(used, others);
-        self.save_codes()?;
-        Ok(there)
+        let saved = self.save_codes();
+        if there {
+            let mut st = self.0.joins.lock_ok();
+            st.codes.settle(used, saved.is_ok());
+        }
+        saved.map(|()| there)
     }
 
     /// The exchange over `ids` failed (a wrong code, or the device stopped): the tries

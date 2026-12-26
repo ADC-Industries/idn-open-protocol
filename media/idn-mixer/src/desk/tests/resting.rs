@@ -382,3 +382,46 @@ fn a_delay_with_room_made_ahead_plays_the_same() {
     same(&grown, &play(&mut d, None));
     assert!((d.buf.as_ptr(), d.buf.len()) == ring, "nothing made");
 }
+
+/// A delay line plays and keeps the same samples at no length (where the sound is only
+/// kept) as sample by sample: against the whole sound so far, with delays that come, change
+/// and go, blocks of several lengths, and the ring gone round many times.
+#[test]
+fn a_delay_line_at_no_length_keeps_its_sound() {
+    let hz = 48_000;
+    let mut d = super::super::Delay::with_room(hz, 0);
+    let fade_len = d.fade_len();
+    let mut heard: Vec<f32> = Vec::new();
+    let (mut len, mut from, mut fade) = (0usize, 0usize, 0usize);
+    for b in 0..400usize {
+        // Mostly none; a delay now and then, two at once in the fade of the one before.
+        let want = match b % 40 {
+            17..=20 => 300,
+            21 => 900,
+            30 => 1,
+            _ => 0,
+        };
+        let n = [64, 96, 1, 441, 1024, 1500][b % 6];
+        let x: Vec<f32> = (0..n)
+            .map(|k| ((heard.len() + k) as f32 * 0.37).sin())
+            .collect();
+        if want != len {
+            (from, len, fade) = (len, want, fade_len);
+        }
+        let mut expect = Vec::with_capacity(n);
+        for &v in &x {
+            heard.push(v);
+            let back = |by: usize| heard.len().checked_sub(by + 1).map_or(0.0, |i| heard[i]);
+            expect.push(if fade > 0 {
+                let t = (fade_len - fade) as f32 / fade_len as f32;
+                fade -= 1;
+                back(from) + (back(len) - back(from)) * t
+            } else {
+                back(len)
+            });
+        }
+        let mut y = x;
+        d.run(&mut y, want);
+        assert_eq!(y, expect, "block {b}");
+    }
+}

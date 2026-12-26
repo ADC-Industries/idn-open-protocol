@@ -173,11 +173,16 @@ impl DecoderFactory for Ffmpeg {
     }
 
     fn open_aac(&self, config: &[u8]) -> io::Result<Box<dyn AudioDecoder>> {
-        Ok(Box::new(FfAac(ffi::AudioDec::open(
-            ff::AVCodecID::AV_CODEC_ID_AAC,
-            config,
-        )?)))
+        open_aac(config)
     }
+}
+
+/// FFmpeg's AAC decoder for an AudioSpecificConfig.
+pub(crate) fn open_aac(config: &[u8]) -> io::Result<Box<dyn AudioDecoder>> {
+    Ok(Box::new(FfAac(ffi::AudioDec::open(
+        ff::AVCodecID::AV_CODEC_ID_AAC,
+        config,
+    )?)))
 }
 
 /// FFmpeg's AAC decoder (§E.19.2).

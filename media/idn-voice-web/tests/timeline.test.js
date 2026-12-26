@@ -117,6 +117,16 @@ test('load pages through list, sorts by start, keeps the filter, loads markers',
   await assert.rejects(h.tl.load({ sinceMs: 5, untilMs: 5 }), RangeError);
 });
 
+test('a page asked for longer than the server gives is asked for as long as it gives', async () => {
+  const entries = [];
+  for (let i = 1; i <= 2300; i++) entries.push(entry(i, 1_000_000 + i * 100, 1_000_000 + i * 100 + 50));
+  const h = timeline({ entries, options: { pageLimit: 5000 } });
+  const info = await h.tl.load({ sinceMs: 1_000_000, untilMs: 2_000_000 });
+  assert.ok(h.calls.list.every((q) => q.limit === 1000), 'never more than 1000');
+  assert.equal(h.calls.list.length, 3);
+  assert.equal(info.count, 2300);
+});
+
 test('sound is fetched lazily near the playhead and let go far from it', async () => {
   const entries = [];
   for (let i = 0; i < 20; i++) entries.push(entry(i + 1, i * 10_000, i * 10_000 + 1000));

@@ -21,7 +21,7 @@ pub enum Backend {
     /// Quick Sync (oneVPL): Intel GPUs on Windows.
     Qsv,
     /// On the CPU, H.264 only, for links and browser viewing where there is no GPU
-    /// encoder (idn-remote.md X.12.6): OpenH264 (BSD; in the FFmpeg the installer
+    /// encoder (idn-node.md §N.13): OpenH264 (BSD; in the FFmpeg the installer
     /// fetches)...
     OpenH264,
     /// ...or the system FFmpeg's libx264 (Linux: the user's own library; nothing GPL is

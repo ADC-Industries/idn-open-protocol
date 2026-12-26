@@ -17,7 +17,7 @@ use crate::record::edit::{
     self as ed, Done, Edit, EditList, Ground, Lane, Lengths, Op, Taken, Turn,
 };
 use crate::record::moves::Store;
-use crate::record::{LOOK_EVERY, Parts, Session};
+use crate::record::{LOOK_EVERY, Making, Parts, Session};
 use idn_library::recording::{NamedFiles, Places, file_name_ok};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -35,7 +35,7 @@ const GESTURE_MAX: usize = 40;
 /// A list's name, in words.
 const NAME_WORDS: &str = "1 to 40 letters, digits, - or _";
 /// Said when the command needs a list open.
-const NONE_OPEN: &str = "no edit list is open (edit_open opens one)";
+pub(super) const NONE_OPEN: &str = "no edit list is open (edit_open opens one)";
 
 /// The edit commands.
 pub(super) fn is_edit_command(cmd: &str) -> bool {
@@ -288,6 +288,8 @@ impl Loaded {
         if self.lengths.growing
             && (now || self.read.elapsed() >= LOOK_EVERY)
             && let Ok(l) = Loaded::read(&self.dir)
+            // (Only paused: it may go on, and a region closed now would end too soon.)
+            && (l.lengths.growing || crate::record::making(&self.dir) == Making::Ended)
         {
             *self = l;
             return !self.lengths.growing;
@@ -624,6 +626,12 @@ pub(super) fn open_on_dir(sh: &Shared, dir: &Path) -> Option<(EditList, Lengths)
     let g = sh.edits.open.lock_ok();
     let o = g.as_ref().filter(|o| o.ground.dir == dir)?;
     Some((o.edit.list.clone(), o.ground.lengths.clone()))
+}
+
+/// The edit list open held until dropped: whoever asks for it waits, as for a slow disk.
+#[cfg(test)]
+pub(super) fn held(sh: &Shared) -> impl Sized {
+    sh.edits.open.lock_ok()
 }
 
 impl Console {

@@ -25,7 +25,7 @@ use crate::stretch::{SPEED_MAX, SPEED_MIN, Stretch};
 use idn_common::pcm::Pcm;
 use idn_common::sync::LockOk as _;
 use idn_common::wav::WavWriter;
-use idn_library::recording::{NamedFiles, PARTS_MAX, RecordingFolder, part_path};
+use idn_library::recording::{PARTS_MAX, RecordingFolder, part_path};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fs::File;
@@ -48,16 +48,20 @@ mod section_tests;
 #[cfg(test)]
 mod setup_tests;
 
+mod listed;
 mod reader;
 mod recorder;
 mod session;
 mod soundcheck;
+mod turns;
 mod wav;
+pub use listed::recordings_by_time;
 use reader::*;
 pub use recorder::{Recorder, Setup, Track, made_here};
 pub use session::Session;
 use soundcheck::*;
 pub use soundcheck::{LOOK_EVERY, Section, Soundcheck, Transport};
+pub(crate) use turns::Turns;
 use wav::*;
 pub use wav::{Format, WavIn};
 
@@ -82,62 +86,6 @@ pub fn recordings(root: &Path) -> Vec<Value> {
         .into_iter()
         .map(|(_, v)| v)
         .collect()
-}
-
-/// [`recordings`] with each folder's time, to be listed with another place's.
-pub fn recordings_by_time(root: &Path) -> Vec<(std::time::SystemTime, Value)> {
-    let mut list: Vec<(std::time::SystemTime, Value)> = std::fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.'))
-        .filter_map(|e| {
-            let dir = e.path();
-            let facts = idn_library::recording::facts(&dir);
-            let growing = facts["growing"] == true;
-            let (tracks, seconds) = match Session::open(&dir) {
-                Ok(s) => (s.labels(), s.frames as f64 / s.rate.max(1) as f64),
-                // One being made, its files not yet read as a finished one's are: listed
-                // by its manifest, as long as its files say so far.
-                Err(_) if growing => (
-                    facts["tracks"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|t| t["name"].as_str().unwrap_or("").to_owned())
-                        .collect(),
-                    facts["seconds"].as_f64().unwrap_or(0.0),
-                ),
-                Err(_) => return None,
-            };
-            let modified = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            Some((
-                modified,
-                json!({
-                    "name": e.file_name().to_string_lossy(),
-                    "seconds": seconds,
-                    "tracks": tracks,
-                    "channels": facts["tracks"],
-                    "growing": growing,
-                    "bytes": facts["bytes"],
-                    "format": facts["format"],
-                    "start": facts["start"],
-                    // The site time of its first sample, when the desk had the site clock.
-                    "start_site_ns": facts["start_site_ns"],
-                    "markers": markers::listing(&dir),
-                    "peaks": has_peaks(&dir),
-                    "moves": dir.join(moves::FILE).is_file(),
-                    "mixes": NamedFiles::Mix.listing(&dir, None),
-                    "edits": NamedFiles::Edit.listing(&dir, None),
-                }),
-            ))
-        })
-        .collect();
-    list.sort_by_key(|x| std::cmp::Reverse(x.0));
-    list
 }
 
 /// Whether every track of the recording in `dir` has its peaks file.
@@ -246,6 +194,34 @@ pub const GONE_AFTER: Duration = Duration::from_secs(10);
 /// [`GONE_AFTER`].
 pub fn being_made(dir: &Path) -> bool {
     idn_library::recording::changed_within(dir, GONE_AFTER)
+}
+
+/// Whether the recording in `dir` is still being made, as far as can be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Making {
+    /// [`being_made`].
+    Now,
+    /// Its growing mark there, nothing of it changed within [`GONE_AFTER`], but within the
+    /// library's [`STALE`](idn_library::recording::STALE): its desk stopped, or its disk
+    /// stalls and it goes on.
+    Paused,
+    /// Its growing mark gone, or nothing changed for so long that it is taken as left.
+    Ended,
+    /// Its folder can't be looked at now.
+    Unknown,
+}
+
+/// See [`Making`].
+pub fn making(dir: &Path) -> Making {
+    use idn_library::recording as rec;
+    match std::fs::metadata(dir.join(rec::LOCK)) {
+        // (Its folder gone too: its disk isn't there. That isn't its end.)
+        Err(e) if e.kind() == io::ErrorKind::NotFound && dir.is_dir() => Making::Ended,
+        Err(_) => Making::Unknown,
+        Ok(_) if being_made(dir) => Making::Now,
+        Ok(_) if rec::changed_within(dir, rec::STALE) => Making::Paused,
+        Ok(_) => Making::Ended,
+    }
 }
 
 /// Whether the recording in `dir` was left by a desk that stopped before it finished it:

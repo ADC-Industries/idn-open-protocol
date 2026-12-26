@@ -254,8 +254,21 @@ pub struct InboxLimits {
     /// Voice's live notices held for the event stream's reader at most
     /// (`IDN_STREAM_VOICE_NOTICES`, default [`VOICE_NOTICES`], 16 to 65536, taken up to a
     /// power of two): past it the oldest go (counted in the health's
-    /// `voice_notices_dropped`), so a slow reader never holds Voice up.
+    /// `voice_notices_dropped`), so a slow reader never holds Voice up. An SOS's notices
+    /// have as much room of their own: talk never pushes one out.
     pub voice_notices: usize,
+    /// The most requests one machine has waiting for the application's answer
+    /// (`IDN_REQUESTS_PER_MACHINE`, default [`REQUESTS_MAX`], 1 to 256): one more is
+    /// refused, `too_many`, and the machine has the problem `requests_limit`.
+    pub requests_max: usize,
+    /// The most values (names) kept for one machine as its newest, retained on MQTT
+    /// (`IDN_VALUES_PER_MACHINE`, default [`VALUES_MAX`], 1 to 1000000): a new name past it
+    /// isn't kept, and the machine has the problem `values_limit`.
+    pub values_max: usize,
+    /// The most ids of one machine's items kept to tell a repeat by, for a day
+    /// (`IDN_SEEN_PER_MACHINE`, default [`SEEN_MAX`], 1000 to 100000000): past it the
+    /// machine's oldest go, so a machine that sends without end can't fill the disk.
+    pub seen_max: u64,
 }
 
 impl Default for InboxLimits {
@@ -269,6 +282,9 @@ impl Default for InboxLimits {
             downlink_tries: DOWNLINK_TRIES,
             tokens_kept: Duration::from_secs(TOKENS_KEPT_DAYS * 24 * 3600),
             voice_notices: VOICE_NOTICES,
+            requests_max: REQUESTS_MAX,
+            values_max: VALUES_MAX,
+            seen_max: SEEN_MAX,
         }
     }
 }
@@ -281,6 +297,10 @@ pub struct FileLimits {
     /// The file store (`<data_dir>/files/`) in all, GiB (`IDN_FILES_MAX_GB`, 100): a new
     /// upload or fetch that doesn't fit is refused, nothing deleted for it.
     pub store_max_gb: u64,
+    /// The most of the store one machine's files may hold, those kept from it and those it
+    /// offered that aren't here whole yet together, percent (`IDN_FILES_MACHINE_SHARE`, default [`MACHINE_SHARE`], 1 to 100): an
+    /// offer past it is refused, and the machine has the problem `files_limit`.
+    pub machine_share: u8,
     /// Bytes per second at most for files each way (`IDN_FILE_RATE`); none: no cap.
     pub rate: Option<u64>,
     /// Fetches at once per machine's link each way (`IDN_FILE_FETCHES`, 4).
@@ -308,6 +328,7 @@ impl Default for FileLimits {
         FileLimits {
             max_gb: idn_link::files::MAX_DEFAULT >> 30,
             store_max_gb: 100,
+            machine_share: MACHINE_SHARE,
             rate: None,
             fetches: idn_link::files::FETCHES_DEFAULT,
             index_still: files::STILL_FOR,
@@ -329,6 +350,27 @@ pub struct StoreAt {
     /// On Postgres, this Site Manager's schema instead of `IDN_STORE_SCHEMA`'s: each of
     /// several tenants in one process its own (idn-site-manager-tenants.md). Nothing on redb.
     pub schema: Option<String>,
+}
+
+impl StoreAt {
+    /// The store this names, for a Site Manager whose own database would be the file `redb`:
+    /// `at`, else what the environment says, in `schema`; its lines after `log_name`.
+    pub(crate) fn backend(
+        &self,
+        redb: &std::path::Path,
+        log_name: Option<&str>,
+    ) -> io::Result<Backend> {
+        let backend = match &self.at {
+            Some(b) => b.clone(),
+            None => Backend::from_env(redb)?,
+        }
+        .program("idn-site-manager")
+        .log_name(log_name);
+        match &self.schema {
+            Some(schema) => backend.with_schema(schema),
+            None => Ok(backend),
+        }
+    }
 }
 
 /// What a full Site Manager shares with its link part ([`crate::host`]): not settings,
@@ -380,6 +422,12 @@ pub struct InboxSet {
     pub tokens_kept_days: Option<u64>,
     /// [`InboxLimits::voice_notices`].
     pub voice_notices: Option<usize>,
+    /// [`InboxLimits::requests_max`].
+    pub requests_max: Option<usize>,
+    /// [`InboxLimits::values_max`].
+    pub values_max: Option<usize>,
+    /// [`InboxLimits::seen_max`].
+    pub seen_max: Option<u64>,
 }
 
 impl InboxSet {
@@ -409,6 +457,15 @@ impl InboxSet {
         if let Some(n) = self.voice_notices {
             to.voice_notices = n;
         }
+        if let Some(n) = self.requests_max {
+            to.requests_max = n;
+        }
+        if let Some(n) = self.values_max {
+            to.values_max = n;
+        }
+        if let Some(n) = self.seen_max {
+            to.seen_max = n;
+        }
     }
 }
 
@@ -422,6 +479,8 @@ pub struct FilesSet {
     pub max_gb: Option<u64>,
     /// [`FileLimits::store_max_gb`].
     pub store_max_gb: Option<u64>,
+    /// [`FileLimits::machine_share`], percent.
+    pub machine_share: Option<u8>,
     /// [`FileLimits::rate`], bytes per second; `null` or left out: as it was (no cap by
     /// default).
     pub rate: Option<u64>,
@@ -437,6 +496,9 @@ impl FilesSet {
         }
         if let Some(n) = self.store_max_gb {
             to.store_max_gb = n;
+        }
+        if let Some(n) = self.machine_share {
+            to.machine_share = n;
         }
         if let Some(n) = self.rate {
             to.rate = Some(n);
@@ -547,6 +609,19 @@ pub const DEAD_MAX_DAYS: u64 = 30;
 /// ([`InboxLimits::voice_notices`]).
 pub const VOICE_NOTICES: usize = 1024;
 
+/// Requests one machine may have waiting by default ([`InboxLimits::requests_max`]).
+pub const REQUESTS_MAX: usize = 16;
+
+/// Values kept for one machine by default ([`InboxLimits::values_max`]).
+pub const VALUES_MAX: usize = 10_000;
+
+/// Ids of one machine's items kept by default ([`InboxLimits::seen_max`]).
+pub const SEEN_MAX: u64 = 1_000_000;
+
+/// The file store's share promised to one machine by default, percent
+/// ([`FileLimits::machine_share`]).
+pub const MACHINE_SHARE: u8 = 50;
+
 impl Config {
     /// Every range of these settings checked, whoever set them (the environment, an
     /// application's options, a tenants file, a host): the first one out of range, named
@@ -635,6 +710,23 @@ impl Config {
             16,
             Some(65_536),
         )?;
+        let waiting = machine_limits::REQUESTS_WAITING;
+        within(
+            "inbox.requests_max",
+            "requests",
+            i.requests_max,
+            1,
+            Some(waiting),
+        )?;
+        within(
+            "inbox.values_max",
+            "values",
+            i.values_max,
+            1,
+            Some(1_000_000),
+        )?;
+        // (At least a batch: its repeat, sent again, is told by them.)
+        within("inbox.seen_max", "ids", i.seen_max, 1000, Some(100_000_000))?;
         // (At most 2^30 GiB: the bytes are counted in 64 bits.)
         within("files.max_gb", "GiB", f.max_gb, 1, Some(1 << 30))?;
         within(
@@ -643,6 +735,13 @@ impl Config {
             f.store_max_gb,
             1,
             Some(1 << 30),
+        )?;
+        within(
+            "files.machine_share",
+            "percent",
+            f.machine_share,
+            1,
+            Some(100),
         )?;
         if let Some(r) = f.rate {
             within(
@@ -776,10 +875,36 @@ impl InboxLimits {
     /// `IDN_DEAD_MAX_DAYS` (the dead letters kept), `IDN_DOWNLINK_RETRY_S` (seconds before
     /// a message nothing took goes down again), `IDN_DOWNLINK_TRIES` (tries of an item
     /// sent down before it is a dead letter), `IDN_TOKENS_KEPT_DAYS` (days a token is
-    /// kept after it ran out) and `IDN_STREAM_VOICE_NOTICES` (Voice's notices held for the
-    /// event stream).
+    /// kept after it ran out), `IDN_STREAM_VOICE_NOTICES` (Voice's notices held for the
+    /// event stream), `IDN_REQUESTS_PER_MACHINE` (one machine's most requests waiting),
+    /// `IDN_VALUES_PER_MACHINE` (one machine's most values kept) and `IDN_SEEN_PER_MACHINE`
+    /// (one machine's most item ids kept).
     pub fn from_env(&mut self) -> io::Result<()> {
         let var = idn_common::switches::value;
+        if let Some(v) = var("IDN_REQUESTS_PER_MACHINE") {
+            self.requests_max = env_number::<usize>(
+                "IDN_REQUESTS_PER_MACHINE",
+                &v,
+                |n| (1..=machine_limits::REQUESTS_WAITING).contains(n),
+                "a number of requests, 1 to 256",
+            )?;
+        }
+        if let Some(v) = var("IDN_VALUES_PER_MACHINE") {
+            self.values_max = env_number::<usize>(
+                "IDN_VALUES_PER_MACHINE",
+                &v,
+                |n| (1..=1_000_000).contains(n),
+                "a number of values, 1 to 1000000",
+            )?;
+        }
+        if let Some(v) = var("IDN_SEEN_PER_MACHINE") {
+            self.seen_max = env_number::<u64>(
+                "IDN_SEEN_PER_MACHINE",
+                &v,
+                |n| (1000..=100_000_000).contains(n),
+                "a number of ids, 1000 to 100000000",
+            )?;
+        }
         if let Some(v) = var("IDN_STREAM_VOICE_NOTICES") {
             self.voice_notices = env_number::<usize>(
                 "IDN_STREAM_VOICE_NOTICES",
@@ -1076,7 +1201,7 @@ mod tests {
         };
         let c = with(serde_json::json!({
             "inbox": {"max_items": 50, "max_mb": 8, "dead_max_days": 2, "downlink_retry_s": 5},
-            "files": {"max_gb": 2, "rate": 1_000_000},
+            "files": {"max_gb": 2, "rate": 1_000_000, "machine_share": 20},
             "link": {"per_address": 0, "test_ms": 1000, "stream_idle_s": 60}
         }));
         c.check().unwrap();
@@ -1089,6 +1214,16 @@ mod tests {
         );
         assert_eq!((c.files.max_gb, c.files.rate), (2, Some(1_000_000)));
         assert_eq!(c.files.store_max_gb, FileLimits::default().store_max_gb);
+        assert_eq!(c.files.machine_share, 20);
+        let more = with(serde_json::json!({
+            "inbox": {"requests_max": 300, "values_max": 5}, "files": {"machine_share": 0}
+        }));
+        let few = with(serde_json::json!({"inbox": {"seen_max": 999}}));
+        refused(few, "inbox.seen_max");
+        assert_eq!((more.inbox.requests_max, more.inbox.values_max), (300, 5));
+        refused(more, "inbox.requests_max");
+        let more = with(serde_json::json!({"files": {"machine_share": 0}}));
+        refused(more, "files.machine_share");
         assert_eq!(c.link.per_address, 0);
         assert_eq!(c.link.test_time, Duration::from_millis(1000));
         assert_eq!(c.link.stream_idle, Duration::from_secs(60));

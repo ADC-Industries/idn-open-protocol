@@ -141,9 +141,6 @@ pub fn shared(cfg: BrowserConfig) -> io::Result<Arc<Browser>> {
     Ok(b)
 }
 
-/// How often a [`Browser`] on automatic interfaces looks for new ones.
-const IFACE_SCAN: Duration = Duration::from_secs(5);
-
 /// How long an mDNS source may go unseen before it is considered gone.
 const EXPIRY: Duration = Duration::from_secs(20);
 
@@ -241,6 +238,7 @@ impl Browser {
                 })
             }
             None => {
+                let mut watch = cfg.interface.is_none().then(ifaces::Watch::start);
                 let mut q = MdnsQuerier::open(&BrowseOptions {
                     interface: cfg.interface,
                 })?;
@@ -254,15 +252,26 @@ impl Browser {
                     // deliberate exception to the doubling, which is how a source that
                     // lost power (no goodbye) leaves the list within EXPIRY.
                     let mut pace = Backoff::new(Duration::from_secs(1), Duration::from_secs(5));
-                    let mut next_scan = start + IFACE_SCAN;
+                    // Looks at the interfaces that still choose the preferred one again.
+                    let mut choose = 0;
                     while !stop2.load(Ordering::Relaxed) {
                         let now = Instant::now();
-                        if now >= next_scan {
-                            next_scan = now + IFACE_SCAN;
+                        let mut moved = false;
+                        if watch.as_mut().is_some_and(ifaces::Watch::due) {
+                            let had = q.ifaces.clone();
                             if q.refresh() {
                                 // A new network: query it at the start-up pace.
                                 next_query = now;
                                 pace.reset();
+                            }
+                            // The main interface may be another one now: at this look and
+                            // the next (the route may come after the address).
+                            if q.ifaces != had {
+                                choose = 2;
+                            }
+                            if choose > 0 {
+                                choose -= 1;
+                                moved = cache.prefer_again(iface);
                             }
                         }
                         if now >= next_query {
@@ -271,7 +280,7 @@ impl Browser {
                         }
                         let got = q.drain(&mut cache);
                         // The list is rebuilt only when something came or went.
-                        if cache.expire(EXPIRY) | got {
+                        if cache.expire(EXPIRY) | got | moved {
                             publish(
                                 cache
                                     .sources()

@@ -380,6 +380,16 @@ async fn recordings_go_to_the_bucket_and_are_played_from_it() {
     let (st, _, body) = get_bytes(addr, &path("?format=raw"), &ann).await;
     assert_eq!(st, 200);
     assert_eq!(body, [3, 0, 0xF8, 1, 1, 3, 0, 0xF8, 2, 2, 3, 0, 0xF8, 3, 3]);
+    // An object emptied in the bucket: 502, not a sound of no bytes; put back, it plays.
+    use idn_voice::ClipStore as _;
+    bucket.put(&key, Vec::new(), &ctype).await.unwrap();
+    for q in ["", "?format=raw"] {
+        let (st, _, _) = get_bytes(addr, &path(q), &ann).await;
+        assert_eq!(st, 502, "{q}");
+    }
+    bucket.put(&key, object.clone(), &ctype).await.unwrap();
+    let (st, _, _) = get_bytes(addr, &path(""), &ann).await;
+    assert_eq!(st, 200);
     // The bucket unreachable: 502, not "gone".
     bucket.set_down(true);
     let (st, _, _) = get_bytes(addr, &path(""), &ann).await;

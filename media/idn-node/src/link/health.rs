@@ -315,19 +315,13 @@ fn quiet(cmd: &str, args: &[&str]) -> Option<std::process::Output> {
     #[cfg(windows)]
     let mut c = std::process::Command::new(match cmd {
         "powershell.exe" => crate::service::powershell(),
-        _ => crate::service::system_tool(cmd),
+        _ => idn_common::win::system_tool(cmd),
     });
     #[cfg(not(windows))]
     let mut c = std::process::Command::new(cmd);
     c.args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
-    }
-    c.output_within(std::time::Duration::from_secs(10)).ok()
+        .output_within(std::time::Duration::from_secs(10))
+        .ok()
 }
 
 fn service_running(name: &str) -> Option<bool> {
@@ -407,7 +401,10 @@ mod tests {
         assert_eq!(next_wait(true, ten_min), Duration::from_secs(60));
         assert_eq!(next_wait(false, ten_min), ten_min);
         let five = Duration::from_secs(5);
-        assert_eq!((next_wait(true, five), next_wait(false, five)), (five, five));
+        assert_eq!(
+            (next_wait(true, five), next_wait(false, five)),
+            (five, five)
+        );
     }
 
     /// The values a run sent go in the report (§N.11.2); an older run's don't.

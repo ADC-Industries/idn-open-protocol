@@ -73,34 +73,65 @@ pub(super) fn note_talkers(talkers: &Mutex<super::Talkers>, tx: &str, xml: &str)
     }
 }
 
+/// What the desk's saving and watching thread remembers from one round to the next, kept
+/// over a restart of its loop ([`watch_plugins`]).
+pub(super) struct Watched {
+    tick: u64,
+    last_restart: Option<Instant>,
+    /// The wait before the next start of the plugin host, growing while it keeps stopping
+    /// (a plugin that crashes as it loads); back to the first once it runs for a minute.
+    restarts: idn_common::backoff::Backoff,
+    restart_wait: Duration,
+    /// A rate to run at already said in the log (run by hand: said once).
+    rate_said: u32,
+    saved: SavedDesk,
+}
+
+impl Watched {
+    pub(super) fn new(sh: &Shared) -> Watched {
+        Watched {
+            tick: 0,
+            last_restart: None,
+            restarts: idn_common::backoff::Backoff::new(
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+            ),
+            restart_wait: Duration::ZERO,
+            rate_said: 0,
+            saved: SavedDesk {
+                bytes: sh
+                    .cfg
+                    .state_dir
+                    .as_ref()
+                    .and_then(|d| std::fs::read(d.join(DESK_FILE)).ok())
+                    .unwrap_or_default(),
+                from: None,
+            },
+        }
+    }
+}
+
 /// Watches the plugin host: started again when it stops (the strips pass on dry
 /// meanwhile, and their plugins come back with their last state); plugins that couldn't be
 /// loaded tried again now and then; plugins' states read about once a second while they
 /// change.
-pub(super) fn watch_plugins(sh: &Arc<Shared>) {
-    let mut tick = 0u64;
-    let mut last_restart: Option<Instant> = None;
-    // The wait before the next start of the plugin host, growing while it keeps stopping
-    // (a plugin that crashes as it loads); back to the first once it runs for a minute.
-    let mut restarts =
-        idn_common::backoff::Backoff::new(Duration::from_secs(5), Duration::from_secs(60));
-    let mut restart_wait = Duration::ZERO;
-    // A rate to run at already said in the log (run by hand: said once).
-    let mut rate_said = 0u32;
-    let mut saved = SavedDesk {
-        bytes: sh
-            .cfg
-            .state_dir
-            .as_ref()
-            .and_then(|d| std::fs::read(d.join(DESK_FILE)).ok())
-            .unwrap_or_default(),
-        from: None,
-    };
+pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
+    let Watched {
+        tick,
+        last_restart,
+        restarts,
+        restart_wait,
+        rate_said,
+        saved,
+    } = st;
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
-        tick += 1;
-        // A chain stuck for 10 s: set aside, the host started again without it.
-        if let Some(chain) = sh.plugins.stuck_too_long() {
+        *tick += 1;
+        // A chain stuck for 10 s: set aside, the host started again without it. (Not while
+        // an export runs: it waits longer for its plugins, and says so itself.)
+        if !sh.render.running()
+            && let Some(chain) = sh.plugins.stuck_too_long()
+        {
             // (The host let go of with the desk let go: its last drop stops its process.)
             let old = sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
             drop(old);
@@ -112,7 +143,9 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
             sync_plugins(sh, false);
             continue;
         }
-        if sh.plugins.stopped() {
+        // (A host that couldn't be started is tried again as one that stopped: an untouched
+        // desk stayed without its plugins.)
+        if sh.plugins.stopped() || sh.plugins.host_missing() {
             let old = sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
             drop(old);
             let wanted = crate::plugins::any_wanted(&sh.desk.lock_ok().settings_arc());
@@ -123,10 +156,12 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
                 // (With no plugin in use nothing is started, and the next plugin waits for
                 // nothing: the look at the settings lets the host go and says it, once.)
                 sync_plugins(sh, false);
-            } else if !last_restart.is_some_and(|t| t.elapsed() < restart_wait) {
-                idn_open_protocol::log::log("mixer: the plugin host stopped; starting it again");
-                last_restart = Some(Instant::now());
-                restart_wait = restarts.next();
+            } else if !last_restart.is_some_and(|t| t.elapsed() < *restart_wait) {
+                idn_open_protocol::log::log(
+                    "mixer: the plugin host doesn't run; starting it again",
+                );
+                *last_restart = Some(Instant::now());
+                *restart_wait = restarts.next();
                 sync_plugins(sh, false);
             }
         } else if restarts.current().is_some()
@@ -144,26 +179,32 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
             // The failure watch (§M.27), each second.
             super::problems::watch(sh);
             store_states(sh, false, None);
-            save_desk(sh, &mut saved);
+            save_desk(sh, saved);
             save_again(sh);
-            rate_moved(sh, &mut saved, &mut rate_said);
+            // (Every 5 s: what couldn't be read of the lists taken up once it can be.)
+            if tick.is_multiple_of(20) {
+                for file in [SNAPSHOTS_FILE, SNAPSHOT_ORDER_FILE, PRESETS_FILE] {
+                    let _ = file_known(sh, file);
+                }
+            }
+            rate_moved(sh, saved, rate_said);
             // (A lost output card is opened again in place, as the input is: card.rs.)
             // `restart` (§M.28): saved, then started again at once by the supervisor (a
             // recording started since: once it ends).
             if sh.restart_wanted.load(Ordering::SeqCst) {
-                let _no_start = super::recording::STARTING.lock_ok();
+                let _no_start = sh.starting.lock_ok();
                 if sh.recorder.lock_ok().is_none() && sh.recording_busy.load(Ordering::SeqCst) == 0
                 {
                     idn_open_protocol::log::log("mixer: restart asked for: starting again");
                     store_states(sh, true, None);
-                    save_desk(sh, &mut saved);
+                    save_desk(sh, saved);
                     std::process::exit(idn_common::supervisor::AGAIN_NOW);
                 }
             }
         }
         // Plugins whose latency became known (or changed) once running: the strips line
-        // up again.
-        if sh.plugins.poll_latency() {
+        // up again. (Asked less often while nothing about the plugins changes.)
+        if sh.plugins.latency_due(Instant::now()) && sh.plugins.poll_latency() {
             let chains = sh.plugins.chains();
             idn_open_protocol::log::log(&format!("mixer: plugin latency now {chains:?}"));
             sh.desk.lock_ok().set_chains(chains);
@@ -172,7 +213,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
     }
     // Stopping: the last changes kept.
     store_states(sh, true, None);
-    save_desk(sh, &mut saved);
+    save_desk(sh, saved);
 }
 
 /// The rate the desk is to run at now (§N.40): asked for at its start, else its own,
@@ -198,7 +239,7 @@ fn rate_moved(sh: &Shared, saved: &mut SavedDesk, said: &mut u32) {
     }
     // Not while it records: it starts again once the recording ends. No recording starts
     // from the check to the exit.
-    let _no_start = super::recording::STARTING.lock_ok();
+    let _no_start = sh.starting.lock_ok();
     if sh.recorder.lock_ok().is_some()
         || sh.recording_busy.load(std::sync::atomic::Ordering::SeqCst) > 0
     {
@@ -229,16 +270,63 @@ pub(super) struct SavedDesk {
     pub(super) from: Option<Arc<Settings>>,
 }
 
+/// Before a change of what `file` holds: the file read again if it couldn't be, and taken up;
+/// refused with why while it can't be, or when it is read only as the desk starts.
+pub(super) fn file_known(sh: &Shared, file: &'static str) -> Result<(), String> {
+    state_files::look(sh, file);
+    // (Held until it is taken up: a change meanwhile would be lost.)
+    let mut unread = sh.unread.lock_ok();
+    let Some(why) = unread.get(file).cloned() else {
+        return Ok(());
+    };
+    let dir = sh.cfg.state_dir.as_deref();
+    sh.files.note(dir, file);
+    let read = match file {
+        SNAPSHOTS_FILE => {
+            let (n, outputs) = sh.desk.lock_ok().shape();
+            load_snapshots(dir, n, outputs).map(|v| *sh.snapshots.lock_ok() = v)
+        }
+        SNAPSHOT_ORDER_FILE => load_state(dir, file, |b| serde_json::from_slice(b).ok())
+            .map(|v| *sh.snapshot_order.lock_ok() = v),
+        PRESETS_FILE => load_state(dir, file, |b| serde_json::from_slice(b).ok())
+            .map(|v| *sh.presets.lock_ok() = v),
+        _ => return Err(why),
+    };
+    match read {
+        Ok(()) => {
+            unread.remove(file);
+            sh.version.bump();
+            Ok(())
+        }
+        Err(why) => {
+            unread.insert(file, why.clone());
+            Err(why)
+        }
+    }
+}
+
+/// Whether `file`, held in memory since the start, couldn't be read then: not saved over,
+/// and a problem.
+fn not_to_save(sh: &Shared, file: &'static str) -> bool {
+    let Err(why) = file_known(sh, file) else {
+        return false;
+    };
+    note_saved(sh, file, Err(io::Error::other(why)));
+    true
+}
+
 /// Writes the desk's settings (with the plugins' states) if they changed since `last`.
 pub(super) fn save_desk(sh: &Shared, last: &mut SavedDesk) {
     let Some(dir) = &sh.cfg.state_dir else {
         return;
     };
+    if not_to_save(sh, DESK_FILE) {
+        return;
+    }
     // Whole or not at all, one writer at a time (the watcher and the stop hook), the
     // settings read inside it: read before, an older one could be written last (wide
     // run 2026-12-03).
-    static SAVING: Mutex<()> = Mutex::new(());
-    let _one = SAVING.lock_ok();
+    let _one = sh.saving.desk.lock_ok();
     // (The desk's own: never those an export plays its moves with.)
     let s = super::moves::own_settings(sh);
     // The same settings as last written: nothing to serialise (this runs each second).
@@ -255,7 +343,7 @@ pub(super) fn save_desk(sh: &Shared, last: &mut SavedDesk) {
         last.from = Some(s);
         return;
     }
-    let done = idn_common::fsutil::write_atomic(&dir.join(DESK_FILE), &b);
+    let done = state_files::write(sh, dir, DESK_FILE, &b);
     if done.is_ok() {
         last.bytes = b;
         last.from = Some(s);
@@ -309,8 +397,7 @@ pub(super) fn save_snapshot_name(sh: &Shared) {
         return;
     };
     // One writer at a time, the name read inside it, as `save_desk`.
-    static SAVING: Mutex<()> = Mutex::new(());
-    let _one = SAVING.lock_ok();
+    let _one = sh.saving.name.lock_ok();
     let Some(name) = sh.snapshot.lock_ok().clone() else {
         return;
     };
@@ -323,34 +410,46 @@ pub(super) fn save_switchers(sh: &Shared) {
     let Some(dir) = &sh.cfg.state_dir else {
         return;
     };
+    if not_to_save(sh, SWITCHERS_FILE) {
+        return;
+    }
     // One writer at a time, the list read inside it, as `save_desk` (a
     // list read before another's save could be written after it).
-    static SAVING: Mutex<()> = Mutex::new(());
-    let _one = SAVING.lock_ok();
+    let _one = sh.saving.switchers.lock_ok();
     let body = serde_json::to_vec_pretty(&*sh.switchers.lock_ok()).unwrap_or_default();
     // (Whole or not at all: a cut-off file lost every switcher.)
-    let done = std::fs::create_dir_all(dir)
-        .and_then(|()| idn_common::fsutil::write_atomic(&dir.join(SWITCHERS_FILE), &body));
+    let done = state_files::write(sh, dir, SWITCHERS_FILE, &body);
     note_saved(sh, SWITCHERS_FILE, done);
 }
 
 /// Plugins' states read into the settings (those changed, or all), without a new version
-/// (nothing the panel shows changed). `within`: [`Plugins::refresh`]'s.
-pub(super) fn store_states(sh: &Shared, all: bool, within: Option<Duration>) {
-    // (Read once the export running is done: the settings aren't changed meanwhile, and a
-    // state read is not read again.)
+/// (nothing the panel shows changed). `within`: [`Plugins::refresh`]'s. The plugins whose
+/// state couldn't be read or stored: the settings have the one from before.
+pub(super) fn store_states(
+    sh: &Shared,
+    all: bool,
+    within: Option<Duration>,
+) -> Vec<plugins::StateOld> {
+    // (Read once the export running is done: the settings aren't changed meanwhile.)
     if sh.render.running() {
-        return;
+        return sh.plugins.changed_since(super::render::BUSY);
     }
-    let states = sh.plugins.refresh(all, within);
+    let plugins::Refreshed {
+        new: states,
+        mut old,
+    } = sh.plugins.refresh(all, within);
     if !states.is_empty() {
         let mut stored = Vec::new();
-        let _ = change_settings(sh, false, |s| {
+        let done = change_settings(sh, false, |s| {
             stored = plugins::store_states(s, &states);
             Ok(())
         });
-        sh.plugins.committed(&stored);
+        match done {
+            Ok(()) => sh.plugins.committed(&stored),
+            Err(e) => old.extend(sh.plugins.not_stored(&states, &e)),
+        }
     }
+    old
 }
 
 /// Brings the plugin host's chains in line with the settings, and tells the desk.

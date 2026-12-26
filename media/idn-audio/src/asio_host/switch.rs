@@ -103,7 +103,8 @@ pub(super) static CALLBACKS: Callbacks = Callbacks {
     buffer_switch_time_info: Some(switch_time_info),
 };
 
-/// Sets the buffers up for the open streams and starts the driver.
+/// Sets the buffers up for the open streams and starts the driver, whose rate is theirs
+/// (the caller asked it: a change's notice may have gone to an earlier run).
 pub(super) fn run(a: &mut Active, start: Instant) -> Result<(), Error> {
     let n_in = a.input.as_ref().map_or(0, |s| s.channels);
     let n_out = a.output.as_ref().map_or(0, |s| s.channels);
@@ -134,17 +135,6 @@ pub(super) fn run(a: &mut Active, start: Instant) -> Result<(), Error> {
         .chain((0..n_out).map(|c| kind(false, c)))
         .collect::<Result<_, _>>()?;
     let frames = a.frames();
-    // A rate the driver changed while its notice went to an earlier run: the streams
-    // told now (they were opened at the old one).
-    if let Ok(r) = a.loaded.rate()
-        && r.is_finite()
-        && r > 0.0
-        && (r - a.rate as f64).abs() > 0.5
-    {
-        a.rate = r.round() as u32;
-        let why = format!("the driver's rate changed to {} Hz", a.rate);
-        a.tell(ErrorKind::StreamInvalidated, &why, None);
-    }
     // SAFETY: `infos` outlives the call; CALLBACKS is static.
     if let Err(e) = unsafe {
         a.loaded
@@ -359,5 +349,148 @@ pub(super) unsafe extern "C" fn message(
             1
         }
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A channel's two halves in plain memory, 32-bit floats.
+    fn channel_of(halves: &mut [Vec<f32>; 2]) -> Ch {
+        let [a, b] = halves;
+        Ch {
+            halves: [a.as_mut_ptr().cast(), b.as_mut_ptr().cast()],
+            kind: ST_Float32LSB,
+            size: 4,
+        }
+    }
+
+    fn slot(id: u64, cb: Callback) -> Slot {
+        Slot {
+            id,
+            channels: 2,
+            paused: Arc::default(),
+            cb,
+            dead: false,
+        }
+    }
+
+    /// Each channel's samples go to and from its own buffer of the half in hand, and the
+    /// other half is left alone; a paused stream is silence, and so is one whose callback
+    /// panicked, from then on.
+    #[test]
+    fn a_switch_moves_the_half_in_hand() {
+        let mut ins = [
+            [vec![0.125, 0.25], vec![0.375, 0.5]],
+            [vec![-0.125, -0.25], vec![-0.375, -0.5]],
+        ];
+        let mut outs = [
+            [vec![9.0f32; 2], vec![9.0; 2]],
+            [vec![9.0; 2], vec![9.0; 2]],
+        ];
+        let heard: Arc<Mutex<Vec<f32>>> = Arc::default();
+        let fail = Arc::new(AtomicBool::new(false));
+        let (h, f) = (heard.clone(), fail.clone());
+        let input: InCb = Box::new(move |d: &Data, _: &InputCallbackInfo| {
+            *h.lock_ok() = d.as_slice::<f32>().unwrap().to_vec();
+        });
+        let output: OutCb = Box::new(move |d: &mut Data, _: &OutputCallbackInfo| {
+            let to = d.as_slice_mut::<f32>().unwrap();
+            to.copy_from_slice(&[0.1, 0.2, 0.3, 0.4]);
+            assert!(!f.load(Ordering::SeqCst), "the stream's own fault");
+        });
+        let ins_ch = ins.iter_mut().map(channel_of).collect();
+        let outs_ch: Vec<Ch> = outs.iter_mut().map(channel_of).collect();
+        // Read through the same pointers the switch writes through.
+        let at: Vec<[*const f32; 2]> = outs_ch
+            .iter()
+            .map(|c| c.halves.map(|h| h.cast_const().cast()))
+            .collect();
+        // SAFETY: the test's own memory, two samples a half.
+        let out =
+            |c: usize, half: usize| unsafe { [at[c][half].read(), at[c][half].add(1).read()] };
+        let mut rt = Rt {
+            frames: 2,
+            rate: 48_000,
+            ins: ins_ch,
+            outs: outs_ch,
+            input: Some(slot(71, Callback::In(input))),
+            output: Some(slot(72, Callback::Out(output))),
+            scratch_in: vec![0.0; 4],
+            scratch_out: vec![0.0; 4],
+            output_ready: false,
+            drv: std::ptr::null_mut(),
+            start: Instant::now(),
+        };
+        switch(&mut rt, 1);
+        assert_eq!(*heard.lock_ok(), [0.375, -0.375, 0.5, -0.5]);
+        assert_eq!((out(0, 1), out(1, 1)), ([0.1, 0.3], [0.2, 0.4]));
+        assert_eq!((out(0, 0), out(1, 0)), ([9.0; 2], [9.0; 2]));
+        switch(&mut rt, 0);
+        assert_eq!(*heard.lock_ok(), [0.125, -0.125, 0.25, -0.25]);
+        assert_eq!((out(0, 0), out(1, 0)), ([0.1, 0.3], [0.2, 0.4]));
+
+        let paused = rt.output.as_ref().unwrap().paused.clone();
+        paused.store(true, Ordering::Release);
+        switch(&mut rt, 1);
+        assert_eq!((out(0, 1), out(1, 1)), ([0.0; 2], [0.0; 2]));
+        paused.store(false, Ordering::Release);
+
+        // (What it wrote before the panic isn't played.)
+        fail.store(true, Ordering::SeqCst);
+        switch(&mut rt, 0);
+        assert_eq!((out(0, 0), out(1, 0)), ([0.0; 2], [0.0; 2]));
+        assert_eq!(PANICKED[1].swap(0, Ordering::SeqCst), 72);
+        fail.store(false, Ordering::SeqCst);
+        switch(&mut rt, 1);
+        assert_eq!((out(0, 1), out(1, 1)), ([0.0; 2], [0.0; 2]));
+        assert_eq!(PANICKED[1].load(Ordering::SeqCst), 0, "not called again");
+        assert_eq!(
+            *heard.lock_ok(),
+            [0.375, -0.375, 0.5, -0.5],
+            "the input goes on"
+        );
+    }
+
+    /// The driver's messages (asio-interface.md §A.1's numbers): what is answered, and the
+    /// notices kept with the run they came in, an earlier run's dropped.
+    #[test]
+    fn notices_belong_to_their_run() {
+        let say = |selector: c_long, value: c_long| {
+            // SAFETY: reads no pointer.
+            unsafe { message(selector, value, std::ptr::null_mut(), std::ptr::null_mut()) }
+        };
+        // Taken: the version, a reset, a resync, latencies, time info. Not: another buffer
+        // size without a reset, time code, an overload.
+        for (selector, taken) in [
+            (2, 1),
+            (3, 1),
+            (4, 0),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (8, 0),
+            (15, 0),
+        ] {
+            assert_eq!(say(1, selector), taken, "selector {selector}");
+        }
+        assert_eq!((say(2, 0), say(7, 0), say(4, 512)), (2, 1, 0));
+        RUN.store(5, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
+        assert_eq!(say(3, 0), 1);
+        // SAFETY: sets atomics only.
+        unsafe { rate_changed(44_100.0) };
+        assert_eq!(
+            PENDING.load(Ordering::SeqCst),
+            5 << 3 | N_RESET | N_RATE,
+            "both of run 5"
+        );
+        assert_eq!(f64::from_bits(NEW_RATE.load(Ordering::SeqCst)), 44_100.0);
+        RUN.store(6, Ordering::SeqCst);
+        assert_eq!(say(6, 0), 1);
+        assert_eq!(PENDING.load(Ordering::SeqCst), 6 << 3 | N_LATENCIES);
+        RUN.store(0, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
     }
 }

@@ -101,6 +101,7 @@ mod config;
 mod events;
 mod handle;
 mod plumbing;
+mod reopen;
 pub use config::{InputConfig, Transport};
 pub use events::{AudioIn, CompressedAudio, CompressedVideo, InputEvent, InputStats, VideoIn};
 pub use handle::weave_fields;
@@ -108,6 +109,7 @@ use intake::Intake;
 pub(crate) use plumbing::conversion_config;
 use plumbing::*;
 pub use plumbing::{resolve, resolve_within};
+pub use reopen::{Reopen, open_kept};
 use session::Session;
 use state::{Finding, Linking, Reporting, Router, SoundState, VideoState};
 
@@ -116,9 +118,12 @@ const HX_WAIT_NEW: &str = "new connection: the sender gives no video until its n
 
 /// Events waiting for the application. Media is bounded; state is never dropped.
 struct Queue {
-    q: Mutex<VecDeque<InputEvent>>,
+    q: Mutex<Waiting>,
     ready: Condvar,
+    /// Pictures and compressed frames waiting, at most ([`InputConfig::queue`]).
     cap: usize,
+    /// Sound waiting, at most ([`InputConfig::sound_queue`]).
+    sound_cap: Duration,
     /// [`InputConfig::keep_media`]: only decoded pictures are dropped, past `cap` of them.
     keep: bool,
     stats: Mutex<InputStats>,
@@ -134,6 +139,45 @@ struct Queue {
     /// whether a session is up to ask the source back on, and whether that session's
     /// source took `identify/1`.
     identify: Mutex<IdentifyCell>,
+}
+
+/// The events of a [`Queue`], with how much sound is among them: kept as they come and go
+/// (counted anew at every block, a burst of small blocks cost more the longer it was).
+#[derive(Default)]
+struct Waiting {
+    events: VecDeque<InputEvent>,
+    sound: Duration,
+}
+
+impl Waiting {
+    fn push_back(&mut self, e: InputEvent) {
+        self.sound += e.sound_len().unwrap_or_default();
+        self.events.push_back(e);
+    }
+
+    fn pop_front(&mut self) -> Option<InputEvent> {
+        self.remove(0)
+    }
+
+    fn remove(&mut self, i: usize) -> Option<InputEvent> {
+        let e = self.events.remove(i)?;
+        self.sound = self.sound.saturating_sub(e.sound_len().unwrap_or_default());
+        Some(e)
+    }
+
+    /// Everything that waits, taken.
+    #[cfg(test)]
+    fn take_all(&mut self) -> VecDeque<InputEvent> {
+        std::mem::take(self).events
+    }
+}
+
+/// (To look at; changed only through the methods above.)
+impl std::ops::Deref for Waiting {
+    type Target = VecDeque<InputEvent>;
+    fn deref(&self) -> &VecDeque<InputEvent> {
+        &self.events
+    }
 }
 
 /// [`Queue::identify`].
@@ -195,10 +239,23 @@ impl Queue {
         // Kept for a file (`keep_media`): sound and compressed media are never dropped
         // (sound dropped here put two receivers' files of one stream up to 96 ms apart,
         // lab); only decoded pictures count, the oldest dropped past `cap` of them.
+        // Live, sound is bounded by its time, apart from the pictures. (By the number of
+        // events, 8 blocks of 32 samples were 5 ms: any burst lost its oldest blocks
+        // before the program's own buffer saw them.)
+        if !self.keep
+            && let Some(len) = e.sound_len()
+        {
+            while q.sound + len > self.sound_cap
+                && let Some(i) = q.iter().position(|x| x.sound_len().is_some())
+            {
+                q.remove(i);
+                self.stats.lock_ok().dropped += 1;
+            }
+        }
         let counted: fn(&InputEvent) -> bool = if self.keep {
             |x| matches!(x, InputEvent::Video(_))
         } else {
-            InputEvent::is_media
+            |x| matches!(x, InputEvent::Video(_) | InputEvent::Compressed(_))
         };
         if counted(&e)
             && q.iter().filter(|x| counted(x)).count() >= self.cap
@@ -216,7 +273,7 @@ impl Queue {
                 let cut = key.unwrap_or(q.len());
                 let before = q.len();
                 let mut i = 0;
-                q.retain(|x| {
+                q.events.retain(|x| {
                     let keep = i >= cut || !matches!(x, InputEvent::Compressed(c) if !c.keyframe);
                     i += 1;
                     keep
@@ -322,11 +379,29 @@ struct MachineIn {
     from: (Option<u64>, Option<u64>),
     /// The newest numbers the watcher passed on.
     seen: (u64, u64),
+    /// The rings' first sound, held until the connection's last block is in.
+    held: Option<HeldSound>,
     stop: Arc<AtomicBool>,
     /// The source's GPU ring, imported (§E.27), with the control page its stamps are in.
     #[cfg(feature = "gpu")]
     gpu: Option<(crate::gpu::GpuSlots, crate::machine::Control)>,
 }
+
+/// Blocks of the sound ring held at the hand-over (§E.26): the source's last block on the
+/// connection comes another way than the word that the sound moved, and may come after it.
+/// (Handed over at once, the rings' first blocks were ahead of it.)
+struct HeldSound {
+    /// That last block's timecode.
+    after: i64,
+    /// Not held past this ([`RING_SOUND_WAIT`]): it may have been lost.
+    until: Instant,
+    /// The numbers of the blocks held, in order.
+    blocks: Vec<u64>,
+}
+
+/// How long the rings' first sound waits for the connection's last block, at most: well
+/// within what the ring holds (64 blocks, 43 ms of the shortest usual ones).
+const RING_SOUND_WAIT: Duration = Duration::from_millis(20);
 
 /// How often a routing source that left is looked for again (§1.8).
 const ROUTER_LOOK: Duration = Duration::from_secs(2);

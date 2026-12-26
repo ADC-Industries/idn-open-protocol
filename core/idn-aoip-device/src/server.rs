@@ -10,9 +10,10 @@ use crate::device::{self, Device};
 use crate::flowctl::FlowEvent;
 use crate::mdns::{self, Ports, Responder};
 use crate::settings::{self, Asked, Seq};
+use idn_common::net::recv_or_wait;
 use idn_common::sync::LockOk as _;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -277,6 +278,27 @@ impl Server {
     }
 }
 
+/// This machine's addresses, listed again when the list is 5 s old (not at each request
+/// refused).
+#[derive(Default)]
+struct OwnAddresses(std::cell::RefCell<Option<(Instant, Vec<Ipv4Addr>)>>);
+
+impl OwnAddresses {
+    fn has(&self, a: IpAddr) -> bool {
+        let mut listed = self.0.borrow_mut();
+        if listed
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(5))
+        {
+            let now = idn_open_protocol::discovery::ifaces::ipv4_multicast_interfaces();
+            *listed = Some((Instant::now(), now.iter().map(|i| i.addr).collect()));
+        }
+        listed
+            .as_ref()
+            .is_some_and(|(_, l)| l.iter().any(|x| a == *x))
+    }
+}
+
 /// The ARC thread (§3): requests answered, renames to a name another device has refused,
 /// and what changed passed on, notified and announced.
 #[allow(clippy::too_many_arguments)]
@@ -293,10 +315,30 @@ fn serve_arc(
 ) {
     let mut buf = vec![0u8; 2048];
     let mut last_check: Option<Instant> = None;
+    let mut refused = idn_open_protocol::log::Throttle::new(Duration::from_secs(10));
+    let own = OwnAddresses::default();
     while !st.load(Ordering::Relaxed) {
-        let Some((len, from)) = recv(&arc_s, &mut buf) else {
+        let Some((len, from)) = recv_or_wait(&arc_s, &mut buf) else {
             continue;
         };
+        // (The interfaces are looked at with the device let go.)
+        let may = || {
+            let writers = dev.lock_ok().writers.clone();
+            writers.may(from.ip(), |a| a == ip || own.has(a))
+        };
+        if arc::is_write(&buf[..len]) && !may() {
+            if let Some(r) = arc::refusal(&buf[..len]) {
+                let _ = arc_s.send_to(&r, from);
+            }
+            refused.log(
+                &format!(
+                    "audio device: a change from {} refused (its writers are set)",
+                    from.ip()
+                ),
+                "refused",
+            );
+            continue;
+        }
         if name_taken(&buf[..len], &dev, &mut last_check, ip, ports) {
             if let Some(r) = arc::refusal(&buf[..len]) {
                 let _ = arc_s.send_to(&r, from);
@@ -344,6 +386,31 @@ fn name_taken(
     false
 }
 
+/// Who hears of `changes`: the notification group (§4.7), with the receive channels its
+/// mask names; and whether the device's services are announced again.
+fn told(changes: &[Change]) -> (Option<Vec<usize>>, bool) {
+    let mut notify: Option<Vec<usize>> = None;
+    let mut announce = false;
+    for c in changes {
+        match c {
+            Change::RxName(ch) | Change::Subscription(ch) => {
+                notify.get_or_insert_default().push(*ch);
+            }
+            // §4.7: after a TX rename too (controllers read the lists again
+            // on it). The mask names RX channels: none here.
+            Change::TxName(_) => {
+                notify.get_or_insert_default();
+                announce = true;
+            }
+            Change::DeviceName(_) | Change::FlowDeleted(_) => announce = true,
+            // Announced by the program once its group is checked and held
+            // (§2.6; it was advertised before).
+            Change::FlowCreated(_) | Change::Latency(_) => {}
+        }
+    }
+    (notify, announce)
+}
+
 /// What an ARC request changed: passed on to the program, the channel-change
 /// notification sent (§4.7), and the device's services announced again.
 fn arc_changed(
@@ -356,30 +423,12 @@ fn arc_changed(
     ports: Ports,
 ) {
     let d = dev.lock_ok().clone();
-    let mut renamed_rx = Vec::new();
-    let mut notify = false;
-    let mut announce = false;
+    let (notify, announce) = told(&changes);
     for c in changes {
-        match &c {
-            Change::RxName(ch) | Change::Subscription(ch) => {
-                renamed_rx.push(*ch);
-                notify = true;
-            }
-            // §4.7: after a TX rename too (controllers read the lists again
-            // on it). The mask names RX channels: none here.
-            Change::TxName(_) => {
-                notify = true;
-                announce = true;
-            }
-            Change::DeviceName(_) | Change::FlowDeleted(_) => announce = true,
-            // Announced by the program once its group is checked and held
-            // (§2.6; it was advertised before).
-            Change::FlowCreated(_) | Change::Latency(_) => {}
-        }
         let _ = ev.send(Event::Changed(c));
     }
-    if notify {
-        let content = settings::channels_changed(&renamed_rx);
+    if let Some(rx) = notify {
+        let content = settings::channels_changed(&rx);
         let m = settings::message(
             &d,
             settings::SETTINGS,
@@ -417,7 +466,7 @@ fn serve_flowctl(
 ) {
     let mut buf = vec![0u8; 2048];
     while !st.load(Ordering::Relaxed) {
-        let Some((len, from)) = recv(&flow_s, &mut buf) else {
+        let Some((len, from)) = recv_or_wait(&flow_s, &mut buf) else {
             continue;
         };
         let (reply, event) = {
@@ -451,7 +500,7 @@ fn serve_settings(
     let mut buf = vec![0u8; 2048];
     let mut said: std::collections::HashMap<[u8; 8], Instant> = Default::default();
     while !st.load(Ordering::Relaxed) {
-        let Some((len, from)) = recv(&set_s, &mut buf) else {
+        let Some((len, from)) = recv_or_wait(&set_s, &mut buf) else {
             continue;
         };
         let Some(asked) = settings::asked(&buf[..len]) else {
@@ -528,7 +577,7 @@ fn say_once(notify: &UdpSocket, seq: &Mutex<Seq>, d: &Device, said: [([u8; 8], V
 fn serve_cmc(cmc_s: UdpSocket, dev: Arc<Mutex<Device>>, st: Arc<AtomicBool>, settings_port: u16) {
     let mut buf = vec![0u8; 2048];
     while !st.load(Ordering::Relaxed) {
-        let Some((len, from)) = recv(&cmc_s, &mut buf) else {
+        let Some((len, from)) = recv_or_wait(&cmc_s, &mut buf) else {
             continue;
         };
         let req = &buf[..len];
@@ -627,21 +676,249 @@ fn bundles(d: &Device) -> Vec<(usize, u16, usize)> {
     v
 }
 
-/// One datagram; `None` on the read timeout or an error. An error that may last (the
-/// socket broken, the interface gone) waits 200 ms first, so the receive loop around it
-/// does not spin.
-pub(crate) fn recv(sock: &UdpSocket, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
-    match sock.recv_from(buf) {
-        Ok(got) => Some(got),
-        Err(e) => {
-            if !idn_common::backoff::retry_at_once(&e) {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            None
-        }
-    }
-}
-
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name(name.into()).spawn(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Identity;
+    use crate::receiver::{BundleInfo, ChanInfo};
+
+    fn dev() -> Device {
+        Device::new(
+            Identity::idn("Booth-IDN", Ipv4Addr::new(10, 0, 0, 7), 0),
+            2,
+            8,
+        )
+    }
+
+    /// Which changes the notification group hears of, and which are announced (§4.7, §2.4):
+    /// a flow just made is neither until its group is held.
+    #[test]
+    fn who_is_told_of_a_change() {
+        assert_eq!(told(&[]), (None, false));
+        assert_eq!(told(&[Change::RxName(2)]), (Some(vec![2]), false));
+        assert_eq!(
+            told(&[Change::Subscription(1), Change::Subscription(9)]),
+            (Some(vec![1, 9]), false)
+        );
+        assert_eq!(told(&[Change::TxName(3)]), (Some(vec![]), true));
+        assert_eq!(told(&[Change::DeviceName(None)]), (None, true));
+        assert_eq!(told(&[Change::FlowDeleted(1)]), (None, true));
+        assert_eq!(told(&[Change::FlowCreated(1)]), (None, false));
+        assert_eq!(told(&[Change::Latency(2_000_000)]), (None, false));
+        assert_eq!(
+            told(&[Change::TxName(1), Change::RxName(1)]),
+            (Some(vec![1]), true)
+        );
+    }
+
+    /// A device that is locked refuses changes, this machine's too, and keeps its state; it is
+    /// read as before. One changed from some addresses only takes this machine's.
+    #[test]
+    fn a_change_is_taken_from_those_allowed_only() {
+        use crate::arc::op;
+        use crate::device::Writers;
+        let ask = |writers: Writers, op: u16| {
+            let mut d = dev();
+            d.writers = writers;
+            let before = d.clone();
+            let dev = Arc::new(Mutex::new(d));
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let to = sock.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tx, events) = std::sync::mpsc::channel();
+            let t = {
+                let (dev, stop) = (dev.clone(), stop.clone());
+                let n = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                std::thread::spawn(move || {
+                    serve_arc(
+                        sock,
+                        dev,
+                        stop,
+                        tx,
+                        n,
+                        Default::default(),
+                        Default::default(),
+                        Ipv4Addr::LOCALHOST,
+                        Ports::block(None),
+                    )
+                })
+            };
+            let me = UdpSocket::bind("127.0.0.1:0").unwrap();
+            me.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut req = Vec::new();
+            for w in [0x27FFu16, 10, 1, op, 0] {
+                req.extend_from_slice(&w.to_be_bytes());
+            }
+            me.send_to(&req, to).unwrap();
+            let mut b = [0u8; 2048];
+            let n = me.recv(&mut b).unwrap();
+            stop.store(true, Ordering::Relaxed);
+            t.join().unwrap();
+            assert!(events.try_recv().is_err() || op == op::RENAME_DEVICE);
+            let same = *dev.lock_ok() == before;
+            (crate::u16_at(&b[..n], 8).unwrap(), same)
+        };
+        {
+            let w = Writers::Nobody;
+            for op in [
+                op::RENAME_DEVICE,
+                op::SET_LATENCY,
+                op::TX_RENAME,
+                op::TX_FLOW_CREATE,
+                op::TX_FLOW_DELETE,
+                op::RX_RENAME,
+                op::SUBSCRIBE,
+                op::UNSUBSCRIBE,
+            ] {
+                assert_eq!(ask(w.clone(), op), (arc::REFUSED, true), "{w:?} {op:#x}");
+            }
+            assert_eq!(ask(w, op::NAME).0, arc::OK);
+        }
+        // (A name reset, to the name it has.)
+        let here = Writers::listed("192.0.2.1").unwrap();
+        assert_eq!(ask(here, op::RENAME_DEVICE).0, arc::OK);
+        assert_eq!(ask(Writers::Anyone, op::RENAME_DEVICE).0, arc::OK);
+        assert!(Writers::listed("192.0.2.1, desk").is_err());
+    }
+
+    /// The message types a settings request is answered with (§4.2's table); no clock, no
+    /// clock status.
+    #[test]
+    fn settings_requests_answered() {
+        let clk: ClockSource = Arc::new(|| Some((true, 0, [1; 8])));
+        let out: ClockSource = Arc::new(|| None);
+        let d = dev();
+        let kind = |a, clk: &ClockSource| settings_reply(a, &d, clk, (0, 4, 0)).map(|(k, _)| k);
+        for (asked, low) in [
+            (Asked::Board, 0x60),
+            (Asked::Product, 0xC0),
+            (Asked::Clock, 0x20),
+            (Asked::Network, 0x11),
+            (Asked::ClearConfig, 0x78),
+        ] {
+            assert_eq!(kind(asked, &clk), Some([0x07, 0x2A, 0, low, 0, 0, 0, 0]));
+        }
+        assert_eq!(kind(Asked::Clock, &out), None);
+        assert!(kind(Asked::Network, &out).is_some());
+    }
+
+    /// A multicast flow from a controller's request to its services: made with the channels
+    /// in the order asked for, announced only once its group is held, gone when deleted.
+    /// The request byte by byte as idn-aoip-control.md §6.2.2 (configured: a name and a
+    /// destination) and §6.2.4 (delete) lay them out; the reply as idn-aoip-device.md §3.10.
+    #[test]
+    fn a_multicast_flow_made_announced_and_deleted() {
+        #[rustfmt::skip]
+        let create = [
+            0x27, 0x29, 0x00, 0x4C, 0x00, 0x01, 0x22, 0x01, 0x00, 0x00, // header, 76 bytes
+            0x01, 0x01, 0x00, 0x10, 0x00, 0x00,
+            0x00, 0x03,             // 16: flow 3
+            0x00, 0x06,             // 18: persistent, with a destination
+            0x00, 0x00, 0xBB, 0x80, // 20: 48000 Hz
+            0x00, 0x00, 0x00, 0x18, // 24: 24 bits
+            0x00, 0x01, 0x00, 0x02, // 28: one destination, two channels
+            0x00, 0x44,             // 32: the destination at 68
+            0x00, 0x05, 0x00, 0x02, // 34: channels 5 and 2
+            0x00, 0x28,             // 38: the extension at 40
+            0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 40
+            0x00, 0x20,             // 48: 32 frames a packet
+            0x00, 0x3C,             // 50: the label at 60
+            0x00, 0x00, 0x00, 0x00, // 52
+            0x00, 0x01,             // 56: native
+            0x00, 0x00,             // 58
+            b'S', b't', b'a', b'g', b'e', 0x00, 0x00, 0x00, // 60
+            0x08, 0x02, 0x10, 0xE1, 239, 255, 1, 2, // 68: port 4321, 239.255.1.2
+        ];
+        let mut d = dev();
+        let a = arc::answer(&mut d, &create);
+        assert_eq!(
+            a.reply.unwrap(),
+            [
+                0x27, 0x29, 0x00, 0x10, 0x00, 0x01, 0x22, 0x01, 0x00, 0x01, // OK
+                0x00, 0x01, 0x00, 0x00, 0x00, 0x03, // one flow, number 3
+            ]
+        );
+        assert_eq!(a.changes, [Change::FlowCreated(3)]);
+        let flow = d.tx_flows.flows[2].clone().unwrap();
+        assert_eq!(flow.channels, [5, 2]);
+        assert_eq!(flow.to, (Ipv4Addr::new(239, 255, 1, 2), 4321));
+        assert_eq!((flow.bytes, flow.fpp), (3, 32));
+        assert_eq!(flow.name.as_deref(), Some("Stage"));
+
+        // Its group not checked yet: nothing says it.
+        let services = |d: &Device| mdns::services(d, Ports::block(None), &bundles(d));
+        let bund = |s: &[mdns::Service]| {
+            s.iter()
+                .find(|s| s.kind == "_netaudio-bund")
+                .map(|s| (s.instance.clone(), s.port, s.txt.clone()))
+        };
+        assert_eq!(bund(&services(&d)), None);
+        assert!(bundles(&d).is_empty());
+
+        d.tx_flows.flows[2].as_mut().unwrap().held = true;
+        let s = services(&d);
+        let (instance, port, txt) = bund(&s).unwrap();
+        assert_eq!((instance.as_str(), port), ("3@Booth-IDN", 4455));
+        for t in [
+            "txtvers=1",
+            "id=3",
+            "nchan=2",
+            "latency_ns=2000000",
+            "rate=48000",
+            "enc=24",
+            "fpp=32",
+            "a.0=239.255.1.2",
+            "p.0=4321",
+        ] {
+            assert!(txt.contains(&t.to_owned()), "{t} in {txt:?}");
+        }
+        let b = BundleInfo::from_txt(&txt).unwrap();
+        assert_eq!((b.group, b.port, b.nchan, b.fpp), (flow.to.0, 4321, 2, 32));
+        // Its channels say their positions in it, the others nothing.
+        let at = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 7), 4455));
+        let channel = |name: &str| {
+            let c = s.iter().find(|s| s.instance == name).unwrap();
+            ChanInfo::from_txt(at, &c.txt).unwrap().bundle
+        };
+        assert_eq!(channel("TX 5@Booth-IDN"), Some((3, 1)));
+        assert_eq!(channel("05@Booth-IDN"), Some((3, 1)));
+        assert_eq!(channel("TX 2@Booth-IDN"), Some((3, 2)));
+        assert_eq!(channel("TX 3@Booth-IDN"), None);
+
+        // The number is taken now.
+        let again = arc::answer(&mut d, &create);
+        assert!(again.changes.is_empty());
+        assert_ne!(crate::u16_at(&again.reply.unwrap(), 8), Some(1));
+
+        let delete = [
+            0x27, 0x29, 0x00, 0x10, 0x00, 0x02, 0x22, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x03,
+        ];
+        let a = arc::answer(&mut d, &delete);
+        assert_eq!(crate::u16_at(&a.reply.unwrap(), 8), Some(1));
+        assert_eq!(a.changes, [Change::FlowDeleted(3)]);
+        assert_eq!(bund(&services(&d)), None);
+        assert!(bundles(&d).is_empty());
+        // Deleted already: refused.
+        assert!(arc::answer(&mut d, &delete).changes.is_empty());
+    }
+
+    /// A flow with a silent slot: the channels after it keep their positions, and no channel
+    /// 0 is announced.
+    #[test]
+    fn a_silent_slot_keeps_the_positions() {
+        let mut d = dev();
+        let group = (Ipv4Addr::new(239, 255, 1, 2), 4321);
+        d.tx_flows
+            .create_multicast(2, None, vec![1, 0, 2], group, 3)
+            .unwrap();
+        d.tx_flows.flows[1].as_mut().unwrap().held = true;
+        assert_eq!(bundles(&d), [(1, 2, 1), (2, 2, 3)]);
+    }
 }

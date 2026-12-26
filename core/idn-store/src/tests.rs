@@ -302,6 +302,85 @@ fn redb_does_all_the_store_does() {
     s.clear_restored().unwrap();
 }
 
+/// A key of `n` bytes that doesn't get shorter when it is compressed.
+fn random_key(n: usize) -> String {
+    let mut k = idn_open_protocol::random::token_hex(n.div_ceil(2));
+    k.truncate(n);
+    k
+}
+
+/// What a write keeps when one of its calls is refused or fails, on `s`: a key too long is
+/// refused the same by every backend, whatever it holds, and the write goes on without it;
+/// after a call the store itself failed nothing is kept, passed over or not.
+fn refuses_and_fails(s: &Store) {
+    s.write(|w| w.insert(BYTES, &random_key(KEY_MOST), b"longest".as_slice()))
+        .unwrap();
+    for k in [random_key(KEY_MOST + 1), random_key(3000), "a".repeat(3000)] {
+        let e = s
+            .write(|w| w.insert(BYTES, &k, b"x".as_slice()))
+            .unwrap_err();
+        assert_eq!(idn_common::code::code_of(&e), Code::TooLarge, "{e}");
+        s.write(|w| {
+            assert!(w.insert(BYTES, &k, b"x".as_slice()).is_err());
+            w.insert(BYTES, "beside a long one", b"y".as_slice())
+        })
+        .unwrap();
+        s.read(|r| {
+            assert_eq!(r.get(BYTES, &k)?, None);
+            assert!(r.get(BYTES, "beside a long one")?.is_some());
+            Ok(())
+        })
+        .unwrap();
+        s.write(|w| w.remove(BYTES, "beside a long one")).unwrap();
+    }
+    assert_eq!(s.failing_since_ms(), None, "a refusal isn't the store's");
+}
+
+#[test]
+fn redb_refuses_a_long_key_and_keeps_nothing_after_a_failure() {
+    let d = TempDir::new("kv-long-key");
+    let s = Store::open_redb(&d.join("a.redb")).unwrap();
+    refuses_and_fails(&s);
+    // A call that fails in redb: the table opened as one of other types.
+    const OTHER: Table<str, u64> = Table::new("t_bytes");
+    let e = s
+        .write(|w| {
+            w.insert(TAGS, &1, "before")?;
+            assert!(w.insert(OTHER, "a", &1).is_err());
+            w.insert(TAGS, &2, "after")
+        })
+        .unwrap_err();
+    assert!(e.to_string().contains(NOTHING_KEPT), "{e}");
+    assert_eq!(s.read(|r| r.len(TAGS)).unwrap(), 0);
+    s.write(|w| w.insert(TAGS, &1, "again")).unwrap();
+    assert_eq!(s.failing_since_ms(), None);
+}
+
+/// A file from before keys had a limit is copied whole into another file.
+#[test]
+fn a_copy_into_a_file_has_every_row() {
+    let d = TempDir::new("kv-long-copy");
+    let path = d.join("a.redb");
+    let long = random_key(3000);
+    {
+        let db = ::redb::Database::create(&path).unwrap();
+        let w = db.begin_write().unwrap();
+        w.open_table(TableDefinition::<&str, &[u8]>::new("t_bytes"))
+            .unwrap()
+            .insert(long.as_str(), b"x".as_slice())
+            .unwrap();
+        w.commit().unwrap();
+    }
+    let a = Store::open_redb(&path).unwrap();
+    let b = Store::open_redb(&d.join("b.redb")).unwrap();
+    assert_eq!(a.read(|r| copy_table(r, &b, BYTES, 10)).unwrap(), 1);
+    let c = Store::open_redb(&d.join("c.redb")).unwrap();
+    a.read(|r| c.write(|w| copy_table_in(r, w, BYTES))).unwrap();
+    for s in [&b, &c] {
+        assert!(s.read(|r| r.get(BYTES, &long)).unwrap().is_some());
+    }
+}
+
 /// A state folder written before the store existed opens through it unchanged, and what
 /// the store writes reads back with the old definitions (an older Site Manager).
 #[test]
@@ -604,6 +683,294 @@ fn postgres_does_all_the_store_does() {
     drop_schema(&s);
 }
 
+/// The connections `program` has to the database of `cfg` now, asked over one of this test's
+/// own.
+#[cfg(feature = "postgres")]
+fn connections_of(cfg: &PgConfig, program: &str) -> i64 {
+    let mut c = postgres::Client::connect(&with_tls(&cfg.url, "disable", None), postgres::NoTls)
+        .expect("the test's own connection");
+    c.query_one(
+        "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
+        &[&program],
+    )
+    .and_then(|r| r.try_get(0))
+    .expect("pg_stat_activity")
+}
+
+/// A store at rest has two connections; reads at once open more, up to its most, and those
+/// are closed once unused, the first reader and the writer never. A read long after works as
+/// any.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_connections_are_opened_as_needed_and_closed_when_unused() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    opened_as_needed(cfg.clone(), "idn-store-idle");
+    // The same with readers of its own.
+    opened_as_needed(cfg.pool(0), "idn-store-idle-own");
+}
+
+#[cfg(feature = "postgres")]
+fn opened_as_needed(cfg: PgConfig, program: &str) {
+    let cfg = cfg
+        .program(program)
+        .reader_idle(std::time::Duration::from_millis(500));
+    let s = Store::open_postgres(&cfg).unwrap();
+    s.write(|w| w.insert(BYTES, "a", b"1".as_slice())).unwrap();
+    let rest = super::pg::CONNECTIONS_IDLE as i64;
+    assert_eq!(connections_of(&cfg, program), rest);
+    // One read after the other: no more.
+    for _ in 0..10 {
+        s.read(|r| r.get(BYTES, "a")).unwrap();
+    }
+    assert_eq!(connections_of(&cfg, program), rest);
+    // More reads at once than there are readers.
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(super::pg::READERS + 1));
+    let reads: Vec<_> = (0..super::pg::READERS)
+        .map(|_| {
+            let (s, gate) = (s.clone(), gate.clone());
+            std::thread::spawn(move || {
+                s.read(|r| {
+                    let v = r.get(BYTES, "a")?;
+                    gate.wait();
+                    gate.wait();
+                    // (In a transaction for longer than an unused one stays open.)
+                    assert_eq!(r.get(BYTES, "a")?, v);
+                    Ok(v)
+                })
+            })
+        })
+        .collect();
+    gate.wait();
+    assert_eq!(connections_of(&cfg, program), super::pg::READERS as i64 + 1);
+    std::thread::sleep(std::time::Duration::from_millis(1_200));
+    gate.wait();
+    for t in reads {
+        assert_eq!(t.join().unwrap().unwrap(), Some(b"1".to_vec()));
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while connections_of(&cfg, program) > rest {
+        assert!(std::time::Instant::now() < until, "unused ones stay open");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(s.read(|r| r.get(BYTES, "a")).unwrap(), Some(b"1".to_vec()));
+    assert_eq!(connections_of(&cfg, program), rest);
+    drop_schema(&s);
+}
+
+/// Waits until `program` has `n` connections, 10 s at most.
+#[cfg(feature = "postgres")]
+fn until_connections(cfg: &PgConfig, program: &str, n: i64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let now = connections_of(cfg, program);
+        if now == n {
+            return;
+        }
+        assert!(std::time::Instant::now() < until, "{now} connections");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// `n` stores in schemas of their own in one database, each with its number in `COUNTS`; none
+/// when there is no database to test on.
+#[cfg(feature = "postgres")]
+fn stores_beside(program: &str, pool: usize, n: u64) -> Option<(PgConfig, Vec<Store>)> {
+    let cfg = test_postgres()?.program(program).pool(pool);
+    let stores = (0..n)
+        .map(|i| {
+            let cfg = cfg.sibling(&format!("s{i}")).unwrap();
+            let s = Store::open_postgres(&cfg).unwrap();
+            s.write(|w| w.insert(COUNTS, "me", &i)).unwrap();
+            s
+        })
+        .collect();
+    Some((cfg, stores))
+}
+
+/// Two stores read their own rows through one pool, one inside the other too; every
+/// connection is gone once both are dropped.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_stores_share_their_readers() {
+    const PROGRAM: &str = "idn-store-share";
+    let Some((cfg, stores)) = stores_beside(PROGRAM, 4, 2) else {
+        return;
+    };
+    let me = |s: &Store| s.read(|r| r.get(COUNTS, "me")).unwrap();
+    for _ in 0..20 {
+        assert_eq!((me(&stores[0]), me(&stores[1])), (Some(0), Some(1)));
+    }
+    // Two writers and one reader.
+    assert_eq!(connections_of(&cfg, PROGRAM), 3);
+    let (a, b) = (&stores[0], &stores[1]);
+    a.read(|r| {
+        // (A read's view begins at its first statement.)
+        assert_eq!(r.get(COUNTS, "me")?, Some(0));
+        assert_eq!(me(b), Some(1));
+        // What was written meanwhile is seen by a read begun after it, in the other store;
+        // this one's view stays.
+        b.write(|w| w.insert(COUNTS, "me", &11))?;
+        a.write(|w| w.insert(COUNTS, "me", &10))?;
+        assert_eq!(me(b), Some(11));
+        assert_eq!(r.get(COUNTS, "me")?, Some(0));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((me(a), me(b)), (Some(10), Some(11)));
+    assert_eq!(a.read(|r| r.len(COUNTS)).unwrap(), 1);
+    assert_eq!(a.read(|r| r.tables()).unwrap(), ["t_counts"]);
+    // One store less: the other reads on.
+    let mut stores = stores;
+    let b = stores.pop().unwrap();
+    drop_schema(&b);
+    drop(b);
+    assert_eq!(me(&stores[0]), Some(10));
+    // (Its writer went; the read inside the other had a second reader made.)
+    until_connections(&cfg, PROGRAM, 3);
+    stores.iter().for_each(drop_schema);
+    drop(stores);
+    until_connections(&cfg, PROGRAM, 0);
+}
+
+/// Eight stores read at once, with more threads than the pool has connections: never more
+/// than the pool's most beside the writers.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_the_pool_has_a_most() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const PROGRAM: &str = "idn-store-most";
+    const N: usize = 4;
+    const THREADS: usize = 3;
+    let Some((cfg, stores)) = stores_beside(PROGRAM, N, 8) else {
+        return;
+    };
+    let left = AtomicUsize::new(stores.len() * THREADS);
+    let mut most = 0;
+    std::thread::scope(|t| {
+        for (i, s) in stores.iter().enumerate() {
+            for _ in 0..THREADS {
+                let left = &left;
+                t.spawn(move || {
+                    for _ in 0..10 {
+                        let got = s.read(|r| {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            r.get(COUNTS, "me")
+                        });
+                        assert_eq!(got.unwrap(), Some(i as u64));
+                    }
+                    left.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        }
+        // (The time limit: a thread that failed takes nothing off `left`.)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while left.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+            most = most.max(connections_of(&cfg, PROGRAM));
+        }
+    });
+    let all = (stores.len() + N) as i64;
+    assert!(most <= all, "{most} connections");
+    assert!(connections_of(&cfg, PROGRAM) <= all);
+    stores.iter().for_each(drop_schema);
+}
+
+/// Every connection of the pool taken by reads that each read another store inside, and by
+/// one inside a write: none waits for another.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_a_read_inside_another_never_waits_for_the_pool() {
+    const PROGRAM: &str = "idn-store-nested";
+    let Some((cfg, stores)) = stores_beside(PROGRAM, 2, 2) else {
+        return;
+    };
+    let gate = std::sync::Barrier::new(2);
+    let began = std::time::Instant::now();
+    std::thread::scope(|t| {
+        for (i, j) in [(0, 1), (1, 0)] {
+            let (gate, stores) = (&gate, &stores);
+            t.spawn(move || {
+                stores[i]
+                    .read(|r| {
+                        gate.wait();
+                        let other = stores[j].read(|r| r.get(COUNTS, "me"))?;
+                        assert_eq!(other, Some(j as u64));
+                        gate.wait();
+                        assert_eq!(r.get(COUNTS, "me")?, Some(i as u64));
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+        }
+    });
+    stores[0]
+        .write(|w| {
+            w.insert(COUNTS, "me", &5)?;
+            // (What is committed, not what this write has done.)
+            assert_eq!(stores[0].read(|r| r.get(COUNTS, "me"))?, Some(0));
+            Ok(())
+        })
+        .unwrap();
+    assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    // Those beyond the most are closed at once.
+    until_connections(&cfg, PROGRAM, 4);
+    stores.iter().for_each(drop_schema);
+}
+
+/// A store that reads for long, with more reads waiting, leaves the others a connection.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_a_long_read_leaves_room_for_other_stores() {
+    let Some((_, stores)) = stores_beside("idn-store-long", 2, 2) else {
+        return;
+    };
+    let (a, b) = (&stores[0], &stores[1]);
+    let (began, has) = std::sync::mpsc::channel();
+    let (end, held) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|t| {
+        t.spawn(move || {
+            a.read(|r| {
+                began.send(()).unwrap();
+                // (Let go of too when the test fails and `end` is dropped.)
+                let _ = held.recv();
+                r.get(COUNTS, "me")
+            })
+            .unwrap()
+        });
+        has.recv().unwrap();
+        let more = t.spawn(move || a.read(|r| r.get(COUNTS, "me")).unwrap());
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            assert_eq!(b.read(|r| r.get(COUNTS, "me")).unwrap(), Some(1));
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(!more.is_finished(), "the store has its most");
+        drop(end);
+        assert_eq!(more.join().unwrap(), Some(0));
+    });
+    stores.iter().for_each(drop_schema);
+}
+
+/// With sharing off each store has a reader of its own.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_stores_with_readers_of_their_own() {
+    const PROGRAM: &str = "idn-store-own";
+    let Some((cfg, stores)) = stores_beside(PROGRAM, 0, 3) else {
+        return;
+    };
+    let rest = (stores.len() * super::pg::CONNECTIONS_IDLE) as i64;
+    assert_eq!(connections_of(&cfg, PROGRAM), rest);
+    for (i, s) in stores.iter().enumerate() {
+        let me = s.read(|r| r.get(COUNTS, "me")).unwrap();
+        assert_eq!(me, Some(i as u64));
+    }
+    stores.iter().for_each(drop_schema);
+    drop(stores);
+    until_connections(&cfg, PROGRAM, 0);
+}
+
 /// The threads of this process with `name` (Linux; names are cut to 15 bytes there).
 #[cfg(all(feature = "postgres", target_os = "linux"))]
 fn threads_named(name: &str) -> usize {
@@ -713,6 +1080,147 @@ fn postgres_keeps_the_state_folders_files() {
     drop_schema(&s);
 }
 
+/// An old copy of the state folder put back is told by its number: the database's files are
+/// taken, the folder's own that differ set aside, and nothing of it is sent.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_takes_no_files_of_an_older_folder() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    let a = TempDir::new("kv-pg-older");
+    std::fs::write(a.join("users.json"), b"old").unwrap();
+    std::fs::write(a.join("ca.key"), b"key").unwrap();
+    s.files_start(a.path()).unwrap();
+    // The volume copied, then used on.
+    let copy = TempDir::new("kv-pg-older-copy");
+    for e in std::fs::read_dir(a.path()).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), copy.join(e.file_name())).unwrap();
+    }
+    std::fs::write(copy.join("removed.pending"), b"").unwrap();
+    std::fs::write(a.join("users.json"), b"new").unwrap();
+    assert_eq!(s.files_sync(a.path()).unwrap(), 1);
+    s.files_start(copy.path()).unwrap();
+    assert_eq!(std::fs::read(copy.join("users.json")).unwrap(), b"new");
+    assert!(!copy.join("removed.pending").exists());
+    assert_eq!(file_rows(&s)["users.json"], b"new");
+    assert_eq!(file_rows(&s).len(), 2);
+    let aside = std::fs::read_dir(copy.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains("old-files.bad-"))
+        .expect("set aside");
+    assert_eq!(std::fs::read(aside.join("users.json")).unwrap(), b"old");
+    assert!(aside.join("removed.pending").exists());
+    assert!(!aside.join("ca.key").exists(), "the same in both");
+    // As new as the database from then on: what changes in it is sent.
+    std::fs::write(copy.join("users.json"), b"newer").unwrap();
+    s.files_start(copy.path()).unwrap();
+    assert_eq!(file_rows(&s)["users.json"], b"newer");
+    drop_schema(&s);
+}
+
+/// While the folder's copy isn't whole, since when is known; no longer once it is.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_says_since_when_the_files_are_behind() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    let a = TempDir::new("kv-pg-behind");
+    std::fs::write(a.join("users.json"), b"{}").unwrap();
+    s.files_start(a.path()).unwrap();
+    assert_eq!(s.files_behind(), None);
+    // Held back: the folder is empty.
+    std::fs::rename(a.join("users.json"), a.join("away.tmp")).unwrap();
+    assert!(s.files_sync(a.path()).is_err());
+    let since = s.files_behind().expect("behind").since_ms;
+    assert!(s.files_sync(a.path()).is_err());
+    assert_eq!(s.files_behind().expect("behind").since_ms, since);
+    std::fs::rename(a.join("away.tmp"), a.join("users.json")).unwrap();
+    s.files_sync(a.path()).unwrap();
+    assert_eq!(s.files_behind(), None);
+    drop_schema(&s);
+}
+
+/// A move into Postgres cut off partway is made again, whole, at the next start.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_makes_a_move_cut_off_again() {
+    const ROWS: Table<u64, str> = Table::new("t_moved");
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let d = TempDir::new("kv-pg-move-again");
+    let file = d.join("site.redb");
+    let from = Store::open_redb(&file).unwrap();
+    from.write(|w| (0..5u64).try_for_each(|n| w.insert(ROWS, &n, "x")))
+        .unwrap();
+    drop(from);
+    let s = Store::open_postgres(&cfg).unwrap();
+    // As a stop leaves it: marked, and some of the rows there, one not the file's.
+    s.meta_set("moved_from_redb", "copying").unwrap();
+    s.write(|w| {
+        w.insert(ROWS, &1, "x")?;
+        w.insert(ROWS, &99, "not in the file")
+    })
+    .unwrap();
+    assert_eq!(
+        snapshot::move_from_redb(&s, &file, &[&ROWS]).unwrap(),
+        Some(5)
+    );
+    s.read(|r| {
+        assert_eq!(r.len(ROWS)?, 5);
+        assert_eq!(r.get(ROWS, &99)?, None);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!file.exists());
+    drop_schema(&s);
+}
+
+/// As on redb; and a file with a row whose key is too long moves in without that row.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_refuses_a_long_key_and_keeps_nothing_after_a_failure() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    refuses_and_fails(&s);
+    drop_schema(&s);
+    drop(s);
+    let d = TempDir::new("kv-pg-long-key");
+    let file = d.join("mqtt.redb");
+    {
+        let db = ::redb::Database::create(&file).unwrap();
+        let w = db.begin_write().unwrap();
+        {
+            let mut t = w
+                .open_table(TableDefinition::<&str, &[u8]>::new("t_bytes"))
+                .unwrap();
+            t.insert(random_key(3000).as_str(), b"x".as_slice())
+                .unwrap();
+            t.insert("short", b"y".as_slice()).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let s = Store::open_postgres(&cfg).unwrap();
+    assert_eq!(
+        snapshot::move_from_redb(&s, &file, &[&BYTES]).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        s.read(|r| r.get(BYTES, "short")).unwrap(),
+        Some(b"y".to_vec())
+    );
+    assert!(!file.exists());
+    drop_schema(&s);
+}
+
 /// A file caught while it is being written is whole in the store after the next sync, and
 /// after the last one of a stop at the latest; the thread that syncs now and then ends with
 /// that one. With no time left nothing is sent, and it is said.
@@ -762,7 +1270,8 @@ fn postgres_has_the_files_whole_after_the_last_sync() {
 }
 
 /// A file whose mode alone changed is sent with the new one, and a restore gives it back; a
-/// file that can't be read is named, the others sent all the same.
+/// key is kept and written private, whatever its mode in the folder; a file that can't be
+/// read is named, the others sent all the same.
 #[cfg(all(feature = "postgres", unix))]
 #[test]
 fn postgres_keeps_modes_and_names_unreadable_files() {
@@ -777,21 +1286,26 @@ fn postgres_keeps_modes_and_names_unreadable_files() {
     let s = Store::open_postgres(&cfg).unwrap();
     let a = TempDir::new("kv-pg-modes-a");
     std::fs::write(a.join("ca.key"), b"key").unwrap();
+    std::fs::write(a.join("devices.tsv"), b"d").unwrap();
     set(&a.join("ca.key"), 0o644);
-    assert_eq!(s.files_start(a.path()).unwrap(), 1);
-    set(&a.join("ca.key"), 0o600);
+    set(&a.join("devices.tsv"), 0o644);
+    assert_eq!(s.files_start(a.path()).unwrap(), 2);
+    set(&a.join("devices.tsv"), 0o600);
     assert_eq!(s.files_sync(a.path()).unwrap(), 1);
     assert_eq!(s.files_sync(a.path()).unwrap(), 0);
     let b = TempDir::new("kv-pg-modes-b");
-    assert_eq!(s.files_start(b.path()).unwrap(), 1);
+    assert_eq!(s.files_start(b.path()).unwrap(), 2);
     assert_eq!(mode(&b.join("ca.key")), 0o600);
+    assert_eq!(mode(&b.join("devices.tsv")), 0o600);
     // A restore: the same data in the folder, its mode as it was kept.
     set(&b.join("ca.key"), 0o644);
+    set(&b.join("devices.tsv"), 0o644);
     if let Kept::Pg(p) = &s.0.kept {
         p.mark_restored().unwrap();
     }
     s.files_start(b.path()).unwrap();
     assert_eq!(mode(&b.join("ca.key")), 0o600);
+    assert_eq!(mode(&b.join("devices.tsv")), 0o600);
     s.clear_restored().unwrap();
 
     std::fs::write(a.join("closed.txt"), b"x").unwrap();
@@ -1338,6 +1852,66 @@ fn postgres_seals_the_state_folders_files_under_a_key() {
     drop_schema(&s);
 }
 
+/// The database's mark that the files are sealed taken out (or made to allow rows in the
+/// clear), and a file of one's own put in: the start is refused and the folder stays as it is,
+/// with the key and without. The application that says so has them taken and sealed again.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_refuses_rows_no_longer_marked_sealed() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let a = TempDir::new("kv-pg-unmarked");
+    std::fs::write(a.join("users.json"), b"{}").unwrap();
+    let keyed = cfg.clone().files_key([7u8; 32], None);
+    let s = Store::open_postgres(&keyed).unwrap();
+    s.files_start(a.path()).unwrap();
+    // (Started again: known to the folder from the first start on.)
+    s.files_start(a.path()).unwrap();
+    let check = crate::files::Sealer::new(&[7u8; 32]).check().to_owned();
+    let Kept::Pg(p) = &s.0.kept else {
+        panic!("postgres expected")
+    };
+    p.on_writer(|c| {
+        let (data, sum) = (b"theirs".to_vec(), crate::files::sha256(b"theirs"));
+        c.execute(
+            "UPDATE files SET data = $1, sha256 = $2 WHERE path = 'users.json'",
+            &[&data, &sum],
+        )?;
+        c.execute(
+            "INSERT INTO meta (key, value) VALUES ('restored', '1') \
+             ON CONFLICT (key) DO NOTHING",
+            &[],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    for mark in ["", &format!("{check}+")] {
+        let mark = mark.to_owned();
+        p.on_writer(move |c| {
+            c.execute("DELETE FROM meta WHERE key = 'files_sealed'", &[])?;
+            if !mark.is_empty() {
+                c.execute(
+                    "INSERT INTO meta (key, value) VALUES ('files_sealed', $1)",
+                    &[&mark],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let e = s.files_start(a.path()).unwrap_err();
+        assert!(e.to_string().contains("no longer marked so"), "{e}");
+        assert_eq!(std::fs::read(a.join("users.json")).unwrap(), b"{}");
+        assert_eq!(file_rows(&s)["users.json"], b"theirs");
+    }
+    drop(s);
+    let s = Store::open_postgres(&keyed.files_seal_again(true)).unwrap();
+    s.files_start(a.path()).unwrap();
+    assert_eq!(std::fs::read(a.join("users.json")).unwrap(), b"theirs");
+    assert!(file_rows(&s)["users.json"].starts_with(b"IDNSEAL1"));
+    drop_schema(&s);
+}
+
 /// An error the server answers with comes with its own words, not the client's "db
 /// error".
 #[cfg(feature = "postgres")]
@@ -1573,4 +2147,58 @@ fn postgres_gone_without_a_word_is_noticed_in_seconds() {
     assert_eq!(s.unreachable_since_ms(), None);
     assert_eq!(s.read(|r| r.get(COUNTS, "a")).unwrap(), Some(4));
     drop_schema(&s);
+}
+
+/// A schema whose table another program holds locked: opening the store fails after the
+/// statement timeout (it waited as long as the other's transaction stayed open, and a stop
+/// during a start with it).
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_a_locked_schema_check_ends_at_the_statement_timeout() {
+    use std::time::{Duration, Instant};
+    let Some(url) = idn_common::testing::need_value("postgres", "IDN_TEST_POSTGRES") else {
+        return;
+    };
+    let schema = format!("idn_held_{}", idn_open_protocol::random::token_hex(6));
+    let cfg = PgConfig::new(&url, &schema).unwrap().migrate(true);
+    drop(Store::open_postgres(&cfg).unwrap());
+    let c: postgres::Config = super::pgtls::settings(&url).unwrap().url.parse().unwrap();
+    let mut other = c.connect(postgres::NoTls).unwrap();
+    other
+        .batch_execute(&format!("BEGIN; LOCK TABLE \"{schema}\".meta"))
+        .unwrap();
+    // SAFETY: test-only; another store opened meanwhile gets a shorter timeout, no more.
+    unsafe { std::env::set_var("IDN_STORE_STATEMENT_TIMEOUT", "2") };
+    let began = Instant::now();
+    let e = Store::open_postgres(&cfg).map(drop).unwrap_err();
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("IDN_STORE_STATEMENT_TIMEOUT") };
+    assert!(began.elapsed() >= Duration::from_secs(1), "{e}");
+    assert!(began.elapsed() < Duration::from_secs(20), "{e}");
+    other.batch_execute("ROLLBACK").unwrap();
+    drop_schema(&Store::open_postgres(&cfg).unwrap());
+}
+
+/// Since when the store fails: its own errors alone, the reads and the writes apart.
+#[test]
+fn a_failing_store_says_since_when() {
+    const T: Table<u64, str> = Table::new("t_failing");
+    let d = TempDir::new("kv-failing");
+    let s = Store::open_redb(&d.join("a.redb")).unwrap();
+    let probe = s.probe();
+    let fail = |why: &str| s.write(|_| Err::<(), _>(std::io::Error::other(why.to_owned())));
+    // A caller's own error isn't the store's.
+    fail("no such machine").unwrap_err();
+    assert_eq!(s.failing_since_ms(), None);
+    fail("database: no space left").unwrap_err();
+    let since = s.failing_since_ms().expect("failing");
+    assert_eq!(probe.failing_since_ms(), Some(since));
+    // Neither a read that works nor another failure moves it.
+    s.read(|r| r.get(T, &1)).unwrap();
+    fail("database: no space left").unwrap_err();
+    assert_eq!(s.failing_since_ms(), Some(since));
+    s.write(|w| w.create_table(T)).unwrap();
+    assert_eq!(s.failing_since_ms(), None);
+    drop(s);
+    assert_eq!(probe.failing_since_ms(), None);
 }

@@ -93,8 +93,12 @@ fn input(src: &Source, cfg: &CaptureConfig) -> io::Result<Input> {
                 // GPU, downloaded for us.
                 // A display's id (it keeps it when Windows renumbers the monitors): where it
                 // is now; else a position.
+                let display = crate::screens::resolve(which);
+                if let Some(why) = display.as_ref().and_then(|d| d.not_captured()) {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, why));
+                }
                 let n = if crate::screens::is_id(which) {
-                    crate::screens::resolve(which)
+                    display
                         .map(|d| d.position - 1)
                         .ok_or_else(|| not_connected(which))?
                 } else {
@@ -405,6 +409,25 @@ pub struct Capture {
     pub what: String,
     /// Why its thread ended, once it has.
     over: Option<String>,
+    /// When the device last gave something ([`mark`]); `None` for a screen share, which
+    /// gives nothing while the screen is still.
+    heard: Option<Arc<AtomicU64>>,
+}
+
+/// A device that gives nothing for this long has stopped.
+const DEVICE_QUIET: Duration = Duration::from_secs(10);
+
+/// Milliseconds on this machine's own clock, for [`Capture::heard`].
+fn mark() -> u64 {
+    idn_open_protocol::ptp::mono_ns() as u64 / 1_000_000
+}
+
+/// Why a capture whose device last gave something at `heard` ([`mark`]) has ended at `now`:
+/// a driver that hangs holds the read, and its thread never says so.
+fn quiet_for(heard: u64, now: u64) -> Option<String> {
+    let quiet = Duration::from_millis(now.saturating_sub(heard));
+    let secs = DEVICE_QUIET.as_secs();
+    (quiet > DEVICE_QUIET).then(|| format!("no pictures for {secs} s"))
 }
 
 /// Why the capture's `thread` ended, once it has: kept in `over`, so it is said however
@@ -460,8 +483,10 @@ impl Capture {
         let output = Arc::new(Output::new(publisher, out)?);
         let stop = Arc::new(AtomicBool::new(false));
         let sent = Arc::new(AtomicU64::new(0));
+        let heard = Arc::new(AtomicU64::new(mark()));
         let thread = {
             let (output, stop, sent) = (output.clone(), stop.clone(), sent.clone());
+            let heard = heard.clone();
             let game = cfg.game;
             // A screen's pictures are opaque whatever their format says (Windows: BGRA).
             let screen = matches!(src, Source::Screen(_));
@@ -483,6 +508,7 @@ impl Capture {
                         let Some(p) = demux.read()? else {
                             return Err(io::Error::other("the device stopped"));
                         };
+                        heard.store(mark(), Ordering::Relaxed);
                         if p.stream != v_idx {
                             continue;
                         }
@@ -534,6 +560,14 @@ impl Capture {
                                     }
                                 }
                             }
+                            // Nothing takes it: not converted. (For games each frame comes
+                            // once, so the last one before a still screen is always made.)
+                            let (w, h) = frame.size();
+                            if !game && output.picture_rests(w, h) {
+                                sent.fetch_add(1, Ordering::Relaxed);
+                                last_ok = Instant::now();
+                                continue;
+                            }
                             let mut planar = if screen {
                                 crate::player::screen_to_planar(frame, &mut scaler, &mut scaled)?
                             } else {
@@ -566,6 +600,7 @@ impl Capture {
             sent,
             what,
             over: None,
+            heard: Some(heard),
         })
     }
 
@@ -630,6 +665,7 @@ impl Capture {
                         sent,
                         what,
                         over: None,
+                        heard: None,
                     });
                 }
                 Err(e) => {
@@ -679,6 +715,7 @@ impl Capture {
             sent,
             what,
             over: None,
+            heard: None,
         })
     }
 
@@ -716,13 +753,13 @@ impl Capture {
         None
     }
 
-    /// Pictures sent so far.
+    /// Pictures sent so far, those left unmade while nothing took them among them.
     pub fn sent(&self) -> u64 {
         self.sent.load(Ordering::Relaxed)
     }
 
-    /// `Some` once the capture has ended (the device went away): why, at every call from
-    /// then on.
+    /// `Some` once the capture has ended (the device went away, or gives nothing any more):
+    /// why, at every call from then on.
     pub fn ended(&mut self) -> Option<String> {
         #[cfg(target_os = "linux")]
         if let Some(s) = &self.share {
@@ -732,7 +769,11 @@ impl Capture {
         if let Some(d) = &self.direct {
             return d.ended();
         }
-        thread_ended(&mut self.thread, &mut self.over)
+        thread_ended(&mut self.thread, &mut self.over).or_else(|| {
+            let heard = self.heard.as_ref()?.load(Ordering::Relaxed);
+            self.over = quiet_for(heard, mark());
+            self.over.clone()
+        })
     }
 }
 

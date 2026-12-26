@@ -94,6 +94,8 @@ impl SiteManager {
                     serde_json::to_vec(&serde_json::json!({ "stun": stun })).unwrap_or_default(),
                 )
             }
+            // An alert of a machine with no trust connection (idn-site-manager.md §SM.7.1).
+            idn_link::alert::KIND => self.link_alert(fp, &it.payload).await,
             // The machine leaves the site (idn-link.md §L.4.4): as its `idn_leave` on the
             // trust connection, its certificates revoked and the machine free to join
             // again; the authority's `Left` marks its record and closes this link.
@@ -111,6 +113,44 @@ impl SiteManager {
 }
 
 impl SiteManager {
+    /// An alert of the machine `fp` (its link's certificate says who it is) that came over
+    /// its link: taken as one from its trust connection is, at the same rate, and answered
+    /// once it is.
+    async fn link_alert(&self, fp: &str, payload: &[u8]) -> (u8, Vec<u8>) {
+        use idn_open_protocol::trust::proto::MAX_MESSAGE;
+        if payload.len() > MAX_MESSAGE {
+            let why = Code::TooLarge.why(format_args!("an alert has {MAX_MESSAGE} bytes at most"));
+            return wire::refused(wire::ST_REFUSED, why);
+        }
+        let alert = std::str::from_utf8(payload)
+            .ok()
+            .and_then(idn_open_protocol::xml::parse)
+            .filter(|m| m.name == "idn_node_alert");
+        let Some(alert) = alert else {
+            return wire::refused(wire::ST_REFUSED, Code::BadRequest.why("not an alert"));
+        };
+        // (The journal's commit: off the runtime's workers.)
+        let (me, fp) = (self.clone(), fp.to_owned());
+        let taken = tokio::task::spawn_blocking(move || {
+            // (Revoked meanwhile, its link not closed yet: nothing of it is taken.)
+            me.still_admitted(&fp)?;
+            Ok::<_, &'static str>(me.0.authority.take_alert(&fp, &alert))
+        })
+        .await;
+        match taken {
+            Ok(Ok(true)) => (wire::ST_OK, Vec::new()),
+            Ok(Ok(false)) => wire::refused(
+                wire::ST_LATER,
+                Code::TooMany.why("too many alerts from this machine: try again later"),
+            ),
+            Ok(Err(why)) => wire::refused(wire::ST_ERROR, Code::NotAllowed.why(why)),
+            Err(_) => wire::refused(
+                wire::ST_ERROR,
+                Code::Internal.why("the alert couldn't be taken"),
+            ),
+        }
+    }
+
     /// Machine `fp` asks for a direct path to the source at `to` (`IP:port`) on another
     /// machine of the site, from its public address `addr`: the machine with that address
     /// (by its trust connection's or its link's) is offered the path and answers with its

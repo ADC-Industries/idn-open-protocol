@@ -1,6 +1,7 @@
 //! The source's settings page: its defaults and its properties.
 
 use super::*;
+use idn_plugin_kit::NetSettings;
 use idn_plugin_kit::keys::{
     ADDRESS, CODEC, DECODER, HDR, LOW_BANDWIDTH, PARALLEL, RECEIVER, SDR_WHITE, SHQ, SOURCE, TIMING,
 };
@@ -14,12 +15,36 @@ pub(super) unsafe extern "C" fn get_defaults(settings: *mut ffi::obs_data_t) {
     });
 }
 
-pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_properties_t {
-    guarded("IDN Source: get_properties", std::ptr::null_mut(), page)
+pub(super) unsafe extern "C" fn get_properties(data: *mut c_void) -> *mut ffi::obs_properties_t {
+    // SAFETY: `data` is null or the source from `create`, alive until `destroy`.
+    let s = unsafe { object::<IdnSource>(data) };
+    guarded("IDN Source: get_properties", std::ptr::null_mut(), || {
+        page(&s.map_or_else(
+            // (No source yet: as a new one has them.)
+            || NetSettings {
+                use_node: true,
+                ..Default::default()
+            },
+            network_of,
+        ))
+    })
 }
 
-/// The settings page, made anew each time it opens.
-fn page() -> *mut ffi::obs_properties_t {
+/// The network settings `s` has now.
+fn network_of(s: &IdnSource) -> NetSettings {
+    // SAFETY: our source, alive until `destroy`; its settings are a reference of our own,
+    // read before it is given back.
+    unsafe {
+        let settings = ffi::obs_source_get_settings(s.source);
+        let net = NetSettings::read(&ObsSettings::new(settings));
+        ffi::obs_data_release(settings);
+        net
+    }
+}
+
+/// The settings page, made anew each time it opens; the sources listed are those `net`
+/// finds.
+fn page(net: &NetSettings) -> *mut ffi::obs_properties_t {
     // SAFETY: a properties page made here and handed to OBS; the lists are its own;
     // NUL-ended strings that outlive each call.
     unsafe {
@@ -33,7 +58,14 @@ fn page() -> *mut ffi::obs_properties_t {
         );
         ffi::obs_property_list_add_string(list, c"(none)".as_ptr(), c"".as_ptr());
         // A one-second look at the network when the properties open.
-        for found in idn_plugin_kit::find_sources(Duration::from_secs(1)) {
+        let found = idn_plugin_kit::find_sources(Duration::from_secs(1), net);
+        if let Err(e) = &found {
+            log(
+                ffi::LOG_WARNING,
+                &format!("IDN Source: the source list: {e}"),
+            );
+        }
+        for found in found.unwrap_or_default() {
             if let Ok(name) = CString::new(found) {
                 ffi::obs_property_list_add_string(list, name.as_ptr(), name.as_ptr());
             }

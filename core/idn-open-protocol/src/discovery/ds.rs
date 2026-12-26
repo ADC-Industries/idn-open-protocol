@@ -18,6 +18,10 @@ pub const MAX_MESSAGE: usize = 4 << 20;
 /// Resolves `host[:port]` with the default port 5959. IPv6 addresses are accepted bare
 /// (`fe80::1`) or in brackets, with a port only in brackets (`[fe80::1]:5959`).
 pub fn server_addr(s: &str) -> io::Result<SocketAddr> {
+    #[cfg(test)]
+    if let Some(a) = TEST_NAMES.lock_ok().get(s) {
+        return a.ok_or_else(|| io::Error::other("no such name (a test)"));
+    }
     let full = with_default_port(s, DEFAULT_PORT);
     let addr = full
         .to_socket_addrs()?
@@ -32,6 +36,12 @@ pub fn server_addr(s: &str) -> io::Result<SocketAddr> {
     }
     Ok(addr)
 }
+
+/// Names a test says the address of, or (`None`) that they can't be looked up.
+#[cfg(test)]
+pub(crate) static TEST_NAMES: std::sync::Mutex<
+    std::collections::BTreeMap<String, Option<SocketAddr>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Server names by the address they first resolved to.
 static NAMES: std::sync::Mutex<Vec<(SocketAddr, String)>> = std::sync::Mutex::new(Vec::new());
@@ -75,19 +85,19 @@ impl<R: io::Read> MsgReader<R> {
 
     /// The next message without its NUL; `Ok(None)` at end of stream.
     pub fn read_msg(&mut self) -> io::Result<Option<Vec<u8>>> {
-        self.read_with(MAX_MESSAGE, |_| Ok(()))
+        self.read_with(MAX_MESSAGE, |_, _| Ok(()))
     }
 
     /// [`read_msg`](Self::read_msg) at most `cap` bytes long, `before` called ahead of
-    /// each read of the stream.
+    /// each read of the stream (told whether part of the message is there already).
     fn read_with(
         &mut self,
         cap: usize,
-        mut before: impl FnMut(&R) -> io::Result<()>,
+        mut before: impl FnMut(&R, bool) -> io::Result<()>,
     ) -> io::Result<Option<Vec<u8>>> {
         loop {
             if self.r.buffer().is_empty() {
-                before(self.r.get_ref())?;
+                before(self.r.get_ref(), !self.pending.is_empty())?;
             }
             let avail = match self.r.fill_buf() {
                 Ok(b) => b,
@@ -129,7 +139,7 @@ impl MsgReader<TcpStream> {
     /// `Ok(None)` at end of stream; a timeout is an error.
     pub fn read_first(&mut self, within: Duration, cap: usize) -> io::Result<Option<Vec<u8>>> {
         let end = Instant::now() + within;
-        let m = self.read_with(cap, |s| {
+        let m = self.read_with(cap, |s, _| {
             let left = end
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
@@ -138,6 +148,25 @@ impl MsgReader<TcpStream> {
         });
         self.r.get_ref().set_read_timeout(None)?;
         m
+    }
+
+    /// The next message of a connection that may say nothing for as long as it likes: once
+    /// a message has begun, all of it within `within`, and at most about `cap` bytes.
+    /// `Ok(None)` at end of stream; a timeout is an error. (A message begun and never ended
+    /// was kept, megabytes of it, for as long as the connection.)
+    pub fn read_next(&mut self, within: Duration, cap: usize) -> io::Result<Option<Vec<u8>>> {
+        let mut end = None;
+        self.read_with(cap, |s, begun| {
+            if !begun {
+                return s.set_read_timeout(None);
+            }
+            let left = end
+                .get_or_insert_with(|| Instant::now() + within)
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "message too slow"))?;
+            s.set_read_timeout(Some(left))
+        })
     }
 }
 

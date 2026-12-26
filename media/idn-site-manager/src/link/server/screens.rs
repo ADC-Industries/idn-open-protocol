@@ -34,23 +34,8 @@ impl idn_authority::NodeTraffic for TrustTraffic {
             return;
         };
         let detail: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
-        // The user recorded is the Site Manager's own, not the one the message names: a
-        // session event is the session's user while the session runs here, else (its
-        // end, after the Site Manager's stop) the station's; a chat reply the station's.
-        let user = if rest == "remote" {
-            let session = detail.get("session").and_then(|s| s.as_str()).unwrap_or("");
-            let known =
-                sm.0.screens
-                    .lock_ok()
-                    .get(session)
-                    .filter(|s| s.fp == fingerprint)
-                    .map(|s| s.user.clone());
-            known.unwrap_or_else(|| "station".to_owned())
-        } else {
-            "station".to_owned()
-        };
         let machine = sm.machine(fingerprint).map(|m| m.topic).unwrap_or_default();
-        sm.audit(&user, &machine, rest, detail);
+        sm.machine_audit(fingerprint, &machine, rest, detail);
     }
 
     fn accept_stream(
@@ -88,6 +73,9 @@ impl idn_authority::NodeTraffic for TrustTraffic {
             return;
         };
         let session = first.attr("session").unwrap_or("").to_owned();
+        if !sm.takes_pictures(&session, fingerprint) {
+            return;
+        }
         let mut r = std::io::BufReader::new(stream);
         // The same records as a link stream's, until it ends or the session does.
         while let Some((head, data)) = read_picture(&mut r) {
@@ -119,8 +107,30 @@ fn too_large(why: String) -> io::Error {
     Code::TooLarge.io_as(io::ErrorKind::InvalidInput, why)
 }
 
-/// The largest picture taken from a machine.
-const MAX_PICTURE: usize = 64 << 20;
+/// The largest picture taken from a machine, either way: well over a 4K keyframe. (A session
+/// holds a few of them while a viewer is slow: [`PICTURES_HELD`].)
+const MAX_PICTURE: usize = 8 << 20;
+
+/// Pictures held for a slow viewer at most; past it the oldest go, and it starts again at the
+/// next keyframe.
+const PICTURES_HELD: usize = 16;
+
+impl ScreenSession {
+    /// A session of `user`'s on machine `fp`, reached by `via`, with nobody watching yet.
+    pub(super) fn new(fp: String, via: &'static str, control: bool, user: &str) -> ScreenSession {
+        ScreenSession {
+            fp,
+            via,
+            frames: broadcast::channel(PICTURES_HELD).0,
+            last_keyframe: Mutex::new(None),
+            control,
+            user: user.to_owned(),
+            started_ms: wire::now_ms(),
+            viewers: std::sync::atomic::AtomicUsize::new(0),
+            streamed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
 
 /// One picture record from a blocking reader (a trust stream): its 13-byte head (keyframe
 /// flag, timestamp, length) and its H.264; `None` at the end or on a bad record.
@@ -131,9 +141,13 @@ fn read_picture(r: &mut impl std::io::Read) -> Option<([u8; 13], Vec<u8>)> {
     if len > MAX_PICTURE {
         return None;
     }
-    let mut data = vec![0u8; len];
-    r.read_exact(&mut data).ok()?;
-    Some((head, data))
+    use std::io::Read as _;
+    // (As it comes, not into a buffer of the size claimed.)
+    let mut data = Vec::new();
+    std::io::Read::take(&mut *r, len as u64)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() == len).then_some((head, data))
 }
 
 impl SiteManager {
@@ -289,7 +303,6 @@ impl SiteManager {
         user: &str,
     ) -> io::Result<(String, u64, u64)> {
         let session = idn_open_protocol::random::token_hex(16);
-        let (frames, _) = broadcast::channel(16);
         let control = params
             .get("control")
             .and_then(|c| c.as_bool())
@@ -301,16 +314,7 @@ impl SiteManager {
         let via = self.remote_via(fp).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "the machine isn't connected")
         })?;
-        let sess = Arc::new(ScreenSession {
-            fp: fp.to_owned(),
-            via,
-            frames,
-            last_keyframe: Mutex::new(None),
-            control,
-            user: user.to_owned(),
-            started_ms: wire::now_ms(),
-            viewers: std::sync::atomic::AtomicUsize::new(0),
-        });
+        let sess = Arc::new(ScreenSession::new(fp.to_owned(), via, control, user));
         self.0.screens.lock_ok().insert(session.clone(), sess);
         let mut body = params;
         if let Some(o) = body.as_object_mut() {
@@ -454,9 +458,9 @@ impl SiteManager {
     }
 
     /// Ends a screen session no person stopped (its last viewer left, none came, the
-    /// machine's stream ended): audited under the session's own user, with `reason` (it
+    /// machine's stream ended, its viewer's right to it is gone): audited under the session's own user, with `reason` (it
     /// was audited with the reason as the user, and who held the session lost).
-    async fn end_screen(&self, session: &str, reason: &str) {
+    pub(in crate::link) async fn end_screen(&self, session: &str, reason: &str) {
         let sess = self.0.screens.lock_ok().remove(session);
         let Some(sess) = sess else {
             return;
@@ -569,13 +573,7 @@ impl SiteManager {
         session: String,
         r: idn_link::transport::Recv,
     ) {
-        let ours = self
-            .0
-            .screens
-            .lock_ok()
-            .get(&session)
-            .is_some_and(|s| s.fp == fp);
-        if !ours {
+        if !self.takes_pictures(&session, fp) {
             return;
         }
         self.relay_pictures(&session, r).await;
@@ -585,7 +583,22 @@ impl SiteManager {
         }
     }
 
-    async fn relay_pictures(&self, session: &str, mut r: idn_link::transport::Recv) {
+    /// Whether a stream of pictures of `session` that machine `fp` opened is taken: the
+    /// session is on that machine, and this is the first. (Each held a picture of its own, and
+    /// a machine could open any number.)
+    fn takes_pictures(&self, session: &str, fp: &str) -> bool {
+        use std::sync::atomic::Ordering;
+        let screens = self.0.screens.lock_ok();
+        screens
+            .get(session)
+            .is_some_and(|s| s.fp == fp && !s.streamed.swap(true, Ordering::Relaxed))
+    }
+
+    async fn relay_pictures(
+        &self,
+        session: &str,
+        mut r: impl tokio::io::AsyncRead + Unpin + std::marker::Send,
+    ) {
         use tokio::io::AsyncReadExt;
         loop {
             let mut head = [0u8; 13];
@@ -596,8 +609,10 @@ impl SiteManager {
             if len > MAX_PICTURE {
                 break;
             }
-            let mut data = vec![0u8; len];
-            if r.read_exact(&mut data).await.is_err() {
+            // (As it comes, not into a buffer of the size claimed.)
+            let mut data = Vec::new();
+            let read = (&mut r).take(len as u64).read_to_end(&mut data).await;
+            if read.is_err() || data.len() != len {
                 break;
             }
             if !self.relay_picture(session, &head, &data) {
@@ -755,17 +770,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let (frames, _) = broadcast::channel(16);
-        let sess = ScreenSession {
-            fp: "ab".repeat(32),
-            via: "link",
-            frames,
-            last_keyframe: Mutex::new(None),
-            control: true,
-            user: "sam".into(),
-            started_ms: wire::now_ms(),
-            viewers: std::sync::atomic::AtomicUsize::new(0),
-        };
+        let sess = ScreenSession::new("ab".repeat(32), "link", true, "sam");
         sm.0.screens.lock_ok().insert("s1".into(), Arc::new(sess));
         // Listed with its machine's topic (none: no record of it here).
         let listed = sm.screens();
@@ -787,6 +792,49 @@ mod tests {
             .expect("its end audited");
         assert_eq!(end["user"], "sam");
         assert_eq!(end["detail"]["reason"], "viewer left");
+        sm.shutdown().await;
+    }
+
+    /// A machine has one stream of pictures a session, whichever way it opens another, and a
+    /// picture over the largest ends it, both ways.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sessions_pictures_are_bounded() {
+        let d = idn_common::testing::TempDir::new("idn-sm-screen-bound");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let fp = "ab".repeat(32);
+        let sess = ScreenSession::new(fp.clone(), "link", true, "sam");
+        let mut seen = sess.frames.subscribe();
+        sm.0.screens.lock_ok().insert("s1".into(), Arc::new(sess));
+        assert!(!sm.takes_pictures("s1", &"cd".repeat(32)), "another's");
+        assert!(sm.takes_pictures("s1", &fp));
+        assert!(!sm.takes_pictures("s1", &fp), "a second stream");
+        let picture = |claimed: usize, sent: usize| {
+            let mut b = vec![1u8; 9];
+            b.extend_from_slice(&(claimed as u32).to_le_bytes());
+            b.resize(13 + sent, 7);
+            b
+        };
+        // One whole, one over the largest, one after it: the first alone is taken.
+        let mut all = picture(100, 100);
+        all.extend(picture(MAX_PICTURE + 1, 0));
+        all.extend(picture(100, 100));
+        sm.relay_pictures("s1", &all[..]).await;
+        assert_eq!(seen.try_recv().unwrap().len(), 109);
+        assert!(seen.try_recv().is_err());
+        let mut r = &all[..];
+        assert_eq!(read_picture(&mut r).unwrap().1.len(), 100);
+        assert!(read_picture(&mut r).is_none());
+        // One cut short.
+        assert!(read_picture(&mut &picture(100, 50)[..]).is_none());
         sm.shutdown().await;
     }
 

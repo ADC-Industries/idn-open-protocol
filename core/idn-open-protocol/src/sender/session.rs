@@ -37,6 +37,8 @@ pub(super) struct SessionStart {
     pub(super) mc_demand: Arc<Mutex<(usize, usize)>>,
     pub(super) cache: Arc<EncodeCache>,
     pub(super) client: Arc<ClientShared>,
+    /// The output's sessions without credentials, on one that has some to ask for.
+    pub(super) unproven: Arc<std::sync::atomic::AtomicUsize>,
     /// The IDN link it came over, if it did (§E.11).
     pub(super) link: Option<LinkSession>,
 }
@@ -96,6 +98,7 @@ fn serve_inner(start: SessionStart, set_mc: &mut dyn FnMut(Option<bool>)) -> io:
         mc_demand: _,
         cache,
         client,
+        unproven,
         link,
     } = start;
     let cache: &EncodeCache = &cache;
@@ -118,6 +121,28 @@ fn serve_inner(start: SessionStart, set_mc: &mut dyn FnMut(Option<bool>)) -> io:
     let version = announcement(&cfg, cache, link.is_some());
     let (sock, secure, session_creds, peer_version, pre) =
         start_control(sock, &link, &cfg, &version, peer)?;
+    // Those that prove nothing leave some places to those that do.
+    let _unproven = match Unproven::take(
+        &unproven,
+        cfg.secure.is_some()
+            && session_creds.is_none()
+            && !crate::machine::is_this_machine(peer.ip()),
+    ) {
+        Ok(u) => u,
+        Err(why) => {
+            match &link {
+                Some(l) => l.conn.close(crate::link::code::REFUSED, why),
+                None if peer_version
+                    .as_ref()
+                    .is_some_and(|v| v.attr("x_idn_ext").is_some()) =>
+                {
+                    crate::secure::tell_refused(&sock, why)
+                }
+                None => {}
+            }
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+        }
+    };
     let link_conn = link.as_ref().map(|l| l.conn.clone());
     // The receiving device, for slowing file transfers with it (§E.12.5): known on a
     // link (an enrolled device's link key is its site-trust identity).
@@ -182,6 +207,32 @@ fn serve_inner(start: SessionStart, set_mc: &mut dyn FnMut(Option<bool>)) -> io:
     )
 }
 
+/// A session without credentials counted, until dropped.
+pub(super) struct Unproven(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Unproven {
+    /// Counts one where `counts`; refused past [`MAX_UNPROVEN`](super::MAX_UNPROVEN).
+    pub(super) fn take(
+        held: &Arc<std::sync::atomic::AtomicUsize>,
+        counts: bool,
+    ) -> Result<Option<Unproven>, &'static str> {
+        if !counts {
+            return Ok(None);
+        }
+        let u = Unproven(held.clone());
+        if held.fetch_add(1, Ordering::Relaxed) >= super::MAX_UNPROVEN {
+            return Err("the places left are for receivers with the site's credentials");
+        }
+        Ok(Some(u))
+    }
+}
+
+impl Drop for Unproven {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// The control connection's start: on a link, `ndi_version` inside the link's TLS; with a
 /// site key, the plain-text start that decides on encryption (§E.8.3); else `ndi_version`
 /// in the clear (§1.4). Gives the stream to go on with, whether the session is encrypted,
@@ -206,8 +257,14 @@ fn start_control(
         (Some(ls), _) => {
             let mut sock = sock;
             sock.write_all(&Frame::text(kind::CONTROL, 0, version).encode())?;
-            if let Some(crate::secure::Creds::Device(_, e)) = ls.mode.creds() {
-                e.track_session(&ls.peer_cert, &sock, true)?; // a revocation ends it (§E.10.6)
+            match ls.mode.creds() {
+                // A revocation ends it (§E.10.6).
+                Some(crate::secure::Creds::Device(_, e)) => {
+                    e.track_session(&ls.peer_cert, &sock, true)?;
+                }
+                // Removing the link ends it (§E.28).
+                Some(crate::secure::Creds::Pair(_, _, Some(lease))) => lease.track(&sock),
+                _ => {}
             }
             crate::log::log(&format!(
                 "receiver {peer}: session over the IDN link (mode {})",
@@ -268,6 +325,7 @@ fn frame_loop<'a>(
         slow_path,
         sound: VecDeque::new(),
     };
+    let mut alone = super::alone::SoundAlone::new();
     while !stop.load(Ordering::Relaxed) && !heard.closed.load(Ordering::Relaxed) {
         fl.send_group_keys(cx)?;
         if upgrade_check.elapsed() >= Duration::from_secs(1) {
@@ -285,12 +343,19 @@ fn frame_loop<'a>(
         let Some(wn) = wants_now(cx, heard) else {
             continue;
         };
+        // (Real-time while this receiver gets sound alone; a picture is encoded here.)
+        alone.frame(wn.video && has_picture(&f));
         fl.serve_frame(cx, f, wn, set_mc)?;
     }
     if let Some(Path::Quic { stop, .. }) = &fl.path {
         stop.store(true, Ordering::Relaxed);
     }
     Ok(())
+}
+
+/// Whether `f` has a picture, in any form.
+fn has_picture(f: &MediaFrame) -> bool {
+    f.width > 0 || !f.planes.is_empty() || f.hx_video.is_some()
 }
 
 /// The frames coming from the output for this receiver: sound joined into bigger packets
@@ -320,7 +385,10 @@ pub(super) fn sound_sent_before(
     {
         return true;
     }
-    if sent.len() >= FrameQueue::MAX {
+    // (A block everyone let go of can't come again: only those still waiting somewhere
+    // are kept, as many as a queue may hold.)
+    sent.retain(|s| s.strong_count() > 0);
+    if sent.len() >= FrameQueue::SOUND_BLOCKS {
         sent.pop_front();
     }
     sent.push_back(Arc::downgrade(f));
@@ -397,7 +465,8 @@ impl Incoming {
         if let Some(f) = self.ready.pop_front() {
             return Next::Frame(f);
         }
-        let Some(f) = cx.frames.0.recv_timeout(Duration::from_millis(200)) else {
+        let wait = self.bundle.wait().unwrap_or(Duration::from_millis(200));
+        let Some(f) = cx.frames.0.recv_timeout(wait) else {
             // Nothing for a while: sound held for joining goes now.
             if let Some(f) = self.bundle.flush() {
                 self.ready.push_back(f);
@@ -499,6 +568,7 @@ impl<'a> FrameLoop<'a> {
                 offered: None,
                 switched: (0, false, false),
                 waiting: None,
+                sound_sent: None,
             },
             offered: 0,
             hx_started: false,
@@ -535,6 +605,18 @@ impl<'a> FrameLoop<'a> {
         set_mc: &mut dyn FnMut(Option<bool>),
     ) -> io::Result<()> {
         let client = cx.client;
+        // A smaller size, of the few this output makes (judged on the source's own size, as
+        // the encoder is chosen).
+        let from = match self.coding.source {
+            s if f.hx_video.is_some() && s != (0, 0) => s,
+            _ => (f.width, f.height),
+        };
+        if let Some(asked) = wn.size
+            && f.width > 0
+            && fit_size(from, &wn) != from
+        {
+            wn.size = Some(cx.cache.sizes.given(asked));
+        }
         let changed = self.current.as_ref().is_none_or(|c| {
             c.quic != wn.quic
                 || c.udp != wn.udp
@@ -764,6 +846,11 @@ impl<'a> FrameLoop<'a> {
             .filter(|_| regions_ok)
             .and_then(|r| r.pending.as_ref())
             .map(|p| p.whole);
+        if msgs.iter().any(|(video, _)| !video) {
+            // (A time left to the library names no block.)
+            self.rings.sound_sent =
+                Some(f.timecode).filter(|&t| t != crate::frame::TIMECODE_SYNTHESIZE);
+        }
         video_sent &= send_on_path(
             cx,
             self.path.as_mut().unwrap(),

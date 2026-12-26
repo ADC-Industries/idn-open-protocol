@@ -12,19 +12,25 @@
 //! - an address proven first (a Retry), so a forged source costs one packet;
 //! - at most [`DoorLimits::handshakes`] connections being set up at once, and
 //!   [`DoorLimits::handshakes_per_address`] from one address (an IPv6 address counted by
-//!   its /64: one host has a whole /64 to pick from), each counted until its service drops
-//!   the [`Arrival::counted`] (at once for mutual TLS, after sign-in for others);
-//! - the handshake within [`DoorLimits::handshake_timeout`];
+//!   its /64: one host has a whole /64 to pick from; and twice that by its /48), each counted
+//!   until its service drops the [`Arrival::counted`] (at once for mutual TLS, after sign-in
+//!   for others). Once half are taken an address gets a quarter of its share, and the last
+//!   quarter is kept for the addresses a client with a certificate connected from lately
+//!   ([`idn_web::shares`]): eight addresses held every place, and nobody else got in;
+//! - the handshake within [`DoorLimits::handshake_timeout`], or [`CROWDED_TIMEOUT`] while
+//!   half of the places are taken;
 //! - strict QUIC limits until its ALPN is known ([`DoorLimits::start`]), then the
 //!   service's own ([`Service::limits`]).
 
+use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use idn_common::sync::LockOk;
+use idn_web::shares::{Peer, Shares};
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -115,9 +121,10 @@ pub struct DoorLimits {
     pub handshakes: usize,
     /// ... and from one address (IPv6: one /64).
     pub handshakes_per_address: usize,
-    /// ... and for one site of a door several share (connections set up or not yet
-    /// signed in, counted from the end of the handshake), so that one site's rush can't
-    /// use up the door. One more is closed with [`BUSY`]: the client tries again soon.
+    /// ... and for one service of one site of a door several share (connections set up or
+    /// not yet signed in, counted from the end of the handshake), so that one site's rush
+    /// can't use up the door, nor its silent Voice connections keep its machines out. One
+    /// more is closed with [`BUSY`]: the client tries again soon.
     pub handshakes_per_site: usize,
     /// A handshake not finished by then: dropped.
     pub handshake_timeout: Duration,
@@ -167,10 +174,10 @@ pub struct Arrival {
 }
 
 /// One connection counted against the door's limits until dropped (see
-/// [`Arrival::counted`]): the shared per-address counter's slot (an IPv6 address counted
-/// by its /64) and, on a door several sites share, its site's.
+/// [`Arrival::counted`]): its address's place ([`idn_web::shares`]) and, on a door several
+/// sites share, its site's service's.
 pub struct Counted {
-    _address: idn_web::limits::ConnSlot,
+    _address: idn_web::shares::Share,
     _site: Option<SiteSlot>,
 }
 
@@ -179,47 +186,53 @@ pub struct Counted {
 /// again soon and doesn't count it as QUIC failing ([`crate::upgrade::Busy`]).
 pub const BUSY: u32 = crate::upgrade::BUSY;
 
-/// What the door counts by site: the connections not yet signed in now, and those it
-/// turned away.
+/// What the door counts by site: the connections not yet signed in now (by service), and
+/// those it turned away.
 #[derive(Default)]
 struct Sites {
-    busy: std::collections::HashMap<String, usize>,
-    refused: std::collections::HashMap<String, u64>,
+    busy: HashMap<(String, &'static str), usize>,
+    refused: HashMap<String, u64>,
     /// Handshakes that named a site the door has no service for.
     unknown: u64,
 }
 
-/// One connection counted for its site until dropped.
+/// One connection counted for its site's service until dropped.
 struct SiteSlot {
     sites: Arc<Mutex<Sites>>,
-    site: String,
+    of: (String, &'static str),
 }
 
 impl Drop for SiteSlot {
     fn drop(&mut self) {
         let mut s = self.sites.lock_ok();
-        if let Some(n) = s.busy.get_mut(&self.site) {
+        if let Some(n) = s.busy.get_mut(&self.of) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                s.busy.remove(&self.site);
+                s.busy.remove(&self.of);
             }
         }
     }
 }
 
-/// A slot for one more connection of `site`, at most `most` at once; none left: counted
-/// as turned away.
-fn site_slot(sites: &Arc<Mutex<Sites>>, site: &str, most: usize) -> Option<SiteSlot> {
+/// A slot for one more connection of `site`'s `service`, at most `most` at once; none left:
+/// counted as turned away.
+fn site_slot(
+    sites: &Arc<Mutex<Sites>>,
+    site: &str,
+    service: &'static str,
+    most: usize,
+) -> Option<SiteSlot> {
+    let of = (site.to_owned(), service);
     let mut s = sites.lock_ok();
-    let n = s.busy.get(site).copied().unwrap_or(0);
+    let n = s.busy.get(&of).copied().unwrap_or(0);
     if n >= most {
         *s.refused.entry(site.to_owned()).or_default() += 1;
         return None;
     }
-    s.busy.insert(site.to_owned(), n + 1);
+    s.busy.insert(of.clone(), n + 1);
     Some(SiteSlot {
         sites: sites.clone(),
-        site: site.to_owned(),
+        of,
     })
 }
 
@@ -230,6 +243,49 @@ pub struct TurnedAway {
     pub busy: u64,
     /// Handshakes on the whole door that named a site it has no service for.
     pub unknown_site: u64,
+    /// Connections on the whole door refused before their handshake: no place for them (its
+    /// limits in all or an address's).
+    pub refused: u64,
+}
+
+/// How long a handshake may take while half of the door's places are taken.
+pub const CROWDED_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long an address a client with a certificate connected from is known for.
+const KNOWN_FOR: Duration = Duration::from_secs(24 * 3600);
+/// The addresses known at most (past it, the ones longest not seen go).
+const KNOWN_MOST: usize = 4096;
+
+/// The addresses clients with a certificate connected from lately, and when last.
+#[derive(Default)]
+struct Known(HashMap<IpAddr, Instant>);
+
+impl Known {
+    fn saw(&mut self, ip: IpAddr, now: Instant) {
+        self.0.insert(address_key(ip), now);
+        if self.0.len() > KNOWN_MOST {
+            self.0
+                .retain(|_, at| now.saturating_duration_since(*at) < KNOWN_FOR);
+        }
+        // (A few at once, so the next ones needn't look again.)
+        if self.0.len() > KNOWN_MOST {
+            let mut times: Vec<Instant> = self.0.values().copied().collect();
+            times.sort_unstable();
+            let from = times[KNOWN_MOST / 16];
+            self.0.retain(|_, at| *at > from);
+        }
+    }
+
+    fn peer(&self, ip: IpAddr, now: Instant) -> Peer {
+        let known = self
+            .0
+            .get(&address_key(ip))
+            .is_some_and(|at| now.saturating_duration_since(*at) < KNOWN_FOR);
+        match known {
+            true if !ip.to_canonical().is_loopback() => Peer::Known(ip),
+            _ => idn_web::shares::from_address(ip),
+        }
+    }
 }
 
 /// What one address is counted as (the shared rule).
@@ -246,6 +302,7 @@ pub struct Door {
     socket: Arc<SharedUdp>,
     services: Arc<Mutex<Vec<Entry>>>,
     limits: DoorLimits,
+    places: Shares,
     sites: Arc<Mutex<Sites>>,
     /// The last QUIC config made (its retry-token key stays for the door's life), and the
     /// services' TLS kept.
@@ -287,10 +344,12 @@ impl Door {
         let services: Arc<Mutex<Vec<Entry>>> = Arc::default();
         let base: Base = Arc::default();
         let sites: Arc<Mutex<Sites>> = Arc::default();
+        let places = Shares::new(limits.handshakes, limits.handshakes_per_address);
         tokio::spawn(accepting(
             endpoint.clone(),
             services.clone(),
             limits,
+            places.clone(),
             base.clone(),
             sites.clone(),
         ));
@@ -299,6 +358,7 @@ impl Door {
             socket,
             services,
             limits,
+            places,
             sites,
             base,
         })
@@ -361,8 +421,9 @@ impl Door {
             .collect()
     }
 
-    /// What the door turned away: `site`'s connections closed for its handshake limit,
-    /// and the handshakes on the whole door that named a site it doesn't serve.
+    /// What the door turned away: `site`'s connections closed for its handshake limit, and
+    /// on the whole door the handshakes that named a site it doesn't serve and the
+    /// connections there was no place for.
     pub fn turned_away(&self, site: &str) -> TurnedAway {
         let s = self.sites.lock_ok();
         TurnedAway {
@@ -372,6 +433,7 @@ impl Door {
                 .copied()
                 .unwrap_or(0),
             unknown_site: s.unknown,
+            refused: self.places.refused(),
         }
     }
 
@@ -397,7 +459,38 @@ impl Door {
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"closed");
     }
+
+    /// [`close`](Self::close), then waits up to `within` for the closes to have gone out
+    /// and every connection to have ended: its port is free once the door and what holds
+    /// it are dropped after this.
+    pub async fn closed(&self, within: Duration) {
+        self.close();
+        let _ = tokio::time::timeout(within, self.endpoint.wait_idle()).await;
+    }
+
+    /// [`bind`](Self::bind) that tries again for up to [`BIND_AGAIN_FOR`] while the port is
+    /// still held: a door closed a moment ago in this process lets go of its socket only
+    /// when its last task has ended. Call from within a tokio runtime with more than one
+    /// thread, or after the earlier door's tasks had their turn.
+    pub fn bind_soon(addr: SocketAddr, limits: DoorLimits) -> io::Result<Door> {
+        let until = std::time::Instant::now() + BIND_AGAIN_FOR;
+        loop {
+            match Door::bind(addr, limits) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::AddrInUse
+                        && addr.port() != 0
+                        && std::time::Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                done => return done,
+            }
+        }
+    }
 }
+
+/// How long [`Door::bind_soon`] waits for a port still held.
+pub const BIND_AGAIN_FOR: Duration = Duration::from_secs(1);
 
 impl Drop for Door {
     fn drop(&mut self) {
@@ -429,18 +522,26 @@ async fn accepting(
     ep: quinn::Endpoint,
     services: Arc<Mutex<Vec<Entry>>>,
     l: DoorLimits,
+    places: Shares,
     base: Base,
     sites: Arc<Mutex<Sites>>,
 ) {
-    let busy = idn_web::limits::ConnSlots::new(l.handshakes, l.handshakes_per_address);
+    let known: Arc<Mutex<Known>> = Arc::default();
     while let Some(incoming) = ep.accept().await {
         if !incoming.remote_address_validated() && incoming.may_retry() {
             let _ = incoming.retry();
             continue;
         }
-        let Some(counted) = busy.take(incoming.remote_address().ip()) else {
+        let from = known
+            .lock_ok()
+            .peer(incoming.remote_address().ip(), Instant::now());
+        let Some(counted) = places.take(from) else {
             incoming.refuse();
             continue;
+        };
+        let within = match counted.crowded {
+            true => l.handshake_timeout.min(CROWDED_TIMEOUT),
+            false => l.handshake_timeout,
         };
         let entries: Vec<(Arc<Service>, mpsc::Sender<Arrival>)> = services
             .lock_ok()
@@ -456,14 +557,14 @@ async fn accepting(
                 continue;
             }
         };
-        let sites = sites.clone();
+        let (sites, known) = (sites.clone(), known.clone());
         tokio::spawn(async move {
             let peer = incoming.remote_address();
             let r = async {
                 let connecting = incoming
                     .accept_with(Arc::new(cfg))
                     .map_err(io::Error::other)?;
-                tokio::time::timeout(l.handshake_timeout, connecting)
+                tokio::time::timeout(within, connecting)
                     .await
                     .map_err(|_| io::Error::other("handshake took too long"))?
                     .map_err(io::Error::other)
@@ -502,8 +603,12 @@ async fn accepting(
                 conn.close(0x10u32.into(), b"no service named");
                 return;
             };
+            // (Its certificate was checked in the handshake.)
+            if conn.peer_identity().is_some() {
+                known.lock_ok().saw(peer.ip(), Instant::now());
+            }
             let site = match &service.site {
-                Some(name) => match site_slot(&sites, name, l.handshakes_per_site) {
+                Some(name) => match site_slot(&sites, name, service.name, l.handshakes_per_site) {
                     Some(slot) => Some(slot),
                     None => {
                         conn.close(BUSY.into(), b"busy: try again");
@@ -849,7 +954,6 @@ impl ClientCertVerifier for Clients {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::IpAddr;
 
     #[test]
     fn an_ipv6_host_counts_as_its_slash_64() {
@@ -862,24 +966,50 @@ mod tests {
         assert_eq!(address_key(m), "192.0.2.7".parse::<IpAddr>().unwrap());
     }
 
+    /// Strangers' stalled handshakes from eight addresses leave room for others; an address
+    /// a client with a certificate connected from gets in even past the strangers' part, for
+    /// a day.
     #[test]
-    fn the_counts_hold_per_address_and_in_all() {
-        let l = DoorLimits {
-            handshakes: 3,
-            handshakes_per_address: 2,
-            ..Default::default()
-        };
-        let busy = idn_web::limits::ConnSlots::new(l.handshakes, l.handshakes_per_address);
-        let x: IpAddr = "2001:db8::1".parse().unwrap();
-        let y: IpAddr = "2001:db8::2".parse().unwrap();
-        let a = busy.take(x).unwrap();
-        let _b = busy.take(y).unwrap();
-        assert!(busy.take(x).is_none(), "same /64");
-        let z: IpAddr = "192.0.2.1".parse().unwrap();
-        let _c = busy.take(z).unwrap();
-        assert!(busy.take("192.0.2.2".parse().unwrap()).is_none(), "full");
-        drop(a);
-        assert!(busy.take("192.0.2.2".parse().unwrap()).is_some());
+    fn stalled_handshakes_dont_keep_a_known_address_out() {
+        let l = DoorLimits::default();
+        let places = Shares::new(l.handshakes, l.handshakes_per_address);
+        let mut known = Known::default();
+        let now = Instant::now();
+        let good: IpAddr = "198.51.100.7".parse().unwrap();
+        known.saw(good, now);
+        let ip = |n: usize| -> IpAddr { format!("192.0.2.{n}").parse().unwrap() };
+        let mut held = Vec::new();
+        for n in 0..64 {
+            held.extend(places.take(known.peer(ip(n / 8), now)));
+        }
+        let new = places
+            .take(known.peer(ip(100), now))
+            .expect("a new address");
+        assert!(new.crowded);
+        for n in 0..200 {
+            held.extend(places.take(known.peer(ip(n), now)));
+        }
+        assert!(places.take(known.peer(ip(201), now)).is_none());
+        assert!(places.take(known.peer(good, now)).is_some());
+        let later = now + KNOWN_FOR;
+        assert!(places.take(known.peer(good, later)).is_none());
+        assert_eq!(known.peer("127.0.0.1".parse().unwrap(), now), Peer::Own);
+    }
+
+    /// The addresses known are bounded, the newest kept.
+    #[test]
+    fn known_addresses_are_bounded() {
+        let mut known = Known::default();
+        let t = Instant::now();
+        let ip = |n: usize| IpAddr::from([10, (n >> 16) as u8, (n >> 8) as u8, n as u8]);
+        let last = KNOWN_MOST * 2;
+        for n in 0..=last {
+            known.saw(ip(n), t + Duration::from_millis(n as u64));
+        }
+        let now = t + Duration::from_millis(last as u64);
+        assert!(known.0.len() <= KNOWN_MOST);
+        assert_eq!(known.peer(ip(last), now), Peer::Known(ip(last)));
+        assert_eq!(known.peer(ip(0), now), Peer::Stranger(ip(0)));
     }
 
     #[derive(Debug)]
@@ -1118,18 +1248,21 @@ mod tests {
 
     /// A site's connections not yet signed in are counted to its limit, one more is
     /// turned away and counted, and a slot let go makes room; another site is not held
-    /// up by it.
+    /// up by it, nor its own other services.
     #[test]
     fn a_sites_rush_doesnt_use_up_the_door() {
         let sites: Arc<Mutex<Sites>> = Arc::default();
-        let a: Vec<_> = (0..2).map(|_| site_slot(&sites, "a", 2).unwrap()).collect();
-        assert!(site_slot(&sites, "a", 2).is_none());
-        assert!(site_slot(&sites, "a", 2).is_none());
-        let _b = site_slot(&sites, "b", 2).unwrap();
+        let slot = |site: &str, service| site_slot(&sites, site, service, 2);
+        let a: Vec<_> = (0..2).map(|_| slot("a", "voice").unwrap()).collect();
+        assert!(slot("a", "voice").is_none());
+        assert!(slot("a", "voice").is_none());
+        let _b = slot("b", "voice").unwrap();
+        let _machines = slot("a", "machine link").expect("its machines aren't held up");
         assert_eq!(sites.lock_ok().refused.get("a"), Some(&2));
         assert_eq!(sites.lock_ok().refused.get("b"), None);
         drop(a);
-        assert!(!sites.lock_ok().busy.contains_key("a"));
-        assert!(site_slot(&sites, "a", 2).is_some());
+        let of = ("a".to_owned(), "voice");
+        assert!(!sites.lock_ok().busy.contains_key(&of));
+        assert!(slot("a", "voice").is_some());
     }
 }

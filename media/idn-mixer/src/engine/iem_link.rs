@@ -2,7 +2,8 @@
 //! clock thread taps them, go out as an IDN audio output (wired listeners; multicast
 //! through `mcast/1`) and, while phones listen, as one Opus stream a channel in the
 //! flow's UDP packets (multicast on a group of the desk's own, and unicast to each phone
-//! that asked). Phones' sessions arrive on the same UDP port.
+//! that asked). Phones' sessions arrive on the same UDP port, every packet both ways
+//! tagged with a key the phone got over the desk's API ([`Hub::join`]).
 
 use super::*;
 use crate::iem::{FlowChannel, IemConfig};
@@ -12,26 +13,39 @@ use idn_open_protocol::trust::token::{self, Claims, Scope, TokenError};
 use idn_web::{TokenCheck, Who};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
 
 /// One block of the flow's channels, as the clock thread tapped them: which channels
 /// (from 0) and their samples at the desk's rate.
 pub(super) struct Block {
     pub ids: Arc<Vec<usize>>,
     pub audio: Vec<Vec<f32>>,
+    /// The site time the block was due, 100 ns (as the desk's output is stamped).
+    pub stamp: i64,
 }
 
 /// The flow thread's ends of the clock thread's channels.
 pub(super) struct FlowEnds {
     blocks: Receiver<Block>,
     spare: SyncSender<Vec<Vec<f32>>>,
+    /// Blocks each of the two holds ([`flow_blocks`]).
+    depth: usize,
 }
 
 /// Sessions at most (phones listening by multicast count too).
 const MAX_SESSIONS: usize = 256;
-/// Requests a second at most, from one address and from all (each checks a signature).
+/// Packets without a session's key answered a second at most ("subscribe again"), to one
+/// address and to all. Those with their key are not counted: none sent by others keep a
+/// phone off.
 const SUBSCRIBES_PER_IP: u32 = 5;
 const SUBSCRIBES_ALL: u32 = 50;
+/// SUBSCRIBEs a second taken from one phone.
+const SUBSCRIBES_PER_PHONE: u32 = 5;
+/// Keys kept at most, and at most for one user without a session (its oldest goes).
+const MAX_GRANTS: usize = 4 * MAX_SESSIONS;
+const GRANTS_PER_USER: usize = 32;
+/// A key without a session is kept this long: a phone back sooner needs no other.
+const GRANT_KEPT: Duration = Duration::from_secs(600);
 /// Refused tokens written to the audit a second at most (the rest only refused).
 const REFUSED_AUDITS_PER_S: u32 = 5;
 /// A live session's token is checked again this often (its user's tokens withdrawn, the
@@ -93,6 +107,8 @@ fn lapsed(check: &TokenCheck, c: &Claims) -> Option<TokenError> {
 /// A phone's session.
 struct Session {
     addr: SocketAddr,
+    /// What the AUDIO sent to it alone is tagged with (its [`Grant::key`]).
+    key: wire::Key,
     flags: u8,
     /// Its holder, for the state and the audit.
     who: Who,
@@ -105,9 +121,41 @@ struct Session {
     checked: Instant,
 }
 
+/// What a phone was given over the desk's API for its session: a key good for that session
+/// alone, not for the API nor for another phone's.
+struct Grant {
+    key: wire::Key,
+    /// Who asked, with its token's claims (the newest it showed).
+    who: Who,
+    /// The newest count of the phone's packets taken, and of the REPLYs sent.
+    heard: u64,
+    told: u64,
+    /// When it was asked for, or last had a session.
+    used: Instant,
+    /// Its SUBSCRIBEs this second.
+    asked: (Instant, u32),
+}
+
+/// What a phone's packet is, by its tag and its count.
+#[derive(Debug, PartialEq, Eq)]
+enum Proof {
+    /// The phone's own, not seen before.
+    Held,
+    /// Its own, but more SUBSCRIBEs this second than are taken.
+    Busy,
+    /// Sent before (another sending it again), or overtaken by a newer one: nothing done.
+    Again,
+    /// No key of the desk's made it (the desk started again, or it is anyone's).
+    Unknown,
+    /// As that, past what is answered.
+    Flood,
+}
+
 #[derive(Default)]
 struct Sessions {
     map: HashMap<u64, Session>,
+    /// The phones' keys, by client id.
+    grants: HashMap<u64, Grant>,
     /// Requests this second, by address and in all.
     per_ip: HashMap<IpAddr, (Instant, u32)>,
     all: Option<(Instant, u32)>,
@@ -140,10 +188,95 @@ impl Sessions {
                 .map
                 .values()
                 .filter(|s| s.flags & wire::WANT_UNICAST != 0)
-                .map(|s| s.addr)
+                .map(|s| (s.addr, s.key.clone()))
                 .collect(),
             multicast: self.multicast(),
         }
+    }
+
+    /// Whether packet `b` from `from`, naming session `client` and counted `count`, is that
+    /// phone's own.
+    fn proof(
+        &mut self,
+        b: &[u8],
+        (client, count): (u64, u64),
+        subscribe: bool,
+        from: IpAddr,
+        now: Instant,
+    ) -> Proof {
+        let Some(g) = self.grants.get_mut(&client).filter(|g| g.key.holds(b)) else {
+            return if self.admit(from, now) {
+                Proof::Unknown
+            } else {
+                Proof::Flood
+            };
+        };
+        if count <= g.heard {
+            return Proof::Again;
+        }
+        g.heard = count;
+        if subscribe {
+            if now.duration_since(g.asked.0) >= Duration::from_secs(1) {
+                g.asked = (now, 0);
+            }
+            g.asked.1 += 1;
+            if g.asked.1 > SUBSCRIBES_PER_PHONE {
+                return Proof::Busy;
+            }
+        }
+        Proof::Held
+    }
+
+    /// The key of session `client` for `who`: the one it has, else a new one. Refused when
+    /// the session is another user's (the client ids are in the state), or with too many
+    /// about.
+    fn grant(&mut self, who: &Who, client: u64, now: Instant) -> Result<wire::Key, String> {
+        if let Some(g) = self.grants.get_mut(&client) {
+            if g.who.user != who.user {
+                return Err("this client's session is another user's".into());
+            }
+            g.who = who.clone();
+            g.used = now;
+            return Ok(g.key.clone());
+        }
+        let idle: Vec<(Instant, u64)> = self
+            .grants
+            .iter()
+            .filter(|(c, g)| g.who.user == who.user && !self.map.contains_key(c))
+            .map(|(c, g)| (g.used, *c))
+            .collect();
+        if idle.len() >= GRANTS_PER_USER
+            && let Some((_, oldest)) = idle.iter().min()
+        {
+            self.grants.remove(oldest);
+        }
+        if self.grants.len() >= MAX_GRANTS {
+            return Err("too many phones ask for the IEM flow: try again later".into());
+        }
+        let key = wire::Key::new(idn_open_protocol::random::secure_random());
+        self.grants.insert(
+            client,
+            Grant {
+                key: key.clone(),
+                who: who.clone(),
+                heard: 0,
+                told: 0,
+                used: now,
+                asked: (now, 0),
+            },
+        );
+        Ok(key)
+    }
+
+    /// Keys no session uses go after [`GRANT_KEPT`].
+    fn prune_grants(&mut self, now: Instant) {
+        let map = &self.map;
+        self.grants.retain(|client, g| {
+            if map.contains_key(client) {
+                g.used = now;
+            }
+            now.duration_since(g.used) < GRANT_KEPT
+        });
     }
 
     /// Whether a refused token is written to the audit now: [`REFUSED_AUDITS_PER_S`] a
@@ -157,7 +290,7 @@ impl Sessions {
         r.1 <= REFUSED_AUDITS_PER_S
     }
 
-    /// Whether a subscribe from `ip` is taken now: [`SUBSCRIBES_PER_IP`] a second from
+    /// Whether a packet without a key from `ip` is answered now: [`SUBSCRIBES_PER_IP`] a second from
     /// one address, [`SUBSCRIBES_ALL`] in all. One address's refused requests don't use
     /// the budget of all (one machine sending 50 a second kept every phone
     /// out); a new address with the table full is refused before the table is touched
@@ -194,7 +327,7 @@ impl Sessions {
 /// new list under the sessions' lock for every frame, and took that lock twice a block).
 #[derive(Default)]
 struct Ready {
-    unicast: Vec<SocketAddr>,
+    unicast: Vec<(SocketAddr, wire::Key)>,
     multicast: usize,
 }
 
@@ -203,6 +336,9 @@ pub(super) struct Hub {
     pub cfg: IemConfig,
     /// The flow's id (random at the start, never 0).
     pub flow: u32,
+    /// What the multicast copy is tagged with (random at the start; every phone is given
+    /// it: it keeps out all but them).
+    flow_key: wire::Key,
     /// The UDP socket phones reach (sessions; unicast audio leaves from it).
     pub(super) socket: Option<Arc<UdpSocket>>,
     /// The multicast group the Opus copy goes to (port [`idn_common::ports::MCAST_IEM`]).
@@ -221,7 +357,7 @@ pub(super) struct Hub {
     /// Where the frames go, as the sessions last changed it (replaced with the sessions
     /// held; the flow thread takes only this lock, for a moment, once a block).
     ready: Mutex<Arc<Ready>>,
-    tokens: Option<Arc<TokenCheck>>,
+    pub(super) tokens: Option<Arc<TokenCheck>>,
     publisher: Publisher,
     /// The IDN output's full name, while there is one.
     source: Mutex<Option<String>>,
@@ -331,12 +467,14 @@ fn random_u64() -> u64 {
 impl Hub {
     /// Binds the UDP port (`cfg.port`; taken, another free one), picks the flow's id and
     /// multicast group, and sends the multicast copy by `interface` (the LAN's; see
-    /// [`crate::iem::multicast_interface`]).
+    /// [`crate::iem::multicast_interface`]). `rate` and `block`: the desk's.
     pub fn new(
         cfg: IemConfig,
         interface: Option<Ipv4Addr>,
         tokens: Option<Arc<TokenCheck>>,
         publisher: Publisher,
+        rate: u32,
+        block: usize,
     ) -> (Hub, FlowEnds) {
         let socket = cfg.port.and_then(|p| {
             let s = UdpSocket::bind(("0.0.0.0", p)).or_else(|e| {
@@ -381,14 +519,16 @@ impl Hub {
                 idn_common::ports::MCAST_IEM,
             )
         });
-        let (to_flow, blocks) = std::sync::mpsc::sync_channel(FLOW_BLOCKS);
-        let (spare_tx, spare) = std::sync::mpsc::sync_channel(FLOW_BLOCKS);
+        let depth = flow_blocks(rate, block);
+        let (to_flow, blocks) = std::sync::mpsc::sync_channel(depth);
+        let (spare_tx, spare) = std::sync::mpsc::sync_channel(depth);
         for _ in 0..4 {
             let _ = spare_tx.try_send(Vec::new());
         }
         let hub = Hub {
             cfg,
             flow,
+            flow_key: wire::Key::new(idn_open_protocol::random::secure_random()),
             socket,
             group,
             interface,
@@ -412,6 +552,7 @@ impl Hub {
             FlowEnds {
                 blocks,
                 spare: spare_tx,
+                depth,
             },
         )
     }
@@ -422,6 +563,20 @@ impl Hub {
             .as_ref()
             .and_then(|s| s.local_addr().ok())
             .map(|a| a.port())
+    }
+
+    /// The keys `who`'s phone session `client` works with, for the desk's API to answer
+    /// (HTTPS from the network): its own, and the multicast copy's. Asked again (a new
+    /// token), the same ones, `who` its holder from its next SUBSCRIBE.
+    pub fn join(&self, who: &Who, client: u64) -> Result<(wire::Key, wire::Key), String> {
+        if client == 0 {
+            return Err("client: the phone's own random id, not 0".into());
+        }
+        if matches!(who.scope, Scope::Bus(_)) {
+            return Err("a bus token can't take the IEM flow".into());
+        }
+        let key = self.sessions.lock_ok().grant(who, client, Instant::now())?;
+        Ok((key, self.flow_key.clone()))
     }
 
     /// The version of channel list `list`: the last one's, or the next when it differs
@@ -596,16 +751,45 @@ impl Hub {
         }
     }
 
+    /// A REPLY to session `client`, under its key (none any more: nothing sent).
     fn reply(&self, sock: &UdpSocket, to: SocketAddr, client: u64, status: Status, msg: &str) {
         let layout = self.layout.lock_ok().1;
+        let (key, count) = {
+            let mut s = self.sessions.lock_ok();
+            let Some(g) = s.grants.get_mut(&client) else {
+                return;
+            };
+            g.told += 1;
+            (g.key.clone(), g.told)
+        };
         let p = Packet::Reply(wire::Reply {
             flow: self.flow,
             client,
+            count,
             status,
             layout,
             keepalive_ms: idn_iem::KEEPALIVE_MS,
             timeout_ms: self.cfg.timeout.as_millis().min(u128::from(u16::MAX)) as u16,
+            seq: self.frames.load(Ordering::Relaxed) as u32,
             message: msg.to_owned(),
+        });
+        self.send(sock, &p.sealed(&key), to);
+    }
+
+    /// "No such session" to a sender without a key of this desk's (it started again): no
+    /// tag, as there is no key they share, and nothing of the flow's in it. The phone asks
+    /// the desk's API.
+    fn no_session(&self, sock: &UdpSocket, to: SocketAddr, client: u64) {
+        let p = Packet::Reply(wire::Reply {
+            flow: 0,
+            client,
+            count: 0,
+            status: Status::Unknown,
+            layout: 0,
+            keepalive_ms: 0,
+            timeout_ms: 0,
+            seq: 0,
+            message: String::new(),
         });
         self.send(sock, &p.to_bytes(), to);
     }
@@ -641,7 +825,7 @@ struct Flow {
     ids: Arc<Vec<usize>>,
     chans: Vec<FlowChannel>,
     layout: u16,
-    out: Option<Output>,
+    out: OutMaker,
     /// Each channel's encoder and its samples waiting for a whole frame (48 kHz).
     enc: Vec<idn_iem::codec::Encoder>,
     acc: Vec<Vec<f32>>,
@@ -652,8 +836,8 @@ struct Flow {
 }
 
 impl Flow {
-    /// The channel list, the IDN output and the encoders for the channels of `ids` (names
-    /// from the settings now).
+    /// The channel list, the IDN output (asked for) and the encoders for the channels of
+    /// `ids` (names from the settings now).
     fn relayout(&mut self, sh: &Shared, ids: &Arc<Vec<usize>>, rate: u32, block: usize) {
         let s = sh.desk.lock_ok().settings_arc();
         let chans = crate::iem::describe(&s, ids);
@@ -661,10 +845,9 @@ impl Flow {
         self.looked = Instant::now();
         let same_ids = *self.ids == **ids;
         self.ids = ids.clone();
-        if layout == self.layout && self.out.is_some() == !chans.is_empty() && same_ids {
+        if layout == self.layout && self.chans == chans && same_ids {
             return;
         }
-        let relabel = self.chans != chans;
         self.layout = layout;
         self.chans = chans;
         if !same_ids {
@@ -705,34 +888,144 @@ impl Flow {
                 }
             }
         }
-        // The IDN output: made again with the new labels (its receivers reconnect).
-        if relabel || self.out.is_none() != self.chans.is_empty() {
-            self.out = None;
-            *sh.iem.source.lock_ok() = None;
-            if !self.chans.is_empty() {
-                let name = extra_source_name(&sh.cfg.name, IEM_FLOW_NAME);
-                let cfg = OutputConfig {
-                    audio_labels: self.chans.iter().map(FlowChannel::label).collect(),
-                    roles: vec![IEM_ROLE.into()],
-                    // One stream for every wired listener (`mcast/1`), for those that ask.
-                    multicast: Some(Default::default()),
-                    ..OutputConfig::new(&name)
-                };
-                match Output::new(&sh.iem.publisher, cfg) {
-                    Ok(o) => {
-                        // Its sound: the desk's IEM channels (idn-routing.md §A.16).
-                        o.set_audio_origin(&idn_open_protocol::node::routing::AudioOrigin {
-                            kind: "desk".into(),
-                            device: sh.cfg.name.clone(),
-                            channels: self.chans.iter().map(FlowChannel::label).collect(),
-                        });
-                        *sh.iem.source.lock_ok() = Some(sh.iem.publisher.full_name(&name));
-                        self.out = Some(o);
-                    }
-                    Err(e) => idn_open_protocol::log::log(&format!(
+        let labels: Vec<String> = self.chans.iter().map(FlowChannel::label).collect();
+        // Its sound: the desk's IEM channels (idn-routing.md §A.16).
+        let origin = idn_open_protocol::node::routing::AudioOrigin {
+            kind: "desk".into(),
+            device: sh.cfg.name.clone(),
+            channels: labels.clone(),
+        };
+        self.out.ask(Wanted {
+            ids: ids.clone(),
+            labels,
+            origin,
+        });
+    }
+}
+
+/// The IDN output wanted: for the channels `ids` (none: no output), under `labels`.
+struct Wanted {
+    ids: Arc<Vec<usize>>,
+    labels: Vec<String>,
+    origin: idn_open_protocol::node::routing::AudioOrigin,
+}
+
+/// The flow's IDN output, made and closed on a thread of its own: closing one takes a tenth
+/// of a second (its receivers told, its threads waited for), and the flow's thread, which
+/// has the phones' sound too, lost blocks each time a channel was marked. Between an old
+/// one's end and the new one the flow goes on without.
+struct OutMaker {
+    out: Arc<Mutex<Option<Arc<Output>>>>,
+    ask: Option<Sender<Wanted>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OutMaker {
+    fn start(sh: &Arc<Shared>) -> OutMaker {
+        let out: Arc<Mutex<Option<Arc<Output>>>> = Arc::default();
+        let (ask, asked) = channel::<Wanted>();
+        let thread = {
+            let (sh, out) = (sh.clone(), out.clone());
+            std::thread::Builder::new()
+                .name("idn-mixer-iem-out".into())
+                .spawn(move || {
+                    keep_output(&sh, &out, &asked);
+                    // (With the flow, before the desk's publisher.)
+                    let last = out.lock_ok().take();
+                    drop(last);
+                    *sh.iem.source.lock_ok() = None;
+                })
+        };
+        let thread = thread
+            .map_err(|e| {
+                idn_open_protocol::log::log(&format!("mixer: IEM: no IDN output: {e}"));
+            })
+            .ok();
+        OutMaker {
+            out,
+            ask: Some(ask),
+            thread,
+        }
+    }
+
+    fn ask(&self, w: Wanted) {
+        if let Some(a) = &self.ask {
+            let _ = a.send(w);
+        }
+    }
+}
+
+impl Drop for OutMaker {
+    fn drop(&mut self) {
+        self.ask = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Keeps `out` as last asked for, until nobody asks any more: one that can't be made is
+/// tried again, half a second later and then less often.
+fn keep_output(sh: &Shared, out: &Mutex<Option<Arc<Output>>>, asked: &Receiver<Wanted>) {
+    let mut again =
+        idn_common::backoff::Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
+    let mut now: Arc<Vec<usize>> = Arc::default();
+    let mut missing: Option<Wanted> = None;
+    loop {
+        let next = match (&missing, again.current()) {
+            (Some(_), Some(wait)) => match asked.recv_timeout(wait) {
+                Ok(w) => Some(w),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => missing.take(),
+                Err(_) => return,
+            },
+            _ => asked.recv().ok(),
+        };
+        let Some(mut w) = next else { return };
+        // (Only the last of several.)
+        while let Ok(later) = asked.try_recv() {
+            w = later;
+        }
+        missing = None;
+        // Kept with the same channels under other names, told those (made again for a
+        // rename, its receivers lost its sound until they had reconnected).
+        let same = out.lock_ok().clone().filter(|_| w.ids == now);
+        if let Some(o) = same {
+            o.set_audio_labels(w.labels);
+            o.set_audio_origin(&w.origin);
+            continue;
+        }
+        let old = out.lock_ok().take();
+        drop(old);
+        *sh.iem.source.lock_ok() = None;
+        now = w.ids.clone();
+        if w.ids.is_empty() {
+            again.reset();
+            continue;
+        }
+        let name = extra_source_name(&sh.cfg.name, IEM_FLOW_NAME);
+        let cfg = OutputConfig {
+            audio_labels: w.labels.clone(),
+            roles: vec![IEM_ROLE.into()],
+            // One stream for every wired listener (`mcast/1`), for those that ask.
+            multicast: Some(Default::default()),
+            ..OutputConfig::new(&name)
+        };
+        match Output::new(&sh.iem.publisher, cfg) {
+            Ok(o) => {
+                again.reset();
+                o.set_audio_origin(&w.origin);
+                *sh.iem.source.lock_ok() = Some(sh.iem.publisher.full_name(&name));
+                *out.lock_ok() = Some(Arc::new(o));
+            }
+            Err(e) => {
+                // (Said at the first try.)
+                if again.current().is_none() {
+                    idn_open_protocol::log::log(&format!(
                         "mixer: IEM: the IDN output {name:?}: {e}"
-                    )),
+                    ));
                 }
+                again.next();
+                missing = Some(w);
             }
         }
     }
@@ -745,12 +1038,16 @@ pub const IEM_ROLE: &str = "iem/1";
 pub(super) const IEM_FLOW_NAME: &str = "IEM";
 
 /// Blocks the flow thread's queue holds, and its pool of spare buffers for the clock
-/// thread.
-const FLOW_BLOCKS: usize = 8;
+/// thread: 20 ms or more of them at the desk's rate, whatever the block, as the output
+/// thread's queue. (It was 8: under 3 ms of 32 samples at 96 kHz, and a block past them is
+/// lost to the ears.)
+fn flow_blocks(rate: u32, block: usize) -> usize {
+    (rate as usize / 50).div_ceil(block.max(1)).max(8)
+}
 
 /// The pool of spare buffers made ready for a new list of `chans` channels of `block`
 /// samples, here on the flow thread: those in it reshaped, then as many new ones as it
-/// holds. (The clock thread made a buffer's channels as it tapped them, and the pool
+/// holds (`depth`). (The clock thread made a buffer's channels as it tapped them, and the pool
 /// began with four empty ones: a stall of this thread, or a channel marked, allocated
 /// there.)
 fn ready_spares(
@@ -758,6 +1055,7 @@ fn ready_spares(
     back: &SyncSender<Vec<Vec<f32>>>,
     chans: usize,
     block: usize,
+    depth: usize,
 ) {
     let shape = |mut a: Vec<Vec<f32>>| {
         a.resize_with(chans, Vec::new);
@@ -767,7 +1065,7 @@ fn ready_spares(
         a
     };
     // (One at a time: the clock thread takes from the pool every block.)
-    for _ in 0..FLOW_BLOCKS {
+    for _ in 0..depth {
         let Ok(a) = pool.lock_ok().try_recv() else {
             break;
         };
@@ -775,7 +1073,7 @@ fn ready_spares(
             break;
         }
     }
-    for _ in 0..FLOW_BLOCKS {
+    for _ in 0..depth {
         if back.try_send(shape(Vec::new())).is_err() {
             break;
         }
@@ -786,20 +1084,32 @@ fn ready_spares(
 /// copied: shared sound buffers) and a buffer of the pool's handed to
 /// the clock thread in their place; else its own buffers back to the clock thread.
 fn hand_on(
-    out: &Option<Output>,
+    sh: &Shared,
+    out: &OutMaker,
     pool: &idn_open_protocol::api::SamplePool,
     spare: &SyncSender<Vec<Vec<f32>>>,
     audio: Vec<Vec<f32>>,
-    rate: u32,
+    stamp: i64,
     block: usize,
 ) {
-    let Some(o) = out else {
+    // (Never waited for: held only as another output takes its place.)
+    let out = out.out.try_lock_ok();
+    let Some(o) = out.as_deref().and_then(Option::as_ref) else {
         let _ = spare.try_send(audio);
         return;
     };
     let n = audio.len();
     let shared = audio.into_iter().map(|c| pool.share(c)).collect();
-    let _ = o.send_audio(AudioBlock::shared(rate, shared), AudioOptions::default());
+    let _ = o.send_audio(
+        AudioBlock::shared(sh.rate, shared),
+        AudioOptions {
+            paced_by_site: sh.paced_by_site.load(Ordering::Relaxed),
+            // When the block was due, as the desk's own output: this thread's lateness was
+            // measured as the source's.
+            timestamp: Some(stamp),
+            ..AudioOptions::default()
+        },
+    );
     // (Empty, with room for a block: the tap fills them.)
     let next = (0..n)
         .map(|_| {
@@ -823,13 +1133,17 @@ fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
         }
     }
     let _meters_end = MetersEnd(&sh.iem);
+    // The ears' sound: real-time as the clock that hands it the blocks (it waits for each).
+    // (Channels coded for the phones can fill its time: a pause now and then all the same.)
+    idn_common::rt::audio_this_thread();
+    let mut pause = idn_common::pause::Pause::new();
     let rate = sh.rate;
     let block = sh.desk.lock_ok().block();
     let mut f = Flow {
         ids: Arc::default(),
         chans: Vec::new(),
         layout: 0,
-        out: None,
+        out: OutMaker::start(sh),
         enc: Vec::new(),
         acc: Vec::new(),
         conv: None,
@@ -839,16 +1153,17 @@ fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
     };
     let mut frame = vec![0f32; idn_iem::FRAME_SAMPLES];
     // The buffers of blocks sent to the IDN output, back from it for the clock thread.
-    let pool = idn_open_protocol::api::SamplePool::new(4 * FLOW_BLOCKS * 16);
+    let pool = idn_open_protocol::api::SamplePool::new(4 * ends.depth * 16);
     // What a meter keeps of itself over a block (idn-iem.md §I.7.1).
     let fall =
         idn_iem::levels::meter_fall(block as f32 / rate as f32, idn_iem::levels::METER_TIME_S);
     while !sh.stop.load(Ordering::Relaxed) {
+        pause.turn();
         let b = match ends.blocks.recv_timeout(Duration::from_millis(100)) {
             Ok(b) => b,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // No channel marked now (the clock thread sends nothing): the output goes.
-                if f.out.is_some() && f.last_block.elapsed() > Duration::from_millis(500) {
+                if !f.ids.is_empty() && f.last_block.elapsed() > Duration::from_millis(500) {
                     f.relayout(sh, &Arc::default(), rate, block);
                 }
                 // (Nor meters: the phones' list empties; an empty list is what there is
@@ -865,7 +1180,7 @@ fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
             let new = *b.ids != *f.ids;
             f.relayout(sh, &b.ids, rate, block);
             if new {
-                ready_spares(&sh.iem.spare, &ends.spare, b.ids.len(), block);
+                ready_spares(&sh.iem.spare, &ends.spare, b.ids.len(), block, ends.depth);
             }
         }
         // The phones' meters, while one reads them (here, not on the clock thread).
@@ -880,7 +1195,7 @@ fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
         let (uni, multi) = (to.unicast.len(), to.multicast);
         let Some(sock) = sh.iem.socket.clone().filter(|_| uni + multi > 0) else {
             f.acc.iter_mut().for_each(Vec::clear);
-            hand_on(&f.out, &pool, &ends.spare, b.audio, rate, block);
+            hand_on(sh, &f.out, &pool, &ends.spare, b.audio, b.stamp, block);
             continue;
         };
         // To 48 kHz, onto each channel's waiting samples.
@@ -902,7 +1217,7 @@ fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
             // At another rate with no converter (said when it failed): nothing encoded.
             None => f.acc.iter_mut().for_each(Vec::clear),
         }
-        hand_on(&f.out, &pool, &ends.spare, b.audio, rate, block);
+        hand_on(sh, &f.out, &pool, &ends.spare, b.audio, b.stamp, block);
         while f
             .acc
             .first()
@@ -933,7 +1248,7 @@ fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
                     });
                 }
             }
-            let packets = wire::pack_frame(
+            let mut packets = wire::pack_frame(
                 sh.iem.flow,
                 f.layout,
                 f.seq,
@@ -944,11 +1259,14 @@ fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
             );
             f.seq = f.seq.wrapping_add(1);
             sh.iem.frames.fetch_add(1, Ordering::Relaxed);
-            for p in &packets {
+            // (Tagged in place, for the group and for each phone.)
+            for p in &mut packets {
                 if let Some(g) = sh.iem.group.filter(|_| multi > 0) {
+                    sh.iem.flow_key.seal(p);
                     sh.iem.send(&sock, p, SocketAddr::V4(g));
                 }
-                for a in &to.unicast {
+                for (a, key) in &to.unicast {
+                    key.seal(p);
                     sh.iem.send(&sock, p, *a);
                 }
             }
@@ -962,19 +1280,11 @@ fn serve(sh: &Arc<Shared>, sock: &UdpSocket) {
     let mut buf = vec![0u8; wire::MAX_PACKET + 1];
     let mut swept = Instant::now();
     while !sh.stop.load(Ordering::Relaxed) {
-        match sock.recv_from(&mut buf) {
-            Ok((n, from)) => {
-                if let Some(p) = wire::parse(&buf[..n]) {
-                    handle(sh, sock, p, from);
-                }
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            // (Windows says a phone's port closed as an error on the next receive.)
-            Err(_) => {}
+        // (Windows says a phone's port closed as an error on the next receive: none here.)
+        if let Some((n, from)) = idn_common::net::recv_or_wait(sock, &mut buf)
+            && let Some(p) = wire::parse(&buf[..n])
+        {
+            handle(sh, sock, &buf[..n], p, from);
         }
         let now = Instant::now();
         let since = now.saturating_duration_since(swept);
@@ -1011,6 +1321,7 @@ fn sweep(sh: &Shared, sock: &UdpSocket) {
     let now = Instant::now();
     s.per_ip
         .retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(1));
+    s.prune_grants(now);
     let timeout = hub.cfg.timeout;
     s.refused.retain(|_, r| now.duration_since(r.3) < timeout);
     // Sessions that went quiet or whose token no longer holds, and why.
@@ -1099,7 +1410,7 @@ fn dropped(sh: &Shared, sock: &UdpSocket, ended: Vec<(u64, Session, Ended)>) {
 }
 
 impl Shared {
-    fn audit_iem(&self, who: &Who, action: &str, client: u64, error: Option<&str>) {
+    pub(super) fn audit_iem(&self, who: &Who, action: &str, client: u64, error: Option<&str>) {
         self.audit.record(
             who,
             action,
@@ -1109,9 +1420,40 @@ impl Shared {
     }
 }
 
-/// What a request's token allows: listening (read, control, an IEM mix).
-fn handle(sh: &Arc<Shared>, sock: &UdpSocket, p: Packet, from: SocketAddr) {
+/// Packet `b` of a phone's, read as `p`: nothing done for one without its session's key, or
+/// seen before.
+fn handle(sh: &Arc<Shared>, sock: &UdpSocket, b: &[u8], p: Packet, from: SocketAddr) {
     let hub = &sh.iem;
+    let (client, count, subscribing) = match &p {
+        Packet::Subscribe(s) => (s.client, s.count, true),
+        Packet::Keepalive { client, count, .. } | Packet::Bye { client, count, .. } => {
+            (*client, *count, false)
+        }
+        Packet::Audio(_) | Packet::Reply(_) => return,
+    };
+    let now = Instant::now();
+    let proof = hub
+        .sessions
+        .lock_ok()
+        .proof(b, (client, count), subscribing, from.ip(), now);
+    match proof {
+        Proof::Held => {}
+        Proof::Busy => {
+            let why = "too many requests: try again in a second";
+            return hub.reply(sock, from, client, Status::Busy, why);
+        }
+        Proof::Unknown => {
+            // (In the audit too, as every refusal (idn-iem.md §I.5), a few a second.)
+            if subscribing && hub.sessions.lock_ok().audit_refused(now) {
+                let mut w = Who::host("?");
+                w.peer = from.to_string();
+                let why = "no key of this desk's for the session";
+                sh.audit_iem(&w, "iem_subscribe", client, Some(why));
+            }
+            return hub.no_session(sock, from, client);
+        }
+        Proof::Again | Proof::Flood => return,
+    }
     match p {
         Packet::Subscribe(req) => subscribe(sh, sock, req, from),
         Packet::Keepalive { client, .. } => {
@@ -1195,76 +1537,52 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
     let refuse = |status: Status, msg: &str| {
         hub.reply(sock, from, client, status, msg);
     };
-    // A refusal before the caller is known: in the audit too, as every refusal
-    // (idn-iem.md §I.5), a few a second at most (these weren't).
-    let unknown = |status: Status, msg: &str| {
+    // Who: as it asked the desk's API for its key.
+    let holder = {
+        let s = hub.sessions.lock_ok();
+        s.grants
+            .get(&client)
+            .map(|g| (g.who.clone(), g.key.clone()))
+    };
+    let Some((mut who, key)) = holder else {
+        return;
+    };
+    who.peer = from.to_string();
+    let claims = who.token.clone();
+    // Refused: in the audit, a few a second at most.
+    let audited = |status: Status, msg: &str| {
         if hub.sessions.lock_ok().audit_refused(Instant::now()) {
-            let mut w = Who::host("?");
-            w.peer = from.to_string();
-            sh.audit_iem(&w, "iem_subscribe", client, Some(msg));
+            sh.audit_iem(&who, "iem_subscribe", client, Some(msg));
         }
         refuse(status, msg);
     };
-    // Bounded: a few requests a second from one address, and in all.
-    if !hub.sessions.lock_ok().admit(from.ip(), Instant::now()) {
-        return refuse(Status::Busy, "too many requests: try again in a second");
+    if req.flags & (wire::WANT_UNICAST | wire::WANT_MULTICAST) == 0 {
+        return audited(Status::Bad, "what it wants: unicast or multicast");
     }
-    if client == 0 || req.flags & (wire::WANT_UNICAST | wire::WANT_MULTICAST) == 0 {
-        return unknown(Status::Bad, "a client id and what it wants");
-    }
-    // Who: a token from the network (an IEM mix's, read or control); this machine needs
-    // none.
-    let (who, claims) = if req.token.is_empty() {
-        if !(from.ip().is_loopback() && hub.cfg.trust_loopback) {
-            return unknown(
+    // A token from the network (an IEM mix's, read or control), holding still; this
+    // machine needs none.
+    match (&claims, &hub.tokens) {
+        (None, _) if from.ip().is_loopback() && hub.cfg.trust_loopback => {}
+        (None, _) => {
+            return audited(
                 Status::TokenNeeded,
                 "a site token (iem:<mix>, read or control) is needed",
             );
         }
-        let mut w = Who::host("local");
-        w.peer = from.to_string();
-        (w, None)
-    } else {
-        let Some(check) = &hub.tokens else {
-            return unknown(
+        (Some(_), None) => {
+            return audited(
                 Status::TokenRefused,
                 "this desk takes no site tokens (its machine is in no site)",
             );
-        };
-        match check.check(&req.token) {
-            Ok(c) => {
-                let mut w = Who::host(&c.sub);
-                w.name = if c.name.is_empty() {
-                    c.sub.clone()
-                } else {
-                    c.name.clone()
-                };
-                w.scope = c.scope.clone();
-                w.peer = from.to_string();
-                w.via = idn_web::auth::Via::Token;
-                w.token = Some(c.clone());
-                (w, Some(c))
-            }
-            Err(e) => {
-                if hub.sessions.lock_ok().audit_refused(Instant::now()) {
-                    sh.audit_iem(
-                        &{
-                            let mut w = Who::host("?");
-                            w.peer = from.to_string();
-                            w
-                        },
-                        "iem_subscribe",
-                        client,
-                        Some(&e.to_string()),
-                    );
-                }
-                return refuse(Status::TokenRefused, &e.to_string());
+        }
+        (Some(c), Some(check)) => {
+            if let Some(e) = lapsed(check, c) {
+                return audited(Status::TokenRefused, &e.to_string());
             }
         }
-    };
+    }
     // A `control` token over the flow only when the desk allows it (an
-    // option, off by default; it crosses the network in plain UDP). This machine's own
-    // requests carry none.
+    // option, off by default). This machine's own requests carry none.
     if claims.is_some()
         && matches!(who.scope, Scope::Control)
         && !sh.desk.lock_ok().settings().iem_control
@@ -1284,28 +1602,9 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
     }
     let mut s = hub.sessions.lock_ok();
     let fresh = !s.map.contains_key(&client);
-    // A session moves to another address only for the user holding it (a phone that
-    // roamed, its token renewed): the client ids are in the state, so any other token
-    // could take a phone's sound otherwise.
-    let moved = s
-        .map
-        .get(&client)
-        .filter(|x| x.addr != from)
-        .map(|x| (x.addr, x.who.user != who.user));
-    if moved.is_some_and(|(_, other)| other) {
-        drop(s);
-        sh.audit_iem(
-            &who,
-            "iem_subscribe",
-            client,
-            Some("this client's session is another user's"),
-        );
-        return refuse(
-            Status::NotAllowed,
-            "this client's session is another user's",
-        );
-    }
-    let moved = moved.map(|(addr, _)| addr);
+    // A session moves to another address (a phone that roamed) with its key alone: a
+    // SUBSCRIBE of its own sent again from elsewhere is dropped by its count.
+    let moved = s.map.get(&client).map(|x| x.addr).filter(|a| *a != from);
     let was_unicast = s
         .map
         .get(&client)
@@ -1316,6 +1615,26 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
         return refuse(
             Status::Full,
             &format!("the desk sends to {} phones already", hub.cfg.max_phones),
+        );
+    }
+    // (Not this machine's own.)
+    let here = s
+        .map
+        .iter()
+        .filter(|(c, x)| **c != client && x.addr.ip() == from.ip())
+        .count();
+    let most = hub.cfg.phones_per_address;
+    if !from.ip().is_loopback() && here >= most {
+        drop(s);
+        sh.audit_iem(
+            &who,
+            "iem_subscribe",
+            client,
+            Some("too many of one address"),
+        );
+        return refuse(
+            Status::Full,
+            &format!("the desk sends to {most} phones of this address already"),
         );
     }
     if fresh && s.map.len() >= MAX_SESSIONS {
@@ -1336,6 +1655,7 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
         client,
         Session {
             addr: from,
+            key,
             flags: req.flags,
             who: who.clone(),
             playing,
@@ -1444,12 +1764,83 @@ mod admit_tests {
 }
 
 #[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    fn keepalive(key: &wire::Key, client: u64, count: u64) -> Vec<u8> {
+        Packet::Keepalive {
+            flow: 0,
+            client,
+            count,
+        }
+        .sealed(key)
+    }
+
+    /// A few addresses sending requests without a key use up what is answered to such, and
+    /// a phone with its key is taken all the same, in the same second.
+    #[test]
+    fn a_flood_does_not_keep_a_phone_off() {
+        let mut s = Sessions::default();
+        let now = Instant::now();
+        let who = Who::host("alice");
+        let key = s.grant(&who, 7, now).unwrap();
+        let forged = keepalive(&wire::Key::new([1; 32]), 7, 1);
+        let mut answered = 0;
+        for i in 0..200u32 {
+            let ip = IpAddr::from([192, 0, 2, (i % 10) as u8]);
+            match s.proof(&forged, (7, 1), true, ip, now) {
+                Proof::Unknown => answered += 1,
+                p => assert_eq!(p, Proof::Flood),
+            }
+        }
+        assert_eq!(answered, SUBSCRIBES_ALL);
+        // (One of the flooding addresses: its own.)
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let own = keepalive(&key, 7, 1);
+        assert_eq!(s.proof(&own, (7, 1), true, ip, now), Proof::Held);
+        assert_eq!(s.proof(&own, (7, 1), true, ip, now), Proof::Again);
+        // Its own too many: told so.
+        for n in 2..=u64::from(SUBSCRIBES_PER_PHONE) {
+            let b = keepalive(&key, 7, n);
+            assert_eq!(s.proof(&b, (7, n), true, ip, now), Proof::Held);
+        }
+        let b = keepalive(&key, 7, 99);
+        assert_eq!(s.proof(&b, (7, 99), true, ip, now), Proof::Busy);
+    }
+
+    /// A session's key is its user's alone and good for that session alone; the keys a
+    /// user may have without a session are bounded, and go with time.
+    #[test]
+    fn keys_are_one_sessions_and_bounded() {
+        let mut s = Sessions::default();
+        let now = Instant::now();
+        let (alice, bob) = (Who::host("alice"), Who::host("bob"));
+        let key = s.grant(&alice, 1, now).unwrap();
+        assert_eq!(s.grant(&alice, 1, now), Ok(key.clone()), "asked again");
+        assert!(s.grant(&bob, 1, now).is_err());
+        let bobs = s.grant(&bob, 2, now).unwrap();
+        assert_ne!(key, bobs);
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let b = keepalive(&bobs, 1, 5);
+        assert_eq!(s.proof(&b, (1, 5), false, ip, now), Proof::Unknown);
+        for c in 10..200 {
+            s.grant(&bob, c, now).unwrap();
+        }
+        assert_eq!(s.grants.len(), GRANTS_PER_USER + 1);
+        assert!(s.grants.contains_key(&1), "another user's stays");
+        s.prune_grants(now + GRANT_KEPT);
+        assert!(s.grants.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod ready_tests {
     use super::{Instant, Session, Sessions, SocketAddr, Who, wire};
 
     fn session(addr: &str, flags: u8) -> Session {
         Session {
             addr: addr.parse().unwrap(),
+            key: wire::Key::new([1; 32]),
             flags,
             who: Who::host("t"),
             playing: None,
@@ -1473,7 +1864,7 @@ mod ready_tests {
         let both = wire::WANT_UNICAST | wire::WANT_MULTICAST;
         s.map.insert(3, session("192.0.2.3:5000", both));
         let r = s.ready();
-        let mut uni = r.unicast.clone();
+        let mut uni: Vec<SocketAddr> = r.unicast.iter().map(|(a, _)| *a).collect();
         uni.sort();
         let want: Vec<SocketAddr> = ["192.0.2.1:5000", "192.0.2.3:5000"]
             .iter()
@@ -1488,21 +1879,38 @@ mod ready_tests {
 
 #[cfg(test)]
 mod spare_tests {
-    use super::{FLOW_BLOCKS, ready_spares};
+    use super::{flow_blocks, ready_spares};
     use std::sync::Mutex;
+
+    /// The flow's queue holds 20 ms or more whatever the block and the rate, and 8 blocks
+    /// at least.
+    #[test]
+    fn the_flows_queue_is_sized_by_time() {
+        for rate in [44_100, 48_000, 96_000] {
+            for block in [16, 32, 64, 128, 256, 1024] {
+                let n = flow_blocks(rate, block);
+                assert!(
+                    n >= 8 && n * block * 50 >= rate as usize,
+                    "{rate} {block}: {n}"
+                );
+            }
+        }
+        assert_eq!(flow_blocks(48_000, 128), 8);
+        assert_eq!(flow_blocks(96_000, 32), 60);
+    }
 
     /// A new list of channels: the pool of spare buffers made ready for it on the flow
     /// thread, full, each with its channels and room for a block, the old list's among
     /// them reshaped (the clock thread made them as it tapped).
     #[test]
     fn spares_are_made_ready_for_a_new_list() {
-        let (back, pool) = std::sync::mpsc::sync_channel(FLOW_BLOCKS);
+        let (back, pool) = std::sync::mpsc::sync_channel(12);
         back.try_send(vec![vec![0.0f32; 32]; 2]).unwrap();
         let pool = Mutex::new(pool);
-        ready_spares(&pool, &back, 5, 32);
+        ready_spares(&pool, &back, 5, 32, 12);
         let got: Vec<Vec<Vec<f32>>> =
             std::iter::from_fn(|| pool.lock().unwrap().try_recv().ok()).collect();
-        assert_eq!(got.len(), FLOW_BLOCKS);
+        assert_eq!(got.len(), 12);
         assert!(
             got.iter()
                 .all(|a| a.len() == 5 && a.iter().all(|c| c.capacity() >= 32))

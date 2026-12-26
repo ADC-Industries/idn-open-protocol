@@ -12,8 +12,13 @@
 //!   schema refuses to start instead of writing beside the first. Being the only
 //!   writer, its transactions run at READ COMMITTED and never conflict, so they never have
 //!   to be retried (SERIALIZABLE would only add retries for conflicts that can't happen).
-//! - [`READERS`] reader connections, each read a REPEATABLE READ, READ ONLY transaction:
-//!   one consistent view, as a redb read transaction is.
+//! - Reader connections, each read a REPEATABLE READ, READ ONLY transaction: one consistent
+//!   view, as a redb read transaction is. The stores of a process that connect to the same
+//!   database alike share them ([`pool`]), or each store has up to [`READERS`] of its own
+//!   ([`PgConfig::pool`]). One is open from the start and stays; the others are opened when
+//!   reads come while those open are busy, and closed once unused for a while
+//!   ([`reader_idle`]). (With its own for each store, all open all the time, a server with a
+//!   store for each of its tenants came to the database's limit with connections nobody used.)
 //! - One table, `kv (tbl, k, v)`, keyed by (table name, key bytes): ranges are the primary
 //!   key's index in order (bytea compares as bytes, the order redb sorts in), and a new
 //!   logical table needs no migration.
@@ -35,18 +40,33 @@ use std::io;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
-/// Reader connections a store keeps. Most reads are short (a few rows by key), but a long
+mod pool;
+
+/// The most reader connections the stores that share them have together, when
+/// `IDN_STORE_POOL` doesn't say ([`PgConfig::pool`]); one store has one less at the most. A
+/// process has as many connections as it has stores (their writers) and these; beyond them
+/// only for the length of a read made inside another read or a write while all are busy.
+pub const POOL: usize = 8;
+
+/// The fewest there may be: one for a store, one it leaves to the others.
+const POOL_LEAST: usize = 2;
+
+/// The most reader connections a store has when it shares none ([`PgConfig::pool`]). Most reads are short (a few rows by key), but a long
 /// one (a snapshot's copy, a scan) holds its reader until it ends: four leave the rest of
 /// a server's reads room meanwhile.
 pub const READERS: usize = 4;
 
-/// Connections a store may keep open, what the application budgets for each store
+/// Connections a store that shares no readers may keep open, what the application budgets for each store
 /// (`max_connections`, a pooler's pool): the writer, the readers, and one more for reads
-/// made inside a write (opened the first time one is).
+/// made inside a write. A store at rest has [`CONNECTIONS_IDLE`].
 pub const CONNECTIONS: usize = READERS + 2;
+
+/// Connections a store at rest keeps: the writer, which holds the schema's lock, and one
+/// reader (one for all the stores that share their readers).
+pub const CONNECTIONS_IDLE: usize = 2;
 
 /// The schema version this build's tables are ([`INIT_SQL`] and the ones after it).
 pub const SCHEMA_VERSION: i64 = 1;
@@ -117,6 +137,43 @@ fn statement_timeout(log_name: Option<&str>) -> Option<Duration> {
         STATEMENT_TIMEOUT,
         log_name,
     )
+}
+
+/// How long a connection beyond [`CONNECTIONS_IDLE`] stays open unused when
+/// `IDN_STORE_READER_IDLE` doesn't say ([`reader_idle`]).
+const READER_IDLE: Duration = Duration::from_secs(300);
+
+/// How long a connection beyond [`CONNECTIONS_IDLE`] stays open unused: what the program said
+/// ([`PgConfig::reader_idle`]), else `IDN_STORE_READER_IDLE` in seconds (0: for good), else
+/// [`READER_IDLE`].
+fn reader_idle(cfg: &PgConfig) -> Option<Duration> {
+    if let Some(d) = cfg.reader_idle {
+        return Some(d).filter(|d| !d.is_zero());
+    }
+    let given = idn_common::switches::value("IDN_STORE_READER_IDLE");
+    seconds(
+        "IDN_STORE_READER_IDLE",
+        given,
+        READER_IDLE,
+        cfg.log_name.as_deref(),
+    )
+}
+
+/// How many readers the stores share: what the program said ([`PgConfig::pool`]), else
+/// `IDN_STORE_POOL`, else [`POOL`]; 0: none, each store has its own.
+fn pool_size(cfg: &PgConfig, given: Option<String>) -> usize {
+    let n = cfg.pool.unwrap_or_else(|| {
+        let Some(v) = given else {
+            return POOL;
+        };
+        v.trim().parse().unwrap_or_else(|_| {
+            cfg.log(&format!(
+                "store: IDN_STORE_POOL {v:?} is not a number of connections: using {POOL}"
+            ));
+            POOL
+        })
+    });
+    if n == 0 { 0 } else { n.max(POOL_LEAST) }
 }
 
 /// The switch `name`'s value `given`, a number of seconds (0: `None`); `default` when it
@@ -197,8 +254,15 @@ pub struct PgConfig {
     /// they were sealed under before ([`PgConfig::files_key`]).
     files_key: Option<[u8; 32]>,
     files_key_old: Option<[u8; 32]>,
+    /// Rows not sealed are taken again ([`PgConfig::files_seal_again`]).
+    files_seal_again: bool,
     /// The name the store's own log lines start with ([`PgConfig::log_name`]).
     log_name: Option<String>,
+    /// How long a connection beyond those of a store at rest stays open unused
+    /// ([`PgConfig::reader_idle`]).
+    reader_idle: Option<Duration>,
+    /// How many readers the stores that connect alike share ([`PgConfig::pool`]).
+    pool: Option<usize>,
 }
 
 impl std::fmt::Debug for PgConfig {
@@ -240,7 +304,10 @@ impl PgConfig {
             ca: None,
             files_key: None,
             files_key_old: None,
+            files_seal_again: false,
             log_name: None,
+            reader_idle: None,
+            pool: None,
         }
     }
 
@@ -259,13 +326,29 @@ impl PgConfig {
         self
     }
 
+    /// How long a connection beyond [`CONNECTIONS_IDLE`] stays open unused (zero: for good),
+    /// before what `IDN_STORE_READER_IDLE` says (300 s when neither does).
+    pub fn reader_idle(mut self, idle: Duration) -> PgConfig {
+        self.reader_idle = Some(idle);
+        self
+    }
+
+    /// How many reader connections the stores of this process that connect to the same
+    /// database with the same settings share, before what `IDN_STORE_POOL` says ([`POOL`]
+    /// when neither does; 1 is taken as 2). 0: none are shared, the store has up to
+    /// [`READERS`] of its own. Stores share only when they say the same here.
+    pub fn pool(mut self, most: usize) -> PgConfig {
+        self.pool = Some(most);
+        self
+    }
+
     /// One of the store's own lines in the log, after its [`log_name`](Self::log_name).
     pub(crate) fn log(&self, msg: &str) {
         idn_common::log::log_as(self.log_name.as_deref(), msg);
     }
 
     /// The same database, in the schema `SCHEMA__PART` beside this one: another part of
-    /// the program (Voice, the MQTT broker) with its own lock and connections, so parts
+    /// the program (Voice, the MQTT broker) with its own lock and writer, so parts
     /// whose tables share names never meet. The `__` is never in a schema given to
     /// [`new`](Self::new), so a sibling never meets another tenant's schema. Fails when
     /// the name would be too long.
@@ -282,7 +365,10 @@ impl PgConfig {
         c.ca = self.ca.clone();
         c.files_key = self.files_key;
         c.files_key_old = self.files_key_old;
+        c.files_seal_again = self.files_seal_again;
         c.log_name = self.log_name.clone();
+        c.reader_idle = self.reader_idle;
+        c.pool = self.pool;
         Ok(c)
     }
 
@@ -294,7 +380,10 @@ impl PgConfig {
         c.ca = self.ca.clone();
         c.files_key = self.files_key;
         c.files_key_old = self.files_key_old;
+        c.files_seal_again = self.files_seal_again;
         c.log_name = self.log_name.clone();
+        c.reader_idle = self.reader_idle;
+        c.pool = self.pool;
         Ok(c)
     }
 
@@ -334,6 +423,15 @@ impl PgConfig {
     pub fn files_key_old(mut self, old: [u8; 32]) -> PgConfig {
         self.files_key = None;
         self.files_key_old = Some(old);
+        self
+    }
+
+    /// At the next start the state folder's files are taken from the database as they are,
+    /// and sealed again, though the folder knows they were sealed before: for an application
+    /// that put a copy of its database back from before the sealing. Else such a start is
+    /// refused, as rows that whoever can write to the database put there look the same.
+    pub fn files_seal_again(mut self, on: bool) -> PgConfig {
+        self.files_seal_again = on;
         self
     }
 
@@ -452,7 +550,11 @@ fn off_runtime<R>(f: impl FnOnce() -> R) -> R {
 pub(super) struct Conn {
     cfg: Arc<PgConfig>,
     writer: bool,
+    /// One of a [`pool`]: whatever store has it now, `cfg` and the rest here are that one's.
+    shared: bool,
     n: usize,
+    /// How long it stays connected unused; `None`: for good.
+    idle: Option<Duration>,
     /// Its thread now, the same for every clone.
     seat: Arc<Mutex<Seat>>,
     closing: Closing,
@@ -481,13 +583,31 @@ impl Conn {
         closing: &Closing,
         reach: &Arc<Reach>,
     ) -> io::Result<Conn> {
+        Conn::spawn_for(cfg, writer, false, n, None, closing, reach)
+    }
+
+    /// [`spawn`](Self::spawn) for one whose connection is closed once unused for `idle`, and
+    /// made again when it is used; `shared`: one of a [`pool`].
+    fn spawn_for(
+        cfg: Arc<PgConfig>,
+        writer: bool,
+        shared: bool,
+        n: usize,
+        idle: Option<Duration>,
+        closing: &Closing,
+        reach: &Arc<Reach>,
+    ) -> io::Result<Conn> {
         let backend = Arc::new(AtomicI32::new(0));
-        let w = Worker::new(&cfg, writer, closing, reach, backend.clone());
+        let mut w = Worker::new(&cfg, writer, closing, reach, backend.clone());
+        w.idle = idle;
+        w.shared = shared;
         let jobs = w.start(n)?;
         Ok(Conn {
             cfg,
             writer,
+            shared,
             n,
+            idle,
             seat: Arc::new(Mutex::new(Seat {
                 jobs,
                 turn: 0,
@@ -496,6 +616,19 @@ impl Conn {
             closing: closing.clone(),
             reach: reach.clone(),
             silent: Arc::default(),
+        })
+    }
+
+    /// Begins a read's transaction, the connection being this store's from now on: a [`pool`]'s
+    /// may have been another's before.
+    fn begin_read(&self) -> io::Result<()> {
+        let (cfg, closing) = (self.cfg.clone(), self.closing.clone());
+        let reach = Arc::downgrade(&self.reach);
+        self.call(move |w| {
+            w.cfg = cfg;
+            w.closing = closing;
+            w.reach = reach;
+            w.begin(false)
         })
     }
 
@@ -587,6 +720,8 @@ impl Conn {
             &self.reach,
             backend.clone(),
         );
+        w.idle = self.idle;
+        w.shared = self.shared;
         // What is asked of that transaction now, its commit too, fails.
         w.in_tx = true;
         w.failed = true;
@@ -605,26 +740,31 @@ impl Conn {
 pub(super) struct Worker {
     cfg: Arc<PgConfig>,
     writer: bool,
+    /// One of a [`pool`] ([`Conn::shared`]).
+    shared: bool,
     /// The store's: while it closes, a call goes to the database however the last one
     /// ended (nothing comes after it).
     closing: Closing,
     /// The last connection couldn't be opened: until when calls fail at once, and why.
-    /// ([`Reach::changes`] then: a server that went or came back since is tried at once.)
-    down: Option<(Instant, io::ErrorKind, String, u64)>,
+    /// (And when that try began: a server that went or came back since is tried at once.)
+    down: Option<(Instant, io::ErrorKind, String, Instant)>,
     /// How long they do, growing while the database stays away.
     down_waits: Backoff,
     client: Option<Client>,
     /// Whether the server is there (held weakly: a thread the server holds doesn't keep it
     /// asked).
     reach: Weak<Reach>,
-    /// [`Reach::changes`] when the client connected: one from before the server went is not
-    /// used again.
-    changes: u64,
+    /// When the client began to connect: one from before the server went is not used again.
+    /// (A time, not [`Reach::changes`]: each store counts those for itself, and a [`pool`]'s
+    /// connection goes from one to another.)
+    since: Instant,
     /// The writer's last session on the server (its process id), once it has had one (0:
     /// none): connecting again, that session may still hold the schema's lock.
     backend: Arc<AtomicI32>,
-    /// Statements prepared on this connection, by their text.
-    stmts: HashMap<String, Statement>,
+    /// Statements prepared on this connection.
+    stmts: Stmts,
+    /// How long the connection stays open unused ([`Conn::spawn_for`]).
+    idle: Option<Duration>,
     in_tx: bool,
     /// A statement in this transaction failed: Postgres has aborted it, and its COMMIT
     /// would quietly roll back. Commit then reports the failure.
@@ -633,6 +773,66 @@ pub(super) struct Worker {
 
 fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// The most statements kept prepared on a connection: a store has about 30 for its reads, and
+/// a [`pool`]'s connection serves many stores, each with texts of its own (they name the
+/// schema).
+const STMTS_MOST: usize = 256;
+
+/// Statements prepared on a connection, by their text (which names the schema, so one is never
+/// another store's), those used last. One let go of is closed on the server too.
+struct Stmts<S = Statement> {
+    /// Each with when it was last used, by `uses`.
+    by_text: HashMap<String, (S, u64)>,
+    uses: u64,
+}
+
+impl<S: Clone> Stmts<S> {
+    fn new() -> Stmts<S> {
+        Stmts {
+            by_text: HashMap::new(),
+            uses: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_text.clear();
+    }
+
+    fn get(&mut self, sql: &str) -> Option<S> {
+        self.uses += 1;
+        let (s, used) = self.by_text.get_mut(sql)?;
+        *used = self.uses;
+        Some(s.clone())
+    }
+
+    /// Keeps `s`, in place of the one unused the longest when there are [`STMTS_MOST`].
+    fn keep(&mut self, sql: &str, s: S) {
+        if self.by_text.len() >= STMTS_MOST {
+            let oldest = self.by_text.iter().min_by_key(|(_, (_, used))| *used);
+            if let Some(k) = oldest.map(|(k, _)| k.clone()) {
+                self.by_text.remove(&k);
+            }
+        }
+        self.uses += 1;
+        self.by_text.insert(sql.to_owned(), (s, self.uses));
+    }
+}
+
+/// The settings `cfg`'s connections are made with, and those of their TLS: what the URL says,
+/// and the store's own where it says nothing.
+fn connection(cfg: &PgConfig) -> io::Result<(postgres::Config, pgtls::Settings)> {
+    let tls = pgtls::settings_with(&cfg.url, cfg.ca.as_deref())?;
+    let mut c: postgres::Config = tls.url.parse().map_err(pg_err)?;
+    if c.get_connect_timeout().is_none() {
+        c.connect_timeout(CONNECT_TIMEOUT);
+    }
+    if c.get_application_name().is_none() {
+        c.application_name(&cfg.program);
+    }
+    tune_tcp(&mut c);
+    Ok((c, tls))
 }
 
 impl Worker {
@@ -646,14 +846,16 @@ impl Worker {
         Worker {
             cfg: cfg.clone(),
             writer,
+            shared: false,
             closing: closing.clone(),
             down: None,
             down_waits: Backoff::new(DOWN_FIRST, DOWN_MOST).jitter(0.25),
             client: None,
             reach: Arc::downgrade(reach),
-            changes: reach.changes(),
+            since: Instant::now(),
             backend,
-            stmts: HashMap::new(),
+            stmts: Stmts::new(),
+            idle: None,
             in_tx: false,
             failed: false,
         }
@@ -672,7 +874,7 @@ impl Worker {
                 let w = &mut self;
                 // Ends when every sender is gone (the store dropped); the client closes
                 // with it.
-                for job in rx {
+                while let Some(job) = w.next_job(&rx) {
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(w)));
                     if r.is_err() {
                         // A state half changed: the connection starts again.
@@ -685,9 +887,27 @@ impl Worker {
         Ok(tx)
     }
 
-    /// [`Reach::changes`] now.
-    fn changes_now(&self) -> u64 {
-        self.reach.upgrade().map_or(self.changes, |r| r.changes())
+    /// The next job; `None` once there are no more to come. A connection unused for
+    /// [`idle`](Self::idle) is closed meanwhile (never in a transaction: whoever has it may be
+    /// doing something else for long).
+    fn next_job(&mut self, rx: &mpsc::Receiver<Job>) -> Option<Job> {
+        while let Some(idle) = self.idle.filter(|_| self.client.is_some()) {
+            match rx.recv_timeout(idle) {
+                Ok(job) => return Some(job),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) if self.in_tx => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.client = None;
+                    self.stmts.clear();
+                }
+            }
+        }
+        rx.recv().ok()
+    }
+
+    /// Whether the server went or came back at `t` or later.
+    fn changed_since(&self, t: Instant) -> bool {
+        self.reach.upgrade().is_some_and(|r| r.changed_since(t))
     }
 
     /// The connection was lost, or couldn't be made: is the server there at all?
@@ -700,7 +920,7 @@ impl Worker {
     /// Lets go of a connection from before the server went: its other end may be gone, and
     /// a statement on it would wait to find that out.
     fn let_go_if_old(&mut self) {
-        if self.client.is_some() && self.changes != self.changes_now() {
+        if self.client.is_some() && self.changed_since(self.since) {
             self.client = None;
             self.stmts.clear();
             self.in_tx = false;
@@ -714,15 +934,14 @@ impl Worker {
         self.client = None;
         self.stmts.clear();
         self.in_tx = false;
-        let changes = self.changes_now();
         if let Some((until, kind, why, then)) = &self.down
             && Instant::now() < *until
-            && *then == changes
+            && !self.changed_since(*then)
             && self.closing.lock_ok().is_none()
         {
             return Err(io::Error::new(*kind, why.clone()));
         }
-        self.changes = changes;
+        self.since = Instant::now();
         let r = self.open();
         match &r {
             Ok(()) => {
@@ -731,7 +950,7 @@ impl Worker {
             }
             Err(e) => {
                 let until = Instant::now() + self.down_waits.next();
-                self.down = Some((until, e.kind(), e.to_string(), changes));
+                self.down = Some((until, e.kind(), e.to_string(), self.since));
                 self.doubt();
             }
         }
@@ -739,15 +958,7 @@ impl Worker {
     }
 
     fn open(&mut self) -> io::Result<()> {
-        let tls = pgtls::settings_with(&self.cfg.url, self.cfg.ca.as_deref())?;
-        let mut c: postgres::Config = tls.url.parse().map_err(pg_err)?;
-        if c.get_connect_timeout().is_none() {
-            c.connect_timeout(CONNECT_TIMEOUT);
-        }
-        if c.get_application_name().is_none() {
-            c.application_name(&self.cfg.program);
-        }
-        tune_tcp(&mut c);
+        let (mut c, tls) = connection(&self.cfg)?;
         if let Some(r) = self.reach.upgrade() {
             r.at(reach::places(&c));
         }
@@ -787,11 +998,24 @@ impl Worker {
         };
         let schema = quote_ident(&self.cfg.schema);
         if self.writer {
+            // (First: a table held by another program's open transaction kept the check of
+            // the schema waiting with no limit, and a stop during a start with it.)
+            if !own_timeout && let Some(t) = statement_timeout(self.cfg.log_name.as_deref()) {
+                client
+                    .batch_execute(&format!("SET statement_timeout = {}", t.as_millis()))
+                    .map_err(pg_err)?;
+            }
             self.writer_setup(&mut client)?;
-            self.writer_session(&mut client, own_timeout)?;
+            self.writer_session(&mut client);
         }
+        // (A shared one is no store's: a statement that doesn't name its schema fails.)
+        let path = if self.shared {
+            "pg_catalog"
+        } else {
+            schema.as_str()
+        };
         client
-            .batch_execute(&format!("SET search_path TO {schema}"))
+            .batch_execute(&format!("SET search_path TO {path}"))
             .map_err(pg_err)?;
         self.client = Some(client);
         Ok(())
@@ -799,9 +1023,9 @@ impl Worker {
 
     /// The writer's session settings once it holds the lock: the server's own keepalives
     /// on this session (so that a session whose client is gone ends, and its lock with
-    /// it, in about ten seconds rather than the server's system default), the statement
-    /// timeout, and the session's process id kept for connecting again.
-    fn writer_session(&mut self, c: &mut Client, own_timeout: bool) -> io::Result<()> {
+    /// it, in about ten seconds rather than the server's system default), and the session's
+    /// process id kept for connecting again.
+    fn writer_session(&mut self, c: &mut Client) {
         // Settable per session; a server (or pooler) that refuses them keeps its own.
         let _ = c.batch_execute(&format!(
             "SET tcp_keepalives_idle = {}; SET tcp_keepalives_interval = {}; \
@@ -810,15 +1034,10 @@ impl Worker {
             KEEPALIVE_INTERVAL.as_secs(),
             KEEPALIVE_RETRIES
         ));
-        if !own_timeout && let Some(t) = statement_timeout(self.cfg.log_name.as_deref()) {
-            c.batch_execute(&format!("SET statement_timeout = {}", t.as_millis()))
-                .map_err(pg_err)?;
-        }
         let pid = c
             .query_one("SELECT pg_backend_pid()", &[])
             .and_then(|r| r.try_get(0));
         self.backend.store(pid.unwrap_or(0), Ordering::SeqCst);
-        Ok(())
     }
 
     /// The writer's lock on the schema, then its tables checked (or made).
@@ -928,9 +1147,9 @@ impl Worker {
                 self.cfg.schema, self.cfg.program
             )));
         }
-        // The migration in its schema, all or nothing.
+        // The migration in its schema, all or nothing, for as long as it takes.
         let sql = format!(
-            "BEGIN;\nCREATE SCHEMA IF NOT EXISTS {schema};\nSET LOCAL search_path TO {schema};\n{INIT_SQL}\nCOMMIT;"
+            "BEGIN;\nSET LOCAL statement_timeout = 0;\nCREATE SCHEMA IF NOT EXISTS {schema};\nSET LOCAL search_path TO {schema};\n{INIT_SQL}\nCOMMIT;"
         );
         if let Err(e) = c.batch_execute(&sql) {
             let _ = c.batch_execute("ROLLBACK");
@@ -1018,9 +1237,7 @@ impl Worker {
         } else {
             let r = c.batch_execute("ROLLBACK").map_err(pg_err);
             if commit {
-                Err(idn_common::err::other(
-                    "database: a statement in the transaction failed; nothing of it was kept",
-                ))
+                Err(super::rb::db_err(super::NOTHING_KEPT))
             } else {
                 r
             }
@@ -1050,7 +1267,7 @@ impl Worker {
     /// transaction failed, and a lost connection is let go of.
     fn run<R>(
         &mut self,
-        f: impl FnOnce(&mut Client, &mut HashMap<String, Statement>) -> Result<R, postgres::Error>,
+        f: impl FnOnce(&mut Client, &mut Stmts) -> Result<R, postgres::Error>,
     ) -> io::Result<R> {
         let Some(c) = self.client.as_mut() else {
             self.failed = true;
@@ -1073,16 +1290,12 @@ impl Worker {
 }
 
 /// A statement prepared once per connection.
-fn prep(
-    c: &mut Client,
-    stmts: &mut HashMap<String, Statement>,
-    sql: &str,
-) -> Result<Statement, postgres::Error> {
+fn prep(c: &mut Client, stmts: &mut Stmts, sql: &str) -> Result<Statement, postgres::Error> {
     if let Some(s) = stmts.get(sql) {
-        return Ok(s.clone());
+        return Ok(s);
     }
     let s = c.prepare(sql)?;
-    stmts.insert(sql.to_owned(), s.clone());
+    stmts.keep(sql, s.clone());
     Ok(s)
 }
 
@@ -1107,15 +1320,25 @@ fn bounds_sql(lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>, mut next: usize) -> (Str
 /// A transaction's connection, as the store's [`super::Read`] and [`super::Write`] use it.
 pub(crate) struct Session {
     conn: Conn,
+    /// The store's table as its statements name it, the schema with it: the connection may
+    /// serve other stores too.
+    kv: String,
 }
 
 type RawRow = (Vec<u8>, Vec<u8>);
 
 impl Session {
+    /// A session on `conn`, which is the store's for now.
+    fn new(conn: Conn) -> Session {
+        let kv = format!("{}.kv", quote_ident(&conn.cfg.schema));
+        Session { conn, kv }
+    }
+
     pub(super) fn get(&self, tbl: &'static str, k: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+        let sql = format!("SELECT v FROM {} WHERE tbl = $1 AND k = $2", self.kv);
         self.conn.call(move |w| {
             w.run(|c, st| {
-                let s = prep(c, st, "SELECT v FROM kv WHERE tbl = $1 AND k = $2")?;
+                let s = prep(c, st, &sql)?;
                 c.query_opt(&s, &[&tbl, &k])?
                     .map(|r| r.try_get::<_, Vec<u8>>(0))
                     .transpose()
@@ -1131,12 +1354,13 @@ impl Session {
         rev: bool,
         limit: usize,
     ) -> io::Result<Vec<RawRow>> {
+        let kv = self.kv.clone();
         self.conn.call(move |w| {
             w.run(|c, st| {
                 let (cond, keys) = bounds_sql(&lo, &hi, 2);
                 let order = if rev { "DESC" } else { "ASC" };
                 let sql = format!(
-                    "SELECT k, v FROM kv WHERE tbl = $1{cond} ORDER BY k {order} LIMIT ${}",
+                    "SELECT k, v FROM {kv} WHERE tbl = $1{cond} ORDER BY k {order} LIMIT ${}",
                     2 + keys.len()
                 );
                 let s = prep(c, st, &sql)?;
@@ -1160,13 +1384,14 @@ impl Session {
         lo: Bound<Vec<u8>>,
         hi: Bound<Vec<u8>>,
     ) -> io::Result<u64> {
+        let kv = self.kv.clone();
         self.conn.call(move |w| {
             w.run(|c, st| {
                 let (cond, keys) = bounds_sql(&lo, &hi, 2);
                 let s = prep(
                     c,
                     st,
-                    &format!("SELECT count(*) FROM kv WHERE tbl = $1{cond}"),
+                    &format!("SELECT count(*) FROM {kv} WHERE tbl = $1{cond}"),
                 )?;
                 let mut p: Vec<&(dyn ToSql + Sync)> = vec![&tbl];
                 for k in &keys {
@@ -1179,34 +1404,34 @@ impl Session {
     }
 
     pub(super) fn tables(&self) -> io::Result<Vec<String>> {
+        // The distinct names by skipping through the index: one probe per table, not a scan of
+        // every row.
+        let sql = format!(
+            "WITH RECURSIVE t AS ( \
+               (SELECT tbl FROM {kv} ORDER BY tbl LIMIT 1) \
+               UNION ALL \
+               SELECT (SELECT r.tbl FROM {kv} r WHERE r.tbl > t.tbl ORDER BY r.tbl LIMIT 1) \
+               FROM t WHERE t.tbl IS NOT NULL) \
+             SELECT tbl FROM t WHERE tbl IS NOT NULL",
+            kv = self.kv
+        );
         self.conn.call(move |w| {
             w.run(|c, st| {
-                // The distinct names by skipping through the index: one probe per table,
-                // not a scan of every row.
-                let s = prep(
-                    c,
-                    st,
-                    "WITH RECURSIVE t AS ( \
-                       (SELECT tbl FROM kv ORDER BY tbl LIMIT 1) \
-                       UNION ALL \
-                       SELECT (SELECT kv.tbl FROM kv WHERE kv.tbl > t.tbl ORDER BY kv.tbl LIMIT 1) \
-                       FROM t WHERE t.tbl IS NOT NULL) \
-                     SELECT tbl FROM t WHERE tbl IS NOT NULL",
-                )?;
+                let s = prep(c, st, &sql)?;
                 c.query(&s, &[])?.iter().map(|r| r.try_get(0)).collect()
             })
         })
     }
 
     pub(super) fn insert(&self, tbl: &'static str, k: Vec<u8>, v: Vec<u8>) -> io::Result<()> {
+        let sql = format!(
+            "INSERT INTO {} (tbl, k, v) VALUES ($1, $2, $3) \
+             ON CONFLICT (tbl, k) DO UPDATE SET v = EXCLUDED.v",
+            self.kv
+        );
         self.conn.call(move |w| {
             w.run(|c, st| {
-                let s = prep(
-                    c,
-                    st,
-                    "INSERT INTO kv (tbl, k, v) VALUES ($1, $2, $3) \
-                     ON CONFLICT (tbl, k) DO UPDATE SET v = EXCLUDED.v",
-                )?;
+                let s = prep(c, st, &sql)?;
                 c.execute(&s, &[&tbl, &k, &v])?;
                 Ok(())
             })
@@ -1214,13 +1439,13 @@ impl Session {
     }
 
     pub(super) fn remove(&self, tbl: &'static str, k: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+        let sql = format!(
+            "DELETE FROM {} WHERE tbl = $1 AND k = $2 RETURNING v",
+            self.kv
+        );
         self.conn.call(move |w| {
             w.run(|c, st| {
-                let s = prep(
-                    c,
-                    st,
-                    "DELETE FROM kv WHERE tbl = $1 AND k = $2 RETURNING v",
-                )?;
+                let s = prep(c, st, &sql)?;
                 c.query_opt(&s, &[&tbl, &k])?
                     .map(|r| r.try_get::<_, Vec<u8>>(0))
                     .transpose()
@@ -1229,18 +1454,16 @@ impl Session {
     }
 
     pub(super) fn pop(&self, tbl: &'static str, last: bool) -> io::Result<Option<RawRow>> {
+        let order = if last { "DESC" } else { "ASC" };
+        let sql = format!(
+            "DELETE FROM {kv} WHERE tbl = $1 AND k = \
+             (SELECT k FROM {kv} WHERE tbl = $1 ORDER BY k {order} LIMIT 1) \
+             RETURNING k, v",
+            kv = self.kv
+        );
         self.conn.call(move |w| {
             w.run(|c, st| {
-                let order = if last { "DESC" } else { "ASC" };
-                let s = prep(
-                    c,
-                    st,
-                    &format!(
-                        "DELETE FROM kv WHERE tbl = $1 AND k = \
-                         (SELECT k FROM kv WHERE tbl = $1 ORDER BY k {order} LIMIT 1) \
-                         RETURNING k, v"
-                    ),
-                )?;
+                let s = prep(c, st, &sql)?;
                 c.query_opt(&s, &[&tbl])?
                     .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
                     .transpose()
@@ -1254,10 +1477,11 @@ impl Session {
         lo: Bound<Vec<u8>>,
         hi: Bound<Vec<u8>>,
     ) -> io::Result<u64> {
+        let kv = self.kv.clone();
         self.conn.call(move |w| {
             w.run(|c, st| {
                 let (cond, keys) = bounds_sql(&lo, &hi, 2);
-                let s = prep(c, st, &format!("DELETE FROM kv WHERE tbl = $1{cond}"))?;
+                let s = prep(c, st, &format!("DELETE FROM {kv} WHERE tbl = $1{cond}"))?;
                 let mut p: Vec<&(dyn ToSql + Sync)> = vec![&tbl];
                 for k in &keys {
                     p.push(k);
@@ -1268,9 +1492,10 @@ impl Session {
     }
 
     pub(super) fn remove_keys(&self, tbl: &'static str, keys: Vec<Vec<u8>>) -> io::Result<u64> {
+        let sql = format!("DELETE FROM {} WHERE tbl = $1 AND k = ANY($2)", self.kv);
         self.conn.call(move |w| {
             w.run(|c, st| {
-                let s = prep(c, st, "DELETE FROM kv WHERE tbl = $1 AND k = ANY($2)")?;
+                let s = prep(c, st, &sql)?;
                 c.execute(&s, &[&tbl, &keys])
             })
         })
@@ -1283,9 +1508,8 @@ thread_local! {
     /// reading at once might be holding.
     static READING: RefCell<Vec<(usize, Conn)>> = const { RefCell::new(Vec::new()) };
 
-    /// The stores this thread is writing in now, by store: a read inside a write takes
-    /// the store's own reader for it, never one of the pool, which threads waiting for
-    /// the writer might be holding.
+    /// The stores this thread is writing in now, by store: a read inside a write never waits
+    /// for a reader, which threads waiting for the writer might be holding.
     static WRITING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1346,6 +1570,82 @@ fn refused_beside() -> io::Error {
     )
 }
 
+/// The connections a store reads on.
+enum Source {
+    /// Its own.
+    Own(Readers),
+    /// Those of the stores that connect alike, and what this one brings to them.
+    Shared(Arc<pool::Pool>, pool::Owner),
+}
+
+/// A store's own readers: those made so far that no read has now, made up to `most` as reads
+/// come while the others are busy.
+struct Readers {
+    free: Mutex<FreeReaders>,
+    returned: Condvar,
+    most: usize,
+    /// Another one, by its number, not connected yet.
+    make: Box<dyn Fn(usize) -> io::Result<Conn> + Send + Sync>,
+}
+
+struct FreeReaders {
+    conns: Vec<Conn>,
+    made: usize,
+}
+
+impl Readers {
+    /// Those of a store whose first reader is `first` (number 0, connected for good), `most`
+    /// of them, each other's connection closed once unused for `idle`.
+    fn new(first: Conn, most: usize, idle: Option<Duration>) -> Readers {
+        let (cfg, closing, reach) = (
+            first.cfg.clone(),
+            first.closing.clone(),
+            first.reach.clone(),
+        );
+        let make = Box::new(move |n| {
+            Conn::spawn_for(cfg.clone(), false, false, n, idle, &closing, &reach)
+        });
+        Readers {
+            free: Mutex::new(FreeReaders {
+                conns: vec![first],
+                made: 1,
+            }),
+            returned: Condvar::new(),
+            most,
+            make,
+        }
+    }
+
+    /// A reader for one read: the free one with the lowest number, so the ones after it are
+    /// left unused when few are needed; one more when none is free and there may be; else
+    /// waited for. `first`: the first one alone.
+    fn take(&self, first: bool) -> Conn {
+        let mut free = self.free.lock_ok();
+        loop {
+            let at = (0..free.conns.len())
+                .filter(|i| !first || free.conns[*i].n == 0)
+                .min_by_key(|i| free.conns[*i].n);
+            if let Some(i) = at {
+                return free.conns.swap_remove(i);
+            }
+            if !first && free.made < self.most {
+                // (No thread to be had: one that is out is waited for.)
+                if let Ok(c) = (self.make)(free.made) {
+                    free.made += 1;
+                    return c;
+                }
+            }
+            free = off_runtime(|| self.returned.wait_ok(free));
+        }
+    }
+
+    fn give_back(&self, c: Conn) {
+        self.free.lock_ok().conns.push(c);
+        // (All of them: one may wait for the first reader alone.)
+        self.returned.notify_all();
+    }
+}
+
 /// The store's connections.
 pub(crate) struct Pg {
     id: usize,
@@ -1356,15 +1656,17 @@ pub(crate) struct Pg {
     /// Opened beside the program that owns the schema: every write, the files and the
     /// restore mark refused.
     beside: bool,
-    readers: Mutex<Vec<Conn>>,
-    reader_free: Condvar,
-    /// The reader for reads inside a write: only the thread holding the writer uses it,
-    /// so it is never waited for. Connects at its first read.
-    in_write: Conn,
+    readers: Source,
+    /// The reader for reads inside a write, with readers of its own: only the thread holding the writer uses it,
+    /// so it is never waited for. Made at the first such read, and closed while unused as the
+    /// readers beyond the first are.
+    in_write: OnceLock<Conn>,
     /// The state folder's files as last sent or written (files.rs).
     pub(super) files_seen: Mutex<HashMap<String, FileSeen>>,
     /// The files the last sync couldn't read, with why (files.rs).
     pub(super) files_unread: Mutex<BTreeMap<String, String>>,
+    /// Since when the database's copy of the folder isn't whole (files.rs).
+    pub(super) files_behind: Mutex<Option<crate::FilesBehind>>,
     /// The largest file the database holds a copy of (files.rs), in bytes.
     pub(super) files_cap: std::sync::atomic::AtomicU64,
     /// The share (percent) of the files kept that may be gone from the folder at once
@@ -1398,27 +1700,37 @@ impl Pg {
         // reader connects.
         let writer = Conn::spawn(cfg.clone(), true, 0, &closing, &reach)?;
         writer.call(|w| w.ensure())?;
-        let mut readers = Vec::with_capacity(READERS);
-        for n in 0..READERS {
-            let r = Conn::spawn(cfg.clone(), false, n, &closing, &reach)?;
-            r.call(|w| w.ensure())?;
-            readers.push(r);
-        }
-        let in_write = Conn::spawn(cfg.clone(), false, READERS, &closing, &reach)?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let most = pool_size(&cfg, idn_common::switches::value("IDN_STORE_POOL"));
+        let readers = if most == 0 {
+            let reader = Conn::spawn(cfg.clone(), false, 0, &closing, &reach)?;
+            reader.call(|w| w.ensure())?;
+            Source::Own(Readers::new(reader, READERS, reader_idle(&cfg)))
+        } else {
+            let of = pool::Owner {
+                id,
+                cfg: cfg.clone(),
+                closing: closing.clone(),
+                reach: reach.clone(),
+                // (As long as a statement may run, but never without an end.)
+                wait: statement_timeout(cfg.log_name.as_deref()).unwrap_or(STATEMENT_TIMEOUT),
+            };
+            Source::Shared(pool::Pool::of(&cfg, most)?, of)
+        };
         let files_keys = Box::new((
             cfg.files_key.as_ref().map(crate::files::Sealer::new),
             cfg.files_key_old.as_ref().map(crate::files::Sealer::new),
         ));
-        Ok(Pg {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        let pg = Pg {
+            id,
             cfg,
             writer: Mutex::new(writer),
             beside: false,
-            readers: Mutex::new(readers),
-            reader_free: Condvar::new(),
-            in_write,
+            readers,
+            in_write: OnceLock::new(),
             files_seen: Mutex::new(HashMap::new()),
             files_unread: Mutex::new(BTreeMap::new()),
+            files_behind: Mutex::new(None),
             files_cap: crate::files::MAX_FILE.into(),
             files_hold_back: crate::files::HOLD_BACK_PERCENT.into(),
             files_skip: Mutex::new(Vec::new()),
@@ -1428,7 +1740,15 @@ impl Pg {
             files_keys,
             closing,
             reach,
-        })
+        };
+        // The pool's first connection is made at the start too, so that one that can't be is
+        // an error here. (Other stores already read on the pool: nothing to find out.)
+        if let Source::Shared(pool, _) = &pg.readers
+            && pool.is_new()
+        {
+            pg.read(|_| Ok(()))?;
+        }
+        Ok(pg)
     }
 
     /// The store opened beside the program that owns the schema, running or not (that
@@ -1441,7 +1761,7 @@ impl Pg {
         let cfg = Arc::new(cfg.clone());
         let closing = Closing::default();
         let reach = Reach::new(cfg.clone(), answer_timeout(cfg.log_name.as_deref()));
-        let notes = Conn::spawn(cfg.clone(), false, 0, &closing, &reach)?;
+        let notes = Conn::spawn(cfg.clone(), false, 1, &closing, &reach)?;
         let schema = cfg.schema.clone();
         let have: Option<i64> = notes.call(move |w| {
             w.ensure()?;
@@ -1480,9 +1800,8 @@ impl Pg {
                 cfg.schema, cfg.program
             )));
         }
-        let reader = Conn::spawn(cfg.clone(), false, 1, &closing, &reach)?;
+        let reader = Conn::spawn(cfg.clone(), false, 0, &closing, &reach)?;
         reader.call(|w| w.ensure())?;
-        let in_write = Conn::spawn(cfg.clone(), false, READERS, &closing, &reach)?;
         let files_keys = Box::new((
             cfg.files_key.as_ref().map(crate::files::Sealer::new),
             cfg.files_key_old.as_ref().map(crate::files::Sealer::new),
@@ -1492,11 +1811,11 @@ impl Pg {
             cfg,
             writer: Mutex::new(notes),
             beside: true,
-            readers: Mutex::new(vec![reader]),
-            reader_free: Condvar::new(),
-            in_write,
+            readers: Source::Own(Readers::new(reader, 1, None)),
+            in_write: OnceLock::new(),
             files_seen: Mutex::new(HashMap::new()),
             files_unread: Mutex::new(BTreeMap::new()),
+            files_behind: Mutex::new(None),
             files_cap: crate::files::MAX_FILE.into(),
             files_hold_back: crate::files::HOLD_BACK_PERCENT.into(),
             files_skip: Mutex::new(Vec::new()),
@@ -1543,11 +1862,25 @@ impl Pg {
         }
     }
 
+    /// The one of its own readers for reads inside a write, made at the first of them.
+    fn for_reads_in_a_write(&self, readers: &Readers) -> io::Result<Conn> {
+        if let Some(c) = self.in_write.get() {
+            return Ok(c.clone());
+        }
+        let c = (readers.make)(READERS)?;
+        Ok(self.in_write.get_or_init(|| c).clone())
+    }
+
     /// The key the files are sealed under and the one before it (files.rs).
     pub(super) fn files_keys(
         &self,
     ) -> (Option<&crate::files::Sealer>, Option<&crate::files::Sealer>) {
         (self.files_keys.0.as_ref(), self.files_keys.1.as_ref())
+    }
+
+    /// Whether rows not sealed are taken again ([`PgConfig::files_seal_again`]).
+    pub(super) fn files_seal_again(&self) -> bool {
+        self.cfg.files_seal_again
     }
 
     pub(super) fn describe(&self) -> String {
@@ -1574,50 +1907,106 @@ impl Pg {
                 .map(|(_, c)| c.clone())
         });
         if let Some(conn) = inside {
-            return f(&Session { conn });
+            return f(&Session::new(conn));
         }
+        match &self.readers {
+            Source::Own(readers) => self.read_own(readers, f),
+            Source::Shared(pool, of) => self.read_shared(pool, of, f),
+        }
+    }
+
+    /// A read on a connection of the pool.
+    fn read_shared<T>(
+        &self,
+        pool: &pool::Pool,
+        of: &pool::Owner,
+        f: impl FnOnce(&Session) -> io::Result<T>,
+    ) -> io::Result<T> {
+        // Whoever has the pool's connections may be waiting for what this thread is in.
+        let wait =
+            READING.with(|r| r.borrow().is_empty()) && WRITING.with(|w| w.borrow().is_empty());
+        let mut lease = pool.take(of, false, wait)?;
+        if let Err(e) = lease.conn.begin_read() {
+            if !wait || lease.n == Some(0) || self.closing.lock_ok().is_some() {
+                return Err(e);
+            }
+            // (One more connection wasn't to be had, the database at its limit: the one that
+            // is always there is waited for.)
+            drop(lease);
+            lease = pool.take(of, true, wait)?;
+            lease.conn.begin_read()?;
+        }
+        lease.clean = false;
+        let (out, ended) = self.on_reader(&lease.conn, f);
+        lease.clean = ended;
+        out
+    }
+
+    /// A read on one of the store's own readers.
+    fn read_own<T>(
+        &self,
+        readers: &Readers,
+        f: impl FnOnce(&Session) -> io::Result<T>,
+    ) -> io::Result<T> {
         // Back to the pool however the read ends.
-        struct Lease<'a>(&'a Pg, Option<Conn>);
+        struct Lease<'a>(&'a Readers, Option<Conn>);
         impl Drop for Lease<'_> {
             fn drop(&mut self) {
                 if let Some(c) = self.1.take() {
-                    self.0.readers.lock_ok().push(c);
-                    self.0.reader_free.notify_one();
+                    self.0.give_back(c);
                 }
             }
         }
         let writing = WRITING.with(|w| w.borrow().contains(&self.id));
+        let lease = |first: bool| {
+            let conn = readers.take(first);
+            (conn.clone(), Some(Lease(readers, Some(conn))))
+        };
         let (conn, _lease) = if writing {
             // Its own view of what is committed, as a redb read inside a write sees.
-            (self.in_write.clone(), None)
+            let conn = self.for_reads_in_a_write(readers)?;
+            conn.begin_read()?;
+            (conn, None)
         } else {
-            let conn = {
-                let mut free = self.readers.lock_ok();
-                loop {
-                    if let Some(c) = free.pop() {
-                        break c;
-                    }
-                    free = off_runtime(|| self.reader_free.wait_ok(free));
+            let (conn, held) = lease(false);
+            match conn.begin_read() {
+                Ok(()) => (conn, held),
+                // (One more connection wasn't to be had, the database at its limit: the
+                // reader that is always there is waited for.)
+                Err(_) if conn.n > 0 && self.closing.lock_ok().is_none() => {
+                    drop(held);
+                    let (conn, held) = lease(true);
+                    conn.begin_read()?;
+                    (conn, held)
                 }
-            };
-            (conn.clone(), Some(Lease(self, Some(conn))))
+                Err(e) => return Err(e),
+            }
         };
-        conn.call(|w| w.begin(false))?;
+        self.on_reader(&conn, f).0
+    }
+
+    /// Runs `f` in the read begun on `conn` and ends that read; whether it is ended for sure.
+    fn on_reader<T>(
+        &self,
+        conn: &Conn,
+        f: impl FnOnce(&Session) -> io::Result<T>,
+    ) -> (io::Result<T>, bool) {
         let mut guard = TxGuard {
             conn: conn.clone(),
             done: false,
         };
         READING.with(|r| r.borrow_mut().push((self.id, conn.clone())));
         let mark = ReadingMark(self.id);
-        let out = f(&Session { conn: conn.clone() });
+        let out = f(&Session::new(conn.clone()));
         drop(mark);
         // A read keeps nothing: it ends the same way whatever `f` returned, and a
         // rollback that fails doesn't take the place of what `f` read.
         guard.done = true;
-        if let Err(e) = conn.call(|w| w.end(false)) {
+        let ended = conn.call(|w| w.end(false));
+        if let Err(e) = &ended {
             self.cfg.log(&format!("store: ending a read: {e}"));
         }
-        out
+        (out, ended.is_ok())
     }
 
     pub(super) fn write<T>(&self, f: impl FnOnce(&Session) -> io::Result<T>) -> io::Result<T> {
@@ -1632,7 +2021,7 @@ impl Pg {
             conn: conn.clone(),
             done: false,
         };
-        let out = f(&Session { conn: conn.clone() })?;
+        let out = f(&Session::new(conn.clone()))?;
         guard.done = true;
         conn.call(|w| w.end(true))?;
         Ok(out)
@@ -2002,6 +2391,79 @@ mod tests {
         });
         let _ = conn.call(|w| w.ensure()).unwrap_err();
         assert_ne!(until(&conn), tried);
+    }
+
+    /// Readers are made as reads need them at once, up to the most there may be, the one with
+    /// the lowest number used first; past that a read waits, and one that waits for the first
+    /// alone gets that one.
+    #[test]
+    fn readers_are_made_as_they_are_needed() {
+        let s = Fake::start(true);
+        let cfg = s.config();
+        let closing = Closing::default();
+        let reach = Reach::new(cfg.clone(), None);
+        let first = Conn::spawn(cfg, false, 0, &closing, &reach).unwrap();
+        let readers = Arc::new(Readers::new(first, 3, Some(SHORT)));
+        let made = || readers.free.lock_ok().made;
+        for _ in 0..5 {
+            let c = readers.take(false);
+            assert_eq!((c.n, made()), (0, 1), "one read after the other");
+            readers.give_back(c);
+        }
+        let out: Vec<Conn> = (0..3).map(|_| readers.take(false)).collect();
+        assert_eq!(out.iter().map(|c| c.n).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(
+            out.iter().map(|c| c.idle).collect::<Vec<_>>(),
+            [None, Some(SHORT), Some(SHORT)]
+        );
+        let waits = |first: bool| {
+            let readers = readers.clone();
+            std::thread::spawn(move || {
+                let c = readers.take(first);
+                let n = c.n;
+                readers.give_back(c);
+                n
+            })
+        };
+        let (any, only) = (waits(false), waits(true));
+        std::thread::sleep(SHORT);
+        assert!(!any.is_finished() && !only.is_finished());
+        assert_eq!(made(), 3);
+        let mut out = out.into_iter();
+        let first = out.next().unwrap();
+        out.for_each(|c| readers.give_back(c));
+        assert_ne!(any.join().unwrap(), 0);
+        assert!(!only.is_finished());
+        readers.give_back(first);
+        assert_eq!(only.join().unwrap(), 0);
+        assert_eq!(readers.free.lock_ok().conns.len(), 3);
+    }
+
+    #[test]
+    fn the_pools_size() {
+        let cfg = PgConfig::new("postgres://db/x", "idn").unwrap();
+        let of = |v: Option<&str>| pool_size(&cfg, v.map(Into::into));
+        assert_eq!(of(None), POOL);
+        assert_eq!(of(Some(" 12 ")), 12);
+        assert_eq!(of(Some("1")), 2);
+        assert_eq!(of(Some("0")), 0);
+        assert_eq!(of(Some("many")), POOL);
+        // What the program says goes first, its parts' stores too.
+        let own = cfg.clone().pool(0).sibling("voice").unwrap();
+        assert_eq!(pool_size(&own, Some("5".into())), 0);
+    }
+
+    #[test]
+    fn the_statements_used_last_are_kept() {
+        let mut s: Stmts<usize> = Stmts::new();
+        for i in 0..STMTS_MOST {
+            s.keep(&i.to_string(), i);
+        }
+        assert_eq!(s.get("0"), Some(0));
+        s.keep("one more", 7);
+        assert_eq!(s.by_text.len(), STMTS_MOST);
+        assert_eq!((s.get("0"), s.get("1")), (Some(0), None));
+        assert_eq!(s.get("one more"), Some(7));
     }
 
     #[test]

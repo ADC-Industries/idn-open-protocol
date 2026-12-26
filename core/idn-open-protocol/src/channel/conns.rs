@@ -116,11 +116,30 @@ impl Channel {
         Some(Transfer::new(c.transfers.clone(), c.last_used.clone()))
     }
 
+    /// The TLS its connections use: with the certificate this device holds now. (Revoked
+    /// and approved again, it has a new certificate and a new view of the site; a channel
+    /// that kept the ones it started with was refused by every peer, and went on taking
+    /// peers revoked since.)
+    pub(super) fn tls(&self) -> Tls {
+        let mut tls = self.tls.lock_ok();
+        if let Some(creds) = self.enrollment.creds()
+            && !Arc::ptr_eq(&creds, &tls.creds)
+            // (One that can't be used leaves the last; looked at again at the next turn.)
+            && let Ok((new, server)) = Tls::of(creds)
+        {
+            self.endpoint.set_server_config(Some(server));
+            *tls = new;
+        }
+        tls.clone()
+    }
+
     /// A new connection to device `fp`'s announced endpoint: QUIC first; when its
     /// handshake doesn't complete within 3 s and the peer listens on TCP too, over TCP,
     /// remembered for the peer for [`ChannelConfig::tcp_retry`] (§E.12.8).
     fn open(&self, fp: &str, entry: DirEntry) -> io::Result<Wire> {
-        let tcp = self.tcp_client.clone().filter(|_| entry.tcp);
+        let tls = self.tls();
+        let quic = tls.quic_client;
+        let tcp = (self.tcp && entry.tcp).then_some(tls.tcp_client);
         let tcp_only = self.tcp_only.load(Ordering::Relaxed);
         let remembered = tcp.is_some()
             && (tcp_only
@@ -137,13 +156,13 @@ impl Channel {
                     io::ErrorKind::NotConnected,
                     format!("channel to {name}: no TCP endpoint"),
                 )),
-                None => connect_quic(&ep, addr, &name, CONNECT_TIMEOUT).await,
+                None => connect_quic(&ep, quic, addr, &name, CONNECT_TIMEOUT).await,
                 Some(tls) if remembered => match connect_tcp(addr, tls, mine).await {
                     Err(e) if tcp_only => Err(e),
-                    Err(_) => connect_quic(&ep, addr, &name, CONNECT_TIMEOUT).await,
+                    Err(_) => connect_quic(&ep, quic, addr, &name, CONNECT_TIMEOUT).await,
                     ok => ok,
                 },
-                Some(tls) => match connect_quic(&ep, addr, &name, QUIC_FIRST).await {
+                Some(tls) => match connect_quic(&ep, quic, addr, &name, QUIC_FIRST).await {
                     Err(q) => connect_tcp(addr, tls, mine).await.map_err(|t| {
                         io::Error::new(
                             q.kind(),
@@ -208,10 +227,10 @@ impl Channel {
             until.insert(fp.to_owned(), later_by(self.tcp_retry));
         }
         let (ep, weak, fp) = (self.endpoint.clone(), self.me.clone(), fp.to_owned());
+        let quic = self.tls().quic_client;
         crate::quic::runtime().spawn(async move {
-            let Ok(conn) = connect_quic(&ep, entry.address, &entry.name, QUIC_FIRST).await else {
-                return;
-            };
+            let r = connect_quic(&ep, quic, entry.address, &entry.name, QUIC_FIRST).await;
+            let Ok(conn) = r else { return };
             let Some(ch) = weak.upgrade() else {
                 conn.close(0, b"closed");
                 return;
@@ -556,11 +575,12 @@ pub(super) fn is_idle(last_used: Instant, transfers: usize) -> bool {
 }
 
 /// Closes connections idle for [`IDLE_CLOSE`], and those to devices a newer CRL
-/// revokes (checked every second, §E.10.6).
+/// revokes (checked every second, §E.10.6); keeps its TLS with the certificate held.
 pub(super) async fn reaper(ch: Weak<Channel>) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let Some(ch) = ch.upgrade() else { return };
+        ch.tls();
         let anchor = ch.enrollment.creds().map(|c| c.anchor.clone());
         let mut conns = ch.conns.lock_ok();
         for list in conns.values_mut() {

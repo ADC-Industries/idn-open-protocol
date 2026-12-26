@@ -94,6 +94,14 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
     // The main site's end takes its own sources on its LAN.
     s.direct_mbps = direct.filter(|_| !serve);
     s.discovery_server = server;
+    if let Some(v) = idn_common::switches::value("IDN_SITE_LINK_SOURCES") {
+        s.sources_most = v
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n| (1..=1024).contains(n))
+            .unwrap_or_else(|| args.fail("IDN_SITE_LINK_SOURCES: a number of sources, 1 to 1024"));
+    }
     if let Some(l) = limit {
         s.limit_mbps = l;
     }
@@ -122,7 +130,7 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
             ),
         }
     }
-    // The status in the Node's report, for the Site Manager's "Linked sites" (X.12.5).
+    // The status in the Node's report, for the Site Manager's "Linked sites" (idn-node.md §N.14.2).
     let node = (!sec.no_node && sec.trust_dir.is_none())
         .then(|| idn_open_protocol::node::Node::connect("idn link").ok())
         .flatten();

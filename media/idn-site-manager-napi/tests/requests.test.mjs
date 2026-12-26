@@ -16,9 +16,8 @@ async function behind(t, engine) {
     dataDir: path.join(tempDir(t), 'site'),
     publicUrls: ['wss://requests.example.com/idn/link'],
   });
-  Object.defineProperty(ep, 'linkAddress', {
-    value: { host: '127.0.0.1', port: engine.address().port },
-  });
+  const at = { linkHost: '127.0.0.1', linkPort: engine.address().port };
+  Object.defineProperty(ep, 'info', { value: () => at });
   const app = http.createServer((req, res) => ep.handleRequest(req, res));
   await listen(app);
   t.after(async () => {
@@ -67,6 +66,19 @@ test('an answer cut in the middle cuts the response', { timeout: 30000 }, async 
   await soon(got.first, 'the first bytes');
   cut();
   assert.equal(await soon(got.ended, 'the response'), 'cut');
+});
+
+test('a request nothing answers says whether the endpoint runs', { timeout: 30000 }, async (t) => {
+  const engine = http.createServer((req) => req.socket.destroy());
+  const { app } = await behind(t, engine);
+  const ask = async () => {
+    const r = await fetch(`http://127.0.0.1:${app.address().port}/voice/api/me`);
+    return [r.status, (await r.json()).code];
+  };
+  assert.deepEqual(await ask(), [502, 'outside_failed']);
+  engine.closeAllConnections();
+  await new Promise((done) => engine.close(done));
+  assert.deepEqual(await ask(), [503, 'not_running']);
 });
 
 test('close() ends the responses under way', { timeout: 30000 }, async (t) => {

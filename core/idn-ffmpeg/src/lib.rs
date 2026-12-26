@@ -88,9 +88,29 @@ pub use choose::output_codec;
 pub(crate) use decode::*;
 pub use download::*;
 pub(crate) use encode::*;
+pub use ffi::set_address_wait;
 
 /// The render node used when none is given (`IDN_VAAPI_DEVICE` overrides it).
 pub const DEFAULT_DEVICE: &str = "/dev/dri/renderD128";
+
+/// Makes, once, the shaders the encoders and decoders use on the application's GPU
+/// (pictures drawn into an encoder's input, decoded pictures kept there) and lets them go:
+/// the GPU's driver then has them in its cache on disk before the first stream, recording
+/// or compressed input needs them. What this GPU can't do comes back, each with why (its
+/// pictures go through this memory instead).
+#[cfg(feature = "gpu")]
+pub fn prepare_gpu(hand: &idn_open_protocol::gpu::GpuHandIn) -> Vec<String> {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        drop(gpu_convert::Converter::new(hand));
+        encode::gpu::prepare(hand)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = hand;
+        Vec::new()
+    }
+}
 
 /// The system's FFmpeg as an encoder and decoder adapter for `codec/1`.
 pub struct Ffmpeg {

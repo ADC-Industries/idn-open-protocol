@@ -18,7 +18,39 @@ const FIRST_MEDIA: Duration = Duration::from_secs(8);
 /// A direct feed silent this long while running failed (the path lost).
 const SILENT: Duration = Duration::from_secs(5);
 /// After a failed direct feed, the link's copy is used this long before trying again.
-pub(super) const DIRECT_RETRY: Duration = Duration::from_secs(300);
+const DIRECT_RETRY: Duration = Duration::from_secs(300);
+
+/// A direct feed under way.
+#[derive(Clone, Default)]
+pub(super) struct Direct {
+    /// Stops it; set by the feed itself when it ends.
+    pub stop: Arc<AtomicBool>,
+    /// Pictures or sound came.
+    pub ready: Arc<AtomicBool>,
+    /// The link's copy isn't asked for (any more): what comes goes into the output once the
+    /// copy's last stream has ended. Until then it is held back: two feeds would mix.
+    pub alone: Arc<AtomicBool>,
+}
+
+/// How a source's last direct feed failed.
+#[derive(Debug, Default)]
+pub(super) struct Failed {
+    pub at: Option<Instant>,
+    /// It is an H.264/HEVC source, which crosses the link as it is.
+    pub coded: bool,
+}
+
+impl Failed {
+    /// Whether a direct feed may be tried (again); `subscribed`: the link's copy is coming
+    /// in, and a source it carries as it is gains nothing by a try beside it. (While
+    /// anyone watched, it was never tried again.)
+    pub fn over(&self, subscribed: bool, now: Instant) -> bool {
+        !(subscribed && self.coded)
+            && self
+                .at
+                .is_none_or(|t| now.saturating_duration_since(t) > DIRECT_RETRY)
+    }
+}
 
 impl Session {
     /// Whether this end takes far sources directly now.
@@ -29,28 +61,35 @@ impl Session {
     }
 
     /// Starts feeding `o`'s output with the far source `name` at `to`, straight from its
-    /// machine. The flag returned stops it, and is set by the feed when it ends; one that
-    /// ends failed marks `o.direct_failed` (the link's copy is asked for at the next turn).
-    pub(super) fn start_direct(&self, name: &str, to: SocketAddr, o: &Offer) -> Arc<AtomicBool> {
-        let done = Arc::new(AtomicBool::new(false));
+    /// machine. One that ends failed marks `o.direct_failed` (the link's copy is asked for
+    /// at the next turn, or goes on).
+    pub(super) fn start_direct(&self, name: &str, to: SocketAddr, o: &Offer) -> Direct {
+        let done = Direct::default();
+        done.alone.store(!o.subscribed, Ordering::Relaxed);
         let (output, failed, flag) = (o.output.clone(), o.direct_failed.clone(), done.clone());
+        let receiving = o.receiving.clone();
         let (settings, here) = (self.settings.clone(), name.to_owned());
         let spawned = std::thread::Builder::new()
             .name("idn-link-direct".into())
             .spawn(move || {
-                match feed(&settings, to, &output, &flag) {
+                match feed(&settings, &here, to, &output, &flag, &receiving) {
                     Ok(()) => log(&format!("{here}: direct feed ended")),
                     Err(e) => {
                         log(&format!("{here}: direct: {e}; the link's copy instead"));
-                        *failed.lock_ok() = Some(Instant::now());
+                        *failed.lock_ok() = Failed {
+                            at: Some(Instant::now()),
+                            coded: e.kind() == io::ErrorKind::Unsupported,
+                        };
                     }
                 }
-                flag.store(true, Ordering::Relaxed);
+                // (The output let go of first: the source may be waiting to be offered anew.)
+                drop(output);
+                flag.stop.store(true, Ordering::Relaxed);
             });
         if let Err(e) = spawned {
             log(&format!("{name}: direct: {e}"));
-            *o.direct_failed.lock_ok() = Some(Instant::now());
-            done.store(true, Ordering::Relaxed);
+            o.direct_failed.lock_ok().at = Some(Instant::now());
+            done.stop.store(true, Ordering::Relaxed);
         } else {
             log(&format!("{name}: direct from its machine"));
         }
@@ -58,13 +97,25 @@ impl Session {
     }
 }
 
-/// The far source at `to`, through this machine's IDN Node's direct path, into `output`
-/// until `stop`; an error when it can't be had (no path, nothing came, the path lost).
+/// The source's name in its message `xml`, when it is another than `name`.
+pub(super) fn is_another(xml: &str, name: &str) -> Option<String> {
+    idn_open_protocol::xml::parse(xml)
+        .filter(|e| e.name == "ndi_identify")?
+        .attr("name")
+        .filter(|n| !n.eq_ignore_ascii_case(name))
+        .map(str::to_owned)
+}
+
+/// The far source `name` at `to`, through this machine's IDN Node's direct path, into
+/// `output` until `with` stops it; an error when it can't be had (no path, nothing came, the
+/// path lost, another source at that address). `receiving`: the link's streams of it.
 fn feed(
     settings: &LinkSettings,
+    name: &str,
     to: SocketAddr,
     output: &Output,
-    stop: &AtomicBool,
+    with: &Direct,
+    receiving: &AtomicUsize,
 ) -> io::Result<()> {
     let at = node_path(to)?;
     let input = Input::open(InputConfig {
@@ -75,7 +126,8 @@ fn feed(
     })?;
     let started = Instant::now();
     let mut last: Option<Instant> = None;
-    while !stop.load(Ordering::Relaxed) {
+    let mut alone = false;
+    while !with.stop.load(Ordering::Relaxed) {
         let silent = match last {
             None => started.elapsed() > FIRST_MEDIA,
             Some(t) => t.elapsed() > SILENT,
@@ -87,7 +139,18 @@ fn feed(
         let Some(ev) = input.recv(Duration::from_millis(200)) else {
             continue;
         };
+        alone =
+            alone || (with.alone.load(Ordering::Relaxed) && receiving.load(Ordering::Relaxed) == 0);
         match ev {
+            InputEvent::Metadata { kind: 1, xml } => {
+                if let Some(n) = is_another(&xml, name) {
+                    return Err(io::Error::other(format!("another source ({n}) is at {to}")));
+                }
+            }
+            InputEvent::Video(_) | InputEvent::Audio(_) if !alone => {
+                last = Some(Instant::now());
+                with.ready.store(true, Ordering::Relaxed);
+            }
             InputEvent::Video(v) => {
                 last = Some(Instant::now());
                 let (n, d) = (v.header.frame_rate_n, v.header.frame_rate_d);
@@ -114,12 +177,13 @@ fn feed(
                     AudioOptions::default(),
                 );
             }
-            InputEvent::Metadata { kind: 3, xml } => {
+            InputEvent::Metadata { kind: 3, xml } if alone => {
                 let _ = output.send_metadata(&xml);
             }
             // An NDI|HX source crosses the link as it is: no better direct.
             InputEvent::Compressed(_) | InputEvent::CompressedAudio(_) => {
-                return Err(io::Error::other(
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
                     "an H.264/HEVC source: the link carries it as it is",
                 ));
             }

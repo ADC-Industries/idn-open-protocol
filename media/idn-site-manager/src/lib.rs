@@ -31,8 +31,10 @@ mod matrix;
 pub mod mqtt_site;
 mod netaudio;
 mod netaudio_pool;
+mod ports;
 mod reach;
 mod requests;
+mod restores;
 mod saved;
 mod settings;
 mod site_api;
@@ -45,6 +47,12 @@ mod sync;
 mod tokens;
 mod topics;
 mod voice;
+// (For the Node's test that its names are the same.)
+#[doc(hidden)]
+pub use netaudio::{DANGEROUS_OPS, SETTINGS_OPS};
+/// The marks a restore into a stopped Site Manager's folder writes first and takes away last,
+/// so one cut off is known at the next start.
+pub use restores::{restore_begins, restore_ends, restore_in_place};
 /// The audiences of the Site Manager's own `/api/…` API for named keys and access tokens
 /// (§SM.3.5, §SM.11), and of Voice's sign-in with a site token (§SM.12); a site token
 /// checked, with its holder's role (`host::Handle::verify_token`); the live login tokens
@@ -146,6 +154,11 @@ fn machine_settings(
             "clock_protocol" if v.is_empty() => {}
             "clock_protocol" if idn_open_protocol::ptp::Protocol::parse(&v).is_none() => {
                 return Err("clock_protocol: auto, v2, v1 or both".into());
+            }
+            "clock_leader" => {
+                idn_open_protocol::ptp::parse_leaders(&v)
+                    .map_err(|e| format!("clock_leader: {e}"))?;
+                out.insert(k.clone(), v.into());
             }
             "audio_rate" if !v.is_empty() && idn_open_protocol::node::rate::parse(&v).is_none() => {
                 return Err("audio_rate: 44100, 48000 or 96000 (empty: the site's)".into());
@@ -580,6 +593,7 @@ impl Drop for SiteManagerPanel {
         if let Some(t) = self.served.take() {
             let _ = t.join();
         }
+        self.state.save_key_uses(true);
         // The cloud backup's copy, with its rclone in the folder: stopped with the Site
         // Manager, not left to whoever holds its state.
         self.state.cloud_stop();
@@ -599,7 +613,7 @@ impl SiteManagerPanel {
         // The site's options in the site's one settings store (E6, §SM.5.4).
         let settings = site_settings::SiteSettings::open(&store)?;
         authority.keep_options_in(Arc::new(settings.clone()))?;
-        let journal = journal::Journal::open(&store, None)?;
+        let journal = journal::Journal::open(&store, dir, None)?;
         let topics = topics::Topics::open(&store)?;
         journal.take_alerts(&authority);
         let parts = SiteParts {
@@ -636,22 +650,11 @@ impl SiteManagerPanel {
         } = parts;
         // Before the API answers: a key the list calls revoked is stopped (a backup or a
         // store from between a revoke's two writes put back).
-        match tokens::mend_revoked_keys(&authority, dir) {
-            Ok(0) => {}
-            Ok(n) => link::server::log_as(
-                log_name.as_deref(),
-                &format!(
-                    "site manager: {n} revoked API key(s) were not stopped in the store: \
-                     stopped now"
-                ),
-            ),
-            Err(e) => link::server::log_as(
-                log_name.as_deref(),
-                &format!("site manager: the revoked API keys could not be checked: {e}"),
-            ),
-        }
+        tokens::stop_revoked_keys_at_start(&authority, dir, &|line| {
+            link::server::log_as(log_name.as_deref(), &format!("site manager: {line}"));
+        });
         let (tls, fingerprint) = web::self_signed(dir, "IDN Site Manager")?;
-        let l = TcpListener::bind(("0.0.0.0", port)).map_err(|e| {
+        let l = ports::bind_soon(|| TcpListener::bind(("0.0.0.0", port))).map_err(|e| {
             io::Error::new(e.kind(), format!("Site Manager panel port {port}: {e}"))
         })?;
         let port = l.local_addr()?.port();
@@ -676,8 +679,8 @@ impl SiteManagerPanel {
             mqtt: site_mqtt(dir, broker, topics, &journal, log_name.clone()),
             http_seq: Mutex::default(),
             keys_lock: Mutex::default(),
-            status_seen: Mutex::new((0, 0, serde_json::Value::Null, std::time::Instant::now())),
-            status_cache: Mutex::new(None),
+            key_uses: Mutex::default(),
+            status_cache: web::status::StatusCache::new(status::RUNNING),
             voice: Mutex::new(None),
             revoker: Mutex::new(None),
             link_side: Mutex::new(None),
@@ -780,6 +783,7 @@ impl SiteManagerPanel {
                             s.cloud_poll();
                             // The storage locations, the same way.
                             s.storage_poll();
+                            s.save_key_uses(false);
                         }
                         // (Not while the presets can't be read: their routes would
                         // count as unused.)
@@ -804,10 +808,11 @@ impl SiteManagerPanel {
                         }
                         // The site's machines on its MQTT broker (idn-site-manager.md §SM.6), where they changed
                         // (while the broker listens, or the link component takes them).
-                        // (The machine list as last made, not the whole status.)
+                        // (The machine list by itself, not the whole status. Asked for when
+                        // nothing is published too: it gives the machines their topics.)
                         if let Some(m) = &s.mqtt {
                             m.publish_machines(
-                                &serde_json::json!({ "machines": s.machines_json() }),
+                                &serde_json::json!({ "machines": s.machines_now() }),
                             );
                         }
                     }
@@ -840,9 +845,11 @@ impl SiteManagerPanel {
 
 struct State {
     authority: Authority,
-    /// One change to the named API keys' file at a time (a key's use noted while one is
+    /// One change to the named API keys' file at a time (a key's use written while one is
     /// made dropped the new key: read, changed and written back from the same old list).
     keys_lock: Mutex<()>,
+    /// The keys' last uses not in that file yet (locked after `keys_lock`).
+    key_uses: Mutex<tokens::KeyUses>,
     dir: PathBuf,
     ds_port: u16,
     sessions: Sessions,
@@ -879,12 +886,9 @@ struct State {
     mqtt: Option<mqtt_site::SiteMqtt>,
     /// The shared front's per-control sequence numbers over HTTP (`crate::front`).
     http_seq: Mutex<web::events::Sequencer>,
-    /// The status's version, the hash of the status it was given for (without its
-    /// running numbers), the site's part of the status as it was then, and when
+    /// The site's part of the status last made, and as it was when its version last moved
     /// (`status.rs`).
-    status_seen: Mutex<(u64, u64, serde_json::Value, std::time::Instant)>,
-    /// The site's part of the status last made, when, and its version (`status.rs`).
-    status_cache: Mutex<Option<(std::time::Instant, serde_json::Value, u64)>>,
+    status_cache: web::status::StatusCache,
     /// Where the Site Manager's Voice is, once it runs (`GET /api/v1/voice`, §SM.12).
     voice: Mutex<Option<voice::Found>>,
     /// With the link component: its revoke ([`machines::Revoker`]), the one rule every
@@ -955,13 +959,8 @@ fn text_in(v: &serde_json::Value, k: &str) -> Option<String> {
     }
 }
 
-/// The JSON body's yes/no field: a boolean, or a form's text value (on/off, true/false,
-/// yes/no, 1/0).
-fn field_bool(body: &[u8], k: &str) -> Option<bool> {
-    flag_in(&serde_json::from_slice(body).ok()?, k)
-}
-
-/// The yes/no `k` of the JSON body `v`, as [`field_bool`] takes it.
+/// The yes/no `k` of the JSON body `v`: a boolean, or a form's text value (on/off,
+/// true/false, yes/no, 1/0).
 fn flag_in(v: &serde_json::Value, k: &str) -> Option<bool> {
     match v.get(k)? {
         serde_json::Value::Bool(b) => Some(*b),
@@ -1070,72 +1069,27 @@ impl State {
         Ok(())
     }
 
-    /// What the command line left for the running Site Manager (`admin-password`,
-    /// `revoke-token`), one look every 5 seconds: with the state in Postgres, a site
-    /// password reset's note put in the folder ([`take_password_note`]) and login tokens
-    /// revoked from their notes ([`tokens::apply_revoke_notes`]); then, either way, the
-    /// password file followed as any change ([`Self::sessions_follow_password`]: a reset
-    /// written straight into this folder has the same hash as its note, and is followed
-    /// all the same), a withdrawal of the administrator's tokens that failed before tried
-    /// again, and the folder's file of tokens to revoke acted on
-    /// ([`tokens::apply_pending_revokes`]). A file read and a look for another; in
-    /// Postgres one query of the notes. What went wrong said once until it changes.
+    /// What the command line left for the running Site Manager, one look every 5 seconds
+    /// ([`host::look_at_marks`]): the password file followed as any change
+    /// ([`Self::sessions_follow_password`]: a reset written straight into this folder has
+    /// the same hash as its note, and is followed all the same), and a withdrawal of the
+    /// administrator's tokens that failed before tried again.
     fn follow_command_line(&self) {
-        let store = self.settings.store();
-        let mut wrong = Vec::new();
-        let notes = if store.is_postgres() {
-            match store.notes("") {
-                Ok(n) => n,
-                Err(e) => {
-                    wrong.push(format!("the command line's notes not read: {e}"));
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        if notes.iter().any(|(k, _)| k == PASSWORD_NOTE)
-            && let Err(e) = take_password_note(store, &self.dir)
-        {
-            wrong.push(e.to_string());
-        }
-        if let Err(e) = self.follow_password_file() {
-            wrong.push(format!(
-                "the site password not checked for a change (tried again): {e}"
-            ));
-        }
-        if let Err(e) = self.withdraw_admin_tokens_owed() {
-            wrong.push(e);
-        }
-        let say = |line: String| self.log_named(&format!("site manager: {line}"));
-        if notes
-            .iter()
-            .any(|(k, _)| k.starts_with(tokens::REVOKE_NOTE))
-        {
-            match tokens::apply_revoke_notes(&self.authority, store) {
-                Err(e) => wrong.push(format!(
-                    "login tokens chosen at the command line not all revoked (tried again): {e}"
-                )),
-                r => tokens::say_revoke_notes(r, &say),
-            }
-        }
-        match tokens::apply_pending_revokes(&self.authority, &self.dir) {
-            Ok(0) => {}
-            Ok(n) => say(format!(
-                "{n} login token(s) chosen at the command line revoked (every machine refuses them)"
-            )),
-            Err(e) => wrong.push(format!(
-                "login tokens chosen at the command line not revoked (tried again): {e}"
-            )),
-        }
-        let wrong = wrong.join("; ");
-        let mut said = self.marks_said.lock_ok();
-        if *said != wrong {
-            if !wrong.is_empty() {
-                say(wrong.clone());
-            }
-            *said = wrong;
-        }
+        host::look_at_marks(
+            &mut self.marks_said.lock_ok(),
+            self.log_name.as_deref(),
+            &self.authority,
+            &self.dir,
+            self.settings.store(),
+            |_| {
+                let followed = self.follow_password_file().map_err(host::not_followed);
+                let withdrawn = self.withdraw_admin_tokens_owed();
+                [followed.err(), withdrawn.err()]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            },
+        );
     }
 }
 
@@ -1198,6 +1152,12 @@ mod tests {
 
     #[test]
     fn only_machine_settings_are_sent_and_a_pin_goes_as_its_hash() {
+        // The clock's leaders: identities, or empty for any.
+        for ok in ["", "1d-4e-00-00-00-00-00-01, 1d4e000000000002"] {
+            let s = machine_settings(&serde_json::json!({"clock_leader": ok})).unwrap();
+            assert_eq!(s["clock_leader"], ok);
+        }
+        assert!(machine_settings(&serde_json::json!({"clock_leader": "desk"})).is_err());
         let s = machine_settings(&serde_json::json!({
             "audio.mic": true,
             "listen.channels": "English=MIXER (Main)",
@@ -1233,7 +1193,8 @@ mod tests {
             (r#"{"x": "maybe"}"#, None),
             (r#"{"y": true}"#, None),
         ] {
-            assert_eq!(field_bool(body.as_bytes(), "x"), want, "{body}");
+            let v = serde_json::from_str(body).unwrap();
+            assert_eq!(flag_in(&v, "x"), want, "{body}");
         }
         // Not sent: the machine's identity and secrets, unknown keys, a PIN in clear as a
         // hash, a short PIN, nested values.

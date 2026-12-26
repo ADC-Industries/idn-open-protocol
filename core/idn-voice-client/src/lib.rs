@@ -91,6 +91,7 @@ mod rules;
 mod session;
 mod speaker;
 mod tls;
+mod uplink;
 
 pub use client::{Client, Stats, Target};
 pub use config::{Config, Latency, ResumeState, TransportChoice, parse_fingerprint};

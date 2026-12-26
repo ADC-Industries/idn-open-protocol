@@ -33,6 +33,8 @@ const LINGER: Duration = Duration::from_secs(10);
 
 /// Events waiting for the player at most (it takes them every few ms).
 const QUEUE: usize = 256;
+/// A keyframe is asked for after a dropped picture at most this often.
+const KEYFRAME_EVERY: Duration = Duration::from_secs(1);
 
 /// The device's off-site viewing, on its link.
 pub struct Offsite(Arc<Inner>);
@@ -82,15 +84,26 @@ struct Feed {
     /// The site answers that for this feed: its gateway said so, and the source doesn't
     /// cross as it came.
     asks: AtomicBool,
+    /// A picture was dropped (the queue full) or the decoder starts again, and no keyframe
+    /// asked for since.
+    broken: AtomicBool,
 }
 
 impl Feed {
     fn push(&self, e: InputEvent) {
         let mut q = self.events.lock_ok();
-        if q.len() >= QUEUE {
-            q.pop_front();
+        if q.len() >= QUEUE && matches!(q.pop_front(), Some(InputEvent::Compressed(_))) {
+            self.broken.store(true, Ordering::Relaxed);
         }
         q.push_back(e);
+    }
+
+    /// Whether to ask for a keyframe now, the last one asked for at `asked`: a picture was
+    /// dropped since. (The pictures after it are made from it: the decoder showed them broken
+    /// until the source's next keyframe.)
+    fn wants_keyframe(&self, asked: Option<Instant>, now: Instant) -> bool {
+        asked.is_none_or(|t| now.duration_since(t) >= KEYFRAME_EVERY)
+            && self.broken.swap(false, Ordering::Relaxed)
     }
 
     fn lost(&self, why: impl Into<String>) {
@@ -211,6 +224,11 @@ impl Watch {
     /// `every`; `None`: as it is (idn-link.md §L.4.7, `want`).
     pub fn ask(&self, size: Option<(u32, u32)>, every: Option<u32>) {
         *self.feed.ask.lock_ok() = (size, every);
+    }
+
+    /// A keyframe asked for: the decoder starts again.
+    pub fn ask_keyframe(&self) {
+        self.feed.broken.store(true, Ordering::Relaxed);
     }
 
     /// The site answers [`ask`](Self::ask) for this feed (known once its session is up;
@@ -337,6 +355,8 @@ impl Inner {
         // The watch and the source last asked for.
         let mut asked: Option<(u64, String)> = None;
         let mut idle: Option<Instant> = None;
+        // When a keyframe was last asked for after a dropped picture.
+        let mut keyframe_asked: Option<Instant> = None;
         // Sources the site said cross as they came: not to be asked for less.
         let mut fixed: std::collections::HashSet<String> = Default::default();
         loop {
@@ -352,6 +372,11 @@ impl Inner {
                 v.ask(size, every);
                 if !fixed.contains(&w.source) {
                     w.feed.asks.store(v.asks(), Ordering::Relaxed);
+                }
+                let now = Instant::now();
+                if w.feed.wants_keyframe(keyframe_asked, now) {
+                    keyframe_asked = Some(now);
+                    v.keyframe(&w.source);
                 }
             }
             match &w {
@@ -531,6 +556,43 @@ mod tests {
         );
         assert!(v.present_at.is_none());
         assert_eq!(v.data, [2, 3]);
+    }
+
+    /// A picture dropped from a full queue asks for a keyframe, at most once a second; sound
+    /// dropped doesn't.
+    #[test]
+    fn a_dropped_picture_asks_for_a_keyframe() {
+        let picture = || {
+            compressed(ViewerVideo {
+                source: "STUDIO (Cam)".into(),
+                codec: Codec::H264,
+                keyframe: false,
+                width: 1920,
+                height: 1080,
+                fps: (30, 1),
+                pts: 0,
+                extra: vec![],
+                data: vec![],
+                received: Instant::now(),
+            })
+        };
+        let sound = || audio(AudioBlock::new(48_000, vec![vec![0.0; 480]; 2]));
+        let feed = Feed::default();
+        let t0 = Instant::now();
+        feed.push(sound());
+        for _ in 0..QUEUE - 1 {
+            feed.push(picture());
+        }
+        assert!(!feed.wants_keyframe(None, t0), "none dropped");
+        feed.push(picture());
+        assert!(!feed.wants_keyframe(None, t0), "sound dropped");
+        feed.push(sound());
+        assert!(feed.wants_keyframe(None, t0));
+        assert!(!feed.wants_keyframe(None, t0), "asked for already");
+        // Another soon after: kept until it may be asked for again.
+        feed.push(sound());
+        assert!(!feed.wants_keyframe(Some(t0), t0));
+        assert!(feed.wants_keyframe(Some(t0), t0 + KEYFRAME_EVERY));
     }
 
     /// Every channel comes, with no channel list: the player picks as for a whole source.

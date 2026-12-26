@@ -305,6 +305,8 @@ impl LibraryServer {
             .join("stage")
             .join(&real_id)
             .join(&name);
+        // (Its disk away: not put into the empty folder.)
+        self.may_change()?;
         let turn = self
             .archive
             .staging
@@ -347,7 +349,15 @@ impl LibraryServer {
                     format!("{BUCKET_UNREACHABLE}: the library has no bucket set")
                 })?;
             let got = std::fs::create_dir_all(to.parent().unwrap_or(&self.dir))
-                .and_then(|()| bucket.fetch(key, to, &mut |_, _| true));
+                .and_then(|()| bucket.fetch(key, to, &mut |_, _| self.go_on().is_ok()));
+            // (Given up as the library closes: a part of it is carried on another time, but
+            // one not checked is not left as if it were.)
+            let closing = || {
+                self.go_on().inspect_err(|_| {
+                    let _ = std::fs::remove_file(to);
+                })
+            };
+            closing()?;
             match got {
                 Ok(true) => {}
                 Ok(false) => {
@@ -369,8 +379,10 @@ impl LibraryServer {
             // (Checked whole once, as it came: what the channel serves is the item.)
             let ok = std::fs::metadata(to).is_ok_and(|m| m.len() == size)
                 && sha.is_none_or(|s| {
-                    index::sha256_of(to, 0).is_ok_and(|h| h.eq_ignore_ascii_case(s))
+                    index::sha256_of_until(to, 0, &self.work.stop)
+                        .is_ok_and(|h| h.eq_ignore_ascii_case(s))
                 });
+            closing()?;
             if !ok {
                 let _ = std::fs::remove_file(to);
                 idn_open_protocol::log::log(&format!(
@@ -393,18 +405,32 @@ impl LibraryServer {
         };
         for d in rd.flatten() {
             let id = d.file_name().to_string_lossy().into_owned();
+            // (One being fetched into now is left alone: its folder is empty until the
+            // first bytes are there, and looked unused.)
+            let at = d.path();
+            if self
+                .archive
+                .staging
+                .lock_ok()
+                .keys()
+                .any(|to| to.starts_with(&at))
+            {
+                continue;
+            }
             let archived = self.is_archived(&id);
-            let old = std::fs::read_dir(d.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-                .all(|f| {
-                    f.metadata()
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_none_or(|age| age >= keep)
-                });
+            let aged = |m: std::io::Result<std::fs::Metadata>| {
+                m.and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_none_or(|age| age >= keep)
+            };
+            // (An empty folder by its own time: one just made is not an old one.)
+            let old = aged(d.metadata())
+                && std::fs::read_dir(&at)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .all(|f| aged(f.metadata()));
             if !archived || old {
                 let _ = std::fs::remove_dir_all(d.path());
             }

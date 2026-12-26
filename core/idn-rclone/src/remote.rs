@@ -91,8 +91,12 @@ pub enum Remote {
 pub struct Allowed<'a> {
     /// Whether a raw rclone remote ([`Remote::Rclone`]) may be named.
     pub raw_rclone: bool,
-    /// The folders a [`Remote::Folder`] must be, or be in; `None`: any folder.
+    /// The folders a [`Remote::Folder`], and the `ca` file of a [`Remote::S3`], must be, or be
+    /// in; `None`: any.
     pub folders: Option<&'a [PathBuf]>,
+    /// What the host's settings for `folders` and for `raw_rclone` are called, for a refusal
+    /// to name them; `None`: it says only that it can't be.
+    pub settings: Option<[&'static str; 2]>,
 }
 
 impl Allowed<'static> {
@@ -100,30 +104,40 @@ impl Allowed<'static> {
     pub const ANY: Allowed<'static> = Allowed {
         raw_rclone: true,
         folders: None,
+        settings: None,
     };
     /// Every place but a raw rclone remote.
     pub const NO_RAW: Allowed<'static> = Allowed {
         raw_rclone: false,
         folders: None,
+        settings: None,
     };
 }
 
-/// `p` with every link in the part of it that is there followed; `None` when a link in it
-/// leads nowhere.
+/// `p` with every link and `..` in the part of it that is there followed. `None`: a link in
+/// it leads nowhere, a part of it can't be looked at (what is behind that isn't known), or the
+/// part still to be made has a `..`.
 fn followed(p: &Path) -> Option<PathBuf> {
     for up in p.ancestors() {
         match up.canonicalize() {
-            Ok(real) => return Some(real.join(p.strip_prefix(up).ok()?)),
-            Err(_) if up.symlink_metadata().is_ok() => return None,
-            Err(_) => {}
+            Ok(real) => {
+                let rest = p.strip_prefix(up).ok()?;
+                let plain = rest.components().all(|c| matches!(c, Component::Normal(_)));
+                return plain.then(|| real.join(rest));
+            }
+            // (A link that leads nowhere yet is there too.)
+            Err(e) if e.kind() == io::ErrorKind::NotFound && up.symlink_metadata().is_err() => {}
+            Err(_) => return None,
         }
     }
     None
 }
 
-/// Whether the folder `path` is one of `folders` or in one, as named and as it really is.
+/// Whether `path` is one of `folders` or in one, wherever the links in it lead. (One of
+/// `folders` may be still to be made.)
 fn is_in(path: &Path, folders: &[PathBuf]) -> bool {
-    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+    // (A network path is refused before it is looked at: looking signs in to that computer.)
+    if !path.is_absolute() || idn_common::fsutil::on_network(path) {
         return false;
     }
     let Some(real) = followed(path) else {
@@ -216,6 +230,16 @@ impl Remote {
                 if path.trim().is_empty() {
                     return bad("path: needed");
                 }
+                // (A relative one is under whatever folder the program was started in.)
+                if !Path::new(path).is_absolute() {
+                    return bad("path: a full path");
+                }
+                if mount
+                    .as_deref()
+                    .is_some_and(|m| !Path::new(m).is_absolute())
+                {
+                    return bad("mount: a full path");
+                }
                 if let Some(m) = mount
                     && !Path::new(path).starts_with(Path::new(m))
                 {
@@ -292,15 +316,29 @@ impl Remote {
     /// Whether the caller that `by` stands for may name it. (Its settings are
     /// [`Remote::check`]'s.) The error: [`io::ErrorKind::PermissionDenied`].
     pub fn allowed(&self, by: &Allowed<'_>) -> io::Result<()> {
-        let no = |why: &str| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
-        match (self, by.folders) {
-            (Remote::Rclone { .. }, _) if !by.raw_rclone => {
-                no("kind: a raw rclone remote can't be named here")
-            }
-            (Remote::Folder { path, .. }, Some(folders)) if !is_in(Path::new(path), folders) => {
-                no("path: not a folder that can be named here")
-            }
-            _ => Ok(()),
+        let no = |why: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+        let outside = |path: &str| by.folders.is_some_and(|f| !is_in(Path::new(path), f));
+        let not_in = |field: &str| match by.settings {
+            Some([folders, _]) => format!(
+                "{field}: not inside a folder this program lets storage locations be in \
+                 ({folders})"
+            ),
+            None => format!("{field}: not in a folder that can be named here"),
+        };
+        match self {
+            Remote::Folder { path, .. } if outside(path) => no(not_in("path")),
+            Remote::S3 { ca: Some(ca), .. } if outside(ca) => no(not_in("ca")),
+            Remote::Rclone { .. } if !by.raw_rclone => no(match by.settings {
+                Some([_, raw]) => format!(
+                    "kind: rclone remotes aren't taken here ({raw} is off); use another kind"
+                ),
+                None => "kind: a raw rclone remote can't be named here".into(),
+            }),
+            Remote::Folder { .. }
+            | Remote::S3 { .. }
+            | Remote::Smb { .. }
+            | Remote::Drive { .. }
+            | Remote::Rclone { .. } => Ok(()),
         }
     }
 
@@ -732,6 +770,17 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_is_given_by_its_full_path() {
+        let of = |path: &str, mount: Value| {
+            Remote::from_json(&json!({"kind": "folder", "path": path, "mount": mount}))
+        };
+        assert!(of("/srv/idn", Value::Null).is_ok() && of("/srv/idn", json!("/srv")).is_ok());
+        for path in ["copies", "./copies", "../srv/idn"] {
+            assert!(of(path, Value::Null).is_err(), "{path}");
+        }
+    }
+
+    #[test]
     fn a_raw_remote_is_checked_and_may_be_refused_whole() {
         let v = json!({"kind": "rclone", "fs": ":sftp,host=h,user=u:backups"});
         assert!(Remote::from_json(&v).is_ok());
@@ -754,6 +803,7 @@ mod tests {
         let by = Allowed {
             raw_rclone: false,
             folders: Some(&folders),
+            settings: None,
         };
         let may = |p: PathBuf| {
             let v = json!({"kind": "folder", "path": p.to_string_lossy()});
@@ -762,13 +812,88 @@ mod tests {
         assert!(may(own.clone()) && may(own.join("a")) && may(own.join("new/one")));
         assert!(!may(d.join("other")) && !may(own.join("../other")) && !may("own".into()));
         assert!(!may(d.join("own2")));
+        // A `..` in what is there is followed; in what is still to be made there is none.
+        assert!(may(own.join("a/../a")));
+        for p in ["..", "a/../../other", "new/../../other"] {
+            assert!(!may(own.join(p)), "{p}");
+        }
         #[cfg(unix)]
         {
+            assert!(!may(own.join("new/../a")));
+            // Behind a file: nothing there can be looked at.
+            std::fs::write(own.join("file"), b"").unwrap();
+            assert!(!may(own.join("file/x")));
             use std::os::unix::fs::symlink;
             symlink(d.join("other"), own.join("out")).unwrap();
             symlink(d.join("none"), own.join("nowhere")).unwrap();
             assert!(!may(own.join("out")) && !may(own.join("out/x")));
-            assert!(!may(own.join("nowhere")));
+            assert!(!may(own.join("nowhere")) && !may(own.join("nowhere/new")));
+        }
+        // An S3 store's `ca` file too.
+        let store = |ca: PathBuf| {
+            let v = json!({"kind": "s3", "endpoint": "https://s3.lan", "bucket": "b",
+                "access_key": "AKIDEXAMPLE1234", "secret_key": "s", "ca": ca});
+            Remote::from_json_allowed(&v, &by)
+        };
+        assert!(store(own.join("ca.pem")).is_ok() && store(PathBuf::new()).is_ok());
+        assert!(store(d.join("other/ca.pem")).is_err());
+        // One of the folders still to be made is one all the same; none named: no folder.
+        let later = [d.join("later")];
+        let with = |folders: &[PathBuf], p: PathBuf| {
+            let by = Allowed {
+                folders: Some(folders),
+                ..Allowed::NO_RAW
+            };
+            let v = json!({"kind": "folder", "path": p});
+            Remote::from_json_allowed(&v, &by).is_ok()
+        };
+        assert!(with(&later, d.join("later/a")) && !with(&later, d.join("other")));
+        assert!(!with(&[], own.clone()));
+    }
+
+    /// What a folder that can't be searched holds isn't known: a link in it may lead anywhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cant_be_searched_holds_no_place() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = idn_common::testing::TempDir::new("rclone-allowed-shut");
+        let shut = d.join("own/shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::create_dir_all(d.join("other")).unwrap();
+        symlink(d.join("other"), shut.join("out")).unwrap();
+        let mode = |m: u32| {
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(0);
+        // (Root searches it all the same, and finds the link.)
+        let taken = is_in(&shut.join("out/x"), &[d.join("own")]);
+        mode(0o700);
+        assert!(!taken);
+    }
+
+    /// Another computer's share, though a folder on the network is among those allowed.
+    #[cfg(windows)]
+    #[test]
+    fn a_network_path_is_never_looked_at() {
+        let folders = [PathBuf::from(r"\\nas\media")];
+        for p in [r"\\other\share\x", r"\\nas\media\x"] {
+            assert!(!is_in(Path::new(p), &folders), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_hosts_settings() {
+        let by = Allowed {
+            folders: Some(&[]),
+            settings: Some(["the_folders", "the_raw"]),
+            ..Allowed::NO_RAW
+        };
+        let folder = json!({"kind": "folder", "path": "/srv/idn"});
+        let raw = json!({"kind": "rclone", "fs": "nas:media"});
+        for (v, says) in [(folder, "the_folders"), (raw, "the_raw")] {
+            let e = Remote::from_json(&v).unwrap().allowed(&by).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert!(e.to_string().contains(says), "{e}");
         }
     }
 

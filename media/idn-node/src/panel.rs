@@ -7,15 +7,13 @@ mod api;
 mod changes;
 mod commands;
 mod front;
-mod status_cache;
 mod status_json;
 
 use crate::refused::{self, Code};
 use crate::server::{Change, NodeCore};
-use idn_common::cmd::RunWithin as _;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::{Browser, BrowserConfig};
-use idn_web::{self as web, Logins, PasswordChecks, Request, Response, Sessions};
+use idn_web::{self as web, Request, Response, Sessions};
 use serde_json::{Value, json};
 use std::io;
 use std::net::TcpListener;
@@ -46,32 +44,28 @@ impl Drop for Panel {
 
 struct State {
     core: Arc<NodeCore>,
-    port: u16,
     /// Loopback sessions (from one-time tokens).
     local: Sessions,
-    /// LAN sessions (from the password).
-    lan: Sessions,
-    logins: Logins,
-    /// The LAN password's checks running at once, this panel's own.
-    checks: PasswordChecks,
+    /// What the LAN panel lets in: the LAN password as the settings have it now, its
+    /// sessions, and site-signed tokens (engine `node`; idn-site-manager.md §SM.3.5).
+    gate: web::PasswordGate,
+    /// Set when the panel stops: what waits for a change of the status ends.
+    stop: Arc<AtomicBool>,
     /// The source lists for the "Network" section, for the current server and interface:
     /// mDNS always, and the Discovery Server when one is set (a browser uses one or the
     /// other).
     browser: Mutex<Option<Browsers>>,
     /// The AES67 streams heard by the last search (§N.14.5).
     aes67_found: Arc<Mutex<Aes67Search>>,
-    /// Site-signed tokens for this Node's panel on the LAN (engine `node`; idn-site-manager.md §SM.3.5).
+    /// The check of those tokens.
     tokens: Arc<web::TokenCheck>,
     /// The panel's changes, who made them and from where (`audit.jsonl`; idn-site-manager.md §SM.3.6).
     audit: Arc<web::audit::Audit>,
     /// Per-control sequence numbers over HTTP (`X-IDN-Client`, `X-IDN-Control`,
     /// `X-IDN-Seq`): a change older than one applied to its control is skipped.
     seq: Mutex<web::events::Sequencer>,
-    /// The status's version, the hash of the status it was given for (without its running
-    /// numbers), that status as it was then, and when (panel/front.rs).
-    status_seen: Mutex<(u64, u64, Value, Instant)>,
     /// The status last made, when, and its version; made by one caller at a time.
-    status_cache: status_cache::StatusCache,
+    status_cache: web::status::StatusCache,
     /// The drivers and virtual screens as the status shows them (`vsound`, `vscreens`),
     /// and when read: read again after a change to them here, else every
     /// [`DEVICES_FRESH`] (on Windows each read enumerates the devices; on Linux it reads
@@ -86,7 +80,8 @@ const DEVICES_FRESH: Duration = Duration::from_secs(30);
 /// How long after a network browser failed to start it is tried again.
 const BROWSER_RETRY: Duration = Duration::from_secs(10);
 
-/// A search for announced AES67 streams: `idn audio aes67 list --tsv`, 30 s.
+/// A search for announced AES67 streams ([`idn_open_protocol::aes67::search`], in this
+/// process), 31 s.
 #[derive(Default)]
 struct Aes67Search {
     running: bool,
@@ -94,6 +89,15 @@ struct Aes67Search {
     at: Option<u64>,
     streams: Vec<Value>,
     error: Option<String>,
+}
+
+/// A stream the search heard, as the status's `aes67_found` lists it.
+fn aes67_json(a: &idn_open_protocol::aes67::Announced) -> Value {
+    let d = &a.sdp;
+    json!({
+        "name": d.name, "address": format!("{}:{}", d.group, d.port), "channels": d.channels,
+        "encoding": d.encoding.name(), "rate": d.rate, "from": a.from.to_string(),
+    })
 }
 
 /// The browsers for (server, interface), and when they were started.
@@ -109,25 +113,36 @@ impl Panel {
         let l = TcpListener::bind(("127.0.0.1", port))
             .map_err(|e| io::Error::new(e.kind(), format!("panel port 127.0.0.1:{port}: {e}")))?;
         let port = l.local_addr()?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let tokens = {
+            let core = core.clone();
+            web::TokenCheck::builder(web::guard::NODE.token())
+                .keys(move || web::SiteKeys::of(&*core.enrollment()?))
+                .build()
+        };
+        let audit = web::audit::Audit::for_engine(Some(core.state_dir()));
+        let gate = {
+            let core = core.clone();
+            web::PasswordGate::following(
+                move || core.settings().lan_password,
+                web::login_life(),
+                web::guard::NODE.session(),
+                web::guard::NODE.header,
+            )
+            .with_tokens(tokens.clone())
+            .with_audit(audit.clone())
+        };
         let st = Arc::new(State {
             core: core.clone(),
-            port,
             local: Sessions::new(idn_web::login_life()),
-            lan: Sessions::new(idn_web::login_life()),
-            logins: Logins::default(),
-            checks: PasswordChecks::default(),
+            gate,
+            stop: stop.clone(),
             browser: Mutex::new(None),
             aes67_found: Arc::default(),
-            tokens: {
-                let core = core.clone();
-                web::TokenCheck::builder(web::guard::NODE.token())
-                    .keys(move || web::SiteKeys::of(&*core.enrollment()?))
-                    .build()
-            },
-            audit: web::audit::Audit::for_engine(Some(core.state_dir())),
+            tokens,
+            audit,
             seq: Mutex::default(),
-            status_seen: Mutex::new((0, 0, Value::Null, Instant::now())),
-            status_cache: status_cache::StatusCache::default(),
+            status_cache: web::status::StatusCache::new(front::RUNNING),
             devices: Mutex::new(None),
         });
         // The one status: the local API's `GET /status` answers what the panel gives
@@ -138,7 +153,6 @@ impl Panel {
                 w.upgrade().map_or(Value::Null, |s| s.status())
             }));
         }
-        let stop = Arc::new(AtomicBool::new(false));
         let s2 = st.clone();
         let served = web::Server::default().start(
             l,
@@ -211,13 +225,12 @@ impl Panel {
 }
 
 /// Starts the LAN panel when a password is set or the machine is in a site (its tokens,
-/// idn-site-manager.md §SM.3.5), and stops it when neither; a changed password ends the LAN sessions.
+/// idn-site-manager.md §SM.3.5), and stops it when neither.
 /// It also ends the loopback sessions when programs come to need approval, or a program
 /// rule is added or turned to blocked (§N.8.1): a session opened while any program got
 /// full rights doesn't keep them, and a program still allowed asks for a new token.
 fn lan_supervisor(st: Arc<State>, stop: Arc<AtomicBool>) {
     let mut running: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
-    let mut hash: Option<String> = None;
     let mut programs: Option<(bool, Vec<crate::server::ProgramRule>)> = None;
     while !stop.load(Ordering::Relaxed) {
         let settings = st.core.settings();
@@ -229,13 +242,8 @@ fn lan_supervisor(st: Arc<State>, stop: Arc<AtomicBool>) {
             st.local.end_all();
         }
         programs = Some(now);
-        let want = settings.lan_password;
-        if want != hash {
-            st.lan.end_all();
-            hash = want.clone();
-        }
         // On with a password, or in a site (tokens checked).
-        let on = want.is_some() || st.tokens.available();
+        let on = settings.lan_password.is_some() || st.tokens.available();
         match (on, &running) {
             (true, None) => match start_lan(&st) {
                 Ok(s) => running = Some(s),
@@ -322,40 +330,14 @@ fn start_lan(st: &Arc<State>) -> io::Result<(Arc<AtomicBool>, std::thread::JoinH
     .start(
         l,
         Arc::new(move |r| {
-            // The push channel on the network: the login's cookie, or a site token (in
-            // the header, `?token=`, or its first message; idn-site-manager.md §SM.3.5); then the shared front.
-            if r.method == "GET" && r.path == "/api/v1/events" {
-                if !r.same_origin() {
-                    return refused::http(
-                        "403 Forbidden",
-                        Code::NotAllowed.why("another site's page"),
-                    );
-                }
-                let who = match s2.tokens.who(&r) {
-                    Some(Ok(w)) => w,
-                    Some(Err(e)) => return web::auth::refused(&e),
-                    None if s2.lan.valid(r.cookie(web::guard::NODE.session())) => {
-                        // Open only while its login is (the LAN password changed, its
-                        // sessions ended, and the channel went on).
-                        let cookie = r.cookie(web::guard::NODE.session()).map(str::to_owned);
-                        let w = Arc::downgrade(&s2);
-                        let still: web::StillAllowed = Arc::new(move || {
-                            w.upgrade().is_some_and(|s| s.lan.valid(cookie.as_deref()))
-                        });
-                        let who = web::Who::lan_password(&r);
-                        return web::engine::handle_as(&s2, r, who).while_allowed(still);
-                    }
-                    None if s2.tokens.available() => web::Who::pending(&r, s2.tokens.clone()),
-                    None => {
-                        return refused::http(
-                            "401 Unauthorized",
-                            Code::NotSignedIn.why("not logged in"),
-                        );
-                    }
-                };
-                return web::engine::handle_as(&s2, r, who);
-            }
-            s2.lan(r)
+            // The password's session, or a site-signed token (in the header; on the push
+            // channel also as `?token=` or its first message; idn-site-manager.md
+            // §SM.3.5); then the shared front (panel/front.rs: a read-only token's changes
+            // refused and audited there).
+            let log = |line: &str| s2.core.log(&format!("LAN panel: {line}"));
+            web::lan::front(Some(&s2.gate), r, &log, |r, who| {
+                web::engine::handle_as(&s2, r, who)
+            })
         }),
         stop.clone(),
     )?;
@@ -366,16 +348,8 @@ fn start_lan(st: &Arc<State>) -> io::Result<(Arc<AtomicBool>, std::thread::JoinH
 }
 
 impl State {
-    /// Requests on 127.0.0.1.
+    /// Requests on 127.0.0.1 (another host's name is refused by the server itself).
     fn loopback(self: &Arc<Self>, r: Request) -> Response {
-        let host = r.header("host").unwrap_or("");
-        if host != format!("127.0.0.1:{}", self.port) && host != format!("localhost:{}", self.port)
-        {
-            return refused::http(
-                "421 Misdirected Request",
-                Code::NotAllowed.why("wrong host"),
-            );
-        }
         // A one-time token (`panel_token`) taken for a session: `{"session"}`, sent as
         // `X-IDN-Session` (or `?session=` on the push channel) from then on.
         if r.method == "GET" && r.path == "/api/v1/session" {
@@ -404,74 +378,6 @@ impl State {
         }
     }
 
-    /// Requests on the LAN, over HTTPS: the password's session, or a site-signed token
-    /// (idn-site-manager.md §SM.3.5; a read-only one's changes refused).
-    fn lan(self: &Arc<Self>, r: Request) -> Response {
-        let who = match self.tokens.who(&r) {
-            Some(Ok(w)) => Some(w),
-            Some(Err(e)) => {
-                self.core
-                    .log(&format!("LAN panel: token refused from {}: {e}", r.peer));
-                return web::auth::refused(&e);
-            }
-            None => self
-                .lan
-                .valid(r.cookie(web::guard::NODE.session()))
-                .then(|| web::Who::lan_password(&r)),
-        };
-        let ok = who.is_some();
-        match (r.method.as_str(), r.path.as_str()) {
-            ("POST", "/api/v1/login") => {
-                if let Some(why) = r.change_refused(idn_web::guard::NODE.header) {
-                    return refused::http("403 Forbidden", Code::NotAllowed.why(why));
-                }
-                let pw = serde_json::from_slice::<Value>(&r.body)
-                    .ok()
-                    .and_then(|v| v.get("password").and_then(Value::as_str).map(str::to_owned))
-                    .unwrap_or_default();
-                // The check and the count in one step (overlapping tries all slipped under
-                // the limit when counted after the slow password check). (Argon2: a few at
-                // once, so logins sent together can't take the memory.) Per name too, as
-                // "" (the LAN password is one account), so guesses from many addresses are
-                // limited; this machine and addresses that logged in lately stay exempt.
-                let right = self
-                    .logins
-                    .check_in_turn(r.peer, Some(""), &self.checks, || {
-                        let hash = self.core.settings().lan_password;
-                        hash.is_some_and(|h| web::verify_password(&h, &pw))
-                    });
-                match right {
-                    Err(web::LoginRefused::TooMany) => refused::http(
-                        "429 Too Many Requests",
-                        Code::TooMany.why("too many tries; wait a minute"),
-                    ),
-                    Err(web::LoginRefused::Busy) => Response::login_busy(),
-                    Ok(()) => {
-                        let sid = self.lan.create();
-                        self.core.log(&format!("LAN panel: login from {}", r.peer));
-                        let cookie = self.lan.cookie(web::guard::NODE.session(), &sid, true);
-                        Response::json(r#"{"ok":true}"#).with("Set-Cookie", &cookie)
-                    }
-                    Err(web::LoginRefused::Wrong) => {
-                        self.core
-                            .log(&format!("LAN panel: wrong password from {}", r.peer));
-                        refused::http("403 Forbidden", Code::NotSignedIn.why("wrong password"))
-                    }
-                }
-            }
-            ("POST", "/api/v1/logout") if r.may_change(idn_web::guard::NODE.header) => {
-                self.lan.end(r.cookie(web::guard::NODE.session()));
-                Response::json(r#"{"ok":true}"#)
-            }
-            // Logged in (or a token): the shared API front (panel/front.rs: a read-only
-            // token's changes refused and audited there).
-            _ => match who {
-                Some(w) => web::engine::handle_as(self, r, w),
-                None => self.route(r, ok, true),
-            },
-        }
-    }
-
     /// Starts a search for announced AES67 streams, unless one runs.
     fn find_aes67(&self) {
         let found = self.aes67_found.clone();
@@ -484,50 +390,26 @@ impl State {
         }
         let interface = self.core.settings().interface;
         std::thread::spawn(move || {
-            let mut cmd =
-                std::process::Command::new(crate::supervisor::Supervisor::idn_next_to_me());
-            cmd.args([
-                "audio",
-                "aes67",
-                "list",
-                "--seconds",
-                "31",
-                "--tsv",
-                "--no-node",
-            ]);
-            if let Some(i) = interface {
-                cmd.args(["--interface", &i]);
-            }
-            #[cfg(windows)]
+            use idn_open_protocol::aes67;
+            let heard = match interface
+                .as_deref()
+                .map(str::parse::<std::net::Ipv4Addr>)
+                .transpose()
             {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
-            }
-            // (It listens 31 s for announcements: the limit is past that.)
-            let out = cmd
-                .stdin(std::process::Stdio::null())
-                .output_within(std::time::Duration::from_secs(45));
+                Err(e) => Err(format!("the interface {interface:?}: {e}")),
+                // (Given up once the panel is gone: only this search holds the list then.)
+                Ok(i) => aes67::search(i, aes67::SEARCH, &|| Arc::strong_count(&found) == 1)
+                    .map_err(|e| format!("listening for AES67 streams: {e}")),
+            };
             let mut f = found.lock_ok();
             f.running = false;
             f.at = Some(idn_common::epoch::secs());
-            match out {
-                Ok(o) if o.status.success() => {
+            match heard {
+                Ok(streams) => {
                     f.error = None;
-                    f.streams = String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .filter_map(|l| {
-                            let c: Vec<&str> = l.split('\t').collect();
-                            (c.len() >= 6).then(|| {
-                                json!({ "name": c[0], "address": c[1], "channels": c[2].parse::<u32>().ok(), "encoding": c[3], "rate": c[4].parse::<u32>().ok(), "from": c[5] })
-                            })
-                        })
-                        .collect();
+                    f.streams = streams.iter().map(aes67_json).collect();
                 }
-                Ok(o) => {
-                    let err = String::from_utf8_lossy(&o.stderr);
-                    f.error = Some(err.lines().last().unwrap_or("the search failed").to_owned());
-                }
-                Err(e) => f.error = Some(format!("idn: {e}")),
+                Err(e) => f.error = Some(e),
             }
         });
     }
@@ -777,6 +659,29 @@ mod tests {
             allow,
             app: "app".into(),
         }
+    }
+
+    /// A stream the AES67 search heard, as the panel lists it.
+    #[test]
+    fn a_heard_stream_as_the_panel_lists_it() {
+        use idn_open_protocol::aes67::{Announced, Sdp};
+        let text = "v=0\r\no=- 1 1 IN IP4 192.0.2.30\r\ns=Console Out 1-2\r\n\
+                    c=IN IP4 239.69.1.30/32\r\nm=audio 5004 RTP/AVP 97\r\n\
+                    a=rtpmap:97 L24/48000/2\r\n";
+        let heard = Announced {
+            sdp: Sdp::parse(text).unwrap(),
+            text: text.into(),
+            from: std::net::IpAddr::from([192, 0, 2, 30]),
+            heard: std::time::Instant::now(),
+            since: std::time::Instant::now(),
+        };
+        assert_eq!(
+            super::aes67_json(&heard),
+            serde_json::json!({
+                "name": "Console Out 1-2", "address": "239.69.1.30:5004", "channels": 2,
+                "encoding": "L24", "rate": 48000, "from": "192.0.2.30",
+            })
+        );
     }
 
     #[test]

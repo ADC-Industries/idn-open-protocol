@@ -15,7 +15,8 @@ fn a_size_changed_at_the_start_is_sent() {
     // Secure QUIC: not while another test simulates UDP blocked.
     let _g = crate::secure::SQUIC.lock_ok();
     // Encrypted, as on a site: the session takes longer to start, so the window is wider.
-    let secure = || Some(idn_open_protocol::secure::SecureConfig::new("St Mark").unwrap());
+    let secure =
+        || Some(idn_open_protocol::secure::SecureConfig::new("St Mark's AV team").unwrap());
     let publisher = Publisher::new(PublisherConfig {
         mdns: Some(false),
         secure: secure(),

@@ -10,7 +10,7 @@
 //! `TcpStream` whatever carries it.
 
 use crate::carrier::{
-    Backlog, Kind as Media, MediaQueue, PlaceRules, Places, Taken, message_len, read_len,
+    Backlog, Kind as Media, MediaQueue, PlaceRules, Places, admit, message_len, read_len,
     read_length, read_message, write_framed, write_message,
 };
 use crate::frame::{Frame, Limits};
@@ -47,6 +47,8 @@ pub mod site_media;
 pub use handoff::*;
 use site_bytes::{Bytes, LastHandle, RecvWay, SendWay};
 mod verify;
+#[cfg(all(test, target_os = "linux"))]
+use media::HANDSHAKES_PER_ADDRESS;
 pub use media::{announce, offered};
 use verify::*;
 
@@ -64,7 +66,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Handshakes in progress on one sender at once; more are refused.
 const MAX_HANDSHAKES: usize = 64;
-/// Bytes quinn may hold unacknowledged: a receiver behind skips frames.
+/// Bytes quinn may hold unacknowledged, pictures and sound together: a receiver behind skips
+/// frames. Other than on the other QUIC carriers (a stream's window half of the connection's),
+/// the windows alone keep no room for the sound: with a stream for each picture a stream's
+/// window wouldn't bound the pictures together. Here it is the skipping by queueing delay
+/// ([`LinkMedia::send`]) that does, and the sound being written first.
 const SEND_WINDOW: u64 = 2 << 20;
 /// Sound is skipped only with this much of it waiting.
 const SOUND_LIMIT: u64 = 2 << 20;
@@ -114,6 +120,9 @@ pub struct KeyMemory {
     saved: Arc<Mutex<u64>>,
 }
 
+/// The keys as their file has them, oldest first: (fingerprint, peer name).
+type KeptKeys = Vec<(String, String)>;
+
 /// What a [`KeyMemory`] holds.
 #[derive(Debug, Default)]
 struct Remembered {
@@ -125,6 +134,9 @@ struct Remembered {
     seen: u64,
     /// A writer thread is on its way or writing: no other one is started.
     writing: bool,
+    /// The file couldn't be read: not written until it has been, its keys then joined with
+    /// those seen meanwhile.
+    unread: idn_common::fsutil::Unread,
     /// Writes of the file (for tests).
     #[cfg(test)]
     writes: u64,
@@ -305,7 +317,7 @@ pub static SIMULATE_BLOCKED: AtomicBool = AtomicBool::new(false);
 pub static SIMULATE_SLOW_MS: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------------------
-// The site link (roadmap R.18, spec/extensions/idn-remote.md): a connection between two
+// The site link (roadmap R.18): a connection between two
 // sites of one site trust, carried on the remote machine's link to the Site Manager
 // (idn-node.md §N.14.2). What it carries is the caller's: messages on streams, blocking calls for code
 // outside the runtime.

@@ -48,8 +48,6 @@ impl Host for TestHost {
 /// A Voice server on its own runtime.
 pub struct Server {
     pub addr: SocketAddr,
-    /// (Read by the QUIC server tests, behind their feature.)
-    #[allow(dead_code)]
     pub voice: Voice,
     pub rt: tokio::runtime::Runtime,
     /// An administrator's cookie.

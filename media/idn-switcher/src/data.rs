@@ -112,19 +112,22 @@ impl Source {
     }
 
     /// Reads it now (a file or an address; a feed is received instead) as `access` lets
-    /// ([`Source::check`]; an address, and each redirect, never this machine's unless
-    /// `access.local`): its rows, or why not.
+    /// ([`Source::check`]; an address, and each redirect, never this machine's or a
+    /// link-local one unless `access.local`): its rows, or why not.
     pub fn read(&self, access: &Access) -> Result<Vec<Row>, String> {
         self.check(access)?;
         let mut o = idn_feeds::ReadOptions::default();
         if !access.local {
-            o.web = o.web.allowing(idn_feeds::not_this_machine);
+            o.web = o.web.allowing(idn_feeds::elsewhere);
         }
         idn_feeds::read_table_with(&self.from, self.format, &o)
             .map(|t| t.0)
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied && !access.local {
-                    format!("{e} (this machine: allow it with idn-switcher --local-feeds)")
+                    format!(
+                        "{e} (this machine, or a link-local address: allow it with \
+                         idn-switcher --local-feeds)"
+                    )
                 } else {
                     e.to_string()
                 }
@@ -222,7 +225,10 @@ mod tests {
         let e = no.read(&access).unwrap_err();
         assert!(e.contains("http(s) address"), "{e}");
         // Out of the folder by "..": refused.
-        let up = media.join("..").join(other.file_name().unwrap()).join("secret.csv");
+        let up = media
+            .join("..")
+            .join(other.file_name().unwrap())
+            .join("secret.csv");
         assert!(from(&up.to_string_lossy()).check(&access).is_err());
         // No folders: no files at all.
         assert!(ok.check(&Access::default()).is_err());

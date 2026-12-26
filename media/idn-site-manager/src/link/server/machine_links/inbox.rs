@@ -146,14 +146,13 @@ impl SiteManager {
                     .map(|m| tags_text(&m.tags))
                     .unwrap_or_default();
                 let mut r = Vec::with_capacity(items.len());
+                let mut added = 0;
                 for it in items {
-                    let mut key = fp.as_bytes().to_vec();
-                    key.extend_from_slice(&it.id);
-                    if w.get(SEEN, key.as_slice())?.is_some() {
+                    if !seen_new(w, fp, &it.id, wire::now_ms())? {
                         r.push(None);
                         continue;
                     }
-                    w.insert(SEEN, key.as_slice(), &wire::now_ms())?;
+                    added += 1;
                     seq += 1;
                     let mut b = fp.as_bytes().to_vec();
                     b.extend_from_slice(&wire::now_ms().to_le_bytes());
@@ -163,6 +162,7 @@ impl SiteManager {
                     inbox_by_put(w, seq, &b)?;
                     r.push(Some(seq));
                 }
+                seen_added(w, fp, added, self.0.cfg.inbox.seen_max)?;
                 let dead = self.inbox_trim_in(w, fp)?;
                 if !dead.is_empty() {
                     trimmed.push((fp.clone(), dead));
@@ -269,12 +269,7 @@ impl SiteManager {
                         let detail: serde_json::Value =
                             serde_json::from_slice(a.payload.as_deref().unwrap_or_default())
                                 .unwrap_or_default();
-                        let user = detail
-                            .get("user")
-                            .and_then(|u| u.as_str())
-                            .unwrap_or("machine")
-                            .to_owned();
-                        self.audit(&user, &machine, rest, detail);
+                        self.machine_audit(fp, &machine, rest, detail);
                     }
                 }
             }
@@ -289,10 +284,7 @@ impl SiteManager {
 
     pub(in crate::link::server) fn prune_seen(&self) -> io::Result<()> {
         let cutoff = wire::now_ms() - SEEN_FOR_MS;
-        self.0
-            .store
-            .write(|w| w.retain(SEEN, |_, t| *t >= cutoff))
-            .map(drop)
+        self.0.store.write(|w| seen_prune(w, cutoff))
     }
 
     /// Sends a request to a connected machine's program and waits for its answer

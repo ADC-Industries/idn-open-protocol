@@ -25,6 +25,7 @@ use crate::event::Transport;
 use crate::framing::{KIND_JSON, KIND_SOUND, MAX_FROM_SERVER, read_frame, write_frame};
 use crate::tls;
 use futures_util::{SinkExt, StreamExt};
+use idn_common::code::Code;
 use serde_json::{Value, json};
 use std::io;
 use std::net::SocketAddr;
@@ -110,9 +111,9 @@ impl Drop for Conn {
 /// Why a connection didn't come up.
 #[derive(Debug)]
 pub(crate) enum Refused {
-    /// The credential was refused (401/403, or `bye` before `hello`): trying again won't
-    /// help.
-    Credential(String),
+    /// The credential was refused (401, an error of the code `not_signed_in`, or `bye`
+    /// before `hello`): trying again won't help. `code`: the server's, where it gave one.
+    Credential { why: String, code: Option<String> },
     /// Anything else (the network, a timeout, a certificate): try again later.
     Other(String),
     /// QUIC's port had no room now (the connection closed as busy, or refused): nothing
@@ -170,22 +171,7 @@ fn query(resume: Option<&ResumeState>) -> String {
     let Some(r) = resume.filter(|r| !r.token.is_empty()) else {
         return String::new();
     };
-    let enc = |s: &str| -> String {
-        s.bytes()
-            .map(|b| match b {
-                b'A'..=b'Z'
-                | b'a'..=b'z'
-                | b'0'..=b'9'
-                | b'-'
-                | b'_'
-                | b'.'
-                | b'~'
-                | b':'
-                | b',' => (b as char).to_string(),
-                _ => format!("%{b:02X}"),
-            })
-            .collect()
-    };
+    let enc = |s: &str| idn_common::text::percent_encode(s, ":,");
     let mut q = format!("?resume={}", enc(&r.token));
     if !r.have.is_empty() {
         q += &format!("&have={}", enc(&r.have));
@@ -213,16 +199,20 @@ fn first(text: &str) -> Result<Value, Refused> {
     let v: Value = serde_json::from_str(text).map_err(other)?;
     match v["t"].as_str() {
         Some("hello") => Ok(v),
-        Some("bye") => Err(Refused::Credential(
-            v["why"].as_str().unwrap_or("refused").to_owned(),
-        )),
+        Some("bye") => Err(Refused::Credential {
+            why: v["why"].as_str().unwrap_or("refused").to_owned(),
+            code: None,
+        }),
         Some("error") => {
-            let e = v["error"].as_str().unwrap_or("refused").to_owned();
-            // (Anything else, QUIC off at the site say, is a reason to use the WebSocket.)
-            if e.starts_with("not an enrolled handset") || e.starts_with("not a credential") {
-                Err(Refused::Credential(e))
+            let why = v["error"].as_str().unwrap_or("refused").to_owned();
+            // (By its code, never its text: a sign-in that ended, told in words not known
+            // here, was tried again for ever. Anything else, QUIC off at the site say, is a
+            // reason to use the WebSocket.)
+            let code = v["code"].as_str().map(str::to_owned);
+            if code.as_deref() == Some(Code::NotSignedIn.as_str()) {
+                Err(Refused::Credential { why, code })
             } else {
-                Err(Refused::Other(e))
+                Err(Refused::Other(why))
             }
         }
         _ => Err(Refused::Other(format!(
@@ -301,15 +291,16 @@ pub(crate) async fn websocket(
                 .as_ref()
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
-            let why = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|v| v["error"].as_str().map(str::to_owned))
-                .unwrap_or(body);
+            let answer = serde_json::from_str::<Value>(&body).unwrap_or_default();
+            let why = answer["error"].as_str().unwrap_or(&body);
             let text = format!("{url}: {status} {why}");
             // 401 is the credential refused; 403 is this address refusing (a handset over
             // plain HTTP where the site wants HTTPS, another site's page): the next one.
             return Err(if status == 401 {
-                Refused::Credential(text)
+                Refused::Credential {
+                    why: text,
+                    code: answer["code"].as_str().map(str::to_owned),
+                }
             } else {
                 Refused::Other(text)
             });
@@ -487,7 +478,7 @@ pub(crate) async fn quic(
             };
             match r {
                 Ok(c) => return Ok(c),
-                Err(Refused::Credential(e)) => return Err(Refused::Credential(e)),
+                Err(e @ Refused::Credential { .. }) => return Err(e),
                 // The site's port answered: it has no room now, whichever address
                 // reaches it.
                 Err(Refused::Busy { why, again_in }) => {
@@ -892,20 +883,30 @@ mod tests {
         assert!(first(r#"{"t":"hello","sid":1}"#).is_ok());
         assert!(matches!(
             first(r#"{"t":"bye","why":"this handset was revoked"}"#),
-            Err(Refused::Credential(_))
+            Err(Refused::Credential { .. })
         ));
         assert!(matches!(first(r#"{"t":"pong"}"#), Err(Refused::Other(_))));
-        assert!(matches!(
-            first(
-                r#"{"t":"error","what":"auth","error":"not an enrolled handset (revoked, or enrolled again)"}"#
-            ),
-            Err(Refused::Credential(_))
-        ));
-        assert!(matches!(
-            first(
-                r#"{"t":"error","what":"auth","error":"QUIC is off on this site: use the WebSocket"}"#
-            ),
-            Err(Refused::Other(_))
-        ));
+    }
+
+    /// The refusals of the cases the browser library's tests read too: by the code alone,
+    /// which goes on to the app.
+    #[test]
+    fn sign_ins_refused_of_the_shared_cases() {
+        for c in crate::rules::cases("sign_in") {
+            let m = json!({"t": "error", "what": "auth", "error": c["error"], "code": c["code"]});
+            match first(&m.to_string()) {
+                Err(Refused::Credential { why, code }) => {
+                    assert_eq!(crate::rules::native(&c["then"]), "end", "{c}");
+                    assert_eq!(
+                        (json!(why), json!(code)),
+                        (c["error"].clone(), c["code"].clone())
+                    );
+                }
+                Err(Refused::Other(_)) => {
+                    assert_eq!(crate::rules::native(&c["then"]), "again", "{c}");
+                }
+                other => panic!("{c}: {other:?}"),
+            }
+        }
     }
 }

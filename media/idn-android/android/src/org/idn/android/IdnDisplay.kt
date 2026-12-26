@@ -121,7 +121,8 @@ data class IdnValue(
  *   comes, and there is no Surface for it: the app is in the background), `lost`,
  *   `fallback`), what it shows, and its figures;
  * - `site`: joining (`joined`, `left`), trust (`trust.state` as the IDN Node names it:
- *   `pending` with its `code` to show, `confirm`, `waiting`, `enrolled` …), files
+ *   `pending` with its `code` to show, `confirm`, `waiting`, `enrolled`, `revoked` (the
+ *   site removed this device, which let go of it: join again) …), files
  *   received (`file`, `file_error`).
  *
  * Threads: any thread may call it. [joinWithCode], [joinWithToken], [askToJoin], [leave]
@@ -219,25 +220,34 @@ class IdnDisplay private constructor(@Volatile private var handle: Long) : AutoC
      *  screen's size again, and the device is judged again from there. */
     fun resetDecodeLimit() = withLive { nativeResetDecodeLimit(it) }
 
-    /** Shows `source` (`HOST (name)`, a routing source, or `address:port`); "": nothing. */
+    /** Shows `source` (`HOST (name)`, a routing source, or `address:port`); "": nothing.
+     *  Throws [IllegalStateException] as [command] does. */
     fun feed(source: String): JSONObject =
         command("feed", JSONObject().put("screen", 1).put("source", source))
 
-    /** The screen's number and name, large, for `seconds`. */
+    /** The screen's number and name, large, for `seconds`. Throws [IllegalStateException]
+     *  as [command] does. */
     fun identify(seconds: Double = 5.0): JSONObject =
         command("identify", JSONObject().put("screen", 1).put("seconds", seconds))
 
-    /** Joins a site with a pairing code from its Site Manager (on the same network). */
+    /** Joins a site with a pairing code from its Site Manager (on the same network). It
+     *  returns once the code was sent: whether it was right, the `site` event's `trust`
+     *  says. Throws [IllegalStateException] with why not: not six digits, no site found on
+     *  the network, or the device is in a site already. Not on the main thread. */
     fun joinWithCode(code: String) = withH { nativeJoin(it, "code", code) }
 
-    /** Joins a site with an `IDNJ1-…` join token (on the network or off-site). */
+    /** Joins a site with an `IDNJ1-…` join token (on the network or off-site). Throws
+     *  [IllegalStateException] with why not: a bad or used token, or the Site Manager not
+     *  reached (it waits up to 30 s for it). Not on the main thread. */
     fun joinWithToken(token: String) = withH { nativeJoin(it, "token", token) }
 
     /** Asks to join the site on this network; an administrator approves it there,
-     *  comparing the code the `site` event's `trust.code` says. */
+     *  comparing the code the `site` event's `trust.code` says. Throws
+     *  [IllegalStateException] with why not (no site found on the network, several). Not on
+     *  the main thread. */
     fun askToJoin() = withH { nativeJoin(it, "approval", "") }
 
-    /** Leaves the site. */
+    /** Leaves the site. Throws [IllegalStateException] with why not. Not on the main thread. */
     fun leave() = withH { nativeLeave(it) }
 
     /** `{site, service, status}`: where the device stands, the display service's
@@ -322,7 +332,8 @@ class IdnDisplay private constructor(@Volatile private var handle: Long) : AutoC
         }
     }
 
-    /** Stops everything: the feed, the site's link, the network API. */
+    /** Stops everything: the feed, the site's link, the network API. Not on the main thread:
+     *  it waits for them, and for a call still under way (a join by token: up to 30 s). */
     override fun close() {
         // The Surface let go on the main thread, where Android tears it down (from
         // another thread: posted there and waited for).

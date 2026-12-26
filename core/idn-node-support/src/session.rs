@@ -82,7 +82,10 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// Starts it on a thread of its own.
+    /// Starts it on a thread of its own. One agent a session does the work: while another
+    /// runs there (`idn-session` started at log-on, or a second program's), this one waits
+    /// for it to end and calls none of `status`, `notice` and `no_node` meanwhile. A program
+    /// that runs its own installs no log-on start of `idn-session` beside it.
     pub fn start(cfg: Config) -> std::io::Result<Agent> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -375,14 +378,7 @@ fn idn_output(endpoint: Option<&str>, args: &[&str]) -> Option<std::process::Out
     if let Some(e) = endpoint {
         cmd.env("IDN_NODE", e);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .output_within(Duration::from_secs(10))
-        .ok()
+    cmd.output_within(Duration::from_secs(10)).ok()
 }
 
 /// The programs with sound open in this session and the displays (the panel's "Programs'
@@ -439,7 +435,8 @@ fn list_audio_apps(node: Arc<Node>, endpoint: Option<String>) {
                     .with_attr("hz", f[4])
                     .with_attr("primary", if f[5] == "1" { "true" } else { "false" })
                     .with_attr("position", f[6])
-                    .with_attr("connector", f[7]),
+                    .with_attr("connector", f[7])
+                    .with_attr("adapter", f.get(8).copied().unwrap_or("0")),
             );
         }
         let _ = node.request(e);
@@ -612,14 +609,15 @@ pub fn start_user_node() -> bool {
     if !node.program.is_file() {
         return false;
     }
-    node.command()
-        .args(["run", "--user"])
+    let mut cmd = node.command();
+    cmd.args(["run", "--user"])
         .creation_flags(idn_common::supervisor::CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+        .stderr(std::process::Stdio::null());
+    // (It outlives this program: not owned, but none of IDN's secrets handed on.)
+    idn_common::supervisor::scrub_secrets(&mut cmd);
+    cmd.spawn().is_ok()
 }
 
 /// The desktop notice for a computer asking to link: with the code to compare when the

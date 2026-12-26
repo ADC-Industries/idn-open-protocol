@@ -297,6 +297,7 @@ impl NodeCore {
         let pairs_on = !self.in_site();
         // Before the member guard: `site_locked` reads it too.
         let locked = self.site_locked();
+        let revoked = self.revoked_over_the_link(&s);
         let m = self.member.read_ok();
         let mut e = Element::new("identity")
             .with_attr("fp", &self.device_key.fingerprint())
@@ -329,7 +330,9 @@ impl NodeCore {
             .with_child(self.pairs.element(pairs_on, false));
         // The membership's state (the status says the same, in its own order), then the
         // certificates.
-        e = super::status_parts::trust_of(&m).identity_attrs(e);
+        e = super::status_parts::trust_of(&m)
+            .revoked_if(revoked)
+            .identity_attrs(e);
         if let Some(en) = &m.enrollment
             && let Some(c) = en.creds()
         {

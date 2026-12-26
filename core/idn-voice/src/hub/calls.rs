@@ -129,7 +129,9 @@ impl Hub {
         Ok(())
     }
 
-    pub fn hangup(&self, id: Sid, cid: u64) {
+    /// `id` hangs up call `cid`. No such call of its (any more): an error, so the client
+    /// that asked has an answer.
+    pub fn hangup(&self, id: Sid, cid: u64) -> Result<(), Refusal> {
         let mut st = self.st.lock_ok();
         if st.calls.get(&cid).is_some_and(|c| {
             c.a == id
@@ -140,7 +142,9 @@ impl Hub {
                     .is_some_and(|s| s.who.answers_to(&c.b_name))
         }) {
             self.end_call_locked(&mut st, cid, "hung up");
+            return Ok(());
         }
+        Err(Code::NotFound.why("no such call"))
     }
 
     pub(super) fn end_call_locked(&self, st: &mut State, cid: u64, why: &str) {
@@ -229,7 +233,9 @@ mod tests {
         h.answer(bob, call, true).unwrap();
         h.talk_start(ann, Target::Call(call), 5).unwrap();
         while ann_rx.try_recv().is_ok() {}
-        h.hangup(bob, call);
+        assert_eq!(h.hangup(bob, call + 1).unwrap_err().code, Code::NotFound);
+        h.hangup(bob, call).unwrap();
+        assert_eq!(h.hangup(bob, call).unwrap_err().code, Code::NotFound);
         assert!(h.st.lock_ok().sessions[&ann].talk.is_none());
         let mut told = Vec::new();
         while let Ok(m) = ann_rx.try_recv() {

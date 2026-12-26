@@ -7,13 +7,15 @@
 //! ([`Health::forget_failure`]); the outage it had goes on till then.
 
 use crate::Space;
+use idn_common::code::Refusal;
+use idn_common::fsutil::{Unread, read_or_busy};
 use idn_common::sync::LockOk as _;
 use idn_rclone::place::{Trouble, trouble};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 /// Whether a location works; the later ones are the worse ([`worst`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -234,6 +236,9 @@ impl Event {
 pub(crate) struct Registry {
     file: PathBuf,
     known: Mutex<HashMap<String, Known>>,
+    /// Whether `file` couldn't be read: not written then, and what it holds joined with
+    /// `known` once it can be. Taken after `known`.
+    unread: Mutex<Unread>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -250,48 +255,75 @@ struct Known {
 /// How old the file's `last_ok` may get while nothing else changes (seconds).
 const SAVE_EVERY: u64 = 300;
 
+/// The healths saved in `file` (`None`: none yet). The error: it can't be read now.
+fn read(file: &Path) -> Result<Option<HashMap<String, Known>>, Refusal> {
+    let saved = read_or_busy(
+        file,
+        |e| idn_open_protocol::log::log(&format!("storage locations' health: {e}")),
+        |b| serde_json::from_slice::<Map<String, Value>>(b).ok(),
+    )?;
+    let known = |(id, v): (String, Value)| {
+        let health = Health {
+            next_retry: None,
+            ..Health::from_json(&v)
+        };
+        let k = Known {
+            told: v["told"].as_u64(),
+            space_at: v["space_at"].as_u64().unwrap_or(0),
+            saved_ok: health.last_ok.unwrap_or(0),
+            health,
+        };
+        (id, k)
+    };
+    Ok(saved.map(|all| all.into_iter().map(known).collect()))
+}
+
+/// The healths `saved`, read only now, joined with those seen since the start: an outage
+/// told of before goes on (or ends with the next use that works).
+fn join(known: &mut HashMap<String, Known>, saved: HashMap<String, Known>) {
+    for (id, was) in saved {
+        let Some(now) = known.get_mut(&id) else {
+            known.insert(id, was);
+            continue;
+        };
+        now.told = was.told.or(now.told);
+        if now.health.state == State::NeverUsed {
+            now.health = was.health;
+        } else {
+            now.health.last_ok = now.health.last_ok.max(was.health.last_ok);
+        }
+    }
+}
+
 impl Registry {
     pub(crate) fn load(file: &Path) -> Registry {
-        let saved = idn_common::fsutil::load_json::<Value>(file)
-            .unwrap_or_else(|e| {
-                idn_open_protocol::log::log(&format!("storage locations' health: {e}"));
-                None
-            })
-            .unwrap_or_default();
-        let known = saved
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(id, v)| {
-                let health = Health {
-                    next_retry: None,
-                    ..Health::from_json(v)
-                };
-                let k = Known {
-                    told: v["told"].as_u64(),
-                    space_at: v["space_at"].as_u64().unwrap_or(0),
-                    saved_ok: health.last_ok.unwrap_or(0),
-                    health,
-                };
-                (id.clone(), k)
-            })
-            .collect();
+        let (known, unread) = Unread::start(read(file));
         Registry {
             file: file.to_owned(),
             known: Mutex::new(known),
+            unread: Mutex::new(unread),
         }
+    }
+
+    /// The healths, those saved among them once their file can be read.
+    fn known(&self) -> MutexGuard<'_, HashMap<String, Known>> {
+        let mut known = self.known.lock_ok();
+        if let Some(saved) = self.unread.lock_ok().look(|| read(&self.file)) {
+            join(&mut known, saved);
+        }
+        known
     }
 
     /// The health of `id` as last known.
     pub(crate) fn of(&self, id: &str) -> Health {
-        let k = self.known.lock_ok();
+        let k = self.known();
         k.get(id).map(|k| k.health.clone()).unwrap_or_default()
     }
 
     /// It worked just now. When an outage that was told of is over: when it began.
     pub(crate) fn ok(&self, id: &str) -> Option<u64> {
         let now = idn_common::epoch::secs();
-        let mut known = self.known.lock_ok();
+        let mut known = self.known();
         let k = known.entry(id.to_owned()).or_default();
         let over = k.told.take();
         let h = &mut k.health;
@@ -320,7 +352,7 @@ impl Registry {
         quiet: bool,
     ) -> bool {
         let now = idn_common::epoch::secs();
-        let mut known = self.known.lock_ok();
+        let mut known = self.known();
         let k = known.entry(id.to_owned()).or_default();
         let before = k.health.clone();
         let h = &mut k.health;
@@ -395,6 +427,11 @@ impl Registry {
     }
 
     fn save(&self, known: &mut HashMap<String, Known>) {
+        // (Not while what is there can't be read: the outages told of would be lost.)
+        match self.unread.lock_ok().again(|| read(&self.file)) {
+            Ok(saved) => join(known, saved.unwrap_or_default()),
+            Err(_) => return,
+        }
         let mut all = Map::new();
         for (id, k) in known.iter_mut() {
             let mut v = k.health.to_json();
@@ -493,6 +530,30 @@ mod tests {
         assert!(r.failed("b", refused, "no", false));
         r.keep(|id| id == "b");
         assert_eq!(Registry::load(&f).of("a"), Health::default());
+    }
+
+    /// A file that can't be read (a folder in its place) is not saved over, and an outage in
+    /// it is still the one told of once it can be.
+    #[test]
+    fn healths_that_cant_be_read_are_joined_later() {
+        let d = TempDir::new("storage-health-unread");
+        let f = d.join("health.json");
+        let refused = (State::Refused, "refused");
+        assert!(Registry::load(&f).failed("a", refused, "no", false));
+        let kept = d.join("kept.json");
+        std::fs::rename(&f, &kept).unwrap();
+        std::fs::create_dir(&f).unwrap();
+        let r = Registry::load(&f);
+        assert_eq!(r.ok("b"), None);
+        assert!(f.is_dir(), "not saved over");
+
+        std::fs::remove_dir(&f).unwrap();
+        std::fs::rename(&kept, &f).unwrap();
+        r.unread.lock_ok().look_now();
+        assert_eq!(r.of("a").state, State::Refused);
+        assert!(!r.failed("a", refused, "no", false), "told of before");
+        assert!(r.ok("a").is_some());
+        assert_eq!(Registry::load(&f).of("b").state, State::Ok);
     }
 
     #[test]

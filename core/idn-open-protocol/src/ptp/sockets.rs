@@ -28,23 +28,10 @@ pub(super) fn socket(cfg: &ClockConfig, port: u16) -> io::Result<UdpSocket> {
     if !cfg.interface.is_unspecified() {
         s.set_multicast_if_v4(&cfg.interface)?;
     }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let on: libc::c_int = 1;
-        // The kernel's receive time, so a late thread wake-up doesn't count as path delay.
-        // SAFETY: `on` is a c_int of the size given, alive through the call.
-        unsafe {
-            libc::setsockopt(
-                s.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_TIMESTAMPNS,
-                &on as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&on) as libc::socklen_t,
-            )
-        };
-    }
-    Ok(s.into())
+    let s = UdpSocket::from(s);
+    // The kernel's receive time, so a late thread wake-up doesn't count as path delay.
+    timestamps_on(&s);
+    Ok(s)
 }
 
 /// Whether the port takes this datagram: only its own PTP version (a network may carry
@@ -57,6 +44,29 @@ pub(super) fn wanted(protocol: Protocol, data: &[u8], me: &[u8; 8]) -> bool {
         Protocol::V1 => data.len() >= 40 && is_v1(data) && data[22..28] != me[..6],
         Protocol::Both => wanted(Protocol::V1, data, me) || wanted(Protocol::V2, data, me),
     }
+}
+
+/// Whether `data` may be followed: with the leaders to accept set (`None`: any), what a
+/// leader sends (Sync, Follow_Up, Delay_Resp, Announce) is taken from those only. A v1 clock
+/// is known by its UUID, which is its identity without the ff-fe in the middle, else the
+/// identity's first six bytes.
+pub(super) fn from_accepted(leaders: Option<&[[u8; 8]]>, data: &[u8]) -> bool {
+    let Some(leaders) = leaders else {
+        return true;
+    };
+    if is_v1(data) {
+        let leads = matches!(data.get(32), Some(0 | 2 | 3));
+        return !leads
+            || leaders.iter().any(|l| {
+                let uuid = match *l {
+                    [a, b, c, 0xff, 0xfe, d, e, f] => [a, b, c, d, e, f],
+                    [a, b, c, d, e, f, ..] => [a, b, c, d, e, f],
+                };
+                data.get(22..28) == Some(&uuid[..])
+            });
+    }
+    let leads = matches!(data.first().map(|b| b & 0x0f), Some(0x0 | 0x8 | 0x9 | 0xb));
+    !leads || leaders.iter().any(|l| data.get(20..28) == Some(&l[..]))
 }
 
 pub(super) fn site_at(clock: &Site, mono: i64) -> Time {
@@ -78,7 +88,8 @@ pub fn v1_leader_sync(data: &[u8], me: &[u8; 8]) -> bool {
     data.len() >= 40 && is_v1(data) && data[32] == 0 && data[22..28] != me[..6]
 }
 
-/// SO_TIMESTAMPNS on a socket, for [`recv_timed`] (tests' stand-in leaders).
+/// SO_TIMESTAMPNS on a socket, for [`recv_timed`] (the clock's sockets, and tests' stand-in
+/// leaders).
 #[doc(hidden)]
 pub fn timestamps_on(sock: &UdpSocket) {
     #[cfg(target_os = "linux")]
@@ -251,6 +262,44 @@ impl Io {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the leaders to accept set, another's time messages are not taken, whatever
+    /// priority they carry; a follower's requests are.
+    #[test]
+    fn only_a_leader_accepted_is_followed() {
+        let gm = [0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56];
+        let list = [gm];
+        let mut v2 = [0u8; 64];
+        v2[1] = 0x02;
+        for kind in [0x0, 0x8, 0x9, 0xb] {
+            v2[0] = kind;
+            v2[20..28].copy_from_slice(&[9; 8]);
+            assert!(!from_accepted(Some(&list), &v2) && from_accepted(None, &v2));
+            assert!(!from_accepted(Some(&[]), &v2));
+            v2[20..28].copy_from_slice(&gm);
+            assert!(from_accepted(Some(&list), &v2));
+        }
+        // Delay_Req.
+        v2[0] = 0x1;
+        v2[20..28].copy_from_slice(&[9; 8]);
+        assert!(from_accepted(Some(&list), &v2));
+
+        let mut v1 = [0u8; 124];
+        v1[1] = 1;
+        for control in [0, 2, 3] {
+            v1[32] = control;
+            v1[22..28].copy_from_slice(&[9; 6]);
+            assert!(!from_accepted(Some(&list), &v1));
+            v1[22..28].copy_from_slice(&[0x00, 0x1d, 0xc1, 0x12, 0x34, 0x56]);
+            assert!(from_accepted(Some(&list), &v1));
+        }
+        v1[32] = 1;
+        v1[22..28].copy_from_slice(&[9; 6]);
+        assert!(from_accepted(Some(&list), &v1));
+        // As the status names a v1 leader: its UUID and two zeros.
+        v1[32] = 0;
+        assert!(from_accepted(Some(&[[9, 9, 9, 9, 9, 9, 0, 0]]), &v1));
+    }
 
     #[test]
     fn each_protocol_takes_only_its_own_messages() {

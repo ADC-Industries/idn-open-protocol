@@ -9,12 +9,24 @@ use super::*;
 pub(crate) const UID_OF_LABEL: &str = "label:";
 
 /// Starts an input's worker on a thread of its own.
-type StartWorker = fn(Box<dyn FnOnce() + Send>) -> io::Result<std::thread::JoinHandle<()>>;
-
 fn start_worker(run: Box<dyn FnOnce() + Send>) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("idn-switcher-in".into())
         .spawn(run)
+}
+
+/// The name `file` (resolved) goes by in the one of `dirs` it is in: its path below it, with
+/// `/` on every system. `None` when that name would be another folder's file.
+fn name_in(dirs: &[std::path::PathBuf], file: &std::path::Path) -> Option<String> {
+    use idn_common::fsutil::file_inside;
+    dirs.iter().find_map(|d| {
+        let below = file.strip_prefix(d.canonicalize().ok()?).ok()?;
+        let parts = below.components().map(|c| c.as_os_str().to_str());
+        let name = parts.collect::<Option<Vec<_>>>()?.join("/");
+        let path = std::path::Path::new(&name);
+        let found = dirs.iter().find_map(|d| file_inside(dirs, path, Some(d)))?;
+        (found == file).then_some(name)
+    })
 }
 
 impl Switcher {
@@ -42,7 +54,7 @@ impl Switcher {
         label: &str,
         source: Source,
         uid: &str,
-        start: StartWorker,
+        start: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<std::thread::JoinHandle<()>>,
     ) -> io::Result<u32> {
         let sh = &self.shared;
         if let Source::Delay { input, by_ms } = &source {
@@ -92,18 +104,10 @@ impl Switcher {
             || sh.next_id.fetch_add(1, Ordering::Relaxed) as u32,
             |s| s.id,
         );
-        if let Source::Virtual { view, .. } = &source {
-            let v = view.clamped();
-            sh.cams.views.lock_ok().insert(
-                id,
-                ViewRun {
-                    from: v,
-                    to: v,
-                    start: Instant::now(),
-                    secs: 0.0,
-                },
-            );
-        }
+        let view = match &source {
+            Source::Virtual { view, .. } => Some(view.clamped()),
+            _ => None,
+        };
         let input_cfg = match &source {
             Source::Network(name) => {
                 let (secure, discovery_server) = sh.site();
@@ -188,6 +192,7 @@ impl Switcher {
                     hold_ms: std::sync::atomic::AtomicU32::new(0),
                     held: Mutex::default(),
                     holding: AtomicBool::new(false),
+                    held_most: held_bytes_most(sh.cfg.held_mb),
                     reached_ms: std::sync::atomic::AtomicU32::new(0),
                     cut: Mutex::new(None),
                     cut_short: AtomicBool::new(false),
@@ -262,25 +267,33 @@ impl Switcher {
                     _ => connection(&s2, &sh2),
                 }
             }));
-            match started {
-                Ok(t) => Some((t, go)),
-                Err(e) => {
-                    // Its virtual shot goes with it (it was left behind for an input never
-                    // added).
-                    sh.cams.views.lock_ok().remove(&id);
-                    return Err(e);
-                }
-            }
+            Some((started?, go))
         } else {
             None
         };
+        // What it is first: another add may have filled the place meanwhile, and nothing of
+        // that input may change. (Its virtual shot was replaced and its connection marked
+        // off by the one that came too late.)
+        {
+            // (Its shot goes in with it.)
+            let mut views = sh.cams.views.lock_ok();
+            if !matches!(source, Source::Waiting) && slot.source.set(source).is_err() {
+                return Err(io::Error::other(format!("input {id} is here already")));
+            }
+            if let Some(v) = view {
+                let run = ViewRun {
+                    from: v,
+                    to: v,
+                    start: Instant::now(),
+                    secs: 0.0,
+                };
+                views.insert(id, run);
+            }
+        }
         if let Some(cfg) = input_cfg {
             // (Its connection says from now on whether it receives.)
             slot.link.active.store(false, Ordering::Relaxed);
             let _ = slot.link.input_cfg.set(cfg);
-        }
-        if !matches!(source, Source::Waiting) && slot.source.set(source).is_err() {
-            return Err(io::Error::other(format!("input {id} is here already")));
         }
         let fixed = match slot.source() {
             Source::Colour(c) => Some(Arc::new(Frame::solid(sh.cfg.width, sh.cfg.height, *c))),
@@ -739,14 +752,17 @@ impl Switcher {
     /// Sets an input's filters (§S.17), as a whole, in order (an empty list: none). They
     /// run on each new picture as it arrives, so the input is filtered wherever it shows; a
     /// still is filtered again at once. A LUT file or a mask picture that can't be read is
-    /// an error, and the filters stay as they were.
+    /// an error, and the filters stay as they were. A LUT is kept by its place in the folder
+    /// it is in (`looks/warm.cube`), given that way or by its full path: a setup finds it on
+    /// another machine.
     pub fn set_filters(&self, id: u32, mut items: Vec<crate::filter::Item>) -> Result<(), String> {
         let slot = self.slot(id)?;
         // A LUT file only from the folders titles' data files may be in (
         // any path was read, a device or a network share among them); a name
         // without a folder of its own is looked for in each.
         let dirs = &self.shared.data_access().dirs;
-        for it in &mut items {
+        let mut kept = items.clone();
+        for (it, kept) in items.iter_mut().zip(&mut kept) {
             if let crate::filter::Filter::Lut { file, .. } = &mut it.filter {
                 let p = std::path::Path::new(file.as_str());
                 let found = if p.is_absolute() {
@@ -759,11 +775,14 @@ impl Switcher {
                     format!("{file}: not a file in the switcher's files or media folder")
                 })?;
                 *file = found.to_string_lossy().into_owned();
+                if let crate::filter::Filter::Lut { file: name, .. } = &mut kept.filter {
+                    *name = name_in(dirs, &found).unwrap_or_else(|| file.clone());
+                }
             }
         }
         let loader = self.shared.media.loader.lock_ok().clone();
         let load = loader.as_ref().map(|l| l.as_ref() as crate::filter::Load);
-        let chain = crate::filter::Chain::new(items, load)?;
+        let chain = crate::filter::Chain::new(items, load)?.kept_as(kept);
         let keep = !chain.items().is_empty();
         *slot.pics.filters.lock_ok() = keep.then(|| Arc::new(chain));
         // The last picture again, through the new filters (a still has no next one); a
@@ -1031,5 +1050,32 @@ impl Switcher {
     pub fn program_format(&self) -> (usize, usize, (u32, u32)) {
         let c = &self.shared.cfg;
         (c.width, c.height, c.fps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A LUT goes by its place in its folder, unless another folder's file has that name.
+    #[test]
+    fn a_lut_goes_by_its_place_in_its_folder() {
+        let base = idn_common::testing::TempDir::new("switcher-lut-name");
+        let base = base.canonicalize().unwrap();
+        let dirs = [base.join("files"), base.join("media")];
+        for d in &dirs {
+            std::fs::create_dir_all(d.join("looks")).unwrap();
+        }
+        let file = |at: &str| {
+            let p = base.join(at);
+            std::fs::write(&p, b"").unwrap();
+            p
+        };
+        let warm = file("media/looks/warm.cube");
+        assert_eq!(name_in(&dirs, &warm).as_deref(), Some("looks/warm.cube"));
+        let first = file("files/looks/warm.cube");
+        assert_eq!(name_in(&dirs, &first).as_deref(), Some("looks/warm.cube"));
+        assert_eq!(name_in(&dirs, &warm), None, "that is the first folder's");
+        assert_eq!(name_in(&dirs, &file("out.cube")), None);
     }
 }

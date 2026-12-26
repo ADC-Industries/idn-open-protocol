@@ -25,13 +25,13 @@ source and output types, its settings UI, and its structs turned into the kit's 
 | `SettingsRead` | A trait over the host's saved settings: `string`, `bool`, `int` by key (`opt`: non-empty, trimmed). |
 | `keys::*`, `Value` | The settings' keys (NUL-ended, for C hosts) and default values. |
 | `SourceSettings`, `OutputSettings`, `RoutedSettings`, `NetSettings` | Each with `read(&impl SettingsRead)` and `defaults() -> Vec<(&CStr, Value)>`. |
-| `SourceSide` | One source: `needs_restart(&cfg)`, `start(cfg, Box<dyn SourceSink>) -> TallyHandle`, `stop()`, `tally()`, `size()`. Receives on a thread of its own; stops when dropped. |
+| `SourceSide` | One source: `needs_restart(&cfg)`, `start(cfg, Box<dyn SourceSink>) -> TallyHandle`, `stop()`, `tally()`, `size()`. Receives on a thread of its own; stops when dropped. `start` stops the one before it first and waits for it, as `stop` does. |
 | `SourceSink` | The host's side of a source: `video(&VideoFrame)` (planes or tone-mapped RGBA, IDN timestamp in ns), `audio(&AudioFrame)`; optionally `gpu()` and `video_gpu(..)` for a host that draws from GPU textures. |
 | `Tally`, `TallyHandle` | Program and preview; `set` from the host's scene events, sent to the sender by the source's thread. |
-| `OutputSide` | One output: `start(&OutputSettings, OutputFormat) -> Result<Arc<Output>, String>`, `video(&VideoFrame)` (I422 planes on the host's clock), `audio(ts_ns, Vec<Vec<f32>>)`, `stop()`, `abort()`, `sent()`, `dropped()`. |
+| `OutputSide` | One output: `start(&OutputSettings, OutputFormat, later) -> Result<Started, String>` (`Sending`, or `Waiting` for the IDN Node), `waiting()`, `video(&VideoFrame)` (I422 planes on the host's clock), `audio(ts_ns, Vec<Vec<f32>>)`, `stop()`, `abort()`, `sent()`, `dropped()`. |
 | `RoutedSide` | A routable receiver on the IDN Node: `update(&RoutedSettings, AudioSink)` hands 10 ms blocks to the host; `stop()`. |
 | `VideoFrame`, `PlaneRef`, `FrameFormat`, `PixelFormat`, `ColorSpace`, `Range`, `Transfer`, `AudioFrame`, `ToneMap` | Plain types for pictures and sound, borrowed for the call. |
-| `find_sources(wait)` | The sources on the network (mDNS and the Discovery Server), for a source picker. |
+| `find_sources(wait, &net)` | The sources a source with the settings `net` can find, for a source picker: those at the Discovery Server when there is one (the settings' own, else the IDN Node's), else those mDNS finds. An error when the server doesn't answer in `wait`. |
 | `output_page` | The model of a host's outputs settings (program and preview): defaults, a change checked, each output's settings. |
 | `node()`, `net_config(..)`, `ClockMap`, `ffmpeg()`, `gpu::device()`, `shq_choice` | The parts underneath, for a host that wants them. |
 
@@ -71,6 +71,15 @@ An output is the same shape: `OutputSettings::read`, then `OutputSide::start` wi
 size, rate and sample rate the host was asked to render at, then each rendered frame to
 `OutputSide::video` and each block of sound to `OutputSide::audio`, both stamped on the
 host's clock (`Host::clock_ns`); the kit maps them to IDN timestamps.
+
+An output is encrypted as its settings say, or it doesn't send. With `use_node` (the
+default) and no IDN Node answering, `start` gives `Started::Waiting` with the reason: the
+host feeds it as usual and none of it is sent, the Node is asked again with growing waits
+(up to 15 s), and `later` is called once when the output is on the network or can't be.
+Show `OutputSide::waiting()` to the user. Unencrypted sending is `use_node` off with the
+other network fields empty (or `IDN_NODE=off` for the whole program). A passphrase or a
+trust directory that can't be used is an error of `start`; a trust directory on another
+machine is refused.
 
 ## What stays in the host's layer
 

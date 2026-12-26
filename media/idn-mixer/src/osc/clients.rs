@@ -11,6 +11,9 @@ pub(super) struct Subscriber {
     pub(super) welcome: Option<(Arc<Value>, Flat)>,
 }
 
+/// The settings by address, in their order ([`flatten`]).
+type FlatList = Vec<(String, Value)>;
+
 pub(super) struct Shared {
     pub(super) console: Arc<Console>,
     pub(super) socket: UdpSocket,
@@ -23,6 +26,8 @@ pub(super) struct Shared {
     /// The desk's settings as JSON, by the desk's version: made again only when it
     /// changed (every message serialised all of it).
     pub(super) cached: Mutex<Option<(u64, Arc<Value>)>>,
+    /// Those settings by address, kept in the same way (each query flattened all of them).
+    pub(super) flat: Mutex<Option<(u64, Arc<FlatList>)>>,
     /// What each sender address has been answered lately.
     pub(super) answered: Mutex<Answered>,
     /// Who is on the port (§M.38). Taken after `subscribers` when both are, never
@@ -32,6 +37,19 @@ pub(super) struct Shared {
 
 /// Subscribers at most (each new one is sent the whole desk).
 pub(super) const MAX_SUBSCRIBERS: usize = 16;
+/// Of them, at most this many from one address (its ports): one sender can't take every
+/// place.
+pub(super) const MAX_SUBSCRIBERS_PER_ADDRESS: usize = 4;
+
+/// The messages of one packet done at most; the rest are left out, and that is answered.
+/// (A packet has room for thousands of queries, and the desk's OSC did nothing else while
+/// it worked through them.)
+pub(super) const MAX_MESSAGES: usize = 256;
+/// The time one packet's messages are worked on at most, as [`MAX_MESSAGES`].
+pub(super) const PACKET_TIME: Duration = Duration::from_millis(500);
+/// What a query takes of its address's budget before it is looked up, whatever it finds
+/// (bytes): one that finds nothing costs the desk as much as one that does.
+pub(super) const QUERY_COST: usize = 1024;
 
 /// What is sent to one address (answers to queries, subscriptions and errors, and the
 /// changes and meters pushed to a subscriber): on average at most this many bytes a
@@ -154,11 +172,11 @@ impl Port {
         }
     }
 
-    /// The state's `osc`: `{"port", "clients", "subscribers"}`.
+    /// The state's `osc`: `{"port", "open", "clients", "subscribers"}`.
     pub(crate) fn counts(&self) -> Value {
         match self.serving() {
             Some(sh) => sh.counts(),
-            None => json!({"port": null, "clients": 0, "subscribers": 0}),
+            None => json!({"port": null, "open": false, "clients": 0, "subscribers": 0}),
         }
     }
 }
@@ -203,6 +221,7 @@ impl Shared {
             subscribers: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             cached: Mutex::new(None),
+            flat: Mutex::new(None),
             answered: Mutex::new(Answered::default()),
             book: Mutex::new(Book::default()),
         }
@@ -401,7 +420,13 @@ impl Shared {
     pub(super) fn counts(&self) -> Value {
         let subscribers = self.subscribers.lock_ok().len();
         let clients = self.book.lock_ok().clients.len();
-        json!({"port": self.port, "clients": clients, "subscribers": subscribers})
+        json!({
+            "port": self.port,
+            // No allow list: any sender on this network moves the desk.
+            "open": self.allow.is_empty(),
+            "clients": clients,
+            "subscribers": subscribers,
+        })
     }
 
     /// Messages to `to` within its address's budget (`ANSWER_BYTES_PER_S`): answers and
@@ -437,6 +462,28 @@ impl Shared {
         s
     }
 
+    /// [`Self::settings`] by address.
+    fn flat(&self) -> Arc<FlatList> {
+        let version = self.console.version();
+        let mut c = self.flat.lock_ok();
+        if let Some((v, f)) = c.as_ref()
+            && *v == version
+        {
+            return f.clone();
+        }
+        let f = Arc::new(flatten(&self.settings()));
+        *c = Some((version, f.clone()));
+        f
+    }
+
+    /// Whether a query of `from`'s may be looked up now: [`QUERY_COST`] taken from its
+    /// address's budget, before any work is done for it.
+    pub(super) fn may_query(&self, from: SocketAddr) -> bool {
+        self.answered
+            .lock_ok()
+            .take(from.ip(), QUERY_COST, Instant::now())
+    }
+
     /// The X32 preamps' values under `addr` (§M.23.1; not in the settings).
     pub(super) fn preamps(&self, addr: &str) -> Vec<Message> {
         let addr = addr.trim_end_matches('/');
@@ -446,6 +493,29 @@ impl Shared {
             .filter(|(a, _)| a == addr || a.starts_with(&format!("{addr}/")))
             .filter_map(|(a, v)| Some(Message::new(a, vec![arg_of(&v)?])))
             .collect()
+    }
+
+    /// The messages of one packet from `from`, as many and for as long as one packet may
+    /// take ([`MAX_MESSAGES`], [`PACKET_TIME`]). How many were done.
+    pub(super) fn packet(&self, msgs: &[Message], from: SocketAddr) -> usize {
+        let started = Instant::now();
+        let mut done = 0;
+        for m in msgs.iter().take(MAX_MESSAGES) {
+            if started.elapsed() >= PACKET_TIME {
+                break;
+            }
+            self.heard(from, Some(m.addr.as_str()), Instant::now());
+            self.handle(m, from);
+            done += 1;
+        }
+        if done < msgs.len() {
+            let e = format!(
+                "one packet's messages: the first {done} of {} done",
+                msgs.len()
+            );
+            self.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]);
+        }
+        done
     }
 
     /// One message from `from`.
@@ -460,8 +530,19 @@ impl Shared {
                 let meters = matches!(msg.args.first(), Some(Arg::Str(s)) if s == "meters");
                 let mut subs = self.subscribers.lock_ok();
                 let fresh = !subs.iter().any(|s| s.to == from);
-                if fresh && subs.len() >= MAX_SUBSCRIBERS {
-                    return;
+                if fresh {
+                    let here = subs.iter().filter(|s| s.to.ip() == from.ip()).count();
+                    let full = if here >= MAX_SUBSCRIBERS_PER_ADDRESS {
+                        Some(format!("{here} from this address already"))
+                    } else {
+                        (subs.len() >= MAX_SUBSCRIBERS).then(|| format!("{} already", subs.len()))
+                    };
+                    if let Some(why) = full {
+                        drop(subs);
+                        let e = format!("/subscribe: too many subscribers: {why}");
+                        self.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]);
+                        return;
+                    }
                 }
                 // A new subscriber gets everything, so it starts in step: the desk read
                 // with the list held, and listed with it, so the out thread's first
@@ -523,8 +604,9 @@ impl Shared {
         }
         let settings = self.settings();
         match command_for(msg, &settings) {
+            Ok(None) if !self.may_query(from) => {}
             Ok(None) => {
-                let mut q = query(&msg.addr, &settings);
+                let mut q = query_flat(&msg.addr, &self.flat());
                 q.extend(self.preamps(&msg.addr));
                 self.answer(from, &q)
             }
@@ -533,9 +615,11 @@ impl Shared {
                 // Written in the audit as this sender's (§M.25).
                 let who = idn_web::Who::osc(from.ip());
                 let done = self.console.command_as(&who, &cmd, &body);
-                if let Err(e) = done {
+                if let Err(e) = done
+                    && self.may_query(from)
+                {
                     // The control goes back to where the desk is.
-                    let mut back = query(msg.addr.trim_end_matches("/travel"), &settings);
+                    let mut back = query_flat(msg.addr.trim_end_matches("/travel"), &self.flat());
                     back.push(Message::new(
                         "/error",
                         vec![Arg::Str(format!("{}: {e}", msg.addr))],

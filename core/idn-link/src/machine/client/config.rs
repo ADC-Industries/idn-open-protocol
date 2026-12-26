@@ -3,6 +3,7 @@
 //! the site's slot (idn-link.md §L.4.5).
 
 use super::*;
+use idn_common::code::{Code, Refusal};
 
 impl LinkClient {
     /// Called with the Site Manager's settings for this machine whenever they change, and
@@ -72,17 +73,17 @@ impl LinkClient {
     /// after a switch, and its settings and revocation list aren't the new site's. (The
     /// check and the write under the site's lock: a switch clears the settings in the same
     /// take of it that changes the site, so settings written before it are cleared and
-    /// those after it are the new site's.)
+    /// those after it are the new site's.) An error says why nothing was taken: `conflict`
+    /// for another site's, `bad_request` for what doesn't read.
     pub(super) fn apply_config(
         &self,
         cfg: &[u8],
         creds: &Arc<DeviceCreds>,
         site: &LinkSite,
         hello: bool,
-    ) {
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(cfg) else {
-            return;
-        };
+    ) -> Result<(), Refusal> {
+        let v: serde_json::Value = serde_json::from_slice(cfg)
+            .map_err(|e| Code::BadRequest.why(format!("the settings don't read: {e}")))?;
         // The settings (all but the revocation list and the addresses) to whoever wants
         // them, on a change.
         let mut settings = v.clone();
@@ -100,7 +101,7 @@ impl LinkClient {
         let changed = {
             let cur = self.0.site.now.lock_ok();
             if !cur.as_ref().is_some_and(|s| s.same_link(site)) {
-                return;
+                return Err(Code::Conflict.why("this machine's active site changed: not applied"));
             }
             // The site's options: never back to an older version than held on one link
             // (a late push); a hello's are the Site Manager's as it is now, whatever
@@ -184,6 +185,7 @@ impl LinkClient {
                 }));
             }
         }
+        Ok(())
     }
 }
 

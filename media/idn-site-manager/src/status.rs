@@ -69,6 +69,10 @@ pub struct SiteInfo {
     pub pairing_open: bool,
     /// `approval`, `code_or_approval` or `code_and_approval` (§E.10.10).
     pub join_mode: String,
+    /// Joining by the site's passphrase alone, nobody asked: `none` (the site has no
+    /// passphrase), `on` (not in `code_and_approval`), `stopped` (a machine that may know
+    /// it was removed: not until it is changed).
+    pub passphrase_join: String,
     /// The join codes waiting: their expiry and tries, never the codes.
     pub join_codes: Vec<JoinCodeView>,
     pub build: String,
@@ -169,7 +173,7 @@ pub(crate) fn machine_list(
             .is_some_and(|age| age > silent);
         let trust = trust && !quiet;
         let side = link.get(fp);
-        let values = values_of(report.map(|r| &r.report), side);
+        let values = values_of(report.map(|r| &*r.report), side);
         let link_name = side.and_then(|l| l.record["name"].as_str());
         let version = report
             .and_then(|r| r.report.attr("version"))
@@ -369,11 +373,9 @@ pub struct Metrics {
     pub on: bool,
 }
 
-/// How long a status made is given again ([`State::site_part`]).
-const STATUS_FRESH: Duration = Duration::from_millis(250);
-
-/// `v` with who asks (`me`).
-fn with_me(mut v: serde_json::Value, user: &str, role: Option<users::Role>) -> serde_json::Value {
+/// A copy of `v` with who asks (`me`).
+fn with_me(v: &serde_json::Value, user: &str, role: Option<users::Role>) -> serde_json::Value {
+    let mut v = v.clone();
     // The broker's logins are the administrators' (§SM.6.1).
     if role < Some(users::Role::Admin)
         && let Some(m) = v.get_mut("mqtt").and_then(|m| m.as_object_mut())
@@ -400,8 +402,8 @@ pub fn status_schema() -> serde_json::Value {
 /// machine's `uptime_s`, `cpu_percent`, `gpu_percent`, `last_seen_s` and memory free, its
 /// clock's `offset_ns`, `delay_ns` and `jitter_ns`, a service's `for_s`, its link
 /// record's `last_seen_ms` and its `health` values, a route's lane `lock` (its drift moves
-/// all the time) and `cost`. Left out of the hash the status's version follows (they still
-/// go in the status).
+/// all the time) and `cost`. Left out of the hash the status's version follows, with those of
+/// [`RUNNING_AT`] (they still go in the status).
 const RUNNING_NUMBERS: &[&str] = &[
     "uptime_s",
     "cpu_percent",
@@ -418,88 +420,83 @@ const RUNNING_NUMBERS: &[&str] = &[
     "cost",
 ];
 
-/// How often the status's version also moves when only its running numbers changed: a
-/// push then carries fresh ones, and a long poll (`?after=`) ends, at least this often.
-const LIVE_EVERY: Duration = Duration::from_secs(10);
+/// More running numbers, by the place they are at (elsewhere these names say something that
+/// is a change): the streams' counters and rates, and a machine's link's measured figures.
+/// (They counted as changes: with one receiver playing, the whole status was sent to every
+/// page once a second or more.) A stream coming or going, what it is connected to, what it
+/// lost, and a link found slow or tested stay changes.
+const RUNNING_AT: &[(web::status::Place<'_>, &[&str])] = &[
+    (
+        ("streams", "receivers"),
+        &["received", "fps", "rtt_ms", "loss_pct", "dropped"],
+    ),
+    (("streams", "sources"), &["fps", "skipped"]),
+    (("link", "online"), &["rtt_ms"]),
+    (
+        ("online", "bandwidth"),
+        &[
+            "up_kbps",
+            "down_kbps",
+            "up_loss_pct",
+            "down_loss_pct",
+            "sample_ms",
+            "at_ms",
+        ],
+    ),
+];
 
-/// Whether the status's version moves: something but the running numbers changed (`hash`
-/// differs from the last move's), or only they did and [`LIVE_EVERY`] passed since the
-/// last move.
-fn version_moves(
-    last_hash: u64,
-    hash: u64,
-    since_move: Duration,
-    numbers_moved: impl FnOnce() -> bool,
-) -> bool {
-    last_hash != hash || (since_move >= LIVE_EVERY && numbers_moved())
-}
+/// What of the status its version doesn't follow: the running numbers, and who asks (`me`).
+pub(crate) const RUNNING: web::status::Running = web::status::Running {
+    numbers: RUNNING_NUMBERS,
+    at: RUNNING_AT,
+    apart: &["me"],
+};
 
-/// Whether `a` and `b` differ in anything but their `version`.
-fn differ_but_version(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    let unversioned = |v: &serde_json::Value| {
-        let mut v = v.clone();
-        if let Some(o) = v.as_object_mut() {
-            o.remove("version");
-        }
-        v
-    };
-    unversioned(a) != unversioned(b)
-}
-
-/// The hash the status's version follows: of `v` without its `version`, `me` and
-/// [`RUNNING_NUMBERS`].
-fn version_hash(v: &serde_json::Value) -> u64 {
-    use serde_json::Value;
-    fn strip(v: &mut Value) {
-        match v {
-            Value::Object(m) => {
-                for k in RUNNING_NUMBERS {
-                    m.remove(*k);
-                }
-                m.values_mut().for_each(strip);
-            }
-            Value::Array(a) => a.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
-    use std::hash::{Hash, Hasher};
-    let mut v = v.clone();
-    if let Some(o) = v.as_object_mut() {
-        o.remove("version");
-        o.remove("me");
-    }
-    strip(&mut v);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    v.to_string().hash(&mut h);
-    h.finish()
+/// The hash of one machine's entry (a [`MachineStatus`] as JSON) without its running
+/// numbers: the same while nothing but those moved.
+pub(crate) fn machine_hash(m: &serde_json::Value) -> u64 {
+    RUNNING.part_hash(m)
 }
 
 impl State {
     /// The status for `user` (with `role`), as JSON: the site's part
     /// ([`State::site_part`]) with who asks.
     pub(super) fn status_for(&self, user: &str, role: Option<users::Role>) -> serde_json::Value {
-        let (v, _) = self.site_part();
-        with_me(v, user, role)
+        with_me(&self.site_part().0, user, role)
     }
 
     /// [`State::status_for`] as it was when the version last moved (each machine's running
     /// numbers as they were then): what the push channel compares and sends, so that
-    /// uptimes and ages ticking send nothing until [`LIVE_EVERY`] passed; a push carries
-    /// the numbers of its change.
+    /// uptimes and ages ticking send nothing until
+    /// [`LIVE_EVERY`](web::status::LIVE_EVERY) passed; a push carries the numbers of its
+    /// change.
     pub(super) fn pushed_status_for(
         &self,
         user: &str,
         role: Option<users::Role>,
     ) -> serde_json::Value {
-        let (now, _) = self.site_part();
-        let moved = self.status_seen.lock_ok().2.clone();
-        with_me(if moved.is_null() { now } else { moved }, user, role)
+        // (Made first: the version may move with it.)
+        self.site_part();
+        with_me(&self.status_cache.as_moved(), user, role)
     }
 
     /// The machine list (`GET /api/v1/machines`): the status's `machines`, as made at
-    /// most [`STATUS_FRESH`] ago.
+    /// most [`FRESH`](web::status::FRESH) ago.
     pub(super) fn machines_json(&self) -> serde_json::Value {
         self.site_part().0["machines"].clone()
+    }
+
+    /// The machine list as `machines_json` gives it, made now and by itself: for the site's
+    /// MQTT broker, which needs it whether or not anybody looks at the status.
+    pub(super) fn machines_now(&self) -> serde_json::Value {
+        let linked = &self.watch.linked;
+        let list = crate::site_api::machines(
+            &self.authority,
+            &linked.now(),
+            &linked.lan_tags(),
+            &self.updates.job(),
+        );
+        serde_json::to_value(list).unwrap_or_default()
     }
 
     /// The status's version now.
@@ -509,42 +506,17 @@ impl State {
 
     /// The site's part of the status (`me` empty) and its version (moved on when anything
     /// in it but its running numbers changed since the last look): made again at most
-    /// every [`STATUS_FRESH`] (every push channel and long poll asks; building it reads
-    /// every machine's report), and after any change ([`State::status_changed`]).
-    fn site_part(&self) -> (serde_json::Value, u64) {
-        let mut g = self.status_cache.lock_ok();
-        if let Some((at, v, ver)) = g.as_ref()
-            && at.elapsed() < STATUS_FRESH
-        {
-            return (v.clone(), *ver);
-        }
-        let s = self.site_status();
-        let mut v = serde_json::to_value(&s).unwrap_or_default();
-        let ver = self.status_version(&v);
-        v["version"] = ver.into();
-        *g = Some((std::time::Instant::now(), v.clone(), ver));
-        (v, ver)
+    /// every [`FRESH`](web::status::FRESH) (every push channel and long poll asks; building
+    /// it reads every machine's report), and after any change ([`State::status_changed`]).
+    /// Making it holds nothing: a command's answer never waits for it.
+    fn site_part(&self) -> (web::status::Shared, u64) {
+        self.status_cache
+            .get(|| serde_json::to_value(self.site_status()).unwrap_or_default())
     }
 
     /// Something changed: the next status is made afresh.
     pub(super) fn status_changed(&self) {
-        *self.status_cache.lock_ok() = None;
-    }
-
-    /// The status's version: moved on when `v` (without its running numbers) differs from
-    /// the last, or when only its running numbers changed and [`LIVE_EVERY`] passed since
-    /// the last move; the status kept as it was then.
-    fn status_version(&self, v: &serde_json::Value) -> u64 {
-        let h = version_hash(v);
-        let mut g = self.status_seen.lock_ok();
-        let (last_ver, last_h, last, at) = &*g;
-        if version_moves(*last_h, h, at.elapsed(), || differ_but_version(last, v)) {
-            let ver = last_ver + 1;
-            let mut moved = v.clone();
-            moved["version"] = ver.into();
-            *g = (ver, h, moved, std::time::Instant::now());
-        }
-        g.0
+        self.status_cache.changed();
     }
 
     /// The status, typed (its `version` 0 and `me` empty: [`State::status_for`] sets them).
@@ -607,6 +579,7 @@ impl State {
                 port: self.ds_port,
                 pairing_open: a.pairing_open(),
                 join_mode: a.join_mode().as_str().to_owned(),
+                passphrase_join: a.passphrase_joins().as_str().to_owned(),
                 join_codes: a
                     .join_codes()
                     .iter()
@@ -655,7 +628,7 @@ impl State {
                 .collect(),
             streams: self.watch.streams_json(),
             metrics: Metrics {
-                on: self.dir.join(METRICS_TOKEN).exists(),
+                on: crate::files::says(&self.dir, METRICS_TOKEN),
             },
             updates: self.updates.state(),
             attention: attention["attention"].clone(),
@@ -695,14 +668,15 @@ impl State {
     /// The Discovery Server's sources, asked for at most every 5 s. Once older than that,
     /// they are given as they were while a thread of its own asks again: the status is
     /// made under its lock, and every push channel and long poll waited on the query (up
-    /// to 0.5 s). Only the first ask is waited for.
+    /// to 0.5 s). Only the first ask is waited for, and one after nobody asked for
+    /// [`SOURCES_OLD`]: names from hours ago aren't given.
     pub(super) fn ds_sources(&self) -> Vec<String> {
         let old = {
             let c = self.sources.names.lock_ok();
             match c.as_ref() {
                 Some((at, v)) if at.elapsed() < SOURCES_FRESH => return v.clone(),
-                Some((_, v)) => Some(v.clone()),
-                None => None,
+                Some((at, v)) if at.elapsed() < SOURCES_OLD => Some(v.clone()),
+                _ => None,
             }
         };
         if let Some(v) = old {
@@ -723,7 +697,9 @@ impl State {
         }
         // (Held while asking: another caller meanwhile takes the same answer.)
         let mut c = self.sources.names.lock_ok();
-        if let Some((_, v)) = c.as_ref() {
+        if let Some((at, v)) = c.as_ref()
+            && at.elapsed() < SOURCES_OLD
+        {
             return v.clone();
         }
         let v = query_ds_sources(self.ds_port);
@@ -734,6 +710,9 @@ impl State {
 
 /// How long the Discovery Server's sources are taken as they are ([`State::ds_sources`]).
 const SOURCES_FRESH: Duration = Duration::from_secs(5);
+
+/// How old they may be to be given while they are asked for again.
+const SOURCES_OLD: Duration = Duration::from_secs(15);
 
 /// The Discovery Server's source names, when they were asked for, and whether a thread is
 /// asking again now ([`State::ds_sources`]).
@@ -946,6 +925,7 @@ mod tests {
     use crate::machines::{LinkSide, LinkSides};
     use idn_authority::{EnrolledDevice, NodeReport};
     use serde_json::json;
+    use std::sync::Arc;
 
     fn device(fp: &str, name: &str, online: bool) -> EnrolledDevice {
         EnrolledDevice {
@@ -961,7 +941,7 @@ mod tests {
     fn report(fp: &str, xml: &str) -> NodeReport {
         NodeReport {
             fingerprint: fp.into(),
-            report: idn_open_protocol::xml::parse(xml).unwrap(),
+            report: Arc::new(idn_open_protocol::xml::parse(xml).unwrap()),
             age: std::time::Duration::ZERO,
             address: None,
         }
@@ -976,6 +956,7 @@ mod tests {
             compat: json!({"status": "ok"}),
             values: serde_json::from_value(values).unwrap(),
             down_waiting: if name == "LINK" { 2 } else { 0 },
+            over_limits: Vec::new(),
         }
     }
 
@@ -1107,28 +1088,86 @@ mod tests {
         n["last_seen_s"] = 1.into();
         n["clock"]["offset_ns"] = "-85".into();
         n["clock"]["jitter_ns"] = "296".into();
-        assert_eq!(super::version_hash(&a), super::version_hash(&b));
+        assert_eq!(
+            super::RUNNING.version_hash(&a),
+            super::RUNNING.version_hash(&b)
+        );
         b["machines"][0]["online"] = false.into();
-        assert_ne!(super::version_hash(&a), super::version_hash(&b));
+        assert_ne!(
+            super::RUNNING.version_hash(&a),
+            super::RUNNING.version_hash(&b)
+        );
     }
 
-    /// The running numbers alone move the version only once [`super::LIVE_EVERY`] passed
-    /// since the last move (and only if they changed); anything else moves it at once.
+    /// The streams' counters and the links' measured figures are running numbers, where
+    /// they are; what a stream or a link is doing isn't, nor the same names elsewhere.
     #[test]
-    fn the_running_numbers_move_the_version_every_ten_seconds() {
-        use super::{LIVE_EVERY, differ_but_version, version_moves};
-        use std::time::Duration;
-        let a = serde_json::json!({"version": 3, "machines": [{"node": {"uptime_s": 61}}]});
-        let b = serde_json::json!({"version": 0, "machines": [{"node": {"uptime_s": 70}}]});
-        let near = LIVE_EVERY - Duration::from_secs(1);
-        assert!(!version_moves(1, 1, near, || differ_but_version(&a, &b)));
-        assert!(version_moves(1, 1, LIVE_EVERY, || differ_but_version(
-            &a, &b
-        )));
-        assert!(!version_moves(1, 1, LIVE_EVERY, || differ_but_version(
-            &a, &a
-        )));
-        assert!(version_moves(1, 2, Duration::ZERO, || false));
+    fn stream_counters_and_link_figures_are_no_change() {
+        let a = json!({
+            "machines": [{"name": "BOOTH", "version": "1", "link": {"online": {
+                "transport": "quic", "rtt_ms": 12.5,
+                "bandwidth": {"up_kbps": 100, "down_kbps": 20, "up_loss_pct": 0.1,
+                    "down_loss_pct": null, "sample_ms": 10_000, "at_ms": 1, "slow": [],
+                    "test": {"up": {"kbps": 5}, "at_ms": 1}},
+            }}}],
+            "streams": {"reachable": true,
+                "receivers": [{"name": "Stage", "source": "CAM 1", "connected": true,
+                    "fps": 59.9, "received": 100, "lost": 0, "dropped": 0, "loss_pct": 0.0,
+                    "rtt_ms": 0.4}],
+                "sources": [{"name": "CAM 1", "fps": 60.0, "receivers": 1, "skipped": 0}]},
+            "cloud": {"at_ms": 1, "received": 1},
+        });
+        let hash = super::RUNNING.version_hash(&a);
+        let with = |at: &str, v: serde_json::Value| {
+            let mut b = a.clone();
+            *b.pointer_mut(at).unwrap() = v;
+            b
+        };
+        let (rx, tx) = ("/streams/receivers/0", "/streams/sources/0");
+        let (on, bw) = (
+            "/machines/0/link/online",
+            "/machines/0/link/online/bandwidth",
+        );
+        for (at, key) in [
+            (rx, "fps"),
+            (rx, "received"),
+            (rx, "dropped"),
+            (rx, "loss_pct"),
+            (rx, "rtt_ms"),
+            (tx, "fps"),
+            (tx, "skipped"),
+            (on, "rtt_ms"),
+            (bw, "up_kbps"),
+            (bw, "down_kbps"),
+            (bw, "up_loss_pct"),
+            (bw, "down_loss_pct"),
+            (bw, "sample_ms"),
+            (bw, "at_ms"),
+        ] {
+            let b = with(&format!("{at}/{key}"), json!(77));
+            assert_eq!(super::RUNNING.version_hash(&b), hash, "{at}/{key}");
+        }
+        for (at, v) in [
+            ("/streams/receivers", json!([])),
+            ("/streams/receivers/0/source", json!("CAM 2")),
+            ("/streams/receivers/0/connected", json!(false)),
+            ("/streams/receivers/0/lost", json!(3)),
+            ("/streams/sources/0/receivers", json!(2)),
+            ("/machines/0/version", json!("2")),
+            ("/machines/0/link/online", json!(null)),
+            ("/machines/0/link/online/transport", json!("ws")),
+            ("/machines/0/link/online/bandwidth/slow", json!(["rtt"])),
+            ("/machines/0/link/online/bandwidth/test/at_ms", json!(2)),
+            ("/cloud/at_ms", json!(2)),
+            ("/cloud/received", json!(2)),
+        ] {
+            assert_ne!(super::RUNNING.version_hash(&with(at, v)), hash, "{at}");
+        }
+        // One machine's entry by itself (its report on the broker): the same rule, its
+        // version a change.
+        let one = |v: &serde_json::Value| super::machine_hash(&v["machines"][0]);
+        assert_eq!(one(&with(&format!("{on}/rtt_ms"), json!(77))), one(&a));
+        assert_ne!(one(&with("/machines/0/version", json!("2"))), one(&a));
     }
 
     #[test]

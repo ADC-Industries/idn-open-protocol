@@ -8,6 +8,7 @@ impl Console {
     /// takes it off them (it stays off until brought in again).
     pub fn switcher_input(&self, name: &str, on: bool) -> Result<(), String> {
         use crate::switchers::{Known, free_pair, routes_for};
+        file_known(&self.shared, SWITCHERS_FILE)?;
         let rx = self
             .shared
             .receiver
@@ -60,6 +61,7 @@ impl Console {
     /// outputs (from the top) if the output patch has it on none; the switcher routes
     /// those to the output itself.
     pub fn switcher_feed(&self, name: &str, bus: Option<&str>) -> Result<(), String> {
+        file_known(&self.shared, SWITCHERS_FILE)?;
         if let Some(bus) = bus {
             let j =
                 crate::switchers::bus_pair(bus).ok_or("bus: main, aux:N, group:N or matrix:N")?;
@@ -129,26 +131,31 @@ impl Console {
                 "the desk has {inputs} inputs; this feed reaches {last}"
             ));
         }
-        let mut feeds = self.shared.feeds.lock_ok();
         // (The feed's name and its map made only when new or changed: nothing allocated
-        // per block.)
-        let (lane, map) = match feeds.get_mut(name) {
-            Some(f) => f,
-            None => feeds.entry(name.to_owned()).or_insert_with(|| {
-                let lane = self.shared.input.lane(&LaneConfig {
-                    latency_ms: self.shared.cfg.latency_ms,
-                    max_correction_ppm: 1000.0,
-                    ..Default::default()
-                });
-                (lane, Vec::new())
-            }),
+        // per block. Both taken out, and pushed with the feeds let go: the state's reader
+        // and the other feeds waited for the whole push.)
+        let (lane, map) = {
+            let mut feeds = self.shared.feeds.lock_ok();
+            let f = match feeds.get_mut(name) {
+                Some(f) => f,
+                None => feeds.entry(name.to_owned()).or_insert_with(|| {
+                    let lane = self.shared.input.lane(&LaneConfig {
+                        latency_ms: self.shared.cfg.latency_ms,
+                        max_correction_ppm: 1000.0,
+                        ..Default::default()
+                    });
+                    (Arc::new(lane), Vec::new().into())
+                }),
+            };
+            let at = (first - 1) as u16;
+            if f.1.len() != channels.len() || f.1.first().is_some_and(|m| m.1 != at) {
+                f.1 = (0..channels.len())
+                    .map(|i| (i, (first - 1 + i) as u16))
+                    .collect();
+            }
+            f.clone()
         };
-        let at = (first - 1) as u16;
-        if map.len() != channels.len() || map.first().is_some_and(|m| m.1 != at) {
-            map.clear();
-            map.extend((0..channels.len()).map(|i| (i, (first - 1 + i) as u16)));
-        }
-        lane.push(sample_rate, channels, map.as_slice());
+        lane.push(sample_rate, channels, &map);
         Ok(())
     }
 

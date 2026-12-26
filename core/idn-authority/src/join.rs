@@ -2,6 +2,58 @@
 //! code compared, the passphrase, a typed join code, the operator's answer).
 
 use super::*;
+use idn_open_protocol::access::limits::address_key;
+use idn_open_protocol::trust::codes::{ADDRESS_WINDOW, AddressFails};
+
+/// Wrong passphrase proofs from all addresses together in [`ADDRESS_WINDOW`], at most: a
+/// guess spread over many addresses. Far above what one address may have, as reaching it
+/// has every device join by code or approval meanwhile.
+pub(super) const MAX_WRONG_PROOFS: usize = 1000;
+
+/// The wrong passphrase proofs of the last [`ADDRESS_WINDOW`], by address (at most
+/// [`ADDRESS_FAILS`](idn_open_protocol::trust::codes::ADDRESS_FAILS)) and in all: apart from
+/// the wrong codes, so that neither uses up the other's tries.
+pub(super) struct ProofFails {
+    each: AddressFails,
+    /// Every one of them under one address ([`EVERYWHERE`]).
+    all: AddressFails,
+}
+
+/// What [`ProofFails::all`] counts under.
+const EVERYWHERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+
+impl Default for ProofFails {
+    fn default() -> ProofFails {
+        ProofFails {
+            each: AddressFails::default(),
+            all: AddressFails::with_limits(MAX_WRONG_PROOFS, ADDRESS_WINDOW),
+        }
+    }
+}
+
+impl ProofFails {
+    /// Whether a proof from `addr` isn't looked at now (`now`: Unix seconds).
+    pub(super) fn limited(&mut self, addr: Option<IpAddr>, now: u64) -> bool {
+        self.each.limited(addr, now).is_some() || self.all.limited(Some(EVERYWHERE), now).is_some()
+    }
+
+    /// A wrong proof from `addr`.
+    pub(super) fn note(&mut self, addr: Option<IpAddr>, now: u64) {
+        self.each.note(addr, now);
+        self.all.note(Some(EVERYWHERE), now);
+    }
+}
+
+/// How an approved join came to be ([`Authority::finish_join`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum How {
+    /// By the site's passphrase alone.
+    Passphrase,
+    /// By a typed code alone.
+    Code,
+    /// An operator was asked: the request's id.
+    Asked(u64),
+}
 
 impl Authority {
     /// Serves one trust connection whose `<idn_trust>` hello has been read (§E.10.2)
@@ -42,6 +94,15 @@ impl Authority {
             .as_ref()
             .and_then(|h| self.relayed_from(h, peer))
             .or(peer);
+        // A place among the connections not yet known, until this one is online or ends:
+        // strangers holding theirs keep no place an enrolled machine needs.
+        let place = match peer {
+            None => None,
+            Some(ip) => match self.joining_place(ip) {
+                Some(p) => Some(p),
+                None => return,
+            },
+        };
         // A device that stops reading must not block the authority's writes (and the
         // TLS pump of an enrolled session, which writes to a clone of this socket).
         let _ = s.set_write_timeout(Some(idn_open_protocol::transport::WRITE_TIMEOUT));
@@ -67,14 +128,14 @@ impl Authority {
             // A Node's dedicated stream (idn-site-manager.md §SM.10.7): a trust
             // connection of its own for one stream.
             "idn_starttls" if m.attr("stream") == Some("true") => {
-                if let Err(e) = self.node_stream(s) {
+                if let Err(e) = self.node_stream(s, place) {
                     idn_open_protocol::log::log(&format!(
                         "trust: a stream from {peer:?} ended: {e}"
                     ));
                 }
             }
             "idn_starttls" => {
-                if let Err(e) = self.enrolled_session(s, peer) {
+                if let Err(e) = self.enrolled_session(s, peer, place) {
                     idn_open_protocol::log::log(&format!(
                         "trust: session from {peer:?} ended: {e}"
                     ));
@@ -82,6 +143,30 @@ impl Authority {
             }
             _ => {}
         }
+    }
+
+    /// A place for a trust connection from `ip` not yet known as an enrolled machine's
+    /// ([`MAX_JOINING`]); `None`: full (said once a minute).
+    pub(super) fn joining_place(
+        &self,
+        ip: IpAddr,
+    ) -> Option<idn_open_protocol::access::limits::ConnSlot> {
+        let each = match ip.to_canonical().is_loopback() {
+            true => MAX_JOINING,
+            false => MAX_JOINING_EACH,
+        };
+        let place = self.0.joining.take_with(ip, MAX_JOINING, each).ok();
+        if place.is_none() {
+            let mut said = self.0.joining_said.lock_ok();
+            if said.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                *said = Some(Instant::now());
+                drop(said);
+                idn_open_protocol::log::log(&format!(
+                    "trust: {ip}: too many connections waiting to join or sign in; closed"
+                ));
+            }
+        }
+        place
     }
 
     /// The address a site gateway says the trust connection with `hello` came from
@@ -257,7 +342,9 @@ impl Authority {
         }
         proto::send(s, &format!(r#"<idn_reveal n="{}"/>"#, b64(&na)))?;
         let code = proto::code(&spki, &ca_spki, &na, &nd);
-        let id = self.ask_operator(&who, code, false);
+        let Some(id) = self.ask_operator(&who, code, false) else {
+            return status(s, "closed");
+        };
         status(s, "pending")?;
         // Wait for the decision, the window closing, or the device leaving.
         let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
@@ -275,7 +362,9 @@ impl Authority {
 
     /// Hybrid: a join approved at once by a valid passphrase proof (§E.10.4), `psk_mac2`
     /// taken once within its window. True when it was (and the device is enrolled);
-    /// false when the device goes on to a code or approval.
+    /// false when the device goes on to a code or approval: with a wrong proof, with one
+    /// from an address (or a time) of too many wrong ones, which isn't looked at, and while
+    /// a revoked machine may know the passphrase ([`Authority::passphrase_joins`]).
     fn passphrase_join(
         &self,
         s: &mut TcpStream,
@@ -293,7 +382,8 @@ impl Authority {
             .0
             .site
             .as_ref()
-            .filter(|_| mode != idn_open_protocol::trust::JoinMode::CodeAndApproval);
+            .filter(|_| mode != idn_open_protocol::trust::JoinMode::CodeAndApproval)
+            .filter(|_| self.passphrase_joins() == PassphraseJoins::On);
         if let (Some(site), Some((mac, at))) = (site, proof) {
             let good = proto::same(
                 &mac,
@@ -305,12 +395,22 @@ impl Authority {
                     at,
                 ),
             );
-            let fresh = good && {
+            // The limit and the count in one step: guesses made at once can't slip past it
+            // together, and a right one past it is told as any other.
+            let (fresh, limit_reached) = {
                 let mut st = self.0.joins.lock_ok();
-                st.proofs_seen
-                    .retain(|_, t| t.abs_diff(now_s) <= 2 * PROOF_WINDOW);
-                let key: [u8; 32] = mac.as_slice().try_into().unwrap_or([0; 32]);
-                st.proofs_seen.insert(key, now_s).is_none()
+                if st.proofs.limited(who.peer, now_s) {
+                    return Ok(false);
+                }
+                if good {
+                    st.proofs_seen
+                        .retain(|_, t| t.abs_diff(now_s) <= 2 * PROOF_WINDOW);
+                    let key: [u8; 32] = mac.as_slice().try_into().unwrap_or([0; 32]);
+                    (st.proofs_seen.insert(key, now_s).is_none(), false)
+                } else {
+                    st.proofs.note(who.peer, now_s);
+                    (false, st.proofs.limited(who.peer, now_s))
+                }
             };
             if fresh {
                 let theirs = b64(&site.join_mac("authority", who.spki, who.ca_spki));
@@ -322,7 +422,7 @@ impl Authority {
                     &join_status("approved")
                         .with_attr("psk_mac", &theirs)
                         .to_xml(),
-                    None,
+                    How::Passphrase,
                 )?;
                 return Ok(true);
             }
@@ -330,6 +430,18 @@ impl Authority {
                 "trust: {}: passphrase proof did not match; approval needed",
                 who.name
             ));
+            if limit_reached {
+                idn_open_protocol::log::log(&format!(
+                    "trust: too many wrong passphrase proofs (the last from {:?}): no more are \
+                     looked at for up to {} minutes",
+                    who.peer,
+                    ADDRESS_WINDOW.as_secs() / 60
+                ));
+                self.event(AuthorityEvent::PassphraseWrong {
+                    name: who.name.to_owned(),
+                    address: who.peer,
+                });
+            }
         }
         Ok(false)
     }
@@ -369,7 +481,8 @@ impl Authority {
 
     /// The end of every approved join: the device enrolled (its certificate issued and
     /// recorded), told so with `approved`, and sent its certificate. One an operator was
-    /// asked about (`asked`, its request) that then can't be enrolled is told as cancelled.
+    /// asked about ([`How::Asked`]) that then can't be enrolled is told as failed, with
+    /// why; one refused meanwhile (denied or revoked) as cancelled.
     pub(super) fn finish_join(
         &self,
         s: &mut TcpStream,
@@ -377,33 +490,64 @@ impl Authority {
         name: &str,
         kind: &str,
         approved: &str,
-        asked: Option<u64>,
+        how: How,
     ) -> io::Result<Record> {
         let (cert, rec) = match self.enrol(spki, name, kind) {
             Ok(r) => r,
             Err(e) => {
-                if e.kind() == io::ErrorKind::PermissionDenied {
-                    let _ = proto::send(s, &join_status("denied").to_xml());
-                }
-                // (The request is gone, and nothing said so.)
-                if let Some(id) = asked {
-                    self.event(AuthorityEvent::JoinCancelled(id));
+                // (Not kept: the device may ask again later, which is what "closed" says.)
+                let state = match e.kind() {
+                    io::ErrorKind::PermissionDenied => "denied",
+                    _ => "closed",
+                };
+                let _ = proto::send(s, &join_status(state).to_xml());
+                idn_open_protocol::log::log(&format!(
+                    "trust: {name:?} was approved but couldn't be put on the site: {e}"
+                ));
+                // (It was told as withdrawn, as if the device had gone away: whoever approved
+                // it never saw that the site couldn't keep it.)
+                if let How::Asked(id) = how {
+                    self.event(match e.kind() {
+                        io::ErrorKind::PermissionDenied => AuthorityEvent::JoinCancelled(id),
+                        _ => AuthorityEvent::JoinFailed {
+                            id,
+                            name: name.to_owned(),
+                            fingerprint: idn_open_protocol::trust::pki::fingerprint(spki),
+                            reason: e.to_string(),
+                        },
+                    });
                 }
                 return Err(e);
             }
         };
         // On the site from here on, also when the device has gone away and never gets its
         // certificate: told before it is sent.
+        if how == How::Passphrase {
+            self.event(AuthorityEvent::PassphraseUsed {
+                name: rec.info.name.clone(),
+                fingerprint: rec.info.fingerprint.clone(),
+            });
+        }
         self.event(AuthorityEvent::Approved(self.enrolled(&rec)));
         proto::send(s, approved)?;
         proto::send(s, &format!(r#"<idn_cert cert="{}"/>"#, b64(&cert)))?;
         Ok(rec)
     }
 
-    /// A join that waits for an operator: listed as pending and announced. Gives its id.
-    fn ask_operator(&self, w: &Joiner, code: String, by_code: bool) -> u64 {
+    /// A join that waits for an operator: listed as pending and announced. Gives its id;
+    /// `None` when too many wait already, from its address or in all ([`MAX_WAITING`]; the
+    /// older ones stay). One that typed a code always gets in: the code is used up.
+    pub(super) fn ask_operator(&self, w: &Joiner, code: String, by_code: bool) -> Option<u64> {
         let (id, req) = {
             let mut st = self.0.joins.lock_ok();
+            if !by_code {
+                let from = |a: Option<IpAddr>| a.map(address_key);
+                let waiting = || st.pending.values().filter(|p| !p.req.by_code);
+                let same = waiting().filter(|p| from(p.req.address) == from(w.peer));
+                if same.count() >= MAX_WAITING_EACH || waiting().count() >= MAX_WAITING {
+                    return None;
+                }
+            }
             let id = st.next_id;
             st.next_id += 1;
             let req = JoinRequest {
@@ -429,7 +573,7 @@ impl Authority {
         // The event after `state` is let go, as everywhere else: `node_set` holds the
         // events lock while it looks at `state` (a deadlock otherwise).
         self.event(AuthorityEvent::JoinRequested(req));
-        id
+        Some(id)
     }
 
     /// The operator's decision on join `id` (`None`: the device left, or `open` said the
@@ -491,7 +635,7 @@ impl Authority {
                     given.as_deref().unwrap_or(w.name),
                     w.kind,
                     approved,
-                    Some(id),
+                    How::Asked(id),
                 )?;
                 Ok(Some(rec))
             }
@@ -517,12 +661,15 @@ impl Authority {
                         w.name, w.fp
                     ));
                 }
-                self.save()?;
-                proto::send(s, &join_status("denied").to_xml())?;
+                // The denial stands from here on, written or not (`save` tries again): the
+                // device and the host are told before the disk is asked.
+                let told = proto::send(s, &join_status("denied").to_xml());
                 self.event(AuthorityEvent::Denied {
                     name: w.name.to_owned(),
                     fingerprint: w.fp.to_owned(),
                 });
+                self.save()?;
+                told?;
                 Ok(None)
             }
             None => {
@@ -643,7 +790,12 @@ impl Authority {
             return wrong(s);
         };
         let others: Vec<u64> = ids.iter().copied().filter(|i| *i != used).collect();
-        if !self.code_matched(used, &others)? {
+        let matched = self.code_matched(used, &others);
+        if matched.is_err() {
+            // (The code is good again: the device may try once more.)
+            let _ = proto::send(s, &join_status("closed").to_xml());
+        }
+        if !matched? {
             idn_open_protocol::log::log(&format!(
                 "trust: {} ({}) typed join code {used}, used meanwhile by another device",
                 w.name, w.fp
@@ -661,12 +813,14 @@ impl Authority {
         });
         let approved = join_status("approved").with_attr("by", "code").to_xml();
         if mode != idn_open_protocol::trust::JoinMode::CodeAndApproval {
-            self.finish_join(s, w.spki, w.name, w.kind, &approved, None)?;
+            self.finish_join(s, w.spki, w.name, w.kind, &approved, How::Code)?;
             return Ok(());
         }
         // Code and approval: waits for an operator, for as long as a code lasts, the
         // pairing window not needed (issuing the code opened the way).
-        let id = self.ask_operator(w, String::new(), true);
+        let Some(id) = self.ask_operator(w, String::new(), true) else {
+            return proto::send(s, &join_status("closed").to_xml());
+        };
         proto::send(s, &join_status("pending").with_attr("by", "code").to_xml())?;
         let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
         let end = Instant::now() + idn_open_protocol::trust::codes::CODE_LIFE;
@@ -702,10 +856,13 @@ impl Authority {
         if let Err(e) = self.save() {
             // Not kept, and its certificate goes to nobody: not on the list either. (It stood
             // there as a machine of the site, and the next change saved it.)
-            let mut st = self.0.lists.lock_ok();
-            st.devices.retain(|r| r.info.serial != rec.info.serial);
+            self.0
+                .lists
+                .lock_ok()
+                .devices
+                .retain(|r| r.info.serial != rec.info.serial);
             // (Another change may have saved it meanwhile.)
-            st.unsaved = true;
+            self.save_again(&e.to_string());
             return Err(e);
         }
         // The site's device count, to those watching the directory.

@@ -48,8 +48,8 @@ plays the mix with its own low-latency output and pulls it with `idn_iem_render`
 
 ```c
 IdnIemReceiver *rx = idn_iem_connect(
-    "{\"desk\": \"192.168.1.20\", \"token\": \"idn1...\", \"transport\": \"auto\"}",
-    site_ca_der, site_ca_len, &code, err, sizeof err);   // HTTPS, the site CA pinned
+    "{\"desk\": \"192.168.1.20\", \"token\": \"idn1...\", \"machine\": \"ab12...\"}",
+    site_ca_der, site_ca_len, &code, err, sizeof err);   // HTTPS, the site CA and the desk's machine pinned
 
 // The audio callback (AAudio/Oboe, AVAudioEngine's source node): 48 kHz stereo float.
 idn_iem_render(rx, buffer, frames);
@@ -88,6 +88,34 @@ Long` …) over these functions; render from an Oboe callback into a `FloatArray
 (or a direct `ByteBuffer`). **Swift:** import the header through a module map;
 `idn_iem_render` from an `AVAudioSourceNode`'s render block.
 
+A shim that hands events to Kotlin attaches the library's thread to the JVM, and **must
+detach it before that thread ends** (Android ends the app when an attached thread ends);
+strings go as UTF-8 bytes, not through `NewStringUTF`. `core/idn-voice-client/README.md`,
+"JNI", has the code for both. `idn_iem_next_event`, read from a Kotlin thread of the app's
+own, needs neither.
+
+### Events
+
+One JSON object each, from `idn_iem_next_event`, the callback, or Kotlin's `setListener`:
+
+| `type` | Fields | What to do |
+|---|---|---|
+| `connected` | `transport` | The desk took the session (again). |
+| `disconnected` | `reason` | The desk stopped answering or ended the session. The library tries again by itself; show it. |
+| `transport` | `transport`, `reason` | The flow comes by unicast now, or by multicast again. Nothing. |
+| `push_connected` | | The mix is followed live. |
+| `push_disconnected` | `reason` | The mix isn't followed for now (the sound goes on); the library tries again. |
+| `mix_changed` | | Read the mix again (`idn_iem_mix_json`). |
+| `channels_changed` | | Read the channels again (`idn_iem_channels_json`). |
+| `error` | `error` (its kind), `message` | By its kind, below. |
+
+An `error`'s kinds: `token_needed`, `token_refused` (expired or revoked: get a fresh token and
+give it with `idn_iem_set_token`), `not_allowed`, `no_mix` (the mix isn't on the desk any
+more: choose another), `no_flow`, `full`, `busy` (tried again by itself), `desk` (the desk
+refused a change; its value is back), `output` (the sound output stopped, `message` why),
+`io`, `tls`, `http`, `bad`, `timeout`. More may come: show the `message` of one you don't
+know. The talkback's events are under "Talkback".
+
 ### Connecting
 
 - **Where:** the desk's address (`HOST`; port 29215 over HTTPS by default when a
@@ -98,9 +126,20 @@ Long` …) over these functions; render from an Oboe callback into a `FloatArray
   desk's network port presents the certificate the site signed for its machine, with the
   CA after it (spec idn-extensions.md §E.10.11). The name in it isn't checked against a
   pinned CA (phones reach desks by address; the machine's LAN addresses are in it
-  anyway). On a desk not in a site, pin the desk's own self-signed certificate, or give
+  anyway). **Give the desk's machine too** (`"machine"`: its fingerprint, `fingerprint` in
+  the site's list of machines): with the site CA alone, any machine of the site that
+  answers at the desk's address is taken for the desk and sent the token. On a desk not in a site, pin the desk's own self-signed certificate, or give
   its SHA-256 fingerprint (`"ca_sha256"`) as the desk prints it; once that machine joins
   a site, its port presents the site's certificate instead, and only the site CA works.
+- **No certificate:** only the desk's own machine is reached; another address is refused
+  (`config`), as the token would cross the network in clear. `"plain": true` allows it all
+  the same: **unsafe** (anyone on the way can use the token on the desk and put sound in
+  the ears); for a network of your own under test, or a tunnel that encrypts.
+- **Desk and library of one build:** every packet of the flow carries a tag made with keys
+  the library gets from the desk over HTTPS, so another host on the network can't put its
+  sound in the ears or end a session. A desk and a library whose flow versions differ refuse
+  each other as they connect (`http`, both versions named): update the app and the desk
+  together.
 - **Token:** a site token from the Site Manager, `iem:<mix>` for a musician (its own mix
   only: the library learns which from the desk), or `iem:<mix>,<mix>,…` for one who
   plays several (the first unless `"mix"` names another). `control` and `read` tokens
@@ -178,14 +217,18 @@ Measured over loopback in the tests: from the desk's tap to the frame starting t
 18–22 ms (the buffer settled at its 15 ms target). `idn_iem_status_json` reports
 `buffer_ms`, `target_ms`, `rtt_ms`, `loss_pct`, and `latency_ms` (the desk's part, half
 the round trip, the buffer and the output latency the app gives with
-`idn_iem_set_output_latency_ms`).
+`idn_iem_set_output_latency_ms`). Its `counters.held` are frames concealed because another
+thread was at the buffer at their turn (the audio callback never waits for it), and
+`output_errors` the errors of the sound output (`play`'s card, a buffer run empty among
+them).
 
 ### The jitter buffer
 
 Frames are played by their number. A frame missing when later ones are there is lost
 and concealed (Opus PLC); nothing there at all means the network is late: one frame is
 concealed *without* moving on, so the buffer grows and keeps that much more from then
-on. When a frame more than needed was always waiting for a second (the desk's clock
+on. If those frames turn out lost when sound comes again, play moves past as many as it
+waited (concealed already), as long as the target stays buffered. When a frame more than needed was always waiting for a second (the desk's clock
 running ahead of the phone's), or three for 200 ms (after a burst), one frame is taken
 out, crossfaded into the next. Playing starts with the newest frames; a stop of 200 ms
 starts afresh.
@@ -234,9 +277,14 @@ idn_iem_string_free(m);
 ## Trying it on a computer
 
 ```sh
-idn iem listen --desk 192.168.1.20 --ca site-ca.der --token -   # token from stdin
+idn iem listen --desk 192.168.1.20 --ca site-ca.der --machine FINGERPRINT --token -   # token from stdin
 idn iem listen --desk 127.0.0.1 --mix drums --unicast           # the desk's own machine
+idn iem listen --desk 192.168.1.20 --plain --token -            # UNSAFE: plain HTTP, the token in clear
 ```
 
-It plays the mix on the default sound card (`--device NAME`, or `--no-sound`) and prints
-the status every second.
+It plays the mix on the default sound card (`--device NAME`: a name or identifier, or a
+part of one, in any case; or `--no-sound`) and prints the status every second. A sound card
+lost while it plays is the status' `error` and an `error` event (`"error": "output"`); an app
+with its own output can say the same with `Receiver::set_output_error`. While the card takes no
+sound, the line begins with `STOP` (not `OK`) and ends with why; an app asks
+`Receiver::output_stopped`.

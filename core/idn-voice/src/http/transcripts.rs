@@ -8,22 +8,21 @@
 //! those kept need neither.
 
 use super::recordings::{Filter, LIST_MAX, ListQuery, entry, pick_of, yes};
-use super::{admin, asked_here, bad, body_of, err, not_here};
+use super::{Admin, NoOther, bad, body_of, err};
 use crate::Voice;
 use crate::model::{model_name_form, transcript_language_form};
 use crate::store::Transmission;
 use crate::transcripts::{
     NO_TRANSCRIBER, TextMatch, Transcriber, Transcript, TranscriptJob, bulk_room, job_json,
 };
+use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use idn_voice_audio::transcribe::{SEARCH_DEFAULT, SEARCH_TEXT_MAX};
-use serde::de::{Error as _, IgnoredAny};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The host's transcriber, or the answer of a server that makes no transcripts.
@@ -130,17 +129,10 @@ pub(super) struct MakeBody {
 /// 501 without a transcriber.
 pub(super) async fn make(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(id): Path<u64>,
     body: Bytes,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
     let b: MakeBody = match body_of(&body) {
         Ok(b) => b,
         Err(e) => return e,
@@ -228,13 +220,9 @@ pub(super) struct LanguageQuery {
 /// the last try failed if it did.
 pub(super) async fn get_one(
     State(v): State<Voice>,
-    headers: HeaderMap,
     Path(id): Path<u64>,
     Query(q): Query<LanguageQuery>,
 ) -> Response {
-    if let Err(e) = admin(&v, &headers).await {
-        return e;
-    }
     let language = q
         .language
         .map(|l| l.trim().to_ascii_lowercase())
@@ -290,17 +278,10 @@ pub(super) async fn get_one(
 /// removed and the jobs cancelled; 404 for no such recording.
 pub(super) async fn remove(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(id): Path<u64>,
     Query(q): Query<LanguageQuery>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
     let language = q
         .language
         .map(|l| l.trim().to_ascii_lowercase())
@@ -359,21 +340,6 @@ pub(super) struct BulkBody {
     _other: NoOther,
 }
 
-/// The fields of a body no other one took: refused, the first of them named.
-/// (`deny_unknown_fields` doesn't go with flattened ones.)
-#[derive(Default)]
-struct NoOther;
-
-impl<'de> Deserialize<'de> for NoOther {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NoOther, D::Error> {
-        let left = BTreeMap::<String, IgnoredAny>::deserialize(d)?;
-        match left.keys().next() {
-            None => Ok(NoOther),
-            Some(name) => Err(D::Error::custom(format!("unknown field `{name}`"))),
-        }
-    }
-}
-
 /// `POST BASE/api/recordings/transcripts`: transcripts asked for many recordings in one
 /// call, audited. By `ids` (at most the site's `transcript_bulk_max`): each queued, kept
 /// already, under way already or missing. By a range: those in it with none kept in the
@@ -381,14 +347,11 @@ impl<'de> Deserialize<'de> for NoOther {
 /// oldest first; `more` says others are left (ask again once these are queued). They wait
 /// behind recordings asked by themselves, and leave those some of the queue
 /// ([`bulk_room`]). `full`: that room was taken before all were queued.
-pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
+pub(super) async fn bulk(
+    State(v): State<Voice>,
+    Extension(Admin(who)): Extension<Admin>,
+    body: Bytes,
+) -> Response {
     let b: BulkBody = match body_of(&body) {
         Ok(b) => b,
         Err(e) => return e,
@@ -509,10 +472,7 @@ pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes
 /// `GET BASE/api/recordings/transcripts/jobs`: the jobs (those not ended in the order
 /// they run, then the last ended, newest first), how many wait or run, the site's limits and
 /// defaults, and the models the host has installed. 501 without a transcriber.
-pub(super) async fn jobs(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    if let Err(e) = admin(&v, &headers).await {
-        return e;
-    }
+pub(super) async fn jobs(State(v): State<Voice>) -> Response {
     let t = match transcriber(&v) {
         Ok(t) => t,
         Err(e) => return e,
@@ -541,16 +501,9 @@ pub(super) async fn jobs(State(v): State<Voice>, headers: HeaderMap) -> Response
 /// such job, 409 for one ended already.
 pub(super) async fn cancel_job(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(job): Path<u64>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
     let jobs = &v.hub.transcripts;
     if !jobs.cancel_job(job) {
         return match jobs.job(job) {
@@ -593,14 +546,7 @@ pub(super) struct SearchQuery {
 /// recording and language, its entry and the segments that have it, with their times in
 /// the recording and on the clock (`at_ms`). Newest `limit` recordings, oldest first
 /// unless asked otherwise (`order=desc`, or paging with `before_id`).
-pub(super) async fn search(
-    State(v): State<Voice>,
-    headers: HeaderMap,
-    Query(q): Query<SearchQuery>,
-) -> Response {
-    if let Err(e) = admin(&v, &headers).await {
-        return e;
-    }
+pub(super) async fn search(State(v): State<Voice>, Query(q): Query<SearchQuery>) -> Response {
     let n = q.text.trim().chars().count();
     if n == 0 || n > SEARCH_TEXT_MAX {
         return bad(format!("text: 1 to {SEARCH_TEXT_MAX} characters"));

@@ -19,8 +19,13 @@ impl State {
     /// For the status: the settings, the copy here, each machine's.
     pub(crate) fn cloud_state(&self) -> Value {
         let s = self.cloud_settings();
-        // Why the backup, on, can't be made from here ("": it can, or it is off).
-        let location_error = self.plan_of(&s).broken().unwrap_or_default().to_owned();
+        // Why the backup, on, can't be made from here, or that its settings were lost ("": it
+        // can, or it was turned off).
+        let location_error = if s.damaged {
+            settings::DAMAGED.to_owned()
+        } else {
+            self.plan_of(&s).broken().unwrap_or_default().to_owned()
+        };
         // The site's machines (revoked or removed ones left out of the status) and which
         // are online now: an offline one's last answer is said as that.
         let members: BTreeMap<String, bool> = {

@@ -16,6 +16,9 @@ pub(crate) struct PushCfg {
     pub(crate) max_correction_ppm: f64,
     pub(crate) adaptive: bool,
     pub(crate) min_ms: u32,
+    /// The least latency the lane may come to as it is configured: the resampler's chunk
+    /// is sized by it.
+    pub(crate) least_ms: u32,
     pub(crate) keep_start_level: bool,
     pub(crate) extra_ms: u32,
     pub(crate) rise_after: u32,
@@ -30,12 +33,31 @@ impl PushCfg {
             max_correction_ppm: c.max_correction_ppm,
             adaptive: c.adaptive,
             min_ms: c.min_ms,
+            least_ms: if c.adaptive { c.min_ms } else { c.latency_ms },
             keep_start_level: c.keep_start_level,
             extra_ms: c.extra_ms,
             rise_after: c.rise_after,
             fall_after_s: c.fall_after_s,
             slew_ppm: c.slew_ppm,
         }
+    }
+
+    /// As [`of`](Self::of), for a lane made as `own` says: held at a latency by its
+    /// receiver, it may adapt again, down to its own least.
+    pub(crate) fn within(c: &LaneConfig, own: &LaneConfig) -> Self {
+        let mut p = Self::of(c);
+        if own.adaptive {
+            p.least_ms = p.least_ms.min(own.min_ms);
+        }
+        p
+    }
+
+    /// The input frames the resampler takes at a time: a quarter of the least latency,
+    /// 1–10 ms. Sound waits in it until a whole chunk is there, which a 10 ms chunk made
+    /// longer than a 10 ms target (by site time it was always late).
+    fn chunk(&self, sample_rate: u32) -> usize {
+        let chunk_ms = (self.least_ms as usize / 4).clamp(1, 10);
+        (sample_rate as usize * chunk_ms / 1000).max(32)
     }
 
     /// The fastest a target coming down may move, ppm: [`RAMP_FAST`] times the slew, a
@@ -163,6 +185,12 @@ pub(crate) fn push_inner<C: AsRef<[f32]>>(
         Some(m) => route_channels_into(channels, frames, dev_ch, m, &mut mapped),
         None => crate::audio::resample::map_channels_into(channels, frames, dev_ch, &mut mapped),
     }
+    // Before anything is filtered or summed: a sample that is no number (lossless float
+    // carries a sender's as it is; a plugin stuck on one sends nothing else) was the whole
+    // sum's from here on, whatever gain came after, a muted source's too.
+    for c in &mut mapped {
+        idn_common::pcm::clean(c);
+    }
     let now = Instant::now();
     let paused = note_pause(shared, inner, now);
     let Resampled {
@@ -288,7 +316,10 @@ pub(crate) fn push_inner<C: AsRef<[f32]>>(
 
 /// Keeps the resampler for the block's rate and channels (`ch`, 0 for a routed lane),
 /// or starts a new one: a new stream, counted in the stats. False if none could be
-/// made (counted as an error): the block is dropped.
+/// made (counted as an error): the block is dropped. The same stream, but a latency that
+/// may now come lower than its chunks were made for: a resampler with smaller ones takes
+/// over (it kept the chunks of its first latency for good: 10 ms of them at a latency
+/// brought from 40 ms down to 5).
 #[inline]
 fn keep_rate(
     shared: &Shared,
@@ -303,30 +334,11 @@ fn keep_rate(
         .as_ref()
         .is_none_or(|(r, c, _)| (*r, *c) != (sample_rate, ch))
     {
-        // A quarter of the target, 1–10 ms: sound waits in the resampler until a whole
-        // chunk is there, which a 10 ms chunk made longer than a 10 ms target (by
-        // site time it was always late).
-        // (Adapting: of the least it may come down to, not where it starts: a lane
+        // (Adapting: sized by the least it may come down to, not where it starts: a lane
         // that started at a Wi-Fi guess kept 10 ms chunks at a 3 ms target.)
-        let target = if cfg.adaptive {
-            cfg.min_ms.max(1)
-        } else {
-            cfg.latency_ms
-        };
-        let chunk_ms = (target as usize / 4).clamp(1, 10);
-        let chunk = (sample_rate as usize * chunk_ms / 1000).max(32);
-        match Rate::new(
-            sample_rate,
-            shared.dev_rate,
-            shared.dev_ch,
-            chunk,
-            0.002 + cfg.max_correction_ppm * 1e-6,
-        ) {
-            Ok(mut r) => {
-                r.allow_through(shared.through);
-                inner.rate = Some((sample_rate, ch, r));
-            }
-            Err(_) => {
+        match new_rate(shared, cfg, sample_rate) {
+            Some(r) => inner.rate = Some((sample_rate, ch, r)),
+            None => {
                 shared.errors.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
@@ -336,8 +348,56 @@ fn keep_rate(
         let mut st = stats.lock_ok();
         st.source_rate = sample_rate;
         st.streams += 1;
+    } else {
+        smaller_chunks(shared, inner, cfg);
     }
     true
+}
+
+/// A resampler from `sample_rate` to the device's rate; none if it can't be made.
+fn new_rate(shared: &Shared, cfg: &PushCfg, sample_rate: u32) -> Option<Rate> {
+    let mut r = Rate::new(
+        sample_rate,
+        shared.dev_rate,
+        shared.dev_ch,
+        cfg.chunk(sample_rate),
+        0.002 + cfg.max_correction_ppm * 1e-6,
+    )
+    .ok()?;
+    r.allow_through(shared.through);
+    Some(r)
+}
+
+/// Where the lane's latency may now come lower than its resampler's chunks were made for,
+/// one with smaller chunks in its place (never larger ones: they would only wait longer).
+/// The filter starts afresh, a couple of ms of sound short: what the ring holds fades out
+/// at its end and the sound goes on faded in, not with a step.
+fn smaller_chunks(shared: &Shared, inner: &mut Inner, cfg: &PushCfg) {
+    let Inner {
+        rate,
+        watch,
+        applied_ppm,
+        ..
+    } = inner;
+    let Some((sample_rate, _, old)) = rate else {
+        return;
+    };
+    if cfg.chunk(*sample_rate) >= old.chunk() {
+        return;
+    }
+    let Some(mut new) = new_rate(shared, cfg, *sample_rate) else {
+        return; // The larger chunks go on: late, not silent.
+    };
+    if old.is_through() {
+        watch.leave(old, "level");
+    }
+    new.take_over(old);
+    new.set_relative(1.0 + *applied_ppm * 1e-6);
+    *old = new;
+    let mut ring = shared.ring.lock_ok();
+    let w = ring.width();
+    let all: Vec<usize> = (0..w).collect();
+    fade_tail(&mut ring, w, &all, (shared.dev_rate / 200) as usize);
 }
 
 /// Whether the source paused before this block. Nothing for 300 ms: the source paused
@@ -875,9 +935,17 @@ fn set_levels(
     shared
         .start_ns
         .store((prime * 1e6) as i64, Ordering::Relaxed);
-    shared
-        .pushed_mono
-        .store(crate::ptp::mono_ns(), Ordering::Relaxed);
+    let mono = crate::ptp::mono_ns();
+    shared.pushed_mono.store(mono, Ordering::Relaxed);
+    if shared.between {
+        // (The time before the length: a callback between the two counts a block of the
+        // old length from the new time, a frame or two off for one reading.)
+        let made = inner.made.pushed(mono, (in_block_ms * 1e6) as i64);
+        shared.made_mono.store(made, Ordering::Relaxed);
+        shared
+            .made_block
+            .store((in_block_ms * per_ms).round() as u32, Ordering::Relaxed);
+    }
     let hold = target + in_block_ms / 2.0 - block_ms / 2.0;
     let in_ring_ms = (ring.len() / rw) as f64 / per_ms;
     Levels {
@@ -922,7 +990,7 @@ fn lateness(
         let cb = Some(shared.cb_mono.load(Ordering::Relaxed))
             .filter(|&c| c != 0)
             .unwrap_or_else(crate::ptp::mono_ns);
-        let block_ns = shared.block.load(Ordering::Relaxed) as f64 * ns_dev;
+        let block_ns = frames_until_taken(shared, cb) * ns_dev;
         let due = (map.site(cb) - t0) as f64
             + block_ns
             + shared.out_delay_ns.load(Ordering::Relaxed) as f64;
@@ -931,6 +999,19 @@ fn lateness(
         // bound waiting for the time, or an hour of silence went in at once).
         Some(due - (front + lv.target * 1e6)).filter(|l| l.abs() < 2e9)
     })
+}
+
+/// How many frames after the callback noted at `cb` the lane's next sample is taken: a
+/// block, or none for a lane not playing yet that the callback under way has yet to come
+/// to: started now, it plays in that very callback, not in the one after. (Counted a block
+/// later, it started a block early.)
+pub(super) fn frames_until_taken(shared: &Shared, cb: i64) -> f64 {
+    let looked = shared.looked_mono.load(Ordering::Relaxed);
+    if looked != 0 && looked < cb && !shared.ready.load(Ordering::Relaxed) {
+        0.0
+    } else {
+        shared.block.load(Ordering::Relaxed) as f64
+    }
 }
 
 /// Switches between playing by time and by the buffer level as the site time comes

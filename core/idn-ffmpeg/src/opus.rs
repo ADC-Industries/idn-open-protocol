@@ -1,4 +1,4 @@
-//! Opus (RFC 6716) for a site link that is tight (X.12.8): stereo 48 kHz in 20 ms
+//! Opus (RFC 6716) for a site link that is tight (idn-node.md §N.14.2): stereo 48 kHz in 20 ms
 //! packets, about 128 kbit/s instead of 2.3 Mbit/s of 24-bit samples. The same libopus as
 //! IDN Voice and WHEP (idn-voice-audio's, bundled); a build without it (no `voice` or
 //! `whep` feature) sends samples and says so in its hello.

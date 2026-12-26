@@ -146,9 +146,12 @@ impl KeyFile {
         Ok(Arc::new(rustls::sign::SingleCertAndKey::from(ck)))
     }
 
-    /// Loads the key at `path`, or creates it there (readable by this user only).
+    /// Loads the key at `path`, or creates it there (readable by this user only). One that
+    /// other accounts may read is made private again; one that can't be, or that another
+    /// account owns, is used with a warning in the log
+    /// ([`idn_common::fsutil::read_private`]).
     pub fn load_or_create(path: &Path) -> io::Result<Self> {
-        match std::fs::read(path) {
+        match idn_common::fsutil::read_private(path) {
             Ok(b) => Self::from_pkcs8(b),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let k = Self::generate()?;
@@ -860,6 +863,23 @@ mod tests {
         (c, l.accept().unwrap().0)
     }
 
+    /// A key of ours that other accounts may read is made private again and used, not
+    /// replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_others_may_read_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = idn_common::testing::TempDir::new("idn-key-file");
+        let path = d.join("device.key");
+        let made = KeyFile::load_or_create(&path).unwrap();
+        assert_eq!(KeyFile::load_or_create(&path).unwrap().public, made.public);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(KeyFile::load_or_create(&path).unwrap().public, made.public);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), made.pkcs8());
+    }
+
     #[test]
     fn lan_certificates_name_the_machine_and_serve_https_only() {
         let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
@@ -927,9 +947,7 @@ mod tests {
         assert_eq!(ca.cert_der(), again.cert_der());
 
         let dev = KeyFile::generate().unwrap();
-        let (der, info) = ca
-            .issue(&dev.spki(), "SANCTUARY (Program)", "app")
-            .unwrap();
+        let (der, info) = ca.issue(&dev.spki(), "SANCTUARY (Program)", "app").unwrap();
         let anchor = Anchor::new(ca.cert_der()).unwrap();
         let got = anchor.verify(&der).unwrap();
         assert_eq!(got, info);
@@ -962,6 +980,14 @@ mod tests {
                 .is_some()
         );
         assert!(anchor.verify(&der).is_ok(), "un-revoked by a newer CRL");
+        // An older list (kept from before a revocation, or sent again by someone) doesn't
+        // take the revocations of the newer one back.
+        let crl5 = ca.crl(5, std::slice::from_ref(&info.serial)).unwrap();
+        assert!(anchor.accept_crl(&crl5).unwrap().is_some());
+        let older = anchor.accept_crl(&ca.crl(4, &[]).unwrap()).unwrap();
+        assert!(older.is_none(), "an older number ignored");
+        assert_eq!(anchor.crl.read_ok().number, 5);
+        assert!(anchor.verify(&der).is_err(), "still revoked");
     }
 
     #[test]
@@ -1074,5 +1100,70 @@ mod tests {
         }
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(left.len(), 2, "no temporary files left behind");
+    }
+
+    /// A machine's HTTPS certificate is good for server authentication and until it expires,
+    /// no longer: its expiry is the only end of a revoked machine's.
+    #[test]
+    fn an_https_certificate_is_checked_for_its_use_and_its_end() {
+        use rcgen::ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let anchor = Arc::new(Anchor::new(ca.cert_der()).unwrap());
+        let dev = KeyFile::generate().unwrap();
+        let fp = dev.fingerprint();
+        let made = |uses: Vec<rcgen::ExtendedKeyUsagePurpose>, ends_in: time::Duration| {
+            let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            let urn = format!("urn:idn:lan:{fp}");
+            p.subject_alt_names = vec![rcgen::SanType::URI(
+                rcgen::string::Ia5String::try_from(urn).unwrap(),
+            )];
+            let now = time::OffsetDateTime::now_utc();
+            p.not_before = now - time::Duration::days(8);
+            p.not_after = now + ends_in;
+            p.extended_key_usages = uses;
+            p.signed_by(&RawKey(dev.public), &ca.issuer().unwrap())
+                .unwrap()
+                .der()
+                .to_vec()
+        };
+        let hour = time::Duration::hours(1);
+        let verifier = LanVerifier {
+            anchor: anchor.clone(),
+            machine: fp.clone(),
+            algs: crate::secure::crypto_provider().signature_verification_algorithms,
+        };
+        for (what, der, why) in [
+            ("good", made(vec![ServerAuth], hour), None),
+            ("expired", made(vec![ServerAuth], -hour), Some("expired")),
+            (
+                "for clients",
+                made(vec![ClientAuth], hour),
+                Some("not for server authentication"),
+            ),
+            (
+                "for no use named",
+                made(Vec::new(), hour),
+                Some("not for server authentication"),
+            ),
+        ] {
+            let by_client = verifier.verify_server_cert(
+                &CertificateDer::from(der.clone()),
+                &[],
+                &"booth".try_into().unwrap(),
+                &[],
+                UnixTime::now(),
+            );
+            for r in [
+                anchor.verify_lan(&der, &dev.public).map(|_| ()),
+                anchor.verify_lan_of(&der, &fp).map(|_| ()),
+                by_client.map(|_| ()).map_err(err),
+            ] {
+                match (why, r) {
+                    (None, r) => r.unwrap_or_else(|e| panic!("{what}: {e}")),
+                    (Some(why), Err(e)) => assert!(e.to_string().contains(why), "{what}: {e}"),
+                    (Some(_), Ok(())) => panic!("{what}: taken"),
+                }
+            }
+        }
     }
 }

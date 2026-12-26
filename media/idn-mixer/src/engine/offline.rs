@@ -22,6 +22,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The desk settings a recording was made with, saved in its folder as it started.
 pub const RECORDING_DESK_FILE: &str = "desk.json";
+/// A recording's saved desk settings read, at most (bytes; plugins' states included): a
+/// recording from elsewhere may have anything there.
+pub(super) const DESK_MAX: u64 = 256 << 20;
 
 /// What an offline desk starts on.
 #[derive(Default)]
@@ -153,11 +156,14 @@ impl Console {
             )));
         }
         let session = open_when_there(&o.recording)?;
-        let settings = o.settings.or_else(|| {
-            std::fs::read(o.recording.join(RECORDING_DESK_FILE))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
-        });
+        let mut settings_error = None;
+        let settings = match o.settings {
+            Some(s) => Some(s),
+            None => recorded_settings(&o.recording).unwrap_or_else(|e| {
+                settings_error = Some(e);
+                None
+            }),
+        };
         // As many channels as its settings have (else the usual), and inputs for every
         // track.
         let fresh = ConsoleConfig::default();
@@ -210,6 +216,18 @@ impl Console {
             sync_plugins(sh, true);
             c.changed();
         }
+        if let Some(e) = settings_error {
+            let path = o.recording.join(RECORDING_DESK_FILE);
+            sh.events.emit(
+                "recording_desk_unread",
+                "warning",
+                &format!(
+                    "{name}: the desk's settings saved with it can't be read ({e}): it plays \
+                     through this desk's own"
+                ),
+                json!({"recording": name, "file": path.to_string_lossy(), "error": e}),
+            );
+        }
         let missing = sh.plugins.load_errors();
         if !missing.is_empty() {
             sh.events.emit(
@@ -250,6 +268,18 @@ impl Console {
             .lock_ok()
             .as_ref()
             .is_some_and(crate::record::Soundcheck::following)
+    }
+}
+
+/// The desk's settings saved with the recording in `dir` (`None`: none were). The error: they
+/// are there and can't be read.
+fn recorded_settings(dir: &Path) -> Result<Option<Settings>, String> {
+    match idn_common::fsutil::read_capped(&dir.join(RECORDING_DESK_FILE), DESK_MAX) {
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -313,6 +343,9 @@ fn look_again(sh: &Shared, seen: &mut Option<Followed>) {
     };
     // (An edit list open here that another machine had open first is closed.)
     super::edit::held_look(sh);
+    // (Its desk may only have paused: it ends when its mark goes, or after the library's
+    // minute.)
+    let following = following || crate::record::making(&dir) == crate::record::Making::Paused;
     if !following {
         // (An edit list opened while it was being made: closed at its end, also when the
         // soundcheck found it finished before this watch first looked.)
@@ -360,5 +393,23 @@ fn look_again(sh: &Shared, seen: &mut Option<Followed>) {
             json!({"recording": f.name, "seconds": seconds}),
         );
         sh.version.bump();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Settings larger than any desk's are refused, not read whole into memory.
+    #[test]
+    fn a_huge_desk_file_is_refused() {
+        let dir = idn_common::testing::TempDir::new("offline-desk-huge");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(recorded_settings(&dir).unwrap().is_none());
+        // (With holes: no disk taken.)
+        let f = std::fs::File::create(dir.join(RECORDING_DESK_FILE)).unwrap();
+        f.set_len(DESK_MAX + 1).unwrap();
+        let e = recorded_settings(&dir).unwrap_err();
+        assert!(e.contains("larger than"), "{e}");
     }
 }

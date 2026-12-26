@@ -26,7 +26,7 @@ mod spawn;
 pub use keeper::{ChildSpec, Event, Keeper, Kept};
 #[cfg(windows)]
 pub use spawn::{CREATE_NO_WINDOW, in_job};
-pub use spawn::{only_given_idn_env, spawn_owned};
+pub use spawn::{only_given_idn_env, scrub_secrets, spawn_owned, spawn_owned_as_is};
 
 use crate::backoff::Backoff;
 use crate::sync::LockOk as _;
@@ -484,6 +484,82 @@ mod tests {
         let u = s.state(&unable).unwrap();
         assert!(u.gave_up && !u.up && u.restarts == 0, "{u:?}");
         assert_eq!(u.line, "no sound server");
+    }
+
+    /// The wait after each ending, by the module's rules.
+    #[test]
+    fn each_ending_has_its_wait() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let quick = Duration::from_secs(1);
+        let long = QUICK_FAILURE + quick;
+        // "Again now": at once, but not twice within the quick-failure time.
+        let mut r = Runs::new();
+        let again = Some(AGAIN_NOW);
+        assert_eq!(r.ended(again, quick, false, at(0)), Duration::ZERO);
+        assert_eq!(r.ended(again, quick, false, at(1)), RESTART_FIRST);
+        assert_eq!(r.ended(again, quick, false, at(20)), Duration::ZERO);
+        // Quick ends (a crash by a signal has no status): each wait longer, up to the most.
+        for (code, wait) in [(Some(1), 5), (None, 10), (Some(0), 20), (Some(1), 40)] {
+            let got = r.ended(code, quick, false, at(30));
+            assert_eq!(got, Duration::from_secs(wait), "{code:?}");
+        }
+        assert_eq!(r.ended(Some(1), quick, false, at(30)), RESTART_MOST);
+        assert_eq!(r.ended(Some(1), quick, false, at(30)), RESTART_MOST);
+        // One that ran long, or said it worked: from the first wait again.
+        assert_eq!(r.ended(Some(1), long, false, at(60)), RESTART_FIRST);
+        assert_eq!(r.ended(Some(1), quick, false, at(60)), RESTART_FIRST * 2);
+        assert_eq!(r.ended(Some(1), quick, true, at(60)), RESTART_FIRST);
+        // "Not running": always the first wait, the others' growth left where it was.
+        for _ in 0..3 {
+            let got = r.ended(Some(NOT_RUNNING), quick, false, at(70));
+            assert_eq!(got, RESTART_FIRST);
+        }
+        assert_eq!(r.ended(Some(1), quick, false, at(70)), RESTART_FIRST * 2);
+        assert!(!r.gave_up);
+        // "Can't run here": given up for a while, and no restart counted.
+        let restarts = r.restarts;
+        assert_eq!(r.ended(Some(NOT_HERE), quick, false, at(80)), NOT_HERE_WAIT);
+        assert!(r.gave_up);
+        assert_eq!(r.restarts, restarts);
+        r.starting();
+        assert!(!r.gave_up);
+    }
+
+    /// A program that ended is really run again, not only counted as restarted.
+    #[test]
+    fn a_stopped_program_runs_a_second_time() {
+        let d = crate::testing::TempDir::new("supervisor-again");
+        let file = d.join("runs");
+        // (Status 75: started again with no wait.)
+        let script = format!("echo x >> \"$0\"; exit {AGAIN_NOW}");
+        let args = vec!["-c".to_owned(), script, file.display().to_string()];
+        let mut s = Supervisor::new("/bin/sh".into());
+        s.supervise(std::slice::from_ref(&args));
+        crate::testing::wait_for("the second run", Duration::from_secs(20), || {
+            s.tend();
+            std::fs::read_to_string(&file).is_ok_and(|t| t.lines().count() >= 2)
+        });
+        assert!(s.state(&args).unwrap().restarts >= 1);
+    }
+
+    /// A program that isn't there is said, and tried again a minute later, not at every
+    /// look.
+    #[test]
+    fn a_missing_program_is_said_and_waits() {
+        let args = vec!["mixer".to_owned()];
+        let mut s = Supervisor::new("/nonexistent/idn".into());
+        s.supervise(std::slice::from_ref(&args));
+        let next = s.running[&args].next;
+        let st = s.state(&args).unwrap();
+        assert!(
+            st.line.starts_with("can't start /nonexistent/idn"),
+            "{st:?}"
+        );
+        assert!(!st.up && !st.gave_up, "{st:?}");
+        assert!(st.again_in_s.is_some_and(|s| s > 50), "{st:?}");
+        s.tend();
+        assert_eq!(s.running[&args].next, next, "not tried again yet");
     }
 
     /// Bridges no longer wanted are stopped together: three that don't end when asked take

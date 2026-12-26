@@ -2,25 +2,29 @@
 
 use super::*;
 use idn_common::fsutil::{self, read_saved};
+use std::collections::BTreeMap;
+use std::sync::Weak;
 
-/// The trusted devices as (key id, name) pairs, and how often they changed.
-type SeenDevices = (BTreeSet<(String, String)>, u64);
+/// Trusted devices as (key id, name) pairs.
+type Devices = BTreeSet<(String, String)>;
 
 /// Where the file stands against the devices remembered.
 #[derive(Debug, Default)]
 struct Saved {
     /// The change count the file holds.
     count: u64,
-    /// The file couldn't be read: its devices aren't known here, so it isn't written over
-    /// until it has been read.
-    unread: bool,
-    /// That a save was held back for it has been said.
+    /// The devices the file held when it was last read or written here: one gone from it
+    /// since was forgotten there (by another program, or a person), one new in it was
+    /// remembered there.
+    held: Devices,
+    /// That a save was held back, as the file couldn't be read, has been said.
     said: bool,
 }
 
-/// The devices a sticky file names (none when there is no file). One that isn't text is
-/// damaged and set aside, which is said: none. The error: it can't be read now, and stays.
-fn read_devices(path: &std::path::Path) -> Result<BTreeSet<(String, String)>, String> {
+/// The devices a sticky file names (none when there is no file); `None`: it isn't text, so
+/// it is damaged and was set aside, which is said. The error: it can't be read now, and
+/// stays.
+fn read_devices(path: &std::path::Path) -> Result<Option<Devices>, String> {
     let read = read_saved(path, |b| {
         let lines = std::str::from_utf8(b).ok()?.lines();
         Some(
@@ -30,16 +34,49 @@ fn read_devices(path: &std::path::Path) -> Result<BTreeSet<(String, String)>, St
         )
     });
     match read {
-        fsutil::Saved::Read(devices) => Ok(devices.unwrap_or_default()),
+        fsutil::Saved::Read(devices) => Ok(Some(devices.unwrap_or_default())),
         fsutil::Saved::Damaged(why) => {
             crate::log::log(&format!(
                 "secure: the sticky file {why}; the devices it named aren't remembered"
             ));
-            Ok(Default::default())
+            Ok(None)
         }
         fsutil::Saved::Unread(why) => Err(why),
     }
 }
+
+/// The folder in a state folder with a file of trusted devices for each program.
+const TRUSTED_FOLDER: &str = "trusted";
+
+/// The files of trusted devices [`StickyStore::of_program`] keeps in the state folder
+/// `state` (none yet: empty).
+pub fn trusted_files(state: &std::path::Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(state.join(TRUSTED_FOLDER)) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut files = Vec::new();
+    for e in entries {
+        let p = e?.path();
+        if p.extension().is_some_and(|x| x == "txt") {
+            files.push(p);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The names of the devices a file of trusted devices holds.
+pub fn trusted_names(file: &std::path::Path) -> io::Result<BTreeSet<String>> {
+    Ok(std::fs::read_to_string(file)?
+        .lines()
+        .filter_map(|l| l.split_once(' ').map(|(_, n)| n.to_owned()))
+        .collect())
+}
+
+/// The stores with a file open in this process, by path ([`StickyStore::shared`]).
+static OPEN: Mutex<BTreeMap<PathBuf, Weak<StickyStore>>> = Mutex::new(BTreeMap::new());
 
 /// Devices this one has encrypted with before ("trusted devices").
 ///
@@ -49,11 +86,13 @@ fn read_devices(path: &std::path::Path) -> Result<BTreeSet<(String, String)>, St
 /// [`forget_all`](StickyStore::forget_all) (a "reset trusted devices" button).
 ///
 /// [`in_memory`](StickyStore::in_memory) forgets everything at exit; for real
-/// installations use [`with_file`](StickyStore::with_file).
+/// installations use [`with_file`](StickyStore::with_file), or
+/// [`of_program`](StickyStore::of_program), which
+/// [`Node::secure_config`](crate::node::Node::secure_config) uses.
 #[derive(Debug, Default)]
 pub struct StickyStore {
     /// The devices, and how often they changed (what a save has caught up with).
-    seen: Arc<Mutex<SeenDevices>>,
+    seen: Arc<Mutex<(Devices, u64)>>,
     /// What the file holds; held while the file is read, written or deleted.
     saved: Arc<Mutex<Saved>>,
     path: Option<PathBuf>,
@@ -69,23 +108,47 @@ impl StickyStore {
     /// rewritten whenever a new device is added. A missing file starts empty. One that
     /// can't be read starts empty too, and is not written until it can be read: its
     /// devices are then joined with those remembered meanwhile. One that isn't text is set
-    /// aside beside it (`NAME.bad-SECS-PID-N`), and a new one begun.
+    /// aside beside it (`NAME.bad-SECS-PID-N`), and a new one begun. The file may be
+    /// another program's too: what that one remembers is kept, and what it (or a person
+    /// who removes the file) forgets is forgotten here as well.
     pub fn with_file(path: PathBuf) -> Arc<Self> {
-        let mut saved = Saved::default();
         // Not silently: downgrade protection (§E.8.5) is off for every peer until they are
         // seen again.
         let seen = read_devices(&path).unwrap_or_else(|e| {
             crate::log::log(&format!(
                 "secure: can't read the sticky file {e}; starting with none remembered"
             ));
-            saved.unread = true;
-            Default::default()
+            None
         });
+        let seen = seen.unwrap_or_default();
         Arc::new(StickyStore {
+            saved: Arc::new(Mutex::new(Saved {
+                held: seen.clone(),
+                ..Default::default()
+            })),
             seen: Arc::new(Mutex::new((seen, 0))),
-            saved: Arc::new(Mutex::new(saved)),
             path: Some(path),
         })
+    }
+
+    /// [`with_file`](Self::with_file), one store for each path in this process, so that
+    /// every configuration made with it knows what the others remember.
+    pub fn shared(path: PathBuf) -> Arc<Self> {
+        let mut open = OPEN.lock_ok();
+        if let Some(s) = open.get(&path).and_then(Weak::upgrade) {
+            return s;
+        }
+        open.retain(|_, s| s.strong_count() > 0);
+        let s = Self::with_file(path.clone());
+        open.insert(path, Arc::downgrade(&s));
+        s
+    }
+
+    /// The [`shared`](Self::shared) store of the program `app` in the state folder `state`:
+    /// `trusted/APP.txt`.
+    pub fn of_program(state: &std::path::Path, app: &str) -> Arc<Self> {
+        let app = fsutil::to_safe_name(app, 100).unwrap_or_else(|| "program".into());
+        Self::shared(state.join(TRUSTED_FOLDER).join(format!("{app}.txt")))
     }
 
     #[doc(hidden)]
@@ -96,10 +159,26 @@ impl StickyStore {
             .contains(&(key_id.to_owned(), peer.to_owned()))
     }
 
+    /// Whether `peer` is to be refused in plain text: remembered, and not forgotten in the
+    /// file meanwhile (which is looked at only then).
+    fn refuses(&self, key_ids: &[String], peer: &str) -> bool {
+        let known = || key_ids.iter().any(|id| self.contains(id, peer));
+        if !known() {
+            return false;
+        }
+        match &self.path {
+            None => true,
+            Some(p) => {
+                // (One that can't be read: what is remembered here stands.)
+                let _ = Self::catch_up(p, &self.seen, &mut self.saved.lock_ok());
+                known()
+            }
+        }
+    }
+
     /// Remembered at once in this process; the file is written behind it, never on the
     /// caller's thread: this runs as a session starts, and a write with its sync took over
-    /// a second on a busy disk (a machine recording), holding that session's start (found
-    /// 2026-12-10).
+    /// a second on a busy disk (a machine recording), holding that session's start.
     #[doc(hidden)]
     pub fn remember(&self, key_id: &str, peer: &str) {
         let mut s = self.seen.lock_ok();
@@ -126,39 +205,53 @@ impl StickyStore {
         }
     }
 
+    /// Takes in what others changed in the file since it was last read or written here:
+    /// devices new in it are remembered, those gone from it forgotten. The error: it can't
+    /// be read now.
+    fn catch_up(
+        p: &std::path::Path,
+        seen: &Mutex<(Devices, u64)>,
+        saved: &mut Saved,
+    ) -> Result<(), String> {
+        // (Damaged and set aside: nobody forgot what it held.)
+        let Some(now) = read_devices(p)? else {
+            saved.held.clear();
+            return Ok(());
+        };
+        let mut s = seen.lock_ok();
+        for gone in saved.held.difference(&now) {
+            s.0.remove(gone);
+        }
+        s.0.extend(now.iter().cloned());
+        saved.held = now;
+        Ok(())
+    }
+
     /// Writes the devices as they are now, unless the file holds them already.
-    fn save(p: &std::path::Path, seen: &Mutex<SeenDevices>, saved: &Mutex<Saved>) {
+    fn save(p: &std::path::Path, seen: &Mutex<(Devices, u64)>, saved: &Mutex<Saved>) {
         let mut saved = saved.lock_ok();
         if seen.lock_ok().1 == saved.count {
             return;
         }
-        if saved.unread {
-            match read_devices(p) {
-                Ok(kept) => {
-                    seen.lock_ok().0.extend(kept);
-                    saved.unread = false;
-                }
-                // (Written now, the file would lose every device it names for good.)
-                Err(e) => {
-                    if !saved.said {
-                        saved.said = true;
-                        crate::log::log(&format!(
-                            "secure: the sticky file still can't be read ({e}): not written; \
-                             repair or remove it"
-                        ));
-                    }
-                    return;
-                }
+        // (Written unread, the file would lose every device it names for good.)
+        if let Err(e) = Self::catch_up(p, seen, &mut saved) {
+            if !saved.said {
+                saved.said = true;
+                crate::log::log(&format!(
+                    "secure: the sticky file can't be read ({e}): not written; repair or \
+                     remove it"
+                ));
             }
+            return;
         }
-        let (text, n) = {
-            let s = seen.lock_ok();
-            let t: String = s.0.iter().map(|(k, n)| format!("{k} {n}\n")).collect();
-            (t, s.1)
-        };
+        let (now, n) = seen.lock_ok().clone();
+        let text: String = now.iter().map(|(k, n)| format!("{k} {n}\n")).collect();
         // Replaced whole or not at all (a power cut mid-write used to leave it empty).
-        match idn_common::fsutil::write_private(p, text.as_bytes()) {
-            Ok(()) => saved.count = n,
+        match fsutil::write_private(p, text.as_bytes()) {
+            Ok(()) => {
+                saved.count = n;
+                saved.held = now;
+            }
             Err(e) => crate::log::log(&format!(
                 "secure: can't write the sticky file {}: {e}",
                 p.display()
@@ -223,6 +316,7 @@ pub struct SecureConfig {
 impl SecureConfig {
     /// "Encrypt when possible" with this passphrase, remembering trusted devices in
     /// memory only. Takes about 0.1 s on a modern PC (see [`SiteKey::from_passphrase`]).
+    /// Refused when shorter than [`MIN_PASSPHRASE`].
     pub fn new(passphrase: &str) -> io::Result<Self> {
         Ok(SecureConfig {
             key: Some(SiteKey::from_passphrase(passphrase)?),
@@ -243,6 +337,25 @@ impl SecureConfig {
             sticky: StickyStore::in_memory(),
             input_scope: None,
         }
+    }
+
+    /// The encryption of a sender whose encryption is the IDN Node's while no Node has
+    /// answered: nothing to encrypt with, and required. Every connection is refused, none
+    /// is left unencrypted; [`is_refusing`](Self::is_refusing) knows it again.
+    pub fn refusing() -> Self {
+        SecureConfig {
+            key: None,
+            site: None,
+            require: true,
+            sticky: StickyStore::in_memory(),
+            input_scope: None,
+        }
+    }
+
+    /// Whether this refuses every connection because it has nothing to encrypt with, as
+    /// [`refusing`](Self::refusing) does.
+    pub fn is_refusing(&self) -> bool {
+        self.require && self.key.is_none() && self.site.is_none()
     }
 
     /// Whether "require encryption" is on now: [`require`](Self::require), the IDN Node's
@@ -395,9 +508,7 @@ impl SecureConfig {
     /// before (§E.8.5).
     #[doc(hidden)]
     pub fn sticky_refuses(&self, peer: &str) -> bool {
-        self.sticky_ids()
-            .iter()
-            .any(|id| self.sticky.contains(id, peer))
+        self.sticky.refuses(&self.sticky_ids(), peer)
     }
 }
 
@@ -534,6 +645,58 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "k new\nk old\n");
         assert!(store.contains("k", "old"));
         assert!(fsutil::set_aside_copies(&path).is_empty());
+    }
+
+    /// A program's trusted devices are known again when it starts again, to every
+    /// configuration it makes, and to no other program; forgotten, they are gone for good.
+    #[test]
+    fn a_program_knows_its_trusted_devices_after_a_restart() {
+        let dir = idn_common::testing::TempDir::new("sticky-program");
+        let ids = ["k".to_owned()];
+        let first = StickyStore::of_program(&dir, "Booth/Player");
+        first.remember("k", "HOST (CAM 1)");
+        let other = StickyStore::of_program(&dir, "Booth/Player");
+        assert!(Arc::ptr_eq(&first, &other), "one store in one process");
+        assert!(!StickyStore::of_program(&dir, "Desk").refuses(&ids, "HOST (CAM 1)"));
+        drop((first, other));
+        let again = StickyStore::of_program(&dir, "Booth/Player");
+        assert!(again.refuses(&ids, "HOST (CAM 1)"));
+        assert!(!again.refuses(&["other".to_owned()], "HOST (CAM 1)"));
+        let files = trusted_files(&dir).unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(
+            trusted_names(&files[0]).unwrap(),
+            BTreeSet::from(["HOST (CAM 1)".to_owned()])
+        );
+        again.forget_all();
+        drop(again);
+        assert!(trusted_files(&dir).unwrap().is_empty());
+        assert!(!StickyStore::of_program(&dir, "Booth/Player").refuses(&ids, "HOST (CAM 1)"));
+    }
+
+    /// The file removed (or a device taken out of it) while the program runs: forgotten
+    /// there too, and not written back with the next device; what another program with the
+    /// same file remembered is kept.
+    #[test]
+    fn a_running_program_forgets_what_its_file_no_longer_holds() {
+        let dir = idn_common::testing::TempDir::new("sticky-removed");
+        let path = dir.join("sticky");
+        let ids = ["k".to_owned()];
+        let (one, two) = (
+            StickyStore::with_file(path.clone()),
+            StickyStore::with_file(path.clone()),
+        );
+        add(&one, "k", "a");
+        one.flush();
+        add(&two, "k", "b");
+        two.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "k a\nk b\n");
+        std::fs::remove_file(&path).unwrap();
+        assert!(!one.refuses(&ids, "a"));
+        add(&two, "k", "c");
+        two.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "k c\n");
+        assert!(two.refuses(&ids, "c") && !two.refuses(&ids, "b"));
     }
 
     /// A sticky file that is no text is set aside, and the devices remembered from then on

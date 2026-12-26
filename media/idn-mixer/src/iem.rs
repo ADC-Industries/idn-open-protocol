@@ -8,7 +8,7 @@
 //! This module holds the saved mixes and the flow's channel list; the network side runs in
 //! the engine (`engine::iem_link`).
 
-use idn_iem::levels::{LEVEL_MAX, LEVEL_MIN};
+use idn_iem::levels::level;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -120,14 +120,6 @@ pub fn new_id(name: &str, taken: &[IemMix]) -> String {
         .map(|k| format!("{base}-{k}"))
         .find(|id| free(id))
         .expect("a free id")
-}
-
-fn level(v: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(LEVEL_MIN, LEVEL_MAX)
-    } else {
-        LEVEL_MIN
-    }
 }
 
 fn pan(v: f32) -> f32 {
@@ -355,6 +347,10 @@ pub struct IemConfig {
     pub multicast: bool,
     /// The most phones taking the unicast copy at once (default 32).
     pub max_phones: usize,
+    /// Phones of one address at once (default 16; this machine's own are not counted), so
+    /// a few addresses can't take every place. More where the phones reach the desk
+    /// through a router that gives them all one address.
+    pub phones_per_address: usize,
     /// A session not renewed for this long ends (default 5 s).
     pub timeout: std::time::Duration,
     /// Requests from this machine need no token (default true; tests turn it off to try
@@ -373,6 +369,7 @@ impl Default for IemConfig {
             port: Some(idn_common::ports::IEM),
             multicast: true,
             max_phones: 32,
+            phones_per_address: 16,
             timeout: std::time::Duration::from_millis(u64::from(idn_iem::TIMEOUT_MS)),
             trust_loopback: true,
             interface: None,
@@ -495,7 +492,7 @@ mod tests {
         normalise(&mut list, 32);
         let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["a", "b", "c"]);
-        assert_eq!(list[0].master_db, LEVEL_MAX);
+        assert_eq!(list[0].master_db, idn_iem::levels::LEVEL_MAX);
         assert_eq!(list[0].channels.keys().collect::<Vec<_>>(), ["3"]);
         assert_eq!(list[0].name, "a");
     }

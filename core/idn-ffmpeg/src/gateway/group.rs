@@ -367,7 +367,10 @@ impl Group {
                         });
                     }
                 }
-                Err(e) => log(&format!("gateway: AAC track {}: {e}", k + 2)),
+                Err(e) => {
+                    st.aac_said
+                        .log(&format!("gateway: AAC track {}: {e}", k + 2), "errors");
+                }
             }
         }
         match st.aenc.as_mut().unwrap().push(channels) {
@@ -383,7 +386,9 @@ impl Group {
                     });
                 }
             }
-            Err(e) => log(&format!("gateway: AAC: {e}")),
+            Err(e) => {
+                st.aac_said.log(&format!("gateway: AAC: {e}"), "errors");
+            }
         }
     }
 
@@ -858,6 +863,8 @@ struct EncodeState {
     /// The second and later tracks' encoders, fed in step with the first.
     extra: Vec<AacEncoder>,
     aenc: Option<AacEncoder>,
+    /// Its errors, said now and then (one that takes nothing any more fails at every block).
+    aac_said: idn_open_protocol::log::Throttle,
     /// After a change of bit rate: the new encoder's parameter sets, to go in front of
     /// its first keyframe (the destinations keep their connection and header).
     headers: Option<Vec<u8>>,
@@ -1146,6 +1153,7 @@ impl EncodeState {
             tracks,
             extra: Vec::new(),
             aenc: None,
+            aac_said: idn_open_protocol::log::Throttle::new(Duration::from_secs(10)),
             headers: None,
             enc: Encoding::new(),
             retry_at: None,

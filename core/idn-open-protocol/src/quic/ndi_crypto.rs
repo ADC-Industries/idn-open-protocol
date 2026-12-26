@@ -186,25 +186,13 @@ fn decode_params(our_side: Side, b: &[u8]) -> Result<TransportParameters, Transp
 /// Offered or selected protocols, and the encoded transport parameters if present.
 type Exts<'a> = (Vec<Vec<u8>>, Option<&'a [u8]>);
 
-fn parse_exts(mut exts: &[u8]) -> Result<Exts<'_>, TransportError> {
+fn parse_exts(exts: &[u8]) -> Result<Exts<'_>, TransportError> {
     let bad = || protocol_violation("bad stub handshake extensions");
     let (mut alpn, mut tps) = (Vec::new(), None);
-    while !exts.is_empty() {
-        if exts.len() < 4 {
-            return Err(bad());
-        }
-        let t = u16::from_be_bytes([exts[0], exts[1]]);
-        let l = u16::from_be_bytes([exts[2], exts[3]]) as usize;
-        let d = exts.get(4..4 + l).ok_or_else(bad)?;
-        exts = &exts[4 + l..];
+    for ext in stub::extensions(exts) {
+        let (t, d) = ext.ok_or_else(bad)?;
         match t {
-            EXT_ALPN if d.len() >= 2 => {
-                let mut l = &d[2..];
-                while let Some((&n, rest)) = l.split_first() {
-                    alpn.push(rest.get(..n as usize).ok_or_else(bad)?.to_vec());
-                    l = &rest[n as usize..];
-                }
-            }
+            EXT_ALPN => alpn.extend(stub::alpn_list(d).ok_or_else(bad)?),
             EXT_TRANSPORT_PARAMS => tps = Some(d),
             _ => {}
         }

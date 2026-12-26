@@ -12,6 +12,9 @@ impl Updates {
     /// A pinned machine gets it only when named. Of a list, every machine refused is a
     /// refusal; so is the one machine named ([`To::Machine`]) that doesn't take it, with
     /// its name. One neither way reaches, and a tag nobody has: nothing sent.
+    ///
+    /// A machine refuses a release older than the one it has unless `downgrade` is set.
+    #[allow(clippy::too_many_arguments)]
     pub fn send(
         &self,
         product: &str,
@@ -19,6 +22,7 @@ impl Updates {
         to: &To,
         when: &str,
         staged: bool,
+        downgrade: bool,
         by: &str,
     ) -> Result<(Offered, Value), SiteError> {
         if matches!(to, To::These(list) if list.is_empty()) {
@@ -101,21 +105,39 @@ impl Updates {
             json!({
                 "version": version, "product": r.manifest.product, "track": r.manifest.track,
                 "to": to.to_json(), "when": when, "staged": staged && take.len() > 1,
+                "downgrade": downgrade,
                 "machines": take.iter().map(|(_, _, f)| f.name.as_str()).collect::<Vec<_>>(),
                 "refused": refused.iter().map(|(fp, r)| json!({
                     "machine": name(fp), "why": r.as_ref().err(),
                 })).collect::<Vec<_>>(),
             }),
         );
-        let (first, rest) = if staged && take.len() > 1 {
-            (
-                vec![take[0]],
-                take[1..].iter().map(|x| x.0.clone()).collect(),
-            )
+        let staged = staged && take.len() > 1;
+        let mut waiting: Vec<String> = take.iter().map(|x| x.0.clone()).collect();
+        let first = if staged {
+            waiting.remove(0);
+            vec![take[0]]
         } else {
-            (take, Vec::new())
+            take
         };
-        let sent = self.send_all(&first, &r, &token, when, by);
+        let mut job = Job {
+            product: r.manifest.product.clone(),
+            version: version.to_owned(),
+            when: when.to_owned(),
+            downgrade,
+            token,
+            by: by.to_owned(),
+            first: staged.then(|| first[0].0.clone()),
+            rest: waiting,
+            started_ms: now_ms(),
+            state: if staged { "first" } else { SENDING }.into(),
+            sent: refused,
+        };
+        // Kept before any is sent it: the program ending while they are goes on with it at
+        // the next start. (Nothing was left of it then, and the machines sent it could no
+        // longer fetch its pieces.) In the store only: here it is this call that sends it.
+        self.keep_job(Some(&job));
+        let sent = self.send_all(&first, &r, &job.token, when, downgrade, by);
         if let (To::Machine(_), Some((fp, Err(why)))) = (to, sent.first()) {
             let there = first
                 .iter()
@@ -125,30 +147,18 @@ impl Updates {
             } else {
                 Code::MachineOffline
             };
-            return Err(one_refused(code, &name(fp), why));
+            let refusal = one_refused(code, &name(fp), why);
+            // (The rollout before this one is again the one kept.)
+            self.keep_job(self.job.lock_ok().as_ref());
+            return Err(refusal);
         }
         let first_ok = sent.first().is_some_and(|s| s.1.is_ok());
-        let mut job = Job {
-            product: r.manifest.product.clone(),
-            version: version.to_owned(),
-            when: when.to_owned(),
-            token,
-            by: by.to_owned(),
-            first: None,
-            rest: Vec::new(),
-            started_ms: now_ms(),
-            state: String::new(),
-            sent: refused,
-        };
         job.sent.extend(sent);
-        if rest.is_empty() {
+        if !staged {
+            job.rest.clear();
             job.state = "sent".into();
-        } else if first_ok {
-            job.first = Some(first[0].0.clone());
-            job.rest = rest;
-            job.state = "first".into();
-        } else {
-            job.rest = rest;
+        } else if !first_ok {
+            job.first = None;
             job.state = "stopped: the first machine refused it".into();
         }
         let out = (self.offered(&job.sent, &name), job_json(&job));
@@ -357,7 +367,7 @@ impl Updates {
     /// the job was kept "sent" with no rest before any was sent, and a stop lost them).
     /// Stopped meanwhile ([`stop`](Self::stop)), the groups not yet begun aren't sent.
     pub(super) fn send_rest(&self, token: &str, census: &[Reach]) {
-        let Some((rest, product, version, when, by)) = self
+        let Some((rest, product, version, when, downgrade, by)) = self
             .job
             .lock_ok()
             .as_ref()
@@ -368,6 +378,7 @@ impl Updates {
                     j.product.clone(),
                     j.version.clone(),
                     j.when.clone(),
+                    j.downgrade,
                     j.by.clone(),
                 )
             })
@@ -407,7 +418,7 @@ impl Updates {
             if self.authority.closing() || !self.sending(token) {
                 return;
             }
-            let sent = self.send_some(some, &r, token, &when, &by);
+            let sent = self.send_some(some, &r, token, &when, downgrade, &by);
             self.rest_sent(token, sent, None);
         }
         // (Gone from both ways since: said, not dropped.)

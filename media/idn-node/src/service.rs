@@ -132,7 +132,8 @@ fn write_conf(path: &str, text: &str) -> io::Result<()> {
         std::fs::create_dir_all(dir)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
     }
-    std::fs::write(p, text).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))
+    // (Whole and on the disk, as `fsutil` writes: a power cut could leave it empty.)
+    idn_common::fsutil::write(p, text).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))
 }
 
 #[cfg(target_os = "linux")]
@@ -212,14 +213,14 @@ pub fn install() -> io::Result<()> {
     {
         eprintln!("idn-node: the media folder: {e}");
     }
-    std::fs::write(UNIT, unit_text(&node))?;
-    std::fs::write(
+    idn_common::fsutil::write(UNIT, unit_text(&node))?;
+    idn_common::fsutil::write(
         VSCREEN_PATH,
         "[Unit]\nDescription=IDN Node virtual screens (the panel asks; idn-vscreen.service makes them)\n\n\
          [Path]\nPathExists=/var/lib/idn-node/vscreen/apply\nUnit=idn-vscreen.service\n\n\
          [Install]\nWantedBy=multi-user.target\n",
     )?;
-    std::fs::write(VSCREEN_SERVICE, vscreen_text(&node))?;
+    idn_common::fsutil::write(VSCREEN_SERVICE, vscreen_text(&node))?;
     sh("systemctl", &["daemon-reload"])?;
     if !sh("systemctl", &["enable", "--now", "idn-vscreen.path"])? {
         eprintln!(
@@ -283,7 +284,7 @@ Wants=network-online.target
 ExecStart={exec}
 {env}User=idn-node
 Group=idn
-# The GPU (VA-API) for the site link's encoders (idn-remote.md X.12.1); the screens and
+# The GPU (VA-API) for the site link's encoders (idn-node.md §N.14.2); the screens and
 # sound cards for the display service with no desktop (apps.display_boot, §D.8.9).
 SupplementaryGroups=render video audio dialout
 # Its actions (the modules', §N.47.4) only from root's file; reboot and restarts through
@@ -369,21 +370,10 @@ pub fn uninstall() -> io::Result<()> {
 #[cfg(windows)]
 const NAME: &str = "idn-node";
 
-/// One of Windows' own programs (`icacls.exe`, `WindowsPowerShell\v1.0\powershell.exe`)
-/// by its full path in `%SystemRoot%\System32`. The service runs them as SYSTEM: by bare
-/// name, the first one found on the search path would run.
-#[cfg(windows)]
-pub(crate) fn system_tool(name: &str) -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
-        .join("System32")
-        .join(name)
-}
-
-/// Windows PowerShell's program ([`system_tool`]).
+/// Windows PowerShell's program ([`idn_common::win::system_tool`]).
 #[cfg(windows)]
 pub(crate) fn powershell() -> PathBuf {
-    system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
+    idn_common::win::system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
 }
 
 #[cfg(windows)]

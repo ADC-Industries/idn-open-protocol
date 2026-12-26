@@ -101,18 +101,27 @@ pub struct LinkConfig {
 /// The carrying product, asked at each hello ([`LinkConfig::carrier`]).
 pub type Carrier = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// A standalone machine's settings: its `node.toml`, if any (unreadable: the defaults,
-/// logged).
-fn own_settings(state: &std::path::Path) -> crate::config::Settings {
+/// A standalone machine's settings: its `node.toml`, if any. `None`, logged: there is one,
+/// and it can't be read (the defaults then, with [`limit_unread`]).
+fn own_settings(state: &std::path::Path) -> Option<crate::config::Settings> {
     let path = state.join("node.toml");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-            let why = crate::config::unreadable(&path.display().to_string(), &text, &e);
-            idn_open_protocol::log::log(&format!("link: {why}"));
-            Default::default()
-        }),
-        Err(_) => Default::default(),
-    }
+    let why = match std::fs::read_to_string(&path) {
+        Ok(text) => match toml::from_str(&text) {
+            Ok(s) => return Some(s),
+            Err(e) => crate::config::unreadable(&path.display().to_string(), &text, &e),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Default::default()),
+        Err(e) => format!("{}: {e}", path.display()),
+    };
+    idn_open_protocol::log::log(&format!("link: {why}; the default settings for now"));
+    None
+}
+
+/// The outbox's limit while the machine's own can't be read: the default, or enough that
+/// what is `queued` already stays (a trim goes a little below the limit). (With the default
+/// alone, a queue kept under a higher limit lost its oldest at the first item after.)
+fn limit_unread(queued: u64) -> u64 {
+    crate::store::OUTBOX_MAX_BYTES.max(queued.saturating_add(queued / 16))
 }
 
 impl std::fmt::Debug for LinkConfig {
@@ -206,11 +215,16 @@ pub struct Status {
     pub limit_bytes: u64,
     /// Why the last connection attempt failed, if it did.
     pub last_error: Option<String>,
+    /// The site revoked this machine, which let go of it: no site is asked until it joins
+    /// one again.
+    pub revoked: bool,
     /// A join made with a token of the kind that waits: the site (its name, when it gave
     /// one) has the request and an administrator there has not admitted this machine yet.
     /// It asks again by itself; `None` once joined, refused or given up.
     pub waiting: Option<String>,
-    /// Why a waiting join ended without joining (refused, or its request ran out).
+    /// Why a waiting join ended without joining (refused, or its request ran out). With
+    /// `waiting` still there: the site admitted this machine, but its certificate couldn't be
+    /// kept here (a full disk); it is tried again.
     pub waiting_error: Option<String>,
 }
 
@@ -225,6 +239,8 @@ struct Shared {
     cfg: LinkConfig,
     sites: Arc<dyn SiteStore>,
     outbox: Outbox,
+    /// The damaged outbox this start set aside, if it did.
+    outbox_aside: Option<crate::store::SetAside>,
     /// New items in the outbox.
     wake: Notify,
     /// The site changed (joined or left): reconnect.
@@ -250,6 +266,8 @@ struct Shared {
     link_test: std::sync::atomic::AtomicBool,
     /// The number of the waiting join that asks now (each new one takes over).
     waiting_join: std::sync::atomic::AtomicU64,
+    /// Held while the waiting join's file is written or removed.
+    waiting_file: Mutex<()>,
 }
 
 /// The active site ([`Shared::site`]).
@@ -263,10 +281,16 @@ struct SiteState {
     outbox_foreign: std::sync::atomic::AtomicBool,
     /// While the outbox waits for a new active site that can't be read: the last item (its
     /// sequence number) queued for the site before. What came later is the new site's.
+    /// Kept in the outbox's note too, so a restart meanwhile doesn't forget it.
     outbox_upto: Mutex<Option<u64>>,
+    /// What keeps the outbox from following the active site, each said once.
+    outbox_said: idn_common::log::Troubles,
     /// The active site couldn't be read at the last look (said once): the link stays as it
     /// is, or ends when it is another site's, and the outbox is kept, until it reads again.
     unread: std::sync::atomic::AtomicBool,
+    /// It couldn't be read when this client started, and hasn't been since: whether it is
+    /// still the site of the last run is told by the outbox's note at the first read.
+    unread_since_start: std::sync::atomic::AtomicBool,
     /// The address the link in use was reached at (a QUIC link a WebSocket link moved
     /// to: the WebSocket's); kept beside the Site Manager's new list (idn-link.md §L.4.5).
     url_now: Mutex<Option<String>>,
@@ -364,11 +388,22 @@ impl LinkClient {
             Some(s) => s.clone(),
             None => Arc::new(crate::machine::sites::Standalone::open(&cfg.state_dir)?),
         };
-        let mut outbox = Outbox::open(&cfg.state_dir.join("outbox.redb"))?;
-        let settings = cfg
-            .settings
-            .clone()
-            .unwrap_or_else(|| own_settings(&cfg.state_dir));
+        let (mut outbox, outbox_aside) = Outbox::open_or_new(&cfg.state_dir.join("outbox.redb"))?;
+        if let Some(a) = &outbox_aside {
+            idn_open_protocol::log::log(&format!(
+                "link: the outbox was damaged ({}): set aside as {} with what was waiting in it, and a new one begun",
+                a.error,
+                a.file.display()
+            ));
+            site::outbox_begun_anew(&cfg.state_dir);
+        }
+        let settings = match &cfg.settings {
+            Some(s) => s.clone(),
+            None => own_settings(&cfg.state_dir).unwrap_or_else(|| {
+                outbox.max_bytes = limit_unread(outbox.bytes());
+                Default::default()
+            }),
+        };
         // The machine's own limit (`[outbox] max_mb` in node.toml), at least 16 MB.
         if let Some(mb) = settings.outbox.and_then(|o| o.max_mb) {
             outbox.max_bytes = mb.max(16) << 20;
@@ -401,6 +436,7 @@ impl LinkClient {
             cfg,
             sites,
             outbox,
+            outbox_aside,
             wake: Notify::new(),
             kick: Notify::new(),
             commands: tx,
@@ -414,7 +450,9 @@ impl LinkClient {
                 // items it holds.)
                 outbox_foreign: unread.is_some().into(),
                 outbox_upto: Mutex::new(None),
+                outbox_said: Default::default(),
                 unread: Default::default(),
+                unread_since_start: unread.is_some().into(),
                 url_now: Mutex::new(None),
                 urls_to_keep: Mutex::new(None),
                 urls_keeping: Mutex::new(()),
@@ -447,6 +485,7 @@ impl LinkClient {
             files,
             link_test: Default::default(),
             waiting_join: Default::default(),
+            waiting_file: Mutex::new(()),
         }));
         match unread {
             None => node.follow_outbox(active.as_ref()),
@@ -500,6 +539,7 @@ impl LinkClient {
                 })
             }));
         }
+        node.take_up_waiting();
         let n = node.clone();
         runtime().spawn(async move { n.run().await });
         // The active site looked at now and then: a switch, join or leave made on the
@@ -517,6 +557,12 @@ impl LinkClient {
             }
         });
         Ok(node)
+    }
+
+    /// The damaged outbox this start set aside, if it did: what was waiting in it isn't
+    /// sent.
+    pub fn outbox_set_aside(&self) -> Option<&crate::store::SetAside> {
+        self.0.outbox_aside.as_ref()
     }
 
     /// Called whenever the active site changes (another, or none): the pushed settings
@@ -677,6 +723,13 @@ impl LinkClient {
         }
     }
 
+    /// The first items waiting in the outbox.
+    #[cfg(test)]
+    pub(crate) fn queued_items(&self) -> Vec<Item> {
+        let items = self.0.outbox.peek(0, 100).unwrap();
+        items.into_iter().map(|(_, it)| it).collect()
+    }
+
     pub(crate) fn queue(&self, it: Item) -> io::Result<String> {
         if !wire::valid_kind(&it.kind) {
             return Err(idn_common::err::invalid_input(
@@ -764,6 +817,24 @@ impl LinkClient {
             .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "not connected"))?;
         ask(&link, &Item::new(wire::OP_LINK, kind, payload), timeout).await
+    }
+
+    /// [`link_ask`](Self::link_ask) of the site in `slot`, waiting for the answer (from a
+    /// thread outside any runtime): `NotConnected` when the link is another site's.
+    pub fn ask_site(
+        &self,
+        slot: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        if self.site_slot().as_deref() != Some(slot) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the link is another site's",
+            ));
+        }
+        runtime().block_on(self.link_ask(kind, payload, timeout))
     }
 
     /// The STUN servers of the Site Manager's last offer (none: no offer yet, or none set).

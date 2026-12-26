@@ -166,6 +166,23 @@ impl Body {
     }
 }
 
+/// Whether `req` changes the device (what [`device::Writers`] decides about).
+pub fn is_write(req: &[u8]) -> bool {
+    request_header(req).is_some_and(|h| {
+        matches!(
+            h.opcode,
+            op::RENAME_DEVICE
+                | op::SET_LATENCY
+                | op::TX_RENAME
+                | op::TX_FLOW_CREATE
+                | op::TX_FLOW_DELETE
+                | op::RX_RENAME
+                | op::SUBSCRIBE
+                | op::UNSUBSCRIBE
+        )
+    })
+}
+
 /// Answers one request. `None` reply: nothing is sent (an unknown opcode, a malformed
 /// request, §3.1).
 pub fn answer(dev: &mut Device, req: &[u8]) -> Answer {

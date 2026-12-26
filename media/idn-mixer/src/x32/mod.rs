@@ -632,7 +632,7 @@ impl Shared {
         let _ = self.socket.set_read_timeout(Some(t.tick));
         while !self.stop.load(Ordering::Relaxed) {
             let mut changes = Vec::new();
-            if let Ok((n, from)) = self.socket.recv_from(&mut buf)
+            if let Some((n, from)) = idn_common::net::recv_or_wait(&self.socket, &mut buf)
                 && from == self.addr
                 && let Ok(msgs) = decode(&buf[..n])
             {

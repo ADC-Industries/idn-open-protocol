@@ -2,13 +2,14 @@
 //! receiver protocol (§8.3), one thread per client connection.
 
 use super::ds::{MsgReader, Subject, deobfuscate, obfuscate};
+use crate::access::limits::{ConnSlots, Full, address_key};
 use crate::xml::{self, Element};
 use idn_common::sync::LockOk as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A client's outgoing messages, written by its own thread. Handlers only queue while
 /// holding the server state, so a client that stops reading can't stall the others
@@ -98,9 +99,20 @@ impl Outbox {
     }
 }
 
+/// A source registered: its element, with that one's length as text, and the address it
+/// counts against ([`address_key`]).
+struct Source {
+    e: Element,
+    bytes: usize,
+    from: IpAddr,
+}
+
 struct Advert {
     subject: Subject,
     items: Vec<Element>,
+    /// The items' length as text together, and the address they count against.
+    bytes: usize,
+    from: IpAddr,
     w: Writer,
     /// Listener ids whose monitor requests were forwarded here.
     subs: BTreeSet<String>,
@@ -115,11 +127,62 @@ struct Listener {
 #[derive(Default)]
 struct State {
     next: u64,
-    sources: BTreeMap<u64, Element>,
+    sources: BTreeMap<u64, Source>,
     /// Each finder's connection, and this server's address as that finder reaches it.
     finders: BTreeMap<u64, (Writer, IpAddr)>,
     adverts: BTreeMap<u64, Advert>,
     listeners: BTreeMap<u64, Listener>,
+    /// What was refused lately to those connected.
+    refused: Refusals,
+}
+
+impl State {
+    /// Whether `more` bytes of a source from `from` find room in the list.
+    fn source_fits(&self, from: IpAddr, more: usize) -> Result<(), &'static str> {
+        room(
+            self.sources.values().map(|s| (s.from, s.bytes)),
+            (from, more),
+            MAX_SOURCES_ADDRESS,
+            "a source not listed: its address has too many",
+            "a source not listed: the list is full",
+        )
+    }
+
+    /// Whether `more` bytes of an advertisement from `from` find room in the list.
+    fn advert_fits(&self, from: IpAddr, more: usize) -> Result<(), &'static str> {
+        room(
+            self.adverts.values().map(|a| (a.from, a.bytes)),
+            (from, more),
+            MAX_ADVERTS_ADDRESS,
+            "a device not listed: its address has too many",
+            "a device not listed: the list is full",
+        )
+    }
+}
+
+/// Whether `more` bytes from `from` fit beside those `held` (each with its address): at most
+/// `each` from one address, [`MAX_LISTED`] in all.
+fn room(
+    held: impl Iterator<Item = (IpAddr, usize)>,
+    (from, more): (IpAddr, usize),
+    each: usize,
+    address_full: &'static str,
+    all_full: &'static str,
+) -> Result<(), &'static str> {
+    let (mut all, mut mine) = (more, more);
+    for (a, n) in held {
+        all += n;
+        if a == from {
+            mine += n;
+        }
+    }
+    if mine > each {
+        Err(address_full)
+    } else if all > MAX_LISTED {
+        Err(all_full)
+    } else {
+        Ok(())
+    }
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -151,6 +214,72 @@ fn id_of(e: &Element, subject: Subject) -> String {
 /// closed at once.
 const MAX_CONNECTIONS: usize = 1024;
 const MAX_PER_ADDRESS: usize = 128;
+/// Of those, the ones that stay for as long as they like (finders, sources, the receiver
+/// protocol's), in all and from one address: the rest is kept for the connections of
+/// machines on the site and for new ones. (Idle finders from a few addresses held every
+/// place, and no machine could reach the site's authority.)
+const MAX_LASTING: usize = 768;
+const MAX_LASTING_ADDRESS: usize = 96;
+
+/// How many connections [`serve_limited`] holds.
+struct Limits {
+    all: usize,
+    each: usize,
+    lasting: usize,
+    lasting_each: usize,
+}
+
+const LIMITS: Limits = Limits {
+    all: MAX_CONNECTIONS,
+    each: MAX_PER_ADDRESS,
+    lasting: MAX_LASTING,
+    lasting_each: MAX_LASTING_ADDRESS,
+};
+/// A connection refused is said once in this long for each address and reason.
+const SAY_EVERY: Duration = Duration::from_secs(60);
+/// Addresses and reasons remembered for it at most; past them, nothing is said.
+const SAY_MAX: usize = 1024;
+
+/// The refusals said lately: by address and reason, when, and how many since (not said).
+#[derive(Default)]
+struct Refusals(BTreeMap<(IpAddr, &'static str), (Instant, u64)>);
+
+impl Refusals {
+    /// The line to log for what was refused to `ip` at `now` (`why`); `None`: said
+    /// less than [`SAY_EVERY`] ago, only counted. An IPv6 address counts with its /64.
+    fn line(&mut self, ip: IpAddr, why: &'static str, now: Instant) -> Option<String> {
+        let ip = crate::access::limits::address_key(ip);
+        let old = |at: Instant| now.saturating_duration_since(at) >= SAY_EVERY;
+        let since = match self.0.get_mut(&(ip, why)) {
+            Some((at, n)) if !old(*at) => {
+                *n += 1;
+                return None;
+            }
+            Some((_, n)) => *n,
+            None => 0,
+        };
+        if self.0.len() >= SAY_MAX {
+            self.0.retain(|_, (at, _)| !old(*at));
+            if self.0.len() >= SAY_MAX {
+                return None;
+            }
+        }
+        self.0.insert((ip, why), (now, 0));
+        let more = match since {
+            0 => String::new(),
+            n => format!(" ({n} more since the last time this was said)"),
+        };
+        Some(format!("discovery server: from {ip}: {why}{more}"))
+    }
+
+    /// Logs a refusal ([`Self::line`]).
+    fn say(&mut self, ip: IpAddr, why: &'static str) {
+        if let Some(l) = self.line(ip, why, Instant::now()) {
+            crate::log::log(&l);
+        }
+    }
+}
+
 /// How long a new connection may take to say what it is.
 const FIRST_MESSAGE: Duration = Duration::from_secs(10);
 /// The first message's largest size: a hello, a query or a trust request.
@@ -163,6 +292,21 @@ const MAX_ADVERTS_ALL: usize = 8192;
 /// A full list sent to one connection at most this often.
 const LIST_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_ADVERT_BYTES: usize = 16 << 10;
+/// A source's largest size as text, and the sources' and advertisements' of one address
+/// together. (Each was kept at any size, and a dozen large ones made the list longer than
+/// what one client may have waiting ([`Outbox::MAX`]): every finder was then closed instead
+/// of answered.)
+const MAX_SOURCE_BYTES: usize = 4 << 10;
+const MAX_SOURCES_ADDRESS: usize = 128 << 10;
+const MAX_ADVERTS_ADDRESS: usize = 256 << 10;
+/// The sources in all, and the advertisements in all: a list of them, obfuscated too (a
+/// third longer), stays under [`Outbox::MAX`].
+const MAX_LISTED: usize = 2 << 20;
+/// A message after the first: how long one may take once begun, and its largest size from a
+/// finder or a source (`<query/>` at most) and in the receiver protocol.
+const NEXT_MESSAGE: Duration = Duration::from_secs(10);
+const NEXT_MAX: usize = 4 << 10;
+const NEXT_MAX_RECEIVER: usize = 64 << 10;
 
 /// Runs the server on `listener` until the process ends.
 pub fn serve(listener: TcpListener) -> io::Result<()> {
@@ -179,7 +323,7 @@ pub enum Trust {
     /// Nowhere: closed (devices fall back, §E.10.3).
     None,
     /// Handed on: the connection and its hello (as read, without the NUL), e.g. through
-    /// the site link to the main site's authority (idn-remote.md X.12.2).
+    /// the site link to the main site's authority (idn-node.md §N.14.2).
     Relay(Arc<dyn Fn(TcpStream, Vec<u8>) + Send + Sync>),
 }
 
@@ -189,16 +333,27 @@ pub fn serve_with(
     trust: Trust,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
+    serve_limited(listener, trust, stop, LIMITS)
+}
+
+fn serve_limited(
+    listener: TcpListener,
+    trust: Trust,
+    stop: &std::sync::atomic::AtomicBool,
+    limits: Limits,
+) -> io::Result<()> {
     use std::sync::atomic::Ordering;
     let state: Shared = Arc::default();
     // Counted by address as the web server counts them (IPv6 by its /64: one host has
     // many addresses there).
-    let clients = crate::access::limits::ConnSlots::new(MAX_CONNECTIONS, MAX_PER_ADDRESS);
+    let clients = ConnSlots::new(limits.all, limits.each);
+    let lasting = ConnSlots::new(limits.lasting, limits.lasting_each);
     // The connections open, so that stopping closes them too (a server stopped in a
     // process that goes on — a test, a restored Site Manager — would else keep serving
     // its sessions).
     let open: Arc<Mutex<BTreeMap<u64, TcpStream>>> = Arc::default();
     let mut next_conn = 0u64;
+    let mut refused = Refusals::default();
     listener.set_nonblocking(true)?;
     while !stop.load(Ordering::Relaxed) {
         let Some((conn, ip)) = idn_common::net::accept_or_wait(&listener).map(|(c, a)| (c, a.ip()))
@@ -209,9 +364,14 @@ pub fn serve_with(
         // Notice peers that vanish without closing (sleep, power loss), so their sources
         // and devices are removed instead of listed forever.
         crate::transport::keepalive(&conn, Duration::from_secs(10));
-        // Over the caps: dropped (closed).
-        let Some(slot) = clients.take(ip) else {
-            continue;
+        // Over the caps: dropped (closed), and said: a site's machines behind one address
+        // lost their sources with no reason given.
+        let slot = match clients.take_with(ip, usize::MAX, usize::MAX) {
+            Ok(slot) => slot,
+            Err(full) => {
+                refused.say(ip, too_many(full));
+                continue;
+            }
         };
         next_conn += 1;
         let key = next_conn;
@@ -219,16 +379,21 @@ pub fn serve_with(
             open.lock_ok().insert(key, c);
         }
         let (state, trust, open2) = (state.clone(), trust.clone(), open.clone());
+        let lasting = lasting.clone();
         let spawned = std::thread::Builder::new().spawn(move || {
             // Counted out as the thread ends.
             let _slot = slot;
-            let _ = handle(conn, state, trust);
+            let _ = handle(conn, state, trust, &lasting);
             open2.lock_ok().remove(&key);
         });
         if spawned.is_err() {
             // Out of threads: refuse this client, keep serving the others. (Its slot went
             // with the thread that didn't start.)
             open.lock_ok().remove(&key);
+            refused.say(
+                ip,
+                "a connection refused: no thread could be started for it",
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -238,7 +403,15 @@ pub fn serve_with(
     Ok(())
 }
 
-fn handle(conn: TcpStream, state: Shared, trust: Trust) -> io::Result<()> {
+/// Why a connection over the caps was refused.
+fn too_many(full: Full) -> &'static str {
+    match full {
+        Full::All => "a connection refused: too many in all",
+        Full::Address => "a connection refused: too many from that address",
+    }
+}
+
+fn handle(conn: TcpStream, state: Shared, trust: Trust, lasting: &ConnSlots) -> io::Result<()> {
     let peer = conn.peer_addr()?;
     let here = conn.local_addr()?.ip();
     let raw = conn.try_clone()?;
@@ -261,6 +434,14 @@ fn handle(conn: TcpStream, state: Shared, trust: Trust) -> io::Result<()> {
         }
         return Ok(());
     }
+    // Any other stays as long as it likes: a place among those.
+    let _place = match lasting.take_with(peer.ip(), usize::MAX, usize::MAX) {
+        Ok(p) => p,
+        Err(full) => {
+            state.lock_ok().refused.say(peer.ip(), too_many(full));
+            return Ok(());
+        }
+    };
     let w = Outbox::start(&raw)?;
     let r2 = dispatch(id, peer, here, &first, &w, &mut r, &state);
     w.finish();
@@ -300,7 +481,7 @@ fn dispatch(
 fn sources_xml(s: &State, here: IpAddr) -> String {
     let mut all = Element::new("sources");
     all.children
-        .extend(s.sources.values().map(|e| as_seen_from(e, here)));
+        .extend(s.sources.values().map(|x| as_seen_from(&x.e, here)));
     all.to_xml()
 }
 
@@ -338,7 +519,7 @@ fn finder(
     // under the server's one lock, a 9-byte query in a loop stalling every client; bug
     // run 2026-11-25.)
     let mut listed = std::time::Instant::now();
-    while let Some(m) = r.read_msg().unwrap_or(None) {
+    while let Some(m) = r.read_next(NEXT_MESSAGE, NEXT_MAX).unwrap_or(None) {
         if m.as_slice() == b"<query/>" && listed.elapsed() >= LIST_EVERY {
             listed = std::time::Instant::now();
             send_plain(w, &sources_xml(&state.lock_ok(), here));
@@ -364,16 +545,30 @@ fn source(
         }
     };
     fill_address(&mut e, peer.ip());
+    let (bytes, from) = (e.to_xml().len(), address_key(peer.ip()));
     {
         let mut s = state.lock_ok();
+        // One that can't be listed is closed: its program is not left believing it is.
+        let fits = match bytes > MAX_SOURCE_BYTES {
+            true => Err("a source not listed: it is too long"),
+            false => s.source_fits(from, bytes),
+        };
+        if let Err(why) = fits {
+            s.refused.say(peer.ip(), why);
+            return Ok(());
+        }
         broadcast(&s, "add_source", &e);
-        s.sources.insert(id, e);
+        s.sources.insert(id, Source { e, bytes, from });
     }
     // The registration lasts while the connection is open (§8.2.1).
-    while r.read_msg().unwrap_or(None).is_some() {}
+    while r
+        .read_next(NEXT_MESSAGE, NEXT_MAX)
+        .unwrap_or(None)
+        .is_some()
+    {}
     let mut s = state.lock_ok();
-    if let Some(e) = s.sources.remove(&id) {
-        broadcast(&s, "remove_source", &e);
+    if let Some(x) = s.sources.remove(&id) {
+        broadcast(&s, "remove_source", &x.e);
     }
     Ok(())
 }
@@ -412,13 +607,15 @@ fn receiver_protocol(
             Advert {
                 subject,
                 items: Vec::new(),
+                bytes: 0,
+                from: address_key(peer.ip()),
                 w: w.clone(),
                 subs: BTreeSet::new(),
             },
         );
     }
     let mut listed: Option<std::time::Instant> = None;
-    while let Some(m) = r.read_msg().unwrap_or(None) {
+    while let Some(m) = r.read_next(NEXT_MESSAGE, NEXT_MAX_RECEIVER).unwrap_or(None) {
         let Some(text) = deobfuscate(&m) else {
             continue;
         };
@@ -432,7 +629,7 @@ fn receiver_protocol(
                     fill_address(&mut e, peer.ip());
                     let key = id_of(&e, subject);
                     let total_adverts: usize = s.adverts.values().map(|a| a.items.len()).sum();
-                    let a = s.adverts.get_mut(&id).unwrap();
+                    let a = &s.adverts[&id];
                     // The first advertisement per id stands, as with the NDI 6.3 server
                     // (§8.3.9); a new one is pushed bare to that type's listeners.
                     if a.items.iter().any(|x| id_of(x, subject) == key) {
@@ -446,6 +643,12 @@ fn receiver_protocol(
                     if total_adverts >= MAX_ADVERTS_ALL {
                         continue;
                     }
+                    if let Err(why) = s.advert_fits(a.from, xml.len()) {
+                        s.refused.say(peer.ip(), why);
+                        continue;
+                    }
+                    let a = s.adverts.get_mut(&id).unwrap();
+                    a.bytes += xml.len();
                     a.items.push(e);
                     for l in s.listeners.values().filter(|l| l.subject == subject) {
                         send_obf(&l.w, &xml);
@@ -684,25 +887,248 @@ mod tests {
         );
     }
 
+    /// A connection to `port` from this loopback address.
+    fn from(ip: &str, port: u16) -> TcpStream {
+        let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        s.bind(&format!("{ip}:0").parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        s.connect(
+            &format!("127.0.0.1:{port}")
+                .parse::<SocketAddr>()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        let s = TcpStream::from(s);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s
+    }
+
+    /// A finder's first answer as text; empty: closed instead.
+    fn list_to(ip: &str, port: u16) -> String {
+        let mut f = from(ip, port);
+        send(&mut f, "<query/>");
+        let (mut list, mut b) = (Vec::new(), [0u8; 65536]);
+        while !list.ends_with(&[0]) {
+            match f.read(&mut b) {
+                Ok(n) if n > 0 => list.extend_from_slice(&b[..n]),
+                _ => return String::new(),
+            }
+        }
+        String::from_utf8(list).unwrap()
+    }
+
+    /// One host's huge sources don't take the list from everybody else, nor do its many
+    /// small ones.
+    #[test]
+    fn one_hosts_sources_do_not_empty_the_list() {
+        let l = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || serve(l));
+        // (Six times as long once written as text.)
+        let huge = "\"".repeat(60_000);
+        let mut held = Vec::new();
+        for _ in 0..12 {
+            let mut s = from("127.0.0.1", port);
+            send(&mut s, &format!("<source><name>{huge}</name></source>"));
+            held.push(s);
+        }
+        let pad = "x".repeat(3000);
+        for i in 0..60 {
+            let mut s = from("127.0.0.1", port);
+            send(
+                &mut s,
+                &format!("<source><name>Bad {i} {pad}</name></source>"),
+            );
+            held.push(s);
+        }
+        let mut real = from("127.0.0.2", port);
+        send(&mut real, "<source><name>Stage</name></source>");
+        let end = Instant::now() + Duration::from_secs(5);
+        let list = loop {
+            let list = list_to("127.0.0.3", port);
+            if list.contains("Stage") || Instant::now() > end {
+                break list;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(list.contains("Stage"), "{} bytes", list.len());
+        assert!(!list.contains("&quot;"), "the huge ones aren't listed");
+        assert!(list.len() < MAX_SOURCES_ADDRESS + 1000, "{}", list.len());
+    }
+
+    /// The same for the devices of the receiver protocol: what one address may have listed,
+    /// and what all may, leaves the list short enough to be sent.
+    #[test]
+    fn the_lists_are_bounded_by_address_and_in_all() {
+        let ip = |n: u8| IpAddr::from([192, 0, 2, n]);
+        let held: Vec<(IpAddr, usize)> = (0..7).map(|n| (ip(n), MAX_ADVERTS_ADDRESS)).collect();
+        let fits = |from: IpAddr, more: usize| {
+            room(
+                held.iter().copied(),
+                (from, more),
+                MAX_ADVERTS_ADDRESS,
+                "address",
+                "all",
+            )
+        };
+        assert_eq!(fits(ip(0), 1), Err("address"));
+        assert_eq!(fits(ip(9), MAX_ADVERTS_ADDRESS), Ok(()));
+        assert_eq!(fits(ip(9), MAX_ADVERTS_ADDRESS + 1), Err("address"));
+        let full: Vec<_> = (0..8).map(|n| (ip(n), MAX_ADVERTS_ADDRESS)).collect();
+        let more = room(
+            full.into_iter(),
+            (ip(9), 1),
+            MAX_ADVERTS_ADDRESS,
+            "address",
+            "all",
+        );
+        assert_eq!(more, Err("all"));
+        // (Obfuscated, a third longer.)
+        const { assert!(MAX_LISTED / 3 * 4 + 1024 < Outbox::MAX) };
+    }
+
+    /// One address fills only its own share of the receiver protocol's list.
+    #[test]
+    fn one_hosts_devices_do_not_empty_the_list() {
+        use super::super::ds::{Role, Session};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || serve(l));
+        let t = Duration::from_secs(5);
+        let name = "x".repeat(MAX_ADVERT_BYTES - 1000);
+        let mut held = Vec::new();
+        for c in 0..2 {
+            let mut a = Session::connect(addr, Subject::Receiver, Role::Advertiser, t).unwrap();
+            for i in 0..20 {
+                let id = Element::new("receiver_id").with_text(&format!("RX{c}-{i}"));
+                let name = Element::new("name").with_text(&name);
+                let e = Element::new("receiver").with_child(id).with_child(name);
+                a.send(&e).unwrap();
+            }
+            held.push(a);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let mut monitor = Session::connect(addr, Subject::Receiver, Role::Listener, t).unwrap();
+        monitor.send(&Element::new("query_receivers")).unwrap();
+        let got = heard(&mut monitor);
+        let all = got.iter().find(|e| e.name == "receivers").expect("a list");
+        let n = all.children.len();
+        assert!(n >= 10 && n * name.len() <= MAX_ADVERTS_ADDRESS, "{n}");
+    }
+
+    /// Idle finders from many addresses leave room for the site's own connections; those
+    /// that end give their places back.
+    #[test]
+    fn idle_finders_leave_room_for_trust_connections() {
+        let l = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let trust = Trust::Relay(Arc::new(|mut s: TcpStream, _: Vec<u8>| {
+            let _ = s.write_all(b"yes");
+        }));
+        std::thread::spawn(move || {
+            let limits = Limits {
+                all: 16,
+                each: 4,
+                lasting: 8,
+                lasting_each: 3,
+            };
+            serve_limited(l, trust, &std::sync::atomic::AtomicBool::new(false), limits)
+        });
+        let mut b = [0u8; 256];
+        let mut held = Vec::new();
+        for n in 1..=8 {
+            for _ in 0..4 {
+                let mut f = from(&format!("127.0.0.{n}"), port);
+                let _ = f.write_all(b"<query/>\0");
+                // Answered, or closed for want of a place.
+                if matches!(f.read(&mut b), Ok(n) if n > 0) {
+                    held.push(f);
+                }
+            }
+        }
+        assert_eq!(held.len(), 8);
+        let mut d = from("127.0.0.9", port);
+        send(&mut d, "<idn_trust version=\"2\"/>");
+        assert_eq!(d.read(&mut b).unwrap(), 3);
+        held.clear();
+        let end = Instant::now() + Duration::from_secs(5);
+        while list_to("127.0.0.9", port).is_empty() {
+            assert!(Instant::now() < end, "the places come back");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A message that never ends is cut off, by its size (what is kept of one was 4 MiB) and
+    /// by its time.
+    #[test]
+    fn a_message_without_an_end_closes_the_connection() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || serve(l));
+        let mut f = from("127.0.0.1", port);
+        send(&mut f, "<query/>");
+        let mut b = [0u8; 256];
+        assert!(f.read(&mut b).unwrap() > 0);
+        let _ = f.write_all(&[b'x'; 100_000]);
+        // (Closed at once: a read that only waited would take the 5 s of its timeout.)
+        let t = Instant::now();
+        assert!(!matches!(f.read(&mut b), Ok(n) if n > 0));
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        // By its time: silence is fine, a message begun is not.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut r = MsgReader::new(l.accept().unwrap().0);
+        let within = Duration::from_millis(300);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(within * 2);
+            c.write_all(b"<query/>\0<que").unwrap();
+            c
+        });
+        assert_eq!(r.read_next(within, 100).unwrap().unwrap(), b"<query/>");
+        let t = Instant::now();
+        assert!(r.read_next(within, 100).is_err());
+        assert!(t.elapsed() < Duration::from_secs(5));
+        drop(writer.join().unwrap());
+    }
+
+    #[test]
+    fn a_refusal_is_said_once_a_minute() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (all, one) = (too_many(Full::All), too_many(Full::Address));
+        let t = Instant::now();
+        let mut r = Refusals::default();
+        let l = r.line(ip("192.0.2.7"), one, t).unwrap();
+        assert!(l.contains("192.0.2.7") && l.ends_with(one), "{l}");
+        assert!(r.line(ip("192.0.2.7"), one, t).is_none());
+        assert!(r.line(ip("192.0.2.7"), one, t + SAY_EVERY / 2).is_none());
+        // Another reason, another address: their own.
+        assert!(r.line(ip("192.0.2.7"), all, t).is_some());
+        assert!(r.line(ip("2001:db8::1"), one, t).is_some());
+        assert!(r.line(ip("2001:db8::2"), one, t).is_none(), "the same /64");
+        // A minute on: said again, with how many weren't.
+        let l = r.line(ip("192.0.2.7"), one, t + SAY_EVERY).unwrap();
+        assert!(l.contains("2 more"), "{l}");
+        let l = r.line(ip("192.0.2.7"), one, t + SAY_EVERY * 2).unwrap();
+        assert!(l.ends_with(one), "{l}");
+        // Remembered for so many at most.
+        let mut r = Refusals::default();
+        let said = (0..SAY_MAX as u32 + 5)
+            .filter(|n| {
+                let a = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + n));
+                r.line(a, one, t).is_some()
+            })
+            .count();
+        assert_eq!(said, SAY_MAX);
+        assert!(r.line(ip("192.0.2.7"), one, t + SAY_EVERY).is_some());
+    }
+
     #[test]
     fn one_address_cannot_take_every_connection() {
         let l = TcpListener::bind("0.0.0.0:0").unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || serve(l));
-        let from = |ip: &str| {
-            let s =
-                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-            s.bind(&format!("{ip}:0").parse::<SocketAddr>().unwrap().into())
-                .unwrap();
-            s.connect(
-                &format!("127.0.0.1:{port}")
-                    .parse::<SocketAddr>()
-                    .unwrap()
-                    .into(),
-            )
-            .unwrap();
-            TcpStream::from(s)
-        };
+        let from = |ip: &str| from(ip, port);
         let held: Vec<_> = (0..MAX_PER_ADDRESS).map(|_| from("127.0.0.1")).collect();
         std::thread::sleep(Duration::from_millis(300));
         let mut over = from("127.0.0.1");
@@ -720,5 +1146,98 @@ mod tests {
         let mut b = [0u8; 256];
         assert!(other.read(&mut b).unwrap() > 0);
         drop(held);
+    }
+
+    /// Messages heard within half a second.
+    fn heard(s: &mut super::super::ds::Session) -> Vec<Element> {
+        s.set_timeout(Some(Duration::from_millis(500))).unwrap();
+        std::iter::from_fn(|| s.recv().ok().flatten())
+            .flatten()
+            .collect()
+    }
+
+    /// A device is told of by the connection that advertises it, no other: anyone could
+    /// otherwise show a monitor any state of any device. A listener's monitor request goes
+    /// on under its own id, whatever id it names.
+    #[test]
+    fn monitor_messages_are_only_about_and_from_ones_own() {
+        use super::super::ds::{Role, Session};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || serve(l));
+        let t = Duration::from_secs(5);
+        let connect = |role| Session::connect(addr, Subject::Receiver, role, t).unwrap();
+        let mut monitor = connect(Role::Listener);
+        let lid = monitor.listener_id.clone().unwrap();
+        // (Registered just after its greeting.)
+        assert!(heard(&mut monitor).is_empty());
+        let mut real = connect(Role::Advertiser);
+        let mut other = connect(Role::Advertiser);
+        for (s, id) in [(&mut real, "RX1"), (&mut other, "RX2")] {
+            let id = Element::new("receiver_id").with_text(id);
+            s.send(&Element::new("receiver").with_child(id)).unwrap();
+        }
+        let listed = heard(&mut monitor);
+        assert_eq!(listed.iter().filter(|e| e.name == "receiver").count(), 2);
+        let events = |ids: &[&str]| {
+            let mut to = Element::new("listener").with_attr("id", &lid);
+            for id in ids {
+                to = to.with_child(Element::new("receiver").with_attr("id", id));
+            }
+            Element::new("monitor_events").with_child(to)
+        };
+        // Another's device, alone and hidden behind one's own; then one's own.
+        other.send(&events(&["RX1"])).unwrap();
+        other.send(&events(&["RX2", "RX1"])).unwrap();
+        other.send(&events(&["RX2"])).unwrap();
+        let got = heard(&mut monitor);
+        let told: Vec<&Element> = got.iter().filter(|e| e.name == "monitor_events").collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let about = &told[0].child("listener").unwrap().children;
+        assert_eq!(about.len(), 1);
+        assert_eq!(about[0].attr("id"), Some("RX2"));
+        // A request naming another listener.
+        let mut second = connect(Role::Listener);
+        let ask = Element::new("monitor_request")
+            .with_child(Element::new("receiver_id").with_text("RX1"))
+            .with_child(Element::new("listener_id").with_text(&lid));
+        second.send(&ask).unwrap();
+        let got = heard(&mut real);
+        let asked = got.iter().find(|e| e.name == "monitor_request").unwrap();
+        assert_eq!(
+            asked.child_text("listener_id"),
+            second.listener_id.as_deref().unwrap()
+        );
+    }
+
+    /// One connection's adverts are kept up to a number and a size.
+    #[test]
+    fn a_connections_adverts_are_bounded() {
+        use super::super::ds::{Role, Session};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || serve(l));
+        let t = Duration::from_secs(5);
+        let advert = |id: &str, name: &str| {
+            Element::new("receiver")
+                .with_child(Element::new("receiver_id").with_text(id))
+                .with_child(Element::new("name").with_text(name))
+        };
+        let mut monitor = Session::connect(addr, Subject::Receiver, Role::Listener, t).unwrap();
+        // (Registered just after its greeting.)
+        assert!(heard(&mut monitor).is_empty());
+        let mut a = Session::connect(addr, Subject::Receiver, Role::Advertiser, t).unwrap();
+        a.send(&advert("large", &"x".repeat(MAX_ADVERT_BYTES)))
+            .unwrap();
+        for i in 0..MAX_ADVERTS + 3 {
+            a.send(&advert(&format!("RX{i}"), "x")).unwrap();
+        }
+        let ids: Vec<String> = heard(&mut monitor)
+            .iter()
+            .filter(|e| e.name == "receiver")
+            .map(|e| e.child_text("receiver_id").to_owned())
+            .collect();
+        let want: Vec<String> = (0..64).map(|i| format!("RX{i}")).collect();
+        assert_eq!(ids, want);
     }
 }

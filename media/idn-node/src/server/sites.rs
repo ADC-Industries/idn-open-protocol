@@ -8,6 +8,7 @@
 //! - `record.rs`: a site's record (kept as read, read again once its file changes) and
 //!   the slot folders;
 //! - `settings.rs`: the machine's own settings, and a site's pushed values over them;
+//! - `lost.rs`: a start that found the settings document damaged or gone;
 //! - `switch.rs`: listing, switching and forgetting sites;
 //! - `turns.rs`: the site loop's turns (the active site's record, the auto-switch) and
 //!   the programs' holds on the auto-switch;
@@ -20,6 +21,7 @@
 use super::*;
 
 mod link;
+mod lost;
 mod record;
 mod settings;
 mod switch;
@@ -34,6 +36,10 @@ pub(super) const SITES_DIR: &str = "sites";
 const RECORD: &str = "site.xml";
 /// The machine's own settings, without any site's pushed values.
 pub(super) const OWN: &str = OWN_SETTINGS_FILE;
+/// There while the settings document was lost (damaged, or gone) and which of the remembered
+/// sites was the active one isn't known: what became of the document, as text. Kept over a
+/// start, and over the document saved anew, until a site is chosen or left.
+const SITE_UNKNOWN: &str = "site.unknown";
 /// The attributes of a Site Manager's settings message that aren't settings to keep.
 pub(super) const NOT_KEPT: [&str; 5] = [
     "id",

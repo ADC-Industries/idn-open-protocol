@@ -322,6 +322,16 @@ mod tests {
             h.status(300, 1, Some("the program exited")).state,
             DeviceState::Lost
         );
+        // Ended, by a refused attempt before the stream there is: not its end.
+        *h.ended.lock_ok() = Some("the device changed".into());
+        let (_, at) = h.seen.lock_ok().unwrap();
+        *h.seen.lock_ok() = Some((300, at - LOST_AFTER));
+        let s = h.status(300, 1, None);
+        assert_eq!(s.text, "ended: the device changed");
+        h.clear_ended();
+        let s = h.status(300, 1, None);
+        assert_eq!(s.state, DeviceState::Lost);
+        assert!(s.text.starts_with("no sound for"), "{}", s.text);
         assert_eq!(classify("Device or resource busy"), DeviceProblem::Busy);
         assert_eq!(classify("Permission denied"), DeviceProblem::NoPermission);
         assert_eq!(classify("no default audio device"), DeviceProblem::Missing);
@@ -332,7 +342,9 @@ mod tests {
     #[test]
     fn a_standing_problem_is_failing() {
         let h = Health::default();
-        h.set_problem(Some("the device 'null' delivers sound 37 times faster".into()));
+        h.set_problem(Some(
+            "the device 'null' delivers sound 37 times faster".into(),
+        ));
         let s = h.status(100, 0, None);
         assert_eq!(s.state, DeviceState::Failing);
         assert!(s.text.contains("37 times faster"), "{}", s.text);

@@ -13,7 +13,7 @@ mod rclone;
 mod s3;
 
 pub use folder::{FolderPlace, PARTIAL};
-pub use rclone::{Calls, RclonePlace, wait_unless_stopped};
+pub use rclone::{Calls, RclonePlace, clear_parts, wait_unless_stopped};
 pub use s3::S3Place;
 
 use crate::Remote;
@@ -197,6 +197,12 @@ pub trait Place: Send + Sync {
     /// file's own); else it is when the file was put there.
     fn keeps_times(&self) -> bool;
 
+    /// An error when what the place can do ([`Place::ignores_case`], [`Place::keeps_times`])
+    /// isn't known because it can't be reached now: what depends on it is then not begun.
+    fn known(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// The room the place has (a folder: its disk's); `None` where it can't tell (an S3
     /// store has no such question, and some remotes don't answer it).
     fn space(&self) -> io::Result<Option<Space>> {
@@ -221,14 +227,15 @@ pub trait Place: Send + Sync {
     /// The file at `path` written into the file `to` of this machine (made anew; its folder
     /// is there): its length, `None` when it isn't there. `got` is told the bytes that came
     /// since it was last told; an error from it ends the read and is returned. What an
-    /// error leaves at `to` is the caller's to remove.
+    /// error leaves at `to` is the caller's to remove. (Something there already, a link too, is
+    /// an error or replaced, never written through.)
     fn read_into(
         &self,
         path: &str,
         to: &Path,
         got: &mut dyn FnMut(usize) -> io::Result<()>,
     ) -> io::Result<Option<u64>> {
-        let mut out = File::create(to)?;
+        let mut out = File::create_new(to)?;
         self.read(path, &mut |b| {
             out.write_all(b)?;
             got(b.len())
@@ -249,7 +256,7 @@ pub trait Place: Send + Sync {
             return Ok(false);
         };
         let mut there = true;
-        let done = write_whole(to, &beside(to, ".part")?, None, true, &mut |part| {
+        let done = write_whole(to, &beside(to, ".part")?, None, true, None, &mut |part| {
             let mut done = 0u64;
             let n = self.read_into(path, part, &mut |n| {
                 done += n as u64;
@@ -420,6 +427,33 @@ pub fn sign_in_refused(e: &io::Error) -> bool {
     idn_s3::refusal(e).is_some_and(|r| {
         r.status == 401 || r.key_refused || r.code.as_deref().is_some_and(|c| CODES.contains(&c))
     })
+}
+
+/// `e`, or where a store refused a call without saying why, its refusal of the sign-in when
+/// that is why: `ask` asks the store something the sign-in alone decides. A store's answer
+/// about one file has no body to say it in; and one may answer a key it doesn't know, or one
+/// whose secret is wrong, with the code it gives for a call the key isn't allowed. (What was
+/// refused that way was given up, and stayed undone after the key was put right.)
+pub fn refused_why(e: io::Error, ask: impl FnOnce() -> io::Result<()>) -> io::Error {
+    let Some(refused) = idn_s3::refusal(&e).filter(|r| {
+        r.status == 403 && !r.key_refused && r.code.as_deref().is_none_or(|c| c == "AccessDenied")
+    }) else {
+        return e;
+    };
+    let why = match ask() {
+        // (Answered: the call is what the store won't allow.)
+        Ok(()) => return e,
+        Err(why) => why,
+    };
+    let as_well = idn_s3::refusal(&why).is_some_and(|r| matches!(r.status, 401 | 403));
+    if as_well && !sign_in_refused(&why) {
+        // (Refused there too, in the same words: the key is what the store refuses.)
+        let mut r = refused.clone();
+        r.key_refused = true;
+        return io::Error::new(io::ErrorKind::PermissionDenied, r);
+    }
+    // (It says why; or it isn't reached now: that is said, and waited out.)
+    why
 }
 
 /// The error `e` saying `text` instead, still of its kind and [`Trouble`]. A store's own
@@ -696,16 +730,38 @@ fn sync_dir(dir: &Path) {
 #[cfg(not(unix))]
 fn sync_dir(_dir: &Path) {}
 
+/// An error ([`Trouble::BadPath`]) when a link leads out of the folder `top` on the way to
+/// `at` in it.
+pub fn no_link_out(top: &Path, at: &Path) -> io::Result<()> {
+    if idn_common::fsutil::stays_inside(top, at) {
+        return Ok(());
+    }
+    Err(told(
+        Trouble::BadPath,
+        format!(
+            "{}: a link leads out of {}: not followed",
+            at.display(),
+            top.display()
+        ),
+    ))
+}
+
 /// The file `file` of this machine written whole or not at all: `fill` makes the file `temp`
 /// (in the same folder, made when missing), which is flushed to the disk, given the time
 /// `modified` and moved to `file`. A reader never sees part of it. `over`: in the place of
 /// one already there; else one there by then is kept, and the error is of kind
 /// `AlreadyExists`. An error leaves nothing at `temp`.
+///
+/// `inside`: a folder `file` must be in as it really is too: a link on the way to it that
+/// leads out is refused ([`Trouble::BadPath`]), with nothing made behind it. (Whoever may
+/// write in the folder had files put where only this program may, by a link in it.) What is
+/// at `temp` already, left by a program that ended or put there as a link, is removed first.
 pub fn write_whole(
     file: &Path,
     temp: &Path,
     modified: Option<u64>,
     over: bool,
+    inside: Option<&Path>,
     fill: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let folder = file
@@ -713,7 +769,16 @@ pub fn write_whole(
         .ok_or_else(|| idn_common::err::invalid_input("the file to write has no folder"))?;
     let mut tries = 0;
     let filled = loop {
+        // (Before, so that no folder is made behind a link; and after, as one may have been put
+        // there meanwhile.)
+        let no_link = || inside.map_or(Ok(()), |top| no_link_out(top, folder));
+        no_link()?;
         std::fs::create_dir_all(folder)?;
+        no_link()?;
+        match std::fs::remove_file(temp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         match fill(temp) {
             // (A removal may take away an emptied folder between the folder made and the
             // file made in it: made again.)
@@ -726,11 +791,16 @@ pub fn write_whole(
     let written = filled.and_then(|()| {
         let out = File::options().write(true).open(temp)?;
         out.sync_all()?;
-        if !over && file.symlink_metadata().is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "a file was made at its place meanwhile; run the restore again",
-            ));
+        if !over && let Ok(there) = file.symlink_metadata() {
+            // (A link, a Windows junction too, isn't seen as a file here before: it is in the
+            // way of every run.)
+            let why = if there.is_symlink() {
+                "a link is at its place, and nothing is written through a link; remove the link \
+                 and run the restore again"
+            } else {
+                "a file was made at its place meanwhile; run the restore again"
+            };
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, why));
         }
         // (Last: the flush of a large file may take minutes, and one with an old time would
         // look left behind meanwhile.)
@@ -845,7 +915,7 @@ mod tests {
         let d = idn_common::testing::TempDir::new("place-whole");
         let file = d.join("a/b/clip.bin");
         let temp = beside(&file, ".part").unwrap();
-        write_whole(&file, &temp, Some(1_000), true, &mut |t| {
+        write_whole(&file, &temp, Some(1_000), true, None, &mut |t| {
             assert_eq!(t, temp);
             std::fs::write(t, b"first")
         })
@@ -854,7 +924,7 @@ mod tests {
         let m = std::fs::metadata(&file).unwrap();
         assert_eq!(crate::walk::modified_of(&m), 1_000);
         // One that fails half way: the file as it was, nothing beside it.
-        let e = write_whole(&file, &temp, None, true, &mut |t| {
+        let e = write_whole(&file, &temp, None, true, None, &mut |t| {
             std::fs::write(t, b"ha")?;
             Err(io::Error::other("disk"))
         })
@@ -863,12 +933,57 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"first");
         assert!(!temp.exists());
         // Not over one that is there.
-        let e = write_whole(&file, &temp, None, false, &mut |t| std::fs::write(t, b"2"));
+        let e = write_whole(&file, &temp, None, false, None, &mut |t| {
+            std::fs::write(t, b"2")
+        });
         assert_eq!(e.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&file).unwrap(), b"first");
         assert!(!temp.exists());
-        write_whole(&file, &temp, None, true, &mut |t| std::fs::write(t, b"2")).unwrap();
+        write_whole(&file, &temp, None, true, None, &mut |t| {
+            std::fs::write(t, b"2")
+        })
+        .unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"2");
+    }
+
+    /// A link in the folder that leads out of it is not written through: neither one on the
+    /// way to the file, nor one at the temporary name.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_never_written_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let d = idn_common::testing::TempDir::new("place-links");
+        let (top, other) = (d.join("top"), d.join("other"));
+        std::fs::create_dir_all(top.join("real")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        symlink(&other, top.join("sub")).unwrap();
+        symlink(top.join("real"), top.join("within")).unwrap();
+        let write = |rel: &str| {
+            let file = top.join(rel);
+            let temp = beside(&file, ".part").unwrap();
+            write_whole(&file, &temp, None, false, Some(&top), &mut |t| {
+                File::create_new(t)?.write_all(b"x")
+            })
+        };
+        for rel in ["sub/a.txt", "sub/deep/a.txt"] {
+            assert_eq!(trouble(&write(rel).unwrap_err()), Trouble::BadPath, "{rel}");
+        }
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+        // One that stays in the folder is a folder like any other.
+        write("within/a.txt").unwrap();
+        // At the temporary name: replaced, what it leads to as it was.
+        std::fs::write(other.join("kept"), b"kept").unwrap();
+        symlink(other.join("kept"), top.join("real/b.txt.part")).unwrap();
+        write("real/b.txt").unwrap();
+        assert_eq!(std::fs::read(other.join("kept")).unwrap(), b"kept");
+        assert_eq!(std::fs::read(top.join("real/b.txt")).unwrap(), b"x");
+        // At the file's own place: said to be a link, and left.
+        symlink(other.join("kept"), top.join("real/c.txt")).unwrap();
+        let e = write("real/c.txt").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert!(e.to_string().contains("remove the link"), "{e}");
+        assert_eq!(std::fs::read(other.join("kept")).unwrap(), b"kept");
+        assert!(top.join("real/c.txt").is_symlink());
     }
 
     #[test]

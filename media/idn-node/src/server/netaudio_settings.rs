@@ -699,6 +699,28 @@ fn clear(talk: &w::Talk, name: &str, value: &str) -> Result<String, Refusal> {
 mod tests {
     use super::*;
 
+    /// The Site Manager's own names of the settings and commands (it has no protocol code)
+    /// are this Node's, and the same ones want the device's name as confirmation.
+    #[test]
+    fn the_site_manager_names_the_same_commands() {
+        let sorted = |mut v: Vec<&'static str>| {
+            v.sort_unstable();
+            v
+        };
+        let ops = |only: fn(&Command) -> bool| {
+            let of = Command::ALL.into_iter().filter(only);
+            sorted(of.map(Command::op).collect())
+        };
+        assert_eq!(
+            sorted(idn_site_manager::SETTINGS_OPS.to_vec()),
+            ops(|_| true)
+        );
+        assert_eq!(
+            sorted(idn_site_manager::DANGEROUS_OPS.to_vec()),
+            ops(|c| c.dangerous())
+        );
+    }
+
     /// The lab gate (K.14): a command not checked yet refused without the switch, offered
     /// with it; read only and the device off refuse whatever the switch.
     #[test]

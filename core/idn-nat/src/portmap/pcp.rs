@@ -4,7 +4,7 @@
 //! multiple of 4. A router that speaks only NAT-PMP answers version 0 "unsupported
 //! version": told apart, so NAT-PMP is asked next.
 
-use super::{RESEND, ROUTER_WITHIN, exchange};
+use super::{Granted, RESEND, ROUTER_WITHIN, exchange};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
@@ -18,13 +18,6 @@ const HEADER: usize = 24;
 const MAP_DATA: usize = 36;
 /// The longest PCP message.
 const MAX: usize = 1100;
-
-/// What the router granted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Granted {
-    pub external: SocketAddrV4,
-    pub lease: Duration,
-}
 
 /// Why no mapping.
 #[derive(Debug)]

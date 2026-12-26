@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// The EQ analyzer was asked for another channel before this one's sound was in.
+pub(super) const ANALYZER_TAKEN: &str =
+    "the EQ analyzer was asked for another channel meanwhile: the desk has one";
+
 impl Console {
     /// The state (§M.5) as JSON: the settings, snapshots, outputs, load.
     pub fn state(&self) -> Value {
@@ -89,6 +93,7 @@ impl Console {
             record: json!(record),
             soundcheck: json!(soundcheck),
             offline: sh.cfg.offline,
+            waiting_for_node: super::waits_for_node(&sh.cfg),
             render: sh.cfg.offline.then(|| self.render_state()),
             player,
             moves,
@@ -193,7 +198,9 @@ impl Console {
     }
 
     /// The EQ analyzer (§M.11): channel `n`'s processed sound as 120 bands from 20 Hz to
-    /// 20 kHz in dBFS. Asking for a channel starts listening to it.
+    /// 20 kHz in dBFS. Asking for a channel starts listening to it: the desk has one
+    /// analyzer, so two who ask for different channels take it from each other. Refused
+    /// when another channel was asked for meanwhile.
     pub fn spectrum(&self, n: usize) -> Result<Value, String> {
         let mut d = self.shared.desk.lock_ok();
         if n == 0 || n > d.settings().channels.len() {
@@ -208,7 +215,15 @@ impl Console {
                 crate::desk::SCOPE as f64 / f64::from(self.shared.rate) + 0.02,
             ));
         }
-        let x = self.shared.desk.lock_ok().scope();
+        let x = {
+            let d = self.shared.desk.lock_ok();
+            // (Another channel asked for while this one's sound came in: its sound was
+            // answered as this one's.)
+            if d.analyzed() != Some(n - 1) {
+                return Err(ANALYZER_TAKEN.into());
+            }
+            d.scope()
+        };
         let bands: Vec<f32> = crate::dsp::spectrum(&x, self.shared.rate as f32, 120)
             .into_iter()
             .map(|v| (v * 10.0).round() / 10.0)
@@ -266,25 +281,37 @@ fn lanes_json(sh: &Shared) -> Vec<Value> {
                "source_block_ms": st.source_block_ms, "lock": st.lock_state().json()});
         // (Set apart: this json! is long already.)
         v["card_late_ms"] = json!(st.card_late_ms);
+        v["held_silent"] = json!(st.held_silent);
         v["cost"] = st.cost.json();
         v
     };
-    let mut lanes: Vec<Value> = sh
-        .lanes
+    // (Taken out first, their figures read and the JSON made with both maps let go: each
+    // block that comes in takes its map, and waited for the whole of it.)
+    let routed = routed_lanes(sh);
+    let fed: Vec<(String, Arc<Lane>)> = sh
+        .feeds
         .lock_ok()
         .iter()
-        .map(|(tx, l)| {
-            let mut v = lane_json(l.stats());
-            v["tx"] = json!(tx);
-            v
-        })
+        .map(|(name, f)| (name.clone(), f.0.clone()))
         .collect();
-    lanes.extend(sh.feeds.lock_ok().iter().map(|(name, l)| {
-        let mut v = lane_json(l.0.stats());
-        v["feed"] = json!(name);
-        v
-    }));
+    let mut lanes = Vec::with_capacity(routed.len() + fed.len());
+    for (key, of) in [("tx", routed), ("feed", fed)] {
+        for (name, l) in of {
+            let mut v = lane_json(l.stats());
+            v[key] = json!(name);
+            lanes.push(v);
+        }
+    }
     lanes
+}
+
+/// Each transmitter's lane into the desk, taken out of the map its blocks go through.
+fn routed_lanes(sh: &Shared) -> Vec<(String, Arc<Lane>)> {
+    let lanes = sh.lanes.lock_ok();
+    lanes
+        .iter()
+        .map(|(tx, l)| (tx.clone(), l.clone()))
+        .collect()
 }
 
 /// The delays the desk knows, ms, as the state gives them.
@@ -293,11 +320,9 @@ fn latency_json(sh: &Shared, s: &Settings) -> Value {
     // the configured latency), a block, its plugins, its noise suppression, its
     // longest output delay.
     let ms_of = |samples: f64| (samples * 100_000.0 / f64::from(sh.rate)).round() / 100.0;
-    let input_ms = sh
-        .lanes
-        .lock_ok()
-        .values()
-        .map(|l| f64::from(l.stats().target_ms))
+    let input_ms = routed_lanes(sh)
+        .iter()
+        .map(|(_, l)| f64::from(l.target_ms()))
         .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))
         .unwrap_or(f64::from(sh.cfg.latency_ms));
     let block_ms = ms_of(sh.desk.lock_ok().block() as f64);
@@ -334,7 +359,9 @@ fn snapshot_json(sh: &Shared, s: &Settings) -> Option<Value> {
 /// The settings as the state gives them: without the plugins' saved states.
 fn settings_json(s: &Settings) -> Value {
     // Plugins' saved states are for snapshots, not the panel: left out.
-    let mut settings = serde_json::to_value(s).unwrap_or_default();
+    // (Before the JSON is made: a copy shares them, and each was copied into it, hundreds
+    // of kB, to be taken out again.)
+    let mut settings = serde_json::to_value(without_states(s)).unwrap_or_default();
     let strip_states = |list: &mut Value| {
         for i in list.as_array_mut().into_iter().flatten() {
             i.as_object_mut().map(|o| o.remove("state"));
@@ -535,6 +562,10 @@ pub struct DeskState {
     /// An offline desk's exports: the one under way, those waiting, the last one's end;
     /// null on any other desk.
     pub render: Option<Value>,
+    /// The desk started without the IDN Node, whose encryption it uses: its IDN outputs take
+    /// no receiver (they would be unencrypted) until it starts again with the Node running.
+    #[serde(default)]
+    pub waiting_for_node: bool,
     /// The track player (§M.32): its set list, where it is, its unpatched roles; null while
     /// nothing is loaded.
     pub player: Value,
@@ -547,8 +578,9 @@ pub struct DeskState {
     /// of the steps an undo or a redo would do now; `store`: `"local"` or `"library"`);
     /// null with none.
     pub edit: Value,
-    /// Who is on the desk's OSC port (§M.38): `{port, clients, subscribers}`, the port
-    /// (null with OSC off), the senders remembered and the subscribers, counted. It
+    /// Who is on the desk's OSC port (§M.38): `{port, open, clients, subscribers}`, the
+    /// port (null with OSC off), whether any sender on the network is listened to (no
+    /// allow list), the senders remembered and the subscribers, counted. It
     /// changes as a sender comes or goes or a subscription starts or ends, never for a
     /// message; `osc_clients` lists them.
     pub osc: Value,

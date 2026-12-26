@@ -1,7 +1,6 @@
-//! Against Voice's QUIC (`idn-voice/1` on a door, `Voice::serve_link`):
-//! built beside this crate by another session (2026-11-26), so behind the feature
-//! `quic-server-tests` until both have compiled together:
-//! `cargo nextest run -p idn-voice-client --features quic-server-tests`.
+//! Against Voice's QUIC (`idn-voice/1` on a door, `Voice::serve_link`): sound between a
+//! handset there and one on the WebSocket, datagrams, a network change, and a session moved
+//! from one transport to the other.
 
 use crate::common::{Ear, Server, block_rms, client, speak};
 use crate::quic::fake;
@@ -240,8 +239,8 @@ fn quic_turned_off_moves_the_session_to_the_websocket_and_on_again_back() {
     );
     assert_eq!(c.transport(), Some(Transport::WebSocket));
     // Turned on again: the WebSocket session is told (`link`), and back on QUIC within
-    // seconds (1–5 s), not at its next `link_retry_s` (60), the same session (lab
-    // 595(e): it stayed on the WebSocket).
+    // seconds (1–5 s), not at its next `link_retry_s` (60), the same session. (It stayed on
+    // the WebSocket.)
     let n = ev.all().len();
     let t0 = std::time::Instant::now();
     let (st, _, v) = srv.http("POST", "/voice/api/settings", &json!({"link": true}));

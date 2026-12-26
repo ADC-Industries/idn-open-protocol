@@ -33,7 +33,7 @@ test('a machine enrols; its items are acked, rejected and retried; commands are 
   await s.stream.ack([item.seq]);
   await waitUntil('the inbox empty', async () => (await ep.health()).inbox_waiting === 0);
 
-  // Refused: a dead letter with its code, an event, and sent again with `retry`.
+  // Refused: a dead letter with its code, an event, and sent again, counted in `retry`.
   const sent2 = await m.send({ send: { type: 'scada.silos', payload: { version: 99 } } });
   const item2 = await s.waitFor((x) => x.msg === 'item' && x.id === sent2.id, 20000, 'the second item');
   const n = await s.stream.reject(item2.seq, 'unsupported_version', 'version 99 is not known');
@@ -43,7 +43,7 @@ test('a machine enrols; its items are acked, rejected and retried; commands are 
   assert.equal((await ep.deadLetter(n)).reason, 'version 99 is not known');
   await assert.rejects(s.stream.reject(item2.seq, 'x', 'twice'), /isn't waiting/);
   await ep.retryDeadLetter(n);
-  const again = await s.waitFor((x) => x.msg === 'item' && x.id === sent2.id && x.retry === n, 20000, 'the retry');
+  const again = await s.waitFor((x) => x.msg === 'item' && x.id === sent2.id && x.retry === 1, 20000, 'the retry');
   await s.stream.ack(again.seq);
 
   // Values: their array as the payload.

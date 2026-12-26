@@ -257,6 +257,7 @@ impl Inner {
                         Ok(o) => {
                             self.name = Some(o.name.clone());
                             self.open = Some(o);
+                            self.queue.opened();
                         }
                         Err(e) => {
                             self.queue.failed();
@@ -269,6 +270,7 @@ impl Inner {
                 Some(Step::Dropped) => continue,
                 None => break,
             }
+            self.queue.offered(now);
             let Some(w) = self.queue.due(now) else {
                 break;
             };
@@ -345,7 +347,7 @@ impl VideoOut for Video {
         let g = &mut *g;
         let at = v.present_at.map(clock::mono_ns);
         let pending = g.open.as_ref().map(|o| &o.pending);
-        if !g.queue.take_shared(&v, data, at, pending) {
+        if !g.queue.take_shared(&v, data, at, pending, clock::now_ns()) {
             return Ok(());
         }
         let r = g.feed();
@@ -371,6 +373,18 @@ impl VideoOut for Video {
         g.open = None;
         g.queue.reset();
         g.last_key = None;
+    }
+
+    fn silent(&mut self) -> bool {
+        let mut g = self.0.lock_ok();
+        let silent = g.window.is_some() && g.open.is_some() && g.queue.silent(clock::now_ns());
+        if silent {
+            g.errors += 1;
+            g.open = None;
+            g.queue.clear();
+            g.queue.need_key();
+        }
+        silent
     }
 
     fn has_surface(&self) -> bool {

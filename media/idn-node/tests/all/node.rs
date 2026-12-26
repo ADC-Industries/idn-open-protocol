@@ -147,7 +147,7 @@ fn two_programs_share_one_enrolment_and_revocation_reaches_both() {
     let auth_dir = TempDir::new("auth");
     let authority = Authority::open(AuthorityConfig {
         state_dir: auth_dir.to_path_buf(),
-        passphrase: Some("hall".into()),
+        passphrase: Some("hall passphrase".into()),
     })
     .unwrap();
     let ds = authority.discovery_server(0).unwrap();
@@ -160,7 +160,7 @@ fn two_programs_share_one_enrolment_and_revocation_reaches_both() {
             Element::new("set")
                 .with_attr("name", "BOOTH")
                 .with_attr("server", &server)
-                .with_attr("passphrase", "hall"),
+                .with_attr("passphrase", "hall passphrase"),
         )
         .unwrap();
     // Two programs, each its own connection to the Node.
@@ -193,7 +193,7 @@ fn two_programs_share_one_enrolment_and_revocation_reaches_both() {
         state_dir: peer_dir.to_path_buf(),
         name: "PEER (App)".into(),
         role: DeviceRole::App,
-        passphrase: Some("hall".into()),
+        passphrase: Some("hall passphrase".into()),
     })
     .unwrap();
     assert!(matches!(
@@ -278,7 +278,7 @@ fn two_programs_share_one_enrolment_and_revocation_reaches_both() {
 fn passphrase_through_the_node_and_signing_only_handshakes() {
     let node = NodeProcess::start("pass");
     let h = node.client("test");
-    h.request(Element::new("set").with_attr("passphrase", "St Mark"))
+    h.request(Element::new("set").with_attr("passphrase", "St Mark's AV team"))
         .unwrap();
     let p = node.client("program");
     wait_until(Duration::from_secs(10), || {
@@ -291,7 +291,7 @@ fn passphrase_through_the_node_and_signing_only_handshakes() {
     let port = free_port();
     let (_o, stop, _p) = output(port, p.secure_config(), Some(p.link_config()));
     let input = Input::open(InputConfig {
-        secure: Some(SecureConfig::new("St Mark").unwrap()),
+        secure: Some(SecureConfig::new("St Mark's AV team").unwrap()),
         ..InputConfig::new(&format!("127.0.0.1:{port}"))
     })
     .unwrap();
@@ -338,7 +338,7 @@ fn passphrase_through_the_node_and_signing_only_handshakes() {
 fn programs_ride_out_a_node_restart() {
     let mut node = NodeProcess::start("restart");
     node.client("test")
-        .request(Element::new("set").with_attr("passphrase", "hall"))
+        .request(Element::new("set").with_attr("passphrase", "hall passphrase"))
         .unwrap();
     let p = node.client("program");
     wait_until(Duration::from_secs(10), || {
@@ -347,7 +347,7 @@ fn programs_ride_out_a_node_restart() {
     let port = free_port();
     let (_o, stop, _pub) = output(port, p.secure_config(), Some(p.link_config()));
     let first = Input::open(InputConfig {
-        secure: Some(SecureConfig::new("hall").unwrap()),
+        secure: Some(SecureConfig::new("hall passphrase").unwrap()),
         ..InputConfig::new(&format!("127.0.0.1:{port}"))
     })
     .unwrap();
@@ -367,7 +367,7 @@ fn programs_ride_out_a_node_restart() {
     let back = wait_state(p.enrollment(), 8, |s| !matches!(s, TrustState::Error(_)));
     assert!(!matches!(back, TrustState::Error(_)), "{back:?}");
     let second = Input::open(InputConfig {
-        secure: Some(SecureConfig::new("hall").unwrap()),
+        secure: Some(SecureConfig::new("hall passphrase").unwrap()),
         ..InputConfig::new(&format!("127.0.0.1:{port}"))
     })
     .unwrap();
@@ -407,7 +407,9 @@ fn programs_that_end_are_forgotten() {
 fn require_encryption_reaches_running_programs() {
     let node = NodeProcess::start("require");
     let h = node.client("test");
-    h.request(Element::new("set").with_attr("passphrase", "St Mark"))
+    // (A passphrase of its own: the program remembers, across runs, the receivers of the
+    // other tests that encrypted with theirs, and refuses them in plain text.)
+    h.request(Element::new("set").with_attr("passphrase", "only plain receivers here"))
         .unwrap();
     let p = node.client("program");
     wait_until(Duration::from_secs(10), || {

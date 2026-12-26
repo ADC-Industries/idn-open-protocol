@@ -205,3 +205,69 @@ fn an_automatic_clock_bridges_to_v1_equipment_by_itself() {
     drop(equipment);
     until(30, "v2 again", &clock_attrs, "v2");
 }
+
+/// `clock.leader`: a clock that claims a better priority isn't followed unless it is one of
+/// those named, and the one named is.
+#[test]
+fn a_node_follows_the_leaders_it_was_told_only() {
+    use idn_open_protocol::ptp::{Clock, ClockConfig};
+    let (endpoint, state) = (sock("l"), TempDir::new("leader-state"));
+    std::fs::write(
+        state.join("node.toml"),
+        "name = \"TOLD-CLOCK\"\nauto_site = false\n\
+         [clock]\nprotocol = \"v2\"\nleader = \"1c-4e-00-00-00-00-00-07\"\n",
+    )
+    .unwrap();
+    let ports = (port(27019), port(27020));
+    let child = Command::new(env!("CARGO_BIN_EXE_idn-node"))
+        .env("IDN_CLOCK_PORTS", format!("{},{}", ports.0, ports.1))
+        .args(["run", "--user", "--state"])
+        .arg(state.path())
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--panel-port",
+            &free_port().to_string(),
+        ])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _kill = Kill(child, endpoint.clone());
+    idn_common::testing::wait_for("the Node", Duration::from_secs(10), || {
+        Node::connect_to(&endpoint, "leader test").is_ok()
+    });
+    let node = Node::connect_to(&endpoint, "leader test").unwrap();
+    let clock_attr = |k: &str| {
+        let st = node.status().unwrap();
+        let ce = st.children_named("clock").next().expect("clock");
+        ce.attr(k).unwrap_or("").to_owned()
+    };
+    // (Each leads, following nobody.)
+    let leads = |n: u8, priority1: u8| {
+        Clock::start(ClockConfig {
+            event_port: ports.0,
+            general_port: ports.1,
+            leaders: Some(Vec::new()),
+            ..ClockConfig::standard([0x1c, 0x4e, 0, 0, 0, 0, 0, n], priority1)
+        })
+        .unwrap()
+    };
+    let _other = leads(9, 1);
+    poll(Duration::from_secs(20), || {
+        match clock_attr("state").as_str() {
+            "master" => Ok(()),
+            s => Err(format!("leading: {s}")),
+        }
+    });
+    // The other is heard all this time.
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(clock_attr("state"), "master");
+    assert_eq!(clock_attr("leader"), "1c-4e-00-00-00-00-00-07");
+    let _named = leads(7, 100);
+    poll(Duration::from_secs(20), || {
+        match (clock_attr("state"), clock_attr("gm")) {
+            (s, gm) if s == "slave" && gm == "1c-4e-00-00-00-00-00-07" => Ok(()),
+            got => Err(format!("following the one named: {got:?}")),
+        }
+    });
+}

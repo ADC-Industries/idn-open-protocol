@@ -120,10 +120,24 @@ impl Output {
     /// the Site Manager's matrix; sent again (and kept for a reconnect) when it changes.
     /// Nothing happens without the machine's Node.
     pub fn set_audio_origin(&self, origin: &crate::node::routing::AudioOrigin) {
-        if let Some(r) = &self._node {
+        if let Some(r) = &self.identity().node {
             let a = origin.attrs();
             let attrs: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
             r.update(&attrs);
+        }
+    }
+
+    /// Its sound channels renamed ([`OutputConfig::audio_labels`]), the output and its
+    /// receivers as they are: the Site Manager's matrix shows the new names. Nothing
+    /// happens without the machine's Node.
+    pub fn set_audio_labels(&self, labels: Vec<String>) {
+        let attr = crate::node::routing::labels_attr(&labels);
+        *self.audio_labels.lock_ok() = labels;
+        // (Not listed yet: told with its channels, `tell_node_channels`.)
+        if let Some(r) = &self.identity().node
+            && self.node_channels.load(Ordering::Relaxed) != 0
+        {
+            r.update(&[("labels", attr.as_str())]);
         }
     }
 
@@ -131,11 +145,11 @@ impl Output {
     /// again when it changes (idn-routing.md §A.3).
     pub(super) fn tell_node_channels(&self, a: &AudioBlock) {
         let ch = a.channels.len() as u32;
-        if let Some(r) = &self._node
+        if let Some(r) = &self.identity().node
             && self.node_channels.swap(ch, Ordering::Relaxed) != ch
         {
             let channels = ch.to_string();
-            let labels = crate::node::routing::labels_attr(&self.audio_labels);
+            let labels = crate::node::routing::labels_attr(&self.audio_labels.lock_ok());
             let mut attrs = vec![("audio_channels", channels.as_str())];
             if !labels.is_empty() {
                 attrs.push(("labels", labels.as_str()));
@@ -143,7 +157,7 @@ impl Output {
             r.update(&attrs);
         }
         // The matrix's meters, while one watches (node/meters.rs).
-        if let Some(m) = &self.meter
+        if let Some(m) = &self.identity().meter
             && crate::node::meters::on()
         {
             m.add(&a.channels);

@@ -5,6 +5,7 @@
 //! picture an alpha plane (or multiply the one it has).
 
 use crate::frame::{Frame, Sampling, Ycc};
+use crate::json_num::{self, num, r4};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::shq::Plane;
 use serde_json::{Value, json};
@@ -66,17 +67,6 @@ pub enum Filter {
 pub struct Item {
     pub filter: Filter,
     pub on: bool,
-}
-
-fn num(v: &Value, what: &str, d: f32, lo: f32, hi: f32) -> Result<f32, String> {
-    match v {
-        Value::Null => Ok(d),
-        v => v
-            .as_f64()
-            .filter(|x| x.is_finite())
-            .map(|x| (x as f32).clamp(lo, hi))
-            .ok_or(format!("{what}: a number")),
-    }
 }
 
 /// What one setting of a filter is (§S.17): a number in a range, a colour, a file or a
@@ -248,20 +238,10 @@ pub fn schema_json() -> Value {
     json!({ "filters": filters, "max": MAX_FILTERS })
 }
 
-fn r4(x: f32) -> f64 {
-    (x as f64 * 1e4).round() / 1e4
-}
-
 impl Item {
     /// From the API's JSON (§S.17); missing settings take their defaults.
     pub fn from_json(v: &Value) -> Result<Item, String> {
-        let colour = |d: Ycc| -> Result<Ycc, String> {
-            match &v["colour"] {
-                Value::Null => Ok(d),
-                c => crate::scene::parse_colour(c.as_str().unwrap_or(""))
-                    .ok_or("colour: #rrggbb".into()),
-            }
-        };
+        let colour = |d: Ycc| json_num::colour(&v["colour"], "colour", d);
         let file = || -> Result<String, String> {
             v["file"]
                 .as_str()
@@ -567,6 +547,13 @@ impl Chain {
             steps,
             gpu: std::sync::OnceLock::new(),
         })
+    }
+
+    /// These filters, kept and shown as `items` from now on: the same ones, their files by
+    /// other names (a LUT is read by its full path and kept by its place in a folder).
+    pub(crate) fn kept_as(mut self, items: Vec<Item>) -> Chain {
+        self.items = items;
+        self
     }
 
     pub fn items(&self) -> &[Item] {

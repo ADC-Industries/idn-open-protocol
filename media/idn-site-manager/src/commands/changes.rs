@@ -174,6 +174,12 @@ impl State {
                 attrs.push((k.into(), v));
             }
         }
+        // The clocks it may follow; empty: any.
+        if let Some(v) = text_in(b, "clock_leader") {
+            let v = v.trim().to_owned();
+            idn_open_protocol::ptp::parse_leaders(&v).map_err(|e| format!("clock_leader: {e}"))?;
+            attrs.push(("clock_leader".into(), v));
+        }
         // The machine's own sample rate (idn-node.md §N.40); empty: the site's.
         if let Some(v) = text_in(b, "audio_rate") {
             let v = v.trim().to_owned();

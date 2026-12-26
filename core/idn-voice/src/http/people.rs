@@ -5,7 +5,7 @@
 //! change is audited; credentials are never logged.
 
 use super::{
-    OverTls, admin, as_admin, asked_here, bad, err, identify, not_here, safe_for_handsets,
+    Admin, NoOther, OverTls, answer_of, bad, err, identify, refusal_response, safe_for_handsets,
 };
 use crate::Voice;
 use crate::hub::Who;
@@ -15,12 +15,13 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use idn_common::code::{Code, Refusal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
 
+/// The administrators' routes (`http::admin_routes`).
 pub(super) fn routes(r: Router<Voice>) -> Router<Voice> {
     r.route("/api/person", post(put))
         .route("/api/person/{id}", delete(remove))
@@ -33,7 +34,7 @@ pub(crate) const NOT_A_PERSON: &str = "not a sign-in of this site (withdrawn, re
 /// Why a credential that crosses HTTPS only (a handset's, a person's, a site token) is
 /// refused over plain HTTP.
 pub(crate) fn https_only(v: &Voice) -> String {
-    let to = if v.cfg.cert_sha256.is_some() {
+    let to = if v.cert_sha256().is_some() {
         " (this server's HTTPS port)"
     } else {
         ""
@@ -48,6 +49,8 @@ struct PersonGiven {
     who: Driver,
     #[serde(default)]
     dispatch: bool,
+    #[serde(flatten)]
+    _other: NoOther,
 }
 
 #[derive(Deserialize)]
@@ -64,18 +67,12 @@ struct PersonBody {
 /// or changes them ([`crate::hub::Hub::person_put`]).
 async fn put(
     State(v): State<Voice>,
+    Extension(Admin(who)): Extension<Admin>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     tls: Option<axum::Extension<OverTls>>,
     Json(b): Json<PersonBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
     // (A credential comes back in the answer: never over plain HTTP on the network.)
     if !safe_for_handsets(&v, &headers, peer.ip(), tls.is_some()) {
         return super::needs_https(&v);
@@ -85,44 +82,36 @@ async fn put(
         Some("keep") => true,
         Some(_) => return bad("credential: new or keep"),
     };
-    let hub = v.hub.clone();
-    let done = tokio::task::spawn_blocking(move || {
-        hub.person_put(b.person.who, b.person.dispatch, b.ttl_s, keep, &who.name)
+    answer_of(v, move |v| {
+        let given = b.person;
+        match v
+            .hub
+            .person_put(given.who, given.dispatch, b.ttl_s, keep, &who.name)
+        {
+            Ok(r) => Json(r).into_response(),
+            Err(e) => refusal_response(e),
+        }
     })
     .await
-    .unwrap_or_else(|_| Err("the person couldn't be kept".into()));
-    match done {
-        Ok(r) => Json(r).into_response(),
-        Err(e) => bad(e),
-    }
 }
 
-/// `DELETE /api/person/{id}`: forgotten, its sessions ended.
-async fn remove(State(v): State<Voice>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    let hub = v.hub.clone();
-    let done = tokio::task::spawn_blocking(move || hub.person_remove(&id, &who.name))
-        .await
-        .unwrap_or_else(|_| Err("the person couldn't be removed".into()));
-    match done {
+/// `DELETE /api/person/{id}`: forgotten, its sessions ended. 404 for no such person; 500
+/// when it isn't kept, and the person is signed in as before.
+async fn remove(
+    State(v): State<Voice>,
+    Extension(Admin(who)): Extension<Admin>,
+    Path(id): Path<String>,
+) -> Response {
+    answer_of(v, move |v| match v.hub.person_remove(&id, &who.name) {
         Ok(()) => Json(json!({})).into_response(),
-        Err(e) if e.starts_with("no person") => err(StatusCode::NOT_FOUND, e),
-        Err(e) => bad(e),
-    }
+        Err(e) => refusal_response(e),
+    })
+    .await
 }
 
 /// `GET /api/people`: every person the program signed in, with their sessions on now.
-async fn list(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    as_admin(v, headers, |v, _, _| {
-        Json(json!(v.hub.people_list())).into_response()
-    })
-    .await
+async fn list(State(v): State<Voice>) -> Response {
+    answer_of(v, move |v| Json(json!(v.hub.people_list())).into_response()).await
 }
 
 /// Who an `auth` message signed in, and a handset's way back to its session.

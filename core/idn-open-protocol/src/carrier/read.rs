@@ -7,13 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 /// says before a byte of it has arrived (64 MB a stream, many streams at once: gigabytes
 /// committed by one hostile peer). `None`: the stream ended or was reset first.
 pub(crate) async fn read_len<R: AsyncRead + Unpin>(r: &mut R, len: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(len.min(256 << 10));
-    (&mut *r)
-        .take(len as u64)
-        .read_to_end(&mut out)
-        .await
-        .ok()?;
-    (out.len() == len).then_some(out)
+    idn_common::body::read_async(r, len).await.ok()
 }
 
 /// The length in front of a message; `None`: the stream ended or was reset.

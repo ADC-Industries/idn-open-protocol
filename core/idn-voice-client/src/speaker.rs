@@ -8,9 +8,11 @@
 //! up (a resume's backlog, a stall's growth): silent frames skipped, and past
 //! `HANDSET_SPLICE_EXCESS_MS` two played as one (idn_voice_audio::talker).
 
+use crate::LockOk as _;
 use idn_voice_audio::jitter::Counters;
 use idn_voice_audio::{Talker, TalkerPolicy, soft_clip};
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// The mix's step: 10 ms at 48 kHz.
 pub const STEP: usize = 480;
@@ -60,10 +62,38 @@ pub(crate) struct Speaker {
     gone: Counters,
 }
 
+/// A packet from the server into `speaker`. A new talker's stream (its decoder) is made,
+/// and one let go for it freed, with the lock not held: the app's audio thread takes it for
+/// every block it plays, and the talkers heard at that moment could click.
+pub(crate) fn put(speaker: &Mutex<Speaker>, key: Key, seq: u32, packet: Vec<u8>) {
+    let limits = {
+        let mut sp = speaker.lock_ok();
+        if let Some(s) = sp.streams.get_mut(&key) {
+            s.push(seq, packet);
+            return;
+        }
+        sp.limits(key.2)
+    };
+    // (An IEM channel's stream is stereo, mixed down here.)
+    let Ok(talker) = Talker::new(key.0 == 3, false, limits, TalkerPolicy::HANDSET) else {
+        return;
+    };
+    let gone = speaker.lock_ok().add(key, talker, limits, seq, packet);
+    drop(gone);
+}
+
+impl Stream {
+    fn push(&mut self, seq: u32, packet: Vec<u8>) {
+        self.idle_for = 0;
+        self.talker.push(seq, packet);
+    }
+}
+
 impl Speaker {
     pub fn new() -> Speaker {
         Speaker {
-            streams: HashMap::new(),
+            // (Room for them all: it never grows with the lock held.)
+            streams: HashMap::with_capacity(MAX_STREAMS + 1),
             site: (200, 2000),
             channels: HashMap::new(),
             volumes: HashMap::new(),
@@ -115,41 +145,48 @@ impl Speaker {
         }
     }
 
-    /// A packet from the server.
-    pub fn put(&mut self, key: Key, seq: u32, packet: Vec<u8>) {
-        if !self.streams.contains_key(&key) {
-            if self.streams.len() >= MAX_STREAMS {
-                // The one quiet longest goes (with its counters).
-                let quietest = self
-                    .streams
-                    .iter()
-                    .max_by_key(|(_, s)| (s.talker.idle(), s.idle_for))
-                    .map(|(k, _)| *k);
-                if let Some(k) = quietest
-                    && let Some(s) = self.streams.remove(&k)
-                {
-                    self.gone.add(&s.talker.jitter().counters);
-                }
-            }
-            // (An IEM channel's stream is stereo, mixed down here.)
-            let Ok(talker) =
-                Talker::new(key.0 == 3, false, self.limits(key.2), TalkerPolicy::HANDSET)
-            else {
-                return;
-            };
-            self.streams.insert(
-                key,
-                Stream {
-                    talker,
-                    idle_for: 0,
-                    channel: key.2,
-                },
-            );
-        }
+    /// The stream `key` with its first packet, its `talker` made for `limits`. Gives back a
+    /// talker no longer wanted, for the caller to free once the lock is let go: the one quiet
+    /// longest when there are as many as may be, or `talker` itself when the stream came
+    /// meanwhile.
+    fn add(
+        &mut self,
+        key: Key,
+        mut talker: Talker,
+        limits: Limits,
+        seq: u32,
+        packet: Vec<u8>,
+    ) -> Option<Talker> {
         if let Some(s) = self.streams.get_mut(&key) {
-            s.idle_for = 0;
-            s.talker.push(seq, packet);
+            s.push(seq, packet);
+            return Some(talker);
         }
+        let mut gone = None;
+        if self.streams.len() >= MAX_STREAMS {
+            // (With its counters.)
+            let quietest = self
+                .streams
+                .iter()
+                .max_by_key(|(_, s)| (s.talker.idle(), s.idle_for))
+                .map(|(k, _)| *k);
+            if let Some(s) = quietest.and_then(|k| self.streams.remove(&k)) {
+                self.gone.add(&s.talker.jitter().counters);
+                gone = Some(s.talker);
+            }
+        }
+        // (The settings changed while it was made.)
+        let (start, max) = self.limits(key.2);
+        if (start, max) != limits {
+            talker.set_limits(start, max);
+        }
+        let mut stream = Stream {
+            talker,
+            idle_for: 0,
+            channel: key.2,
+        };
+        stream.push(seq, packet);
+        self.streams.insert(key, stream);
+        gone
     }
 
     /// Fills `out` with the mix.
@@ -220,6 +257,12 @@ mod tests {
     use super::*;
     use idn_voice_audio::{Encoder, EncoderConfig};
 
+    fn speaker(site: Limits, channels: HashMap<u32, Limits>) -> Mutex<Speaker> {
+        let mut sp = Speaker::new();
+        sp.set_limits(site, channels);
+        Mutex::new(sp)
+    }
+
     /// 20 ms at 48 kHz.
     const F20: usize = 960;
 
@@ -245,22 +288,21 @@ mod tests {
 
     #[test]
     fn two_talkers_are_mixed_at_their_channel_s_volume() {
-        let mut sp = Speaker::new();
-        sp.set_limits((40, 2000), HashMap::from([(7, (20, 2000))]));
-        sp.set_volume(7, 0.0);
+        let sp = speaker((40, 2000), HashMap::from([(7, (20, 2000))]));
+        sp.lock_ok().set_volume(7, 0.0);
         let a = tone(50, 0.3);
         for (i, p) in a.iter().enumerate() {
-            sp.put((1, 10, 3), i as u32, p.clone());
-            sp.put((1, 11, 7), i as u32, p.clone());
+            put(&sp, (1, 10, 3), i as u32, p.clone());
+            put(&sp, (1, 11, 7), i as u32, p.clone());
         }
         // Odd lengths, as an audio callback asks.
         let mut out = vec![0.0; 48_000 / 2];
         for c in out.chunks_mut(333) {
-            sp.pull(c);
+            sp.lock_ok().pull(c);
         }
         let loud = rms_of(&out[F20 * 10..F20 * 20]);
         assert!(loud > 0.12 && loud < 0.35, "rms {loud}: one talker heard");
-        assert_eq!(sp.stats().streams, 2);
+        assert_eq!(sp.lock_ok().stats().streams, 2);
     }
 
     /// A talker of 10 ms packets and one of 20 ms are each heard for as long as they
@@ -268,8 +310,7 @@ mod tests {
     #[test]
     fn packets_of_10_and_20_ms_play_for_their_own_length() {
         for ms in [10, 20] {
-            let mut sp = Speaker::new();
-            sp.set_limits((20, 2000), HashMap::new());
+            let sp = speaker((20, 2000), HashMap::new());
             // One second, each packet as it comes in real time.
             let packets = tone_ms(1000 / ms, 0.3, ms);
             let mut out = vec![0.0; STEP];
@@ -277,47 +318,72 @@ mod tests {
             for step in 0..150 {
                 let i = step * 10 / ms;
                 if (step * 10) % ms == 0 && i < packets.len() {
-                    sp.put((1, 5, 1), i as u32, packets[i].clone());
+                    put(&sp, (1, 5, 1), i as u32, packets[i].clone());
                 }
-                sp.pull(&mut out);
+                sp.lock_ok().pull(&mut out);
                 if rms_of(&out) > 0.05 {
                     loud += 1;
                 }
             }
             // 100 steps of 10 ms, give or take the edges and the codec's start.
             assert!((97..=102).contains(&loud), "{ms} ms: {loud} steps of sound");
-            assert_eq!(sp.stats().packets as usize, 1000 / ms);
+            assert_eq!(sp.lock_ok().stats().packets as usize, 1000 / ms);
         }
     }
 
     #[test]
     fn a_backlog_is_caught_up_faster_than_real_time() {
-        let mut sp = Speaker::new();
-        sp.set_limits((200, 2000), HashMap::new());
+        let sp = speaker((200, 2000), HashMap::new());
         // 3 s of a resume's backlog at once.
         for (i, p) in tone(150, 0.3).iter().enumerate() {
-            sp.put((1, 5, 1), i as u32, p.clone());
+            put(&sp, (1, 5, 1), i as u32, p.clone());
         }
         let mut out = vec![0.0; F20];
         let mut pulls = 0;
-        while sp.stats().buffered_ms > 200 + 100 {
-            sp.pull(&mut out);
+        while sp.lock_ok().stats().buffered_ms > 200 + 100 {
+            sp.lock_ok().pull(&mut out);
             pulls += 1;
             assert!(rms_of(&out) > 0.05, "pull {pulls}: sound all along");
         }
         // 150 frames down to ~15 in about 4 frames of output per 5 of input.
         assert!(pulls < 125, "{pulls} pulls to catch up");
         // Silence is skipped quicker still.
-        let mut sp = Speaker::new();
-        sp.set_limits((200, 2000), HashMap::new());
+        let sp = speaker((200, 2000), HashMap::new());
         for (i, p) in tone(150, 0.0).iter().enumerate() {
-            sp.put((1, 5, 1), i as u32, p.clone());
+            put(&sp, (1, 5, 1), i as u32, p.clone());
         }
         let mut pulls = 0;
-        while sp.stats().buffered_ms > 200 + 100 {
-            sp.pull(&mut out);
+        while sp.lock_ok().stats().buffered_ms > 200 + 100 {
+            sp.lock_ok().pull(&mut out);
             pulls += 1;
         }
         assert!(pulls < 40, "{pulls} pulls to skip silence");
+    }
+
+    /// A new talker past the most there may be takes the place of the one quiet longest,
+    /// which is given back with its counters kept; one that came meanwhile stays, and the
+    /// second is given back.
+    #[test]
+    fn a_talker_let_go_is_given_back() {
+        let sp = speaker((40, 2000), HashMap::from([(7, (60, 2000))]));
+        let packet = tone(1, 0.3).remove(0);
+        for k in 0..MAX_STREAMS as u32 {
+            put(&sp, (1, k, 3), 0, packet.clone());
+        }
+        let made = || Talker::new(false, false, (40, 2000), TalkerPolicy::HANDSET).unwrap();
+        let mut sp = sp.lock_ok();
+        let again = sp.add((1, 0, 3), made(), (40, 2000), 1, packet.clone());
+        assert!(again.is_some(), "the one there stays");
+        assert_eq!(sp.stats().packets, MAX_STREAMS as u64 + 1);
+        let gone = sp.add((1, 99, 7), made(), (40, 2000), 0, packet.clone());
+        assert!(gone.is_some(), "one goes for it");
+        let st = sp.stats();
+        assert_eq!(st.streams, MAX_STREAMS);
+        assert_eq!(st.packets, MAX_STREAMS as u64 + 2, "its count kept");
+        assert_eq!(
+            sp.streams[&(1, 99, 7)].talker.jitter().target_ms(),
+            60,
+            "its channel's settings, changed while it was made"
+        );
     }
 }

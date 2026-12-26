@@ -23,14 +23,10 @@ impl Switcher {
                 .and_then(|e| e.node_machine())
                 .and_then(|m| m.discovery_server);
         }
-        let publisher = Publisher::new(PublisherConfig {
-            mdns: cfg.mdns,
-            secure: cfg.secure.clone(),
-            discovery_server: cfg.discovery_server.clone(),
-            ..Default::default()
-        })?;
-        let outputs = open_outputs(&cfg, &publisher)?;
-        let shared = new_shared(cfg, rate, &publisher, outputs);
+        let publisher = open_publisher(&cfg, cfg.secure.clone(), cfg.discovery_server.clone())?;
+        let alive = Alive::default();
+        let outputs = open_outputs(&cfg, &publisher, &alive)?;
+        let shared = new_shared(cfg, rate, publisher, outputs, alive.clone());
         // The routable receiver: routes come from the Node, sound into lanes while chosen.
         if let Some(node) = &shared.cfg.node {
             *shared.routing.node.lock_ok() = Some(node.clone());
@@ -66,7 +62,6 @@ impl Switcher {
         started.0 = None;
         Ok(Switcher {
             shared,
-            _publisher: publisher,
             clock: Some(clock),
             triggers: Some(triggers),
             desks,
@@ -74,22 +69,68 @@ impl Switcher {
             titles: Some(titles),
             data: Some(data),
             title_files: Some(title_files),
+            _alive: alive,
         })
     }
+}
+
+/// What announces the outputs, with the encryption `secure`, through `discovery_server`
+/// when there is one.
+fn open_publisher(
+    cfg: &SwitcherConfig,
+    secure: Option<idn_open_protocol::secure::SecureConfig>,
+    discovery_server: Option<String>,
+) -> io::Result<Publisher> {
+    Publisher::new(PublisherConfig {
+        mdns: cfg.mdns,
+        secure,
+        discovery_server,
+        ..Default::default()
+    })
+}
+
+/// The outputs that took no receiver, as the Node hadn't answered, go on with its
+/// encryption ([`Shared::site`]), name for the machine and Discovery Server. They stay the
+/// same outputs: their ports, streams and recordings go on. When one can't, it
+/// and the state's `waiting_for_node` stay as they are, and this may be called again.
+pub(super) fn secure_outputs(sh: &Shared) -> io::Result<()> {
+    let (secure, discovery_server) = sh.site();
+    let publisher = open_publisher(&sh.cfg, secure, discovery_server)?;
+    // (An output being made now is in its list once the lock is had, one made later has
+    // the new publisher.)
+    let _old = std::mem::replace(&mut *sh.outs.publisher.lock_ok(), publisher.clone());
+    let mixes: Vec<Arc<Output>> = sh.outs.mix_outs.lock_ok().values().cloned().collect();
+    let multiview = sh.mv.multiview_out.lock_ok().clone();
+    let outputs = std::iter::once(&*sh.outs.program_out)
+        .chain(sh.outs.preview_out.as_deref())
+        .chain(multiview.as_deref())
+        .chain(mixes.iter().map(|m| &**m))
+        .chain(std::iter::once(&sh.monitor.monitor_net));
+    let mut failed = None;
+    for o in outputs {
+        if let Err(e) = o.take_site(&publisher) {
+            failed = failed.or(Some(io::Error::new(e.kind(), format!("{}: {e}", o.name()))));
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    sh.outs.waiting.store(false, Ordering::Relaxed);
+    Ok(())
 }
 
 /// The program's outputs on the network, opened at the start.
 struct Outputs {
     program_out: Arc<Output>,
     program_hdr: Option<hdr_sender::HdrSender>,
-    preview_out: Option<Output>,
+    preview_out: Option<Arc<Output>>,
     multiview_out: Option<Arc<Output>>,
     monitor_net: Output,
 }
 
 /// The program's output (with its HDR sender), the preview's and the multiview's when
-/// asked for, and the monitor's sound, on `publisher`.
-fn open_outputs(cfg: &SwitcherConfig, publisher: &Publisher) -> io::Result<Outputs> {
+/// asked for, and the monitor's sound, on `publisher`. (`alive`: for the HDR sender's thread.)
+fn open_outputs(cfg: &SwitcherConfig, publisher: &Publisher, alive: &Alive) -> io::Result<Outputs> {
     let mut program_cfg = fed_output_config(&cfg.name, &cfg.out_codec);
     program_cfg.listed = cfg.publish_program;
     let hdr = cfg.hdr != idn_open_protocol::color::Transfer::Sdr;
@@ -99,14 +140,15 @@ fn open_outputs(cfg: &SwitcherConfig, publisher: &Publisher) -> io::Result<Outpu
     }
     let program_out = Arc::new(Output::new(publisher, program_cfg)?);
     program_out.set_frame_rate(cfg.fps);
-    let program_hdr = hdr.then(|| hdr_sender::HdrSender::new(program_out.clone(), cfg.hdr));
+    let program_hdr =
+        hdr.then(|| hdr_sender::HdrSender::new(program_out.clone(), cfg.hdr, alive.clone()));
     let preview_out = if cfg.preview_output {
         let o = Output::new(
             publisher,
             output_config(&extra_source_name(&cfg.name, PREVIEW_OUTPUT)),
         )?;
         o.set_frame_rate(cfg.fps);
-        Some(o)
+        Some(Arc::new(o))
     } else {
         None
     };
@@ -135,12 +177,13 @@ fn open_outputs(cfg: &SwitcherConfig, publisher: &Publisher) -> io::Result<Outpu
 }
 
 /// The switcher's shared state as it starts: its settings `cfg` (at `rate`), its
-/// `outputs` on `publisher`, nothing on program.
+/// `outputs` on `publisher`, nothing on program; `alive` tells its end.
 fn new_shared(
     cfg: SwitcherConfig,
     rate: u32,
-    publisher: &Publisher,
+    publisher: Publisher,
     outputs: Outputs,
+    alive: Alive,
 ) -> Arc<Shared> {
     let Outputs {
         program_out,
@@ -181,7 +224,9 @@ fn new_shared(
             program_out,
             program_hdr,
             preview_out,
-            publisher: publisher.clone(),
+            preview_dropped: AtomicU64::new(0),
+            publisher: Mutex::new(publisher),
+            waiting: AtomicBool::new(cfg.secure.as_ref().is_some_and(|s| s.is_refusing())),
             mix_outs: Mutex::new(BTreeMap::new()),
             next_mix: AtomicU64::new(1),
         },
@@ -244,6 +289,8 @@ fn new_shared(
             preview_mixer: Mixer::new(rate, 2, "switcher preview"),
             #[cfg(feature = "card")]
             card: Mutex::new(None),
+            #[cfg(feature = "card")]
+            card_change: Mutex::new(()),
         },
         routing: RoutingParts {
             routed: Arc::default(),
@@ -286,6 +333,7 @@ fn new_shared(
             scene_parts: Default::default(),
             worst: Mutex::new(Worst::default()),
         },
+        alive,
         cfg,
     })
 }
@@ -422,8 +470,12 @@ impl Switcher {
     /// start. Unless [`SwitcherConfig::secure`] was given, the connections opened from now
     /// on have the site's encryption and Discovery Server: new inputs, inputs coming into
     /// use, and those that aren't connected. One connected now is left as it is until it is
-    /// opened again. The outputs' encryption and the machine's sound rate stay as they
-    /// are until the next start. False when it has a Node already (nothing done).
+    /// opened again. Outputs that take no receiver because the Node hadn't answered
+    /// ([`waits_for_node`](Self::waits_for_node)) take its encryption now and let receivers
+    /// in, with nothing that runs interrupted; those started otherwise keep theirs until the
+    /// next start, as the machine's sound rate does. When they can't take it (the log says
+    /// why) they go on refusing: give it a Node again to try once more. False when it has a
+    /// Node already (nothing else is done).
     pub fn attach_node(&self, node: Arc<idn_open_protocol::node::Node>) -> bool {
         let sh = &self.shared;
         let secure = node.secure_config();
@@ -432,24 +484,64 @@ impl Switcher {
             .as_ref()
             .and_then(|e| e.node_machine())
             .and_then(|m| m.discovery_server);
-        {
+        let waits = sh.waits_for_node();
+        let first = {
             let mut n = sh.routing.node.lock_ok();
-            if n.is_some() {
+            let first = n.is_none();
+            if !first && !waits {
                 return false;
             }
-            *sh.routing.late.lock_ok() = Some(LateSite { secure, discovery });
-            *n = Some(node.clone());
+            // (The first Node's stays: that one is kept.)
+            sh.routing
+                .late
+                .lock_ok()
+                .get_or_insert(LateSite { secure, discovery });
+            if first {
+                *n = Some(node.clone());
+            }
+            first
+        };
+        if first {
+            if let Err(e) = start_routing(sh, &node) {
+                idn_open_protocol::log::log(&format!("switcher: no routable receiver: {e}"));
+            }
+            if sh.given_secure().is_none() {
+                reopen_waiting(sh);
+            }
+            idn_open_protocol::log::log(
+                "switcher: the IDN Node is here now: the site clock, the desks' sound feeds and the site's encryption for new connections through it",
+            );
         }
-        if let Err(e) = start_routing(sh, &node) {
-            idn_open_protocol::log::log(&format!("switcher: no routable receiver: {e}"));
+        if waits {
+            idn_open_protocol::log::log(&match secure_outputs(sh) {
+                Ok(()) => {
+                    "switcher: its outputs have the IDN Node's encryption now and take receivers"
+                        .to_owned()
+                }
+                Err(e) => format!("switcher: its outputs still take no receiver: {e}"),
+            });
         }
-        if sh.cfg.secure.is_none() {
-            reopen_waiting(sh);
-        }
-        idn_open_protocol::log::log(
-            "switcher: the IDN Node is here now: the site clock, the desks' sound feeds and the site's encryption for new connections through it (its outputs' encryption from the next start)",
-        );
-        true
+        bump(&mut sh.state.lock_ok(), &sh.changed);
+        first
+    }
+
+    /// Whether its outputs take no receiver because the IDN Node hasn't answered yet
+    /// ([`SwitcherConfig::secure`]); the state's `waiting_for_node`.
+    pub fn waits_for_node(&self) -> bool {
+        self.shared.waits_for_node()
+    }
+
+    /// The outputs given `secure` as [`attach_node`](Self::attach_node) gives them the Node's.
+    #[cfg(test)]
+    pub(crate) fn secure_outputs_with(
+        &self,
+        secure: idn_open_protocol::secure::SecureConfig,
+    ) -> io::Result<()> {
+        *self.shared.routing.late.lock_ok() = Some(LateSite {
+            secure,
+            discovery: None,
+        });
+        secure_outputs(&self.shared)
     }
 }
 
@@ -565,5 +657,100 @@ mod tests {
         .unwrap();
         t.join().unwrap();
         assert_eq!(rx.iter().collect::<Vec<i32>>(), [1, 2]);
+    }
+
+    /// A switcher whose Node hadn't answered says so and lets no receiver in unencrypted,
+    /// while its own connections are made as without one; one told to do without the Node
+    /// sends at once.
+    #[test]
+    fn a_switcher_without_its_node_takes_no_receiver() {
+        let shows = |secure| {
+            let sw = Switcher::start(SwitcherConfig {
+                name: "Waiting test".into(),
+                width: 320,
+                height: 180,
+                fps: (30, 1),
+                mdns: Some(false),
+                gpu: false,
+                secure,
+                ..Default::default()
+            })
+            .unwrap();
+            let st = sw.state();
+            assert!(sw.shared.site().0.is_none());
+            let port = sw.shared.outs.program_out.port();
+            let i = Input::open(InputConfig::new(&format!("127.0.0.1:{port}"))).unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
+            let mut seen = false;
+            while !seen && Instant::now() < until {
+                seen = matches!(
+                    i.recv(Duration::from_millis(100)),
+                    Some(InputEvent::Video(_) | InputEvent::Audio(_))
+                );
+            }
+            (st["waiting_for_node"].as_bool().unwrap(), seen)
+        };
+        let refusing = idn_open_protocol::secure::SecureConfig::refusing();
+        assert_eq!(shows(Some(refusing)), (true, false));
+        assert_eq!(shows(None), (false, true));
+    }
+
+    /// Once the Node answers, every output takes its encryption where it is: a receiver with
+    /// it is let in at the same port, one without is refused, an output made later has it too.
+    #[test]
+    fn a_waiting_switchers_outputs_take_the_nodes_encryption() {
+        use idn_open_protocol::secure::SecureConfig;
+        let sw = Switcher::start(SwitcherConfig {
+            name: "Late Node test".into(),
+            width: 320,
+            height: 180,
+            fps: (30, 1),
+            mdns: Some(false),
+            gpu: false,
+            preview_output: true,
+            multiview_output: true,
+            secure: Some(SecureConfig::refusing()),
+            ..Default::default()
+        })
+        .unwrap();
+        sw.add_mix("Late mix", 320, 180).unwrap();
+        let before = sw.outputs();
+        assert_eq!(before.len(), 5);
+        // Nothing to encrypt with yet: they go on waiting.
+        assert!(sw.secure_outputs_with(SecureConfig::refusing()).is_err());
+        assert!(sw.waits_for_node());
+        let site = || {
+            let mut s = SecureConfig::new("St Mark's AV").unwrap();
+            s.require = true;
+            s
+        };
+        sw.secure_outputs_with(site()).unwrap();
+        assert!(!sw.waits_for_node());
+        assert_eq!(sw.state()["waiting_for_node"], false);
+        assert_eq!(sw.outputs(), before);
+        sw.add_mix("Later mix", 320, 180).unwrap();
+        let after = sw.outputs();
+        assert_eq!(after.len(), 6);
+        for (_, name, port) in &after {
+            let i = Input::open(InputConfig {
+                secure: Some(site()),
+                ..InputConfig::new(&format!("127.0.0.1:{port}"))
+            })
+            .unwrap();
+            idn_common::testing::wait_for(name, Duration::from_secs(20), || {
+                let _ = i.recv(Duration::from_millis(50));
+                i.stats().encrypted
+            });
+        }
+        let port = sw.program_output().port();
+        let plain = Input::open(InputConfig::new(&format!("127.0.0.1:{port}"))).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            let e = plain.recv(Duration::from_millis(100));
+            assert!(!matches!(
+                e,
+                Some(InputEvent::Video(_) | InputEvent::Audio(_))
+            ));
+        }
     }
 }

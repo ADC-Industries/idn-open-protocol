@@ -18,3 +18,7 @@ idn-cec = { path = "../idn-cec" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"
+
+[dev-dependencies]
+# The API's ports asked over HTTP and HTTPS, in its tests.
+idn-web = { path = "../idn-web", features = ["http-client"] }

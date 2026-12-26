@@ -1,7 +1,10 @@
 //! IPv4 interface enumeration, so mDNS can be sent on every interface explicitly
 //! instead of relying on a multicast route.
 
+use idn_common::sync::LockOk as _;
 use std::net::Ipv4Addr;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Interface {
@@ -111,6 +114,73 @@ fn netmask(prefix: u8) -> Ipv4Addr {
     }
 }
 
+/// The interfaces are looked at again this often (a cable plugged in, a late DHCP address,
+/// a VPN).
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+
+/// The interfaces as last looked at, and how many times they were.
+#[derive(Default)]
+struct Looked {
+    list: Vec<Interface>,
+    at: Option<Instant>,
+    looks: u64,
+}
+
+impl Looked {
+    /// Looked at again with `read`: when the last look is [`LOOK_EVERY`] old, or `at_once`.
+    fn look(&mut self, now: Instant, at_once: bool, read: impl FnOnce() -> Vec<Interface>) {
+        let old = |t| now.saturating_duration_since(t) >= LOOK_EVERY;
+        if at_once || self.at.is_none_or(old) {
+            self.list = read();
+            self.at = Some(now);
+            self.looks += 1;
+        }
+    }
+}
+
+/// The program's one look at the interfaces, made by whoever asks when it is due.
+fn looked(at_once: bool) -> MutexGuard<'static, Looked> {
+    static LOOKED: Mutex<Looked> = Mutex::new(Looked {
+        list: Vec::new(),
+        at: None,
+        looks: 0,
+    });
+    let mut g = LOOKED.lock_ok();
+    g.look(Instant::now(), at_once, ipv4_multicast_interfaces);
+    g
+}
+
+/// [`ipv4_multicast_interfaces`] as the program last looked at them, at most 5 s ago: for
+/// those that follow them with a [`Watch`].
+pub fn watched() -> Vec<Interface> {
+    looked(false).list.clone()
+}
+
+/// Follows the interfaces for one thread of the program. All of them share one look, every
+/// 5 s, so each hears of a new interface at the same time. (Each looked by itself: a
+/// service was announced on a new interface up to a minute after the sources were.)
+#[derive(Debug)]
+pub struct Watch {
+    seen: u64,
+}
+
+impl Watch {
+    /// Looks at the interfaces at once, and follows them from here.
+    pub fn start() -> Watch {
+        Watch {
+            seen: looked(true).looks,
+        }
+    }
+
+    /// Whether they were looked at again since the last time this was asked: [`watched`] is
+    /// then to be compared with what is in use. (Not only when they changed: an interface
+    /// that couldn't be joined is tried again.) Cheap: asked at every turn of a loop.
+    pub fn due(&mut self) -> bool {
+        let looks = looked(false).looks;
+        std::mem::replace(&mut self.seen, looks) != looks
+    }
+}
+
 /// Whether `ip` is on one of this host's IPv4 subnets (or is loopback): a sender on the
 /// local link, as mDNS requires before answering by unicast (RFC 6762 §11).
 #[cfg(unix)]
@@ -161,6 +231,37 @@ pub fn is_on_link(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_interfaces_are_looked_at_when_due() {
+        let one = |a: u8| {
+            vec![Interface {
+                name: "eth0".into(),
+                addr: Ipv4Addr::new(192, 0, 2, a),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                loopback: false,
+            }]
+        };
+        let t = Instant::now();
+        let mut l = Looked::default();
+        l.look(t, false, || one(1));
+        assert_eq!((l.looks, &l.list), (1, &one(1)));
+        l.look(t + LOOK_EVERY / 2, false, || unreachable!("not due yet"));
+        l.look(t + LOOK_EVERY / 2, true, || one(2));
+        assert_eq!((l.looks, &l.list), (2, &one(2)));
+        // Counted from the last look, whoever made it.
+        l.look(t + LOOK_EVERY, false, || unreachable!("not due yet"));
+        l.look(t + LOOK_EVERY * 3 / 2, false, || one(3));
+        assert_eq!((l.looks, &l.list), (3, &one(3)));
+    }
+
+    #[test]
+    fn one_look_is_heard_by_every_watch() {
+        let (mut a, mut b) = (Watch::start(), Watch::start());
+        assert!(a.due(), "b looked");
+        let _c = Watch::start();
+        assert!(a.due() && b.due());
+    }
 
     #[test]
     fn own_addresses_are_on_link_and_public_ones_are_not() {

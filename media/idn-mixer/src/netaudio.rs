@@ -19,6 +19,7 @@
 use idn_common::netrings::{Claim, LEN, Place, Rings, Tick, media_at};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 /// Samples of `n` milliseconds at the desk's rate `hz` (§N.40).
@@ -63,9 +64,81 @@ pub struct NetAudioConfig {
     pub outputs: Option<usize>,
 }
 
+/// What a look for the device's rings found.
+enum Found {
+    Rings(Rings),
+    /// Its rings run at another rate than the desk.
+    OtherRate,
+}
+
+/// The device's rings as its `file` says, for a desk at `rate` Hz; `refused`: the file last
+/// refused for its rate, not opened again until the device makes new ones (a share
+/// request, a map of up to 256 MB and its unmap, five times a second).
+fn look(file: &std::path::Path, rate: u32, refused: &mut Option<String>) -> Option<Found> {
+    let text = std::fs::read_to_string(file).ok()?;
+    if refused.as_ref().is_some_and(|r| *r == text) {
+        return Some(Found::OtherRate);
+    }
+    let found = Rings::open(&text).ok()?;
+    if found.rate() != rate {
+        *refused = Some(text);
+        return Some(Found::OtherRate);
+    }
+    Some(Found::Rings(found))
+}
+
+/// Looks for the rings on a thread of its own while the desk has none, and lets go of old
+/// ones there. It ends with the desk's side ([`NetAudio`]).
+struct Finder {
+    /// `None`: look now; else rings to let go of.
+    ask: SyncSender<Option<Rings>>,
+    found: Receiver<Option<Found>>,
+    /// A look is asked for and not taken up yet.
+    asked: std::cell::Cell<bool>,
+}
+
+impl Finder {
+    fn start(file: PathBuf, rate: u32) -> std::io::Result<Finder> {
+        let (ask, asked) = sync_channel::<Option<Rings>>(2);
+        let (tell, found) = sync_channel(1);
+        std::thread::Builder::new()
+            .name("idn-mixer-net-look".into())
+            .spawn(move || {
+                let mut refused = None;
+                for old in asked {
+                    if old.is_none() && tell.send(look(&file, rate, &mut refused)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Finder {
+            ask,
+            found,
+            asked: std::cell::Cell::new(false),
+        })
+    }
+
+    /// What the look asked for before found, if it is done; else another is asked for.
+    fn found(&self) -> Option<Found> {
+        let done = self.found.try_recv().ok();
+        if done.is_some() {
+            self.asked.set(false);
+        }
+        let done = done.flatten();
+        if done.is_none() && !self.asked.get() {
+            self.asked.set(self.ask.try_send(None).is_ok());
+        }
+        done
+    }
+
+    fn let_go(&self, old: Rings) {
+        let _ = self.ask.try_send(Some(old));
+    }
+}
+
 /// The desk's side of the rings, used on its clock thread: nothing here blocks or
-/// allocates once the rings are open (opening is tried once a second, off the block's
-/// path in time: a failed look takes microseconds).
+/// allocates once the rings are open (they are looked for and opened on another thread,
+/// [`NetAudio::looked_for_apart`]).
 pub struct NetAudio {
     cfg: NetAudioConfig,
     block: usize,
@@ -92,8 +165,9 @@ pub struct NetAudio {
     /// block it comes down a step (one slow block kept it up for good).
     extra_since: Instant,
     state: &'static str,
-    /// The rings' descriptor last refused for its rate.
+    /// The rings' descriptor last refused for its rate (without `finder`).
     refused: Option<String>,
+    finder: Option<Finder>,
 }
 
 /// How long without a late block before the added lead comes down a step (as a lane's
@@ -120,7 +194,19 @@ impl NetAudio {
             extra_since: Instant::now(),
             state: "waiting for the device",
             refused: None,
+            finder: None,
         }
+    }
+
+    /// The rings looked for on a thread of its own, not at the block that misses them.
+    pub fn looked_for_apart(mut self) -> NetAudio {
+        match Finder::start(self.rings_file(), self.rate) {
+            Ok(f) => self.finder = Some(f),
+            Err(e) => idn_open_protocol::log::log(&format!(
+                "mixer: network audio: looking for the device on the desk's own clock: {e}"
+            )),
+        }
+        self
     }
 
     /// Where the device says its rings are.
@@ -142,14 +228,16 @@ impl NetAudio {
             if b != self.beats.0 {
                 self.beats = (b, now);
             } else if now.duration_since(self.beats.1) > Duration::from_millis(500) {
-                self.rings = None;
+                let gone = self.rings.take();
+                if let (Some(f), Some(r)) = (&self.finder, gone) {
+                    f.let_go(r);
+                }
                 self.state = "waiting for the device";
             }
         }
         if self.rings.is_none() {
             // Looked for five times a second (once a second added up to a second to the
-            // device's return: sound back 3.15 s after its start, a lab check); a small
-            // file read while there is none.
+            // device's return): a small file read while there is none.
             if self
                 .looked
                 .is_some_and(|t| now.duration_since(t) < Duration::from_millis(200))
@@ -157,19 +245,19 @@ impl NetAudio {
                 return None;
             }
             self.looked = Some(now);
-            let text = std::fs::read_to_string(self.rings_file()).ok()?;
-            // Rings refused for their rate aren't opened again (a share request, a map
-            // of up to 256 MB and its unmap, on this thread, five times a second; a bug
-            // run) until the device makes new ones.
-            if self.refused.as_ref().is_some_and(|r| *r == text) {
-                return None;
-            }
-            let found = Rings::open(&text).ok()?;
-            if found.rate() != rate {
-                self.state = "the device runs at another sample rate than the desk";
-                self.refused = Some(text);
-                return None;
-            }
+            let found = match &self.finder {
+                None => look(&self.rings_file(), rate, &mut self.refused),
+                // (Asked for, and taken up at a later block: a file is never read on the
+                // desk's clock.)
+                Some(f) => f.found(),
+            };
+            let found = match found? {
+                Found::Rings(r) => r,
+                Found::OtherRate => {
+                    self.state = "the device runs at another sample rate than the desk";
+                    return None;
+                }
+            };
             self.beats = (found.device_beats(), now);
             // The desk's channels, said before its first beat (the device reads them once
             // the beat moves).
@@ -264,7 +352,7 @@ impl NetAudio {
                 self.extra = extra;
                 // Said as it moves (eight times at most): what the sound's way through
                 // the desk grew by, and why.
-                idn_open_protocol::log::log(&format!(
+                crate::said::say(format!(
                     "mixer: network audio: a block reached the device late; writing {} ms further ahead from now on",
                     extra / step(rate)
                 ));
@@ -272,7 +360,7 @@ impl NetAudio {
         } else if self.extra > 0 && self.extra_since.elapsed() >= EXTRA_DECAY {
             self.extra -= step(rate).min(self.extra);
             self.extra_since = Instant::now();
-            idn_open_protocol::log::log(&format!(
+            crate::said::say(format!(
                 "mixer: network audio: no late block for 10 minutes; writing {} ms ahead of the usual now",
                 self.extra / step(rate)
             ));

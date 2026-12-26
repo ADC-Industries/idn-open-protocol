@@ -8,11 +8,13 @@
 //! the site's tokens for the engine `display` only.
 
 pub mod api;
+mod files;
 mod run;
 mod state;
 mod tv;
 mod typed;
 
+use files::Files;
 use state::event_words;
 #[cfg(test)]
 use state::size_and_drop_problems;
@@ -28,23 +30,34 @@ pub fn is_picture(path: &Path) -> bool {
 pub use tv::{NO_CEC, TV_EVERY, TV_STEPS_MOST, TvAsk, TvAt, TvAudio, TvPower, TvSeen, TvView};
 pub use typed::{Command, ScreenRef, TvMuteAsk, TvPowerAsk, TvToggle, TvVolumeAsk};
 
+use idn_common::code::Refusal;
+use idn_common::fsutil::{Unread, read_or_busy};
 use idn_common::sync::LockOk as _;
 use idn_display_proto::proto::{
     FromChild, Idle, ScreenInfo, Settings, Show, State, Status, ToChild,
 };
 use idn_web::audit::Audit;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// A screen's saved settings, when their files were looked for, and what they resolved to.
 type Resolved = (Settings, Instant, Settings);
 
-/// A thumbnail as it came back: when, and the JPEG or why not.
-type Thumb = (Instant, Result<Vec<u8>, String>);
+/// What a screen showed ([`Service::thumbnail`]), and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumbnail {
+    pub jpeg: Vec<u8>,
+    /// When the screen gave it (ms since 1970).
+    pub at_ms: u64,
+}
+
+/// A thumbnail as it came back: when, and it or why not.
+type Thumb = (Instant, Result<Thumbnail, String>);
 
 /// The screens' saved feeds and settings.
 pub const FILE: &str = "screens.json";
@@ -69,6 +82,14 @@ const THUMBNAIL_WAIT: Duration = Duration::from_secs(5);
 const THUMBNAIL_EVERY: Duration = Duration::from_secs(1);
 /// The answer to a thumbnail over the limit with none kept yet.
 pub const THUMBNAIL_BUSY: &str = "the screen is busy with a thumbnail; try again in a second";
+/// How long a screen's process may say nothing (it says its status each second) before it
+/// counts as hung: ended, and started again as one that stopped. Before its window is up it
+/// has longer (the GPU's driver, a slow disk).
+const SILENT_MOST: Duration = Duration::from_secs(15);
+const START_MOST: Duration = Duration::from_secs(60);
+/// Looks at the screens further apart than this (the computer slept, a listing that took
+/// long): what the processes said isn't judged by the time between.
+const LOOKS_APART: Duration = Duration::from_secs(5);
 /// How often the sound cards are listed again.
 const CARDS_EVERY: Duration = Duration::from_secs(60);
 /// The window dropped pictures are counted over, and how many in it make a problem.
@@ -151,6 +172,8 @@ struct Running {
     sent_settings: Option<Settings>,
     /// The saved settings last resolved.
     resolved: Option<Resolved>,
+    /// When it last said something (its start counts).
+    heard: Instant,
     /// Its screen and GPU once its window is up.
     ready: Option<(ScreenInfo, String)>,
     status: Option<Status>,
@@ -162,10 +185,20 @@ struct Running {
     thumb_out: Option<(u64, Instant)>,
     /// When it was last asked for a thumbnail, and the last good one it sent.
     thumb_at: Option<Instant>,
-    thumb_last: Option<Vec<u8>>,
+    thumb_last: Option<Thumbnail>,
 }
 
 impl Running {
+    /// Why it counts as hung at `now`, if it does.
+    fn silent(&self, now: Instant) -> Option<String> {
+        let quiet = now.saturating_duration_since(self.heard);
+        let (most, what) = match self.ready {
+            Some(_) => (SILENT_MOST, "stopped answering"),
+            None => (START_MOST, "didn't come up"),
+        };
+        (quiet >= most).then(|| format!("the screen's process {what} ({} s)", quiet.as_secs()))
+    }
+
     /// Whether a new thumbnail may be asked of it at `now`: none still out (an unanswered
     /// one counts until [`THUMBNAIL_WAIT`]) and [`THUMBNAIL_EVERY`] since the last.
     fn may_thumb(&self, now: Instant) -> bool {
@@ -202,8 +235,19 @@ struct Inner {
     /// The sound cards, and when they were listed.
     cards: Option<Vec<Value>>,
     cards_at: Option<Instant>,
+    /// Their listing under way, on a thread of its own.
+    cards_coming: Option<Receiver<Option<Vec<Value>>>>,
+    /// The last look at the screens ([`Service::tend`]).
+    tended: Option<Instant>,
     /// The network API turned off (`lan`), kept in `service.json`.
     lan_off: bool,
+    /// Whether [`FILE`] and [`SERVICE_FILE`] couldn't be read: `saved` and `lan_off` aren't
+    /// what is saved then.
+    saved_unread: Unread,
+    own_unread: Unread,
+    /// The two found damaged and set aside, as said in the log, until the next save.
+    saved_lost: Option<String>,
+    own_lost: Option<String>,
     /// Each screen's TV as last asked (screens with HDMI-CEC only).
     tv: BTreeMap<String, TvView>,
 }
@@ -226,7 +270,13 @@ impl Default for Inner {
             event_seq: 0,
             cards: None,
             cards_at: None,
+            cards_coming: None,
+            tended: None,
             lan_off: false,
+            saved_unread: Unread::default(),
+            own_unread: Unread::default(),
+            saved_lost: None,
+            own_lost: None,
             tv: BTreeMap::new(),
         }
     }
@@ -238,6 +288,11 @@ fn list_waits() -> idn_common::backoff::Backoff {
 }
 
 impl Inner {
+    /// As [`Service::lan_off`].
+    fn lan_closed(&self) -> bool {
+        self.lan_off || self.own_unread.is()
+    }
+
     /// The wait before the next listing.
     fn list_wait(&self) -> Duration {
         self.list_waits.current().unwrap_or(LIST_EVERY)
@@ -326,15 +381,17 @@ struct ServiceFile {
 /// The display service.
 pub struct Service {
     dir: PathBuf,
-    /// The machine's media folder (the site's library): logos and slides may be there.
-    media: Option<PathBuf>,
-    driver: Box<dyn Driver>,
+    /// The screens' logos and slides, in the machine's media folder (the site's library) or
+    /// the state folder.
+    files: Arc<Files>,
+    driver: Arc<dyn Driver>,
     inner: Mutex<Inner>,
     /// Bumped at every change worth sending (not the figures), always with `inner` held,
     /// so the state read under it carries the version it was read at.
     version: idn_common::sync::Version,
     pub audit: Arc<Audit>,
-    /// Site-signed tokens (engine `display`), with a Node.
+    /// Site-signed tokens (engine `display`); `None`: no site for this service at all. A
+    /// check whose keys come later refuses every token until then.
     pub tokens: Option<Arc<idn_web::TokenCheck>>,
     pub lan: Option<idn_web::PasswordGate>,
     /// Thumbnails come back by id, with when (one answered after its asker gave up
@@ -349,33 +406,36 @@ pub struct Service {
     /// The failure events to the Site Manager's log through the Node (idn-node.md §N.41),
     /// rate-limited; its sink set by whoever runs the service.
     pub log: idn_web::problems::LogForward,
-    /// Called before each look for a logo's or slideshow's files on the disk.
-    #[cfg(test)]
-    on_look: Mutex<Option<tests::OnLook>>,
 }
 
-/// `logo.png`, `logo.jpg` or `logo.jpeg` in `dir`, if there.
-fn logo_in(dir: &Path) -> Option<PathBuf> {
-    ["logo.png", "logo.jpg", "logo.jpeg"]
-        .iter()
-        .map(|n| dir.join(n))
-        .find(|p| p.is_file())
-}
-
-/// A saved file of the service's: its default when there is none; one that can't be read
-/// is set aside (`NAME.bad-SECS-PID-N`) and said.
-fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
-    idn_common::fsutil::load_json(path)
-        .unwrap_or_else(|e| {
+/// A saved file of the service's: `None` when there is none, or it was damaged (set aside,
+/// `NAME.bad-SECS-PID-N`, said, and what was said put in `lost`). The error: it can't be
+/// read now.
+fn load<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    lost: &mut Option<String>,
+) -> Result<Option<T>, Refusal> {
+    let mut said = None;
+    let read = read_or_busy(
+        path,
+        |e| {
             eprintln!("idn-display: {e}");
-            None
-        })
-        .unwrap_or_default()
+            said = Some(e.to_owned());
+        },
+        |b| serde_json::from_slice(b).ok(),
+    )?;
+    if said.is_some() {
+        *lost = said;
+    }
+    Ok(read)
 }
 
 impl Service {
     /// The service with its state in `dir` (made if missing), its screens' feeds and
-    /// settings read back from it.
+    /// settings read back from it. `media`: the machine's media folder, if known already
+    /// ([`set_media`](Self::set_media)). `tokens`: how the site's tokens are checked; its keys
+    /// may come later (a Node not running yet): until then it refuses every token, and
+    /// [`api::serve`] opens the network port once they are there.
     pub fn new(
         dir: &Path,
         media: Option<PathBuf>,
@@ -383,16 +443,22 @@ impl Service {
         tokens: Option<Arc<idn_web::TokenCheck>>,
     ) -> Arc<Service> {
         let _ = std::fs::create_dir_all(dir);
-        // (A damaged file is set aside and said, never read as none and saved over.)
-        let saved: BTreeMap<String, Saved> = load(&dir.join(FILE));
-        let own: ServiceFile = load(&dir.join(SERVICE_FILE));
+        // (A file that can't be read is read again later, never taken as none and saved over.)
+        let (mut saved_lost, mut own_lost) = (None, None);
+        let (saved, saved_unread) = Unread::start(load(&dir.join(FILE), &mut saved_lost));
+        let (own, own_unread): (ServiceFile, _) =
+            Unread::start(load(&dir.join(SERVICE_FILE), &mut own_lost));
         Arc::new(Service {
             dir: dir.to_owned(),
-            media,
-            driver,
+            files: Files::new(dir, media),
+            driver: Arc::from(driver),
             inner: Mutex::new(Inner {
                 saved,
                 lan_off: own.lan_off,
+                saved_unread,
+                own_unread,
+                saved_lost,
+                own_lost,
                 ..Default::default()
             }),
             version: idn_common::sync::Version::at(1),
@@ -409,8 +475,6 @@ impl Service {
             stop: AtomicBool::new(false),
             tv_soon: Mutex::default(),
             log: Default::default(),
-            #[cfg(test)]
-            on_look: Mutex::default(),
         })
     }
 
@@ -434,6 +498,19 @@ impl Service {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// The machine's media folder is `media` from now on (learned after the start, or
+    /// moved): the logos and slideshows of the screens are looked for in it within
+    /// seconds, and settings naming its files are taken.
+    pub fn set_media(&self, media: Option<PathBuf>) {
+        self.files.set_media(media);
+        self.changed();
+    }
+
+    /// Something in the state changed outside a command: its readers are told.
+    fn changed(&self) {
+        self.bump(&mut self.inner.lock_ok());
     }
 
     /// The state folder.
@@ -493,6 +570,44 @@ impl Service {
         self.version.wait_past(after, timeout)
     }
 
+    /// Before a change of the screens' feeds and settings: `screens.json` read again if it
+    /// couldn't be; refused while it can't be (the change would be saved over every
+    /// screen's).
+    fn screens_known(&self) -> Result<(), Refusal> {
+        let mut g = self.inner.lock_ok();
+        let g = &mut *g;
+        let kept = g
+            .saved_unread
+            .again(|| load(&self.dir.join(FILE), &mut g.saved_lost))?;
+        self.screens_taken_up(g, kept);
+        Ok(())
+    }
+
+    /// What `screens.json` holds, once it could be read: the screens started with it.
+    fn screens_taken_up(&self, g: &mut Inner, kept: Option<BTreeMap<String, Saved>>) {
+        if let Some(kept) = kept {
+            g.saved = kept;
+            g.list_soon();
+            self.bump(g);
+        }
+    }
+
+    /// [`Service::screens_known`] for `service.json`.
+    fn own_known(&self, g: &mut Inner) -> Result<(), Refusal> {
+        let own = g
+            .own_unread
+            .again(|| load(&self.dir.join(SERVICE_FILE), &mut g.own_lost))?;
+        self.own_taken_up(g, own);
+        Ok(())
+    }
+
+    fn own_taken_up(&self, g: &mut Inner, own: Option<ServiceFile>) {
+        if let Some(own) = own {
+            g.lan_off = own.lan_off;
+            self.bump(g);
+        }
+    }
+
     /// `screens.json` written; why not, for the command to answer (a
     /// change that only lived in memory was answered OK and gone after a restart).
     fn save(&self, g: &Inner) -> Result<(), String> {
@@ -513,6 +628,8 @@ impl Service {
                 Some(o) => g.saved.insert(name.to_owned(), o),
                 None => g.saved.remove(name),
             };
+        } else {
+            g.saved_lost = None;
         }
         done
     }
@@ -540,96 +657,18 @@ impl Service {
         }
     }
 
-    /// `path` if it is inside the state folder or the media folder (a logo or a slide:
-    /// no other file of this machine may be shown, or read back as a thumbnail).
-    /// (Looks at the disk: never with `inner` held.)
-    /// A logo is a file, a slideshow a folder: either is taken (
-    /// the shared check, `idn_common::fsutil`). Relative paths are in the
-    /// media folder (the state folder without one).
-    fn allowed(&self, path: &str) -> Result<PathBuf, String> {
-        use idn_common::fsutil::{dir_inside, file_inside};
-        self.looking();
-        let base = self.media.as_deref().unwrap_or(&self.dir);
-        let given = Path::new(path.trim());
-        let roots: Vec<PathBuf> = [Some(self.dir.clone()), self.media.clone()]
-            .into_iter()
-            .flatten()
-            .collect();
-        if let Some(real) =
-            file_inside(&roots, given, Some(base)).or_else(|| dir_inside(&roots, given, Some(base)))
-        {
-            return Ok(real);
-        }
-        // (An absolute path joined stays itself.)
-        let p = base.join(given);
-        // (A network path isn't touched even for the message.)
-        if !idn_common::fsutil::on_network(&p)
-            && let Err(e) = p.canonicalize()
-        {
-            return Err(format!("{}: {e}", p.display()));
-        }
-        Err(format!(
-            "{}: a file in the media folder{} or the service's folder ({})",
-            p.display(),
-            self.media
-                .as_deref()
-                .map(|m| format!(" ({})", m.display()))
-                .unwrap_or_default(),
-            self.dir.display()
-        ))
-    }
-
-    /// Tells the tests that the disk is about to be looked at.
-    fn looking(&self) {
-        #[cfg(test)]
-        {
-            let look = self.on_look.lock_ok().clone();
-            if let Some(look) = look {
-                look();
-            }
-        }
-    }
-
-    /// The settings as the screen's process gets them: the logo (or the site's) and the
-    /// slideshow's folder as full paths. (Looks at the disk: never with `inner` held.)
-    fn resolved(&self, s: &Settings) -> Settings {
-        self.looking();
-        let mut s = s.clone();
-        // (The TV's adapter is the service's: not the process's.)
-        s.cec.clear();
-        let f = &mut s.fallback;
-        f.logo = if f.logo.trim().is_empty() {
-            self.media
-                .as_deref()
-                .and_then(logo_in)
-                .or_else(|| logo_in(&self.dir))
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        } else {
-            self.allowed(&f.logo)
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        };
-        if !f.slideshow.trim().is_empty() {
-            f.slideshow = self
-                .allowed(&f.slideshow)
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-        }
-        s
-    }
-
     /// Runs a command (the API's, the push channel's) for `by` (as the audit says them:
     /// kept as who set a feed): its answer, or why not.
-    pub fn command_by(&self, cmd: &str, body: &Value, by: &str) -> Result<Value, String> {
+    pub fn command_by(&self, cmd: &str, body: &Value, by: &str) -> Result<Value, Refusal> {
         let c: Command = serde_json::from_value(json!({"cmd": cmd, "body": body}))
             .map_err(|e| format!("{cmd}: {e}"))?;
         self.run_by(c, by)
     }
 
-    /// Whether the network API is turned off (`lan`).
+    /// Whether the network API is turned off (`lan`), or there is no telling (its file
+    /// can't be read now: off until it is, not on again by itself).
     pub fn lan_off(&self) -> bool {
-        self.inner.lock_ok().lan_off
+        self.inner.lock_ok().lan_closed()
     }
 
     /// The screens listed again, outside the lock (listing starts a program).
@@ -642,25 +681,8 @@ impl Service {
             return;
         }
         let listed = self.driver.list();
-        let cards_due = self
-            .inner
-            .lock_ok()
-            .cards_at
-            .is_none_or(|t| t.elapsed() >= CARDS_EVERY);
-        let cards = if cards_due {
-            self.driver.sound_cards()
-        } else {
-            None
-        };
         let mut g = self.inner.lock_ok();
         g.listed_at = Some(Instant::now());
-        if cards_due {
-            g.cards_at = Some(Instant::now());
-            if cards.is_some() && cards != g.cards {
-                g.cards = cards;
-                self.bump(&mut g);
-            }
-        }
         // (Listing starts a program: with no screens, or it failing the same way, less and
         // less often; every [`LIST_EVERY`] while there are screens, to see one plugged in
         // or out, and again after the listing changed.)
@@ -694,12 +716,61 @@ impl Service {
         }
     }
 
+    /// The sound cards listed every [`CARDS_EVERY`], on a thread of their own, one listing at
+    /// a time, taken in at a later look: a sound system that didn't answer stopped the
+    /// thread that looks after every screen.
+    fn list_cards(&self) {
+        let mut g = self.inner.lock_ok();
+        if let Some(rx) = &g.cards_coming {
+            let cards = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(c) => c,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            g.cards_coming = None;
+            g.cards_at = Some(Instant::now());
+            if cards.is_some() && cards != g.cards {
+                g.cards = cards;
+                self.bump(&mut g);
+            }
+            return;
+        }
+        if g.cards_at.is_some_and(|t| t.elapsed() < CARDS_EVERY) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let driver = self.driver.clone();
+        let started = std::thread::Builder::new()
+            .name("idn-display-cards".into())
+            .spawn(move || {
+                let _ = tx.send(driver.sound_cards());
+            });
+        match started {
+            Ok(_) => g.cards_coming = Some(rx),
+            Err(_) => g.cards_at = Some(Instant::now()),
+        }
+    }
+
+    /// `screen`'s process ended, or was ended (`why`): its last status kept, started again
+    /// after a wait.
+    fn stopped(&self, g: &mut Inner, screen: &str, why: String, now: Instant) {
+        if let Some(r) = g.running.remove(screen)
+            && let Some(st) = r.status
+        {
+            g.last.insert(screen.to_owned(), st);
+        }
+        g.failed_now(screen, why.clone(), now);
+        self.event(g, "stopped", screen, json!({"error": why}));
+        self.bump(g);
+    }
+
     /// The settings of the screens that have or are to have a process, resolved where they
     /// changed or [`RESOLVE_EVERY`] is over, by screen. The files are looked for outside the
-    /// lock: a media folder on a share that stopped answering held up every command and
-    /// the state.
+    /// lock and for a limited time ([`Files::look`]): a media folder on a share that stopped
+    /// answering held up every command and the state, then every screen that was to be
+    /// started or changed.
     fn resolve_due(&self) -> BTreeMap<String, Resolved> {
-        let due: Vec<(String, Settings)> = {
+        let due: Vec<(String, Settings, Option<Resolved>)> = {
             let g = self.inner.lock_ok();
             let now = Instant::now();
             g.screens
@@ -717,13 +788,16 @@ impl Service {
                         }),
                         None => !g.waits(&s.name, now),
                     };
-                    due.then(|| (s.name.clone(), given))
+                    let was = g.running.get(&s.name).and_then(|r| r.resolved.clone());
+                    due.then(|| (s.name.clone(), given, was))
                 })
                 .collect()
         };
+        let names: BTreeSet<String> = due.iter().flat_map(|(_, s, _)| files::names(s)).collect();
+        let found = self.files.look(&names);
         due.into_iter()
-            .map(|(name, given)| {
-                let out = self.resolved(&given);
+            .map(|(name, given, was)| {
+                let out = files::resolved(&given, &found, was.as_ref());
                 (name, (given, Instant::now(), out))
             })
             .collect()
@@ -733,10 +807,29 @@ impl Service {
     /// said.
     pub fn tend(&self) {
         self.relist();
+        self.list_cards();
         let mut looked = self.resolve_due();
         let mut g = self.inner.lock_ok();
         let g = &mut *g;
+        let kept = g
+            .saved_unread
+            .look(|| load(&self.dir.join(FILE), &mut g.saved_lost));
+        self.screens_taken_up(g, kept);
+        let own = g
+            .own_unread
+            .look(|| load(&self.dir.join(SERVICE_FILE), &mut g.own_lost));
+        self.own_taken_up(g, own);
         let now = Instant::now();
+        // (The computer slept, or the look before took long: the processes' silence counts
+        // from now.)
+        if g.tended
+            .replace(now)
+            .is_some_and(|t| now.duration_since(t) > LOOKS_APART)
+        {
+            for r in g.running.values_mut() {
+                r.heard = now;
+            }
+        }
         // (Identify over moves the state too: a long poll hears it.)
         let before = (g.identify.len(), g.test.len());
         g.identify.retain(|_, (t, _)| *t > now);
@@ -751,19 +844,12 @@ impl Service {
             .filter_map(|(k, r)| r.link.ended().map(|e| (k.clone(), e)))
             .collect();
         for (k, why) in ended {
-            if let Some(r) = g.running.remove(&k)
-                && let Some(st) = r.status
-            {
-                g.last.insert(k.clone(), st);
-            }
             let why = if why.is_empty() {
                 "the screen's process stopped".to_owned()
             } else {
                 why
             };
-            g.failed_now(&k, why.clone(), now);
-            self.event(g, "stopped", &k, json!({"error": why}));
-            self.bump(g);
+            self.stopped(g, &k, why, now);
         }
         // Wanted: a feed, or identify, on a screen that is there.
         let screens = g.screens.clone();
@@ -801,6 +887,7 @@ impl Service {
                                 sent_feed: None,
                                 sent_settings: None,
                                 resolved: None,
+                                heard: now,
                                 ready: None,
                                 status: None,
                                 sent_test: false,
@@ -871,11 +958,26 @@ impl Service {
             g.running.remove(&k);
             self.bump(g);
         }
+        // (Nor is one that isn't there failing, or lost.)
+        let there = |k: &String| screens.iter().any(|s| s.name == *k);
+        let before = (g.failed.len(), g.last.len());
+        g.failed.retain(|k, _| there(k));
+        g.last.retain(|k, _| there(k));
+        g.restart_waits.retain(|k, _| there(k));
+        if (g.failed.len(), g.last.len()) != before {
+            self.bump(g);
+        }
         // What the processes said.
         let names: Vec<String> = g.running.keys().cloned().collect();
         for name in names {
             let msgs = match g.running.get_mut(&name) {
-                Some(r) => r.link.recv(),
+                Some(r) => {
+                    let msgs = r.link.recv();
+                    if !msgs.is_empty() {
+                        r.heard = now;
+                    }
+                    msgs
+                }
                 None => continue,
             };
             for m in msgs {
@@ -904,6 +1006,10 @@ impl Service {
                             Some(e) => Err(e),
                             None => idn_common::text::unbase64(&jpeg)
                                 .filter(|j| j.starts_with(&[0xff, 0xd8]))
+                                .map(|jpeg| Thumbnail {
+                                    jpeg,
+                                    at_ms: idn_common::epoch::now().as_millis() as u64,
+                                })
                                 .ok_or_else(|| "the screen sent no picture".to_owned()),
                         };
                         // The screen may be asked again; a good one is kept for askers
@@ -923,6 +1029,10 @@ impl Service {
                         self.thumbs_ready.notify_all();
                     }
                 }
+            }
+            // Hung (its picture may stand, its status with it): ended, and started again.
+            if let Some(why) = g.running.get(&name).and_then(|r| r.silent(now)) {
+                self.stopped(g, &name, why, now);
             }
         }
     }
@@ -989,8 +1099,9 @@ impl Service {
     /// What the screen shows, `width` pixels wide, as a JPEG (from its process: what is
     /// on the screen, overlays and fallback included). At most one is asked of a screen at
     /// a time, and one each [`THUMBNAIL_EVERY`]; an asker over that gets the last one (at
-    /// the width it was asked at), or [`THUMBNAIL_BUSY`] with none yet.
-    pub fn thumbnail(&self, screen: &ScreenRef, width: u32) -> Result<Vec<u8>, String> {
+    /// the width it was asked at; its time says how old it is), or [`THUMBNAIL_BUSY`] with
+    /// none yet.
+    pub fn thumbnail(&self, screen: &ScreenRef, width: u32) -> Result<Thumbnail, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut g = self.inner.lock_ok();

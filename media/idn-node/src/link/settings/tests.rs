@@ -424,6 +424,77 @@ fn a_bad_settings_document_is_neither_shown_nor_written_over() {
     write_text(&d, "m", "[health]\nprocesses = []\n", None).unwrap();
 }
 
+/// A module file that can't be read (a folder in its place), or isn't settings, is left out of
+/// a backup with why, and a restore that replaces leaves it, and a settings document left out,
+/// alone.
+#[test]
+fn what_a_backup_leaves_out_a_restore_leaves_alone() {
+    let d = tmp("backup-left-out");
+    write_text(&d, "good", "[health]\nprocesses = []\n", None).unwrap();
+    let m = d.join("modules");
+    std::fs::create_dir(m.join("folder.toml")).unwrap();
+    std::fs::write(m.join("broken.toml"), "password = \"hunter2\nx = 1\n").unwrap();
+    std::fs::write(m.join("wrong.toml"), "[[modbus]]\nname = 1\n").unwrap();
+    std::fs::write(d.join("node.toml"), "name = \"BOOTH\n").unwrap();
+    let b = backup(&d);
+    assert!(!b.to_string().contains("hunter2"), "{b}");
+    let names = |k: &str| {
+        let o = b[k].as_object().unwrap();
+        o.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(names("files"), ["good"]);
+    let mut left_out = names("left_out");
+    left_out.sort();
+    assert_eq!(left_out, ["broken", "folder", "node", "wrong"]);
+    // On a machine where they are good, and one file the backup never saw.
+    let e = tmp("restore-left-out");
+    let text = "[health]\nprocesses = [\"a.exe\"]\n";
+    for n in ["node", "broken", "wrong", "other"] {
+        write_text(&e, n, text, None).unwrap();
+    }
+    restore(&e, &b, true, None).unwrap();
+    let left: Vec<String> = list(&e).into_iter().map(|f| f.name).collect();
+    assert_eq!(left, ["node", "broken", "good", "wrong"]);
+    let node = std::fs::read_to_string(e.join("node.toml")).unwrap();
+    assert!(node.contains("a.exe"), "{node}");
+}
+
+/// The endpoint that asks for no login isn't set to an address the network reaches, however
+/// the setting comes; the one there stays.
+#[test]
+fn an_open_endpoint_for_the_network_is_refused() {
+    let d = tmp("mqtt-loopback");
+    let on = |at: &str| format!("[mqtt]\nenabled = true\nloopback = \"{at}\"\n");
+    write_text(&d, "plant", &on("127.0.0.1:1885"), None).unwrap();
+    for at in ["0.0.0.0:1883", "192.168.1.20:1883"] {
+        let form = json!({"mqtt": {"enabled": true, "loopback": at}});
+        let backup = json!({"idn_settings": 1, "files": {"plant": on(at)}});
+        for e in [
+            write_text(&d, "plant", &on(at), None).unwrap_err(),
+            write_text(&d, "node", &on(at), None).unwrap_err(),
+            write(&d, "plant", &form, None).unwrap_err(),
+            restore(&d, &backup, false, None).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("[mqtt] loopback"), "{e}");
+        }
+    }
+    let kept = crate::link::modules::load(&d).settings.mqtt.unwrap();
+    assert_eq!(kept.loopback.as_deref(), Some("127.0.0.1:1885"));
+}
+
+/// A restore that replaces and can't write one of its files (a folder in its place) has
+/// removed none of the machine's.
+#[test]
+fn a_restore_that_fails_removes_nothing() {
+    let d = tmp("restore-fails");
+    let text = "[health]\nprocesses = []\n";
+    write_text(&d, "mine", text, None).unwrap();
+    std::fs::create_dir(d.join("modules/new.toml")).unwrap();
+    let b = json!({"idn_settings": 1, "files": {"new": text}});
+    assert!(restore(&d, &b, true, None).is_err());
+    assert!(d.join("modules/mine.toml").is_file());
+}
+
 /// A backup's Node part is the machine's own values (`own.toml`), not the settings in
 /// effect: a value the active site pushed isn't taken as the machine's own.
 #[test]

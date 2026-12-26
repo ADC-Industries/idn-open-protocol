@@ -161,6 +161,7 @@ impl Worker {
             }
             self.look_for_router();
             self.release_due();
+            self.release_ring_sound(false);
             self.expire_mc();
             let msg = match self.next_message(&mut retry_at) {
                 Next::Message(m) => m,
@@ -243,12 +244,7 @@ impl Worker {
                 if self.session.ext.names().is_empty() {
                     return None;
                 }
-                let list = self
-                    .cfg
-                    .audio_channels
-                    .as_deref()
-                    .map(crate::ext::channel_list)
-                    .unwrap_or_default();
+                let list = crate::ext::channels_wanted(self.cfg.audio_channels.as_deref());
                 self.session.channels_requested = self.cfg.audio_channels.clone();
                 (kind::CONTROL, format!(r#"<x_idn_channels list="{list}"/>"#))
             }
@@ -285,12 +281,15 @@ impl Worker {
     /// How long to wait for the next thing to arrive, 50 ms at most.
     pub(super) fn longest_wait(&self) -> Duration {
         // With sync, wake up when the next held frame is due (§E.14.5); likewise for
-        // multicast messages waiting for a re-sent one (§E.17.6).
+        // multicast messages waiting for a re-sent one (§E.17.6), and ring sound held at
+        // the hand-over (§E.26).
+        let ring_sound = self.session.machine.as_ref().and_then(|m| m.held.as_ref());
         self.sync
             .as_ref()
             .and_then(|s| s.next_due())
             .into_iter()
             .chain(self.session.mc_seq.iter().filter_map(|q| q.next_deadline()))
+            .chain(ring_sound.map(|h| h.until))
             .min()
             .map_or(Duration::from_millis(50), |at| {
                 at.saturating_duration_since(Instant::now())
@@ -498,14 +497,12 @@ impl Worker {
             Incoming::Media(_, via, Ok(f), _) => Arrived::Frame(f, via, None),
             Incoming::Media(_, crate::squic::WRONG_TOKEN, Err(_), _) => {
                 // Someone with the site's credentials but not this session's media token
-                // (§E.8.4): end the session; the reconnect starts a new one.
+                // (§E.8.4): turned away, and the session goes on.
                 self.emit(InputEvent::Error(
-                    "secure QUIC: media with a wrong session token (possible attack): session closed".into(),
+                    "secure QUIC: media with a wrong session token (possible attack): turned away"
+                        .into(),
                 ));
-                // Ended for real, as for the other losses: the reconnect waits for no open
-                // connections, so the suspect session ran on.
-                self.end_session();
-                Arrived::Lost("secure QUIC media with a wrong session token".into())
+                Arrived::Nothing
             }
             Incoming::Media(k, via, Err(e), _) => {
                 self.queue.media_lost.add(k, 1);

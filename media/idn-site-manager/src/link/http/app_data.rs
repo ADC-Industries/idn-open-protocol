@@ -362,4 +362,40 @@ mod tests {
             b.stop().await;
         });
     }
+
+    /// An endpoint whose Voice couldn't start has it once what was in the way is gone, on the
+    /// same routes: the health says so meanwhile, with when the next try is, and what needs
+    /// Voice answers `not_running`.
+    #[test]
+    fn a_voice_that_starts_late_is_served_like_any() {
+        let d = idn_common::testing::TempDir::new("idn-sm-endpoint-voice-late");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        // (A folder where its database is to be.)
+        let in_the_way = d.join("voice").join("voice.redb");
+        std::fs::create_dir_all(&in_the_way).unwrap();
+        let a = rt.block_on(Endpoint::start(d.path().to_owned(), "key-of-a"));
+        let get = |path: &str| a.call("GET", path, &Value::Null);
+        let (_, health) = get("/api/health");
+        assert_eq!(health["voice_error"], "not_started", "{health}");
+        assert!(health["voice_retry_at_ms"].is_u64(), "{health}");
+        assert_eq!(get("/api/voice").1["enabled"], false);
+        for path in ["/api/voice/sessions", "/voice/api/channels"] {
+            assert_eq!(get(path).1["code"], "not_running", "{path}");
+        }
+        std::fs::remove_dir(&in_the_way).unwrap();
+        idn_common::testing::wait_for("Voice running", Duration::from_secs(60), || {
+            get("/api/voice").1["enabled"] == true
+        });
+        idn_common::testing::wait_for("its routes", Duration::from_secs(10), || {
+            get("/voice/api/channels").0 == 200
+        });
+        let (_, health) = get("/api/health");
+        assert!(health["voice_error"].is_null(), "{health}");
+        assert!(health["voice_retry_at_ms"].is_null(), "{health}");
+        rt.block_on(a.stop());
+    }
 }

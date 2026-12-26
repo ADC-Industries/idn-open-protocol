@@ -2,7 +2,7 @@
 //! off-site machines crosses on their machine link. Each `site.media` stream is handed
 //! to the gateway (`idn link serve`, a program of its own beside this one: a crash there
 //! drops media only), and each `site.trust` stream to the site's authority (a remote
-//! site's machines joining and keeping their membership, X.12.2).
+//! site's machines joining and keeping their membership, idn-node.md §N.14.2).
 
 use super::streams::Incoming;
 use super::*;

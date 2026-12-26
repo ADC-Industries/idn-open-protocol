@@ -125,6 +125,7 @@ impl Console {
                 "keepalive_ms": idn_iem::KEEPALIVE_MS,
                 "timeout_ms": hub.cfg.timeout.as_millis() as u64,
                 "token": "a site token for the desk, iem:<mix>, read or control (none from this machine)",
+                "join": "GET /api/v1/iem?client=<the phone's random id, 16 hex digits>: its keys",
             },
             "codec": codec,
             // The desk's part of the latency (§I.6): its block, the conversion to 48 kHz,
@@ -139,6 +140,23 @@ impl Console {
                 "phone_buffer_ms": 15,
             },
         })
+    }
+
+    /// The description with the keys of `who`'s phone session `client` (its id in hex) in
+    /// its `session`: `key` (that session's alone) and `flow_key` (the multicast copy's),
+    /// 64 hex digits each. Secrets: for the caller alone, over HTTPS from the network.
+    pub fn iem_join(&self, who: &idn_web::Who, client: &str) -> Result<Value, String> {
+        let hub = &self.shared.iem;
+        let id = u64::from_str_radix(client, 16)
+            .map_err(|_| "client: the phone's session id, in hex".to_owned())?;
+        let (key, flow_key) = hub
+            .join(who, id)
+            .inspect_err(|e| self.shared.audit_iem(who, "iem_subscribe", id, Some(e)))?;
+        let mut v = self.iem_description();
+        v["session"]["client"] = json!(format!("{id:016x}"));
+        v["session"]["key"] = json!(key.to_hex());
+        v["session"]["flow_key"] = json!(flow_key.to_hex());
+        Ok(v)
     }
 
     /// The phones' meters for `who` (the push channel's `iem_meters`, idn-iem.md

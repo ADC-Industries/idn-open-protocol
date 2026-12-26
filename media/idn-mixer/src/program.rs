@@ -10,6 +10,7 @@ use idn_web::{self as web, Handler, PasswordGate, Request, Response, serve};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 const USAGE: &str = "\
 usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N] [--latency MS] [--block 32|64|128|256] [--rate 44100|48000|96000] [--no-node]
@@ -32,6 +33,8 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   routing matrix routes onward.
   CLAP and VST3 plugins go on channels and buses as inserts; they run in the helper
   program idn-plugin-host (next to this one), started again if a plugin crashes it.
+  With no Node answering in 10 s, the desk runs but its outputs take no receiver: they
+  would be unencrypted. --no-node: no Node is asked, and they are.
   Its API is on http://127.0.0.1:PORT/api/v1/ (default 29214; the push channel
   GET /api/v1/events, a WebSocket); it has no UI of its own. With a password (8
   characters at least, a shorter one refused with a message; read from standard input with --lan-password -, or from the environment variable VAR) also
@@ -120,6 +123,9 @@ struct Args {
     /// The API's port on this machine.
     port: u16,
     use_node: bool,
+    /// `--no-node`: no Node asked, so nothing encrypted (an offline desk has no `use_node`
+    /// either, but takes the site's encryption for its endpoints).
+    no_node: bool,
     /// The recording's folder an offline desk starts on (`--offline`).
     offline: Option<std::path::PathBuf>,
     /// The state folder given (`--state`).
@@ -149,6 +155,7 @@ fn parse_args() -> Option<Args> {
         channels_given: false,
         port: idn_common::ports::DESK,
         use_node: true,
+        no_node: false,
         offline: None,
         state: None,
         mix: None,
@@ -202,7 +209,10 @@ fn parse_args() -> Option<Args> {
                 }
                 cfg.block = Some(b);
             }
-            "--no-node" => a.use_node = false,
+            "--no-node" => {
+                a.use_node = false;
+                a.no_node = true;
+            }
             "--recordings" => cfg.recordings = Some(it.value::<String>(&arg).into()),
             "--library" => cfg.library = Some(it.value::<String>(&arg).into()),
             "--tracks" => cfg.tracks = Some(it.value::<String>(&arg).into()),
@@ -414,19 +424,65 @@ fn one_clock(cfg: &ConsoleConfig) {
     }
 }
 
+/// How long the desk waits at its start for a Node that doesn't answer yet (both started
+/// with the machine, the desk first).
+const NODE_WAIT: Duration = Duration::from_secs(10);
+
+/// The machine's Node, asked again with growing waits for `wait` at the most (not at all
+/// where the Node is turned off for the program, `IDN_NODE=off`).
+fn connect_node(wait: Duration) -> std::io::Result<idn_open_protocol::node::Node> {
+    let until = std::time::Instant::now() + wait;
+    let mut waits =
+        idn_common::backoff::Backoff::new(Duration::from_millis(500), Duration::from_secs(4));
+    loop {
+        let e = match idn_open_protocol::node::Node::connect("idn-mixer") {
+            Ok(n) => return Ok(n),
+            Err(e) => e,
+        };
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || idn_open_protocol::node::endpoints().is_empty() {
+            return Err(e);
+        }
+        std::thread::sleep(waits.next().min(left));
+    }
+}
+
+/// The encryption of a desk whose Node didn't answer: its connections are refused, not
+/// left unencrypted (`engine::waiting_config`), and it is said once when the Node answers.
+/// `None` (unencrypted) where the Node is turned off for the program.
+fn without_node() -> Option<idn_open_protocol::secure::SecureConfig> {
+    if idn_open_protocol::node::endpoints().is_empty() {
+        return None;
+    }
+    eprintln!(
+        "idn-mixer: its outputs take no receiver until the desk starts again with the IDN \
+         Node running (--no-node: without one, and unencrypted)"
+    );
+    let _ = std::thread::Builder::new()
+        .name("idn-mixer-node-wait".into())
+        .spawn(|| {
+            while connect_node(Duration::from_secs(3600)).is_err() {}
+            eprintln!("idn-mixer: the IDN Node answers now: start the desk again to use it");
+        });
+    Some(crate::engine::waiting_config())
+}
+
 /// The desk's settings as the program completes them: the Node (and its trust), the state
 /// directory, the channel count set from the desk, the daily copies, the IEM flow's port,
 /// the network desk's recordings.
 fn complete_config(a: &mut Args) {
     let cfg = &mut a.cfg;
     if a.use_node {
-        match idn_open_protocol::node::Node::connect("idn-mixer") {
+        match connect_node(NODE_WAIT) {
             Ok(n) => {
                 let n = Arc::new(n);
                 cfg.secure = Some(n.secure_config());
                 cfg.node = Some(n);
             }
-            Err(e) => eprintln!("idn-mixer: no IDN Node ({e}): no inputs from the routing matrix"),
+            Err(e) => {
+                eprintln!("idn-mixer: no IDN Node ({e}): no inputs from the routing matrix");
+                cfg.secure = without_node();
+            }
         }
     }
     // (One folder of local mix versions for the machine's desks; a desk given a state
@@ -442,15 +498,21 @@ fn complete_config(a: &mut Args) {
     // An offline desk in a site: its API takes the site's tokens and its endpoints are
     // encrypted as the site's, both asked of the Node; nothing else of the Node's is
     // used (no inputs, no receiver, no registration).
-    if a.offline.is_some()
-        && let Ok(n) = idn_open_protocol::node::Node::connect("idn-mixer")
-    {
-        cfg.secure = Some(n.secure_config());
-        cfg.token_check = Some(
-            web::TokenCheck::builder("desk")
-                .membership(move || Some(n.enrollment().clone()))
-                .build(),
-        );
+    if a.offline.is_some() && !a.no_node {
+        match connect_node(Duration::ZERO) {
+            Ok(n) => {
+                cfg.secure = Some(n.secure_config());
+                cfg.token_check = Some(
+                    web::TokenCheck::builder("desk")
+                        .membership(move || Some(n.enrollment().clone()))
+                        .build(),
+                );
+            }
+            Err(e) => {
+                eprintln!("idn-mixer: no IDN Node ({e})");
+                cfg.secure = without_node();
+            }
+        }
     }
     // The channel count set from the desk (`channel_count`, §M.28), unless given here.
     if !a.channels_given
@@ -487,23 +549,20 @@ fn complete_config(a: &mut Args) {
 /// The Node's media folder, when it is the site's library and this program can write
 /// recordings in it (the Node may run as another user).
 fn node_library(n: &idn_open_protocol::node::Node) -> Option<std::path::PathBuf> {
-    let r = n
-        .request(idn_open_protocol::xml::Element::new("media"))
-        .ok()?;
-    if r.name != "media" || r.attr("library") != Some("true") {
-        return None;
-    }
-    let root = std::path::PathBuf::from(r.attr("dir").filter(|d| !d.is_empty())?);
-    let dir = root.join(idn_library::recording::FOLDER);
-    let probe = dir.join(".idn-mixer-probe");
-    let ok = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&probe, b""));
-    let _ = std::fs::remove_file(&probe);
-    match ok {
+    use idn_library::recording;
+    let root = recording::node_library(n).ok().flatten()?;
+    match recording::can_record_in(&root) {
         Ok(()) => Some(root),
+        // (Its disk not there now: recordings are refused until it is back, never made
+        // elsewhere unasked for good.)
+        Err(e) if idn_common::code::code_of(&e) == idn_common::code::Code::Busy => {
+            eprintln!("idn-mixer: the library {}: {e}", root.display());
+            Some(root)
+        }
         Err(e) => {
             eprintln!(
                 "idn-mixer: the library's {}: {e}: recordings go in the desk's folder",
-                dir.display()
+                root.join(recording::FOLDER).display()
             );
             None
         }
@@ -548,10 +607,17 @@ fn start_osc(
     port: Option<u16>,
     allow: Vec<std::net::IpAddr>,
 ) -> Option<crate::osc::Osc> {
+    let open = allow.is_empty();
     port.and_then(
         |port| match crate::osc::Osc::start(console.clone(), port, allow) {
             Ok(o) => {
                 println!("idn-mixer: OSC control on UDP port {}", o.port());
+                if open {
+                    eprintln!(
+                        "idn-mixer: OSC has no password: every machine on this network can move \
+                         the desk (--osc-allow IP,IP…: only those)"
+                    );
+                }
                 Some(o)
             }
             Err(e) => {

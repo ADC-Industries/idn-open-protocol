@@ -69,6 +69,10 @@ pub trait Bus {
     /// `msg` sent and taken by its receiver; with `reply`, the receiver's answer of that
     /// opcode (its bytes, the header first), [`REFUSED`] when it refused the question.
     fn send(&mut self, msg: &[u8], reply: Option<u8>) -> Result<Vec<u8>, String>;
+    /// The adapter is no more (unplugged): this bus answers nothing from now on.
+    fn gone(&self) -> bool {
+        false
+    }
 }
 
 /// A TV's power, as it says it.
@@ -342,10 +346,64 @@ pub enum Which {
     Device(PathBuf),
 }
 
-/// A TV on one adapter. Clones are the same TV; its asks go one at a time.
+/// The adapter `which` names now, opened.
+fn open_bus(which: &Which, name: &str) -> Result<Box<dyn Bus + Send>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let listed = |all: &[PathBuf]| {
+            let l: Vec<String> = all.iter().map(|p| p.display().to_string()).collect();
+            l.join(", ")
+        };
+        let path = match which {
+            Which::Device(p) => p.clone(),
+            Which::Auto => {
+                let mut all = linux::paths();
+                match all.len() {
+                    0 => return Err(NO_CEC.into()),
+                    1 => all.remove(0),
+                    _ => {
+                        return Err(format!(
+                            "this machine has several HDMI-CEC adapters: name a connector \
+                             or one of {}",
+                            listed(&all)
+                        ));
+                    }
+                }
+            }
+            Which::Connector(c) => match adapter_on(c, false) {
+                Found::At(p) => p,
+                Found::None => return Err(NO_CEC.into()),
+                Found::Err(e) => return Err(e),
+                Found::NotThis(all) => {
+                    return Err(format!(
+                        "no HDMI-CEC adapter says it is on {c}: name one of {}",
+                        listed(&all)
+                    ));
+                }
+            },
+        };
+        Ok(Box::new(Adapter::open(&path, name)?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (which, name);
+        Err(NO_CEC.into())
+    }
+}
+
+/// How a [`Tv`] opens its adapter again.
+type Reopen = dyn Fn() -> Result<Box<dyn Bus + Send>, String> + Send + Sync;
+
+/// A TV on one adapter. Clones are the same TV; its asks go one at a time. An adapter that
+/// was unplugged is looked for again at the next ask, as [`Tv::open`] looked for it: a USB one
+/// plugged in again may be another device (`/dev/cec1`), which [`Which::Device`] doesn't
+/// follow.
 #[derive(Clone)]
 pub struct Tv {
-    bus: Arc<Mutex<Box<dyn Bus + Send>>>,
+    /// None once the adapter is gone, until it is opened again.
+    bus: Arc<Mutex<Option<Box<dyn Bus + Send>>>>,
+    /// Opens it again (not a bus the host gave).
+    again: Option<Arc<Reopen>>,
     /// Whether the Audio System, not the TV, said the sound last (it is asked first).
     system_said: Arc<AtomicBool>,
 }
@@ -363,60 +421,44 @@ impl Tv {
         if name.is_empty() || name.len() > 14 || !name.is_ascii() {
             return Err("name: 1 to 14 plain characters".into());
         }
-        #[cfg(target_os = "linux")]
-        {
-            let listed = |all: &[PathBuf]| {
-                let l: Vec<String> = all.iter().map(|p| p.display().to_string()).collect();
-                l.join(", ")
-            };
-            let path = match which {
-                Which::Device(p) => p,
-                Which::Auto => {
-                    let mut all = linux::paths();
-                    match all.len() {
-                        0 => return Err(NO_CEC.into()),
-                        1 => all.remove(0),
-                        _ => {
-                            return Err(format!(
-                                "this machine has several HDMI-CEC adapters: name a connector \
-                                 or one of {}",
-                                listed(&all)
-                            ));
-                        }
-                    }
-                }
-                Which::Connector(c) => match adapter_on(&c, false) {
-                    Found::At(p) => p,
-                    Found::None => return Err(NO_CEC.into()),
-                    Found::Err(e) => return Err(e),
-                    Found::NotThis(all) => {
-                        return Err(format!(
-                            "no HDMI-CEC adapter says it is on {c}: name one of {}",
-                            listed(&all)
-                        ));
-                    }
-                },
-            };
-            Ok(Tv::on_bus(Adapter::open(&path, name)?))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = which;
-            Err(NO_CEC.into())
-        }
+        let name = name.to_owned();
+        Tv::reopened(Arc::new(move || open_bus(&which, &name)))
+    }
+
+    /// The TV on the bus `open` gives, asked for another once that one is gone.
+    fn reopened(open: Arc<Reopen>) -> Result<Tv, String> {
+        Ok(Tv {
+            bus: Arc::new(Mutex::new(Some(open()?))),
+            again: Some(open),
+            system_said: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// The TV on `bus`: another adapter than Linux's, or a test's.
     pub fn on_bus(bus: impl Bus + Send + 'static) -> Tv {
+        let bus: Box<dyn Bus + Send> = Box::new(bus);
         Tv {
-            bus: Arc::new(Mutex::new(Box::new(bus))),
+            bus: Arc::new(Mutex::new(Some(bus))),
+            again: None,
             system_said: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut dyn Bus) -> Result<T, String>) -> Result<T, String> {
-        let mut b = self.bus.lock().unwrap_or_else(|e| e.into_inner());
-        f(b.as_mut())
+        let mut kept = self.bus.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.is_none()
+            && let Some(again) = &self.again
+        {
+            *kept = Some(again()?);
+        }
+        let Some(bus) = kept.as_mut() else {
+            return Err(NO_CEC.into());
+        };
+        let done = f(bus.as_mut());
+        if self.again.is_some() && bus.gone() {
+            *kept = None;
+        }
+        done
     }
 
     /// Who is asked the sound first: who said it last.

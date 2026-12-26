@@ -126,6 +126,19 @@ pub(super) fn wait(
     Ok(())
 }
 
+/// The writers' shaders made once on `hand`'s device and let go
+/// ([`prepare_gpu`](crate::prepare_gpu)); what the device can't do, with why.
+pub(crate) fn prepare(hand: &idn_open_protocol::gpu::GpuHandIn) -> Vec<String> {
+    // (The one shader of the CUDA, Vulkan Video and Direct3D 12 writers, which need an
+    // encoder's device to be made whole.)
+    drop(nv12::Nv12Draw::new(hand));
+    #[cfg(target_os = "linux")]
+    if let Err(e) = vaapi::VaWriter::new(hand) {
+        return vec![format!("pictures drawn into VA-API's encoder: {e}")];
+    }
+    Vec::new()
+}
+
 /// Pictures on the application's GPU put into an encoder's input there: VA-API's
 /// surfaces drawn into (Linux), Direct3D 12's textures copied into (Windows).
 // One per encoder: its size doesn't matter.

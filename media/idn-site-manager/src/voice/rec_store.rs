@@ -10,14 +10,14 @@
 //! come from Voice's own sender runtime, never from the hub's or the sound's threads).
 
 use idn_common::code::Code;
-use idn_common::sync::LockOk as _;
+use idn_rclone::Remote;
 use idn_rclone::place::{PutAs, Trouble, sign_in_refused, trouble};
-use idn_storage::{LiveMode, Opened, SITE_MANAGER, Storage};
-use idn_voice::{ClipFuture, ClipStore};
+use idn_storage::kept::Here;
+use idn_storage::{Kept, LiveMode, SITE_MANAGER, Storage};
+use idn_voice::{ClipFuture, ClipSize, ClipStore};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// What the recordings are called among a location's users.
 pub(super) const USE: &str = "voice recordings";
@@ -28,30 +28,21 @@ pub(super) struct InLocation(Arc<Inner>);
 struct Inner {
     storage: Arc<Storage>,
     id: String,
-    folder: String,
     /// Where a recording's file is while it is sent.
     work: PathBuf,
-    stop: Arc<AtomicBool>,
-    now: Mutex<Option<Arc<Here>>>,
-}
-
-/// The location as opened, and whether it was asked for (its folder made where it is to be)
-/// since then and since its last failure.
-struct Here {
-    opened: Opened,
-    reached: AtomicBool,
+    /// (A call waits while another opens the location, however long that takes: someone may
+    /// wait to hear a recording.)
+    kept: Kept,
 }
 
 impl InLocation {
     /// Nothing is opened yet.
     pub(super) fn new(storage: Arc<Storage>, id: &str, folder: &str, work: PathBuf) -> InLocation {
         InLocation(Arc::new(Inner {
+            kept: Kept::new(storage.clone(), id, folder, USE, None),
             storage,
             id: id.to_owned(),
-            folder: folder.to_owned(),
             work,
-            stop: Arc::default(),
-            now: Mutex::new(None),
         }))
     }
 
@@ -70,72 +61,44 @@ impl InLocation {
 
 impl Drop for InLocation {
     fn drop(&mut self) {
-        self.0.stop.store(true, Ordering::SeqCst);
+        self.0.kept.halt();
     }
 }
 
 impl Inner {
     /// The location, opened as it is set now.
     fn place(&self) -> io::Result<Arc<Here>> {
-        let mut now = self.now.lock_ok();
-        if let Some(p) = now.as_ref().filter(|p| !p.opened.stale()) {
-            return Ok(p.clone());
+        let listed = self.storage.locations().listed(&self.id);
+        if let Some(l) = listed.and_then(|l| l.location.ok())
+            && !l.is_for(SITE_MANAGER)
+        {
+            let e = idn_common::err::invalid_input(format!("{} is another machine's", l.name));
+            self.kept.failed(&e);
+            return Err(e);
         }
-        // (The one before lets go first: its rclone isn't kept for nothing.)
-        *now = None;
-        let opened = self
-            .storage
-            .open(&self.id, &self.folder, self.stop.clone())?;
-        if !opened.location().is_for(SITE_MANAGER) {
-            return Err(idn_common::err::invalid_input(format!(
-                "{} is another machine's",
-                opened.location().name
-            )));
-        }
-        let p = Arc::new(Here {
-            opened,
-            reached: AtomicBool::new(false),
-        });
-        *now = Some(p.clone());
-        Ok(p)
+        self.kept.place()
     }
 
-    /// `call` made in the location, how it went told to its health. A failure `own` says is
-    /// no fault of the location's isn't told. The error never holds the sign-in.
+    /// `call` made in the location ([`Kept::ask`]). A failure `own` says is no fault of the
+    /// location's isn't told to its health.
     fn with<T>(
         &self,
         own: impl Fn(&io::Error) -> bool,
         call: impl FnOnce(&Here) -> io::Result<T>,
     ) -> io::Result<T> {
-        let place = self.place().map_err(|e| {
-            self.failed(&e);
-            // (Out of reach as Voice takes it, whatever the reason: a removal stays owed.)
-            if self.storage.locations().listed(&self.id).is_none() {
+        let here = self.open()?;
+        self.kept.ask(&here, own, call).map_err(for_voice)
+    }
+
+    /// [`Inner::place`], a failure as Voice takes it: out of reach, whatever the reason (a
+    /// removal stays owed).
+    fn open(&self) -> io::Result<Arc<Here>> {
+        self.place().map_err(|e| {
+            if !self.kept.is_here() {
                 return idn_voice::clips::no_location(&e);
             }
             Code::OutsideFailed.io_as(io::ErrorKind::NotConnected, &e)
-        })?;
-        match call(&place) {
-            Ok(v) => {
-                self.storage.report_ok(&self.id);
-                Ok(v)
-            }
-            Err(e) => {
-                place.reached.store(false, Ordering::SeqCst);
-                if !own(&e) {
-                    self.failed(&e);
-                }
-                let text = place.opened.location().remote.hide(&e.to_string());
-                Err(io::Error::new(kind_for_voice(&e), text))
-            }
-        }
-    }
-
-    fn failed(&self, e: &io::Error) {
-        // (Ended by a stop, not by the location.)
-        if !self.stop.load(Ordering::SeqCst) && trouble(e) != Trouble::Stopped {
-            self.storage.report_failed(&self.id, e);
-        }
+        })
     }
 
     fn put(&self, key: &str, body: &[u8], content_type: &str) -> io::Result<()> {
@@ -155,15 +118,12 @@ impl Inner {
         self.with(
             |_| false,
             |p| {
-                if !p.reached.load(Ordering::SeqCst) {
-                    p.opened.reach("")?;
-                    p.reached.store(true, Ordering::SeqCst);
-                }
+                p.reach_once()?;
                 let with = PutAs {
                     content_type,
                     ..Default::default()
                 };
-                p.opened.send(key, &file, with, &mut |_, _| true)
+                p.send(key, &file, with, &|| true, &mut |_, _| true)
             },
         )
     }
@@ -174,7 +134,7 @@ impl Inner {
             |e| e.kind() == io::ErrorKind::InvalidData,
             |p| {
                 let mut out = Vec::new();
-                let there = p.opened.read(key, &mut |b| {
+                let there = p.read(key, &mut |b| {
                     if out.len() + b.len() > idn_s3::GET_MAX {
                         return Err(idn_common::err::invalid_data(format!(
                             "{key}: larger than a recording is ({} MiB)",
@@ -189,20 +149,37 @@ impl Inner {
         )
     }
 
-    fn has(&self, key: &str) -> io::Result<bool> {
-        self.with(|_| false, |p| Ok(p.opened.size(key)?.is_some()))
+    fn size(&self, key: &str) -> io::Result<Option<u64>> {
+        self.with(|_| false, |p| p.size(key))
+    }
+
+    /// `None` for a location reached through rclone, which reads a file whole for any part
+    /// of it.
+    fn piece(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+        self.with(
+            |_| false,
+            |p| {
+                if !matches!(
+                    p.location().remote,
+                    Remote::Folder { .. } | Remote::S3 { .. }
+                ) {
+                    return Ok(None);
+                }
+                let there = p.read_range(key, start, len)?;
+                Ok(Some(there.map_or_else(Vec::new, |(b, _)| b)))
+            },
+        )
     }
 
     fn delete(&self, key: &str) -> io::Result<()> {
-        // (An object lock refuses a removal in a location that works; a refused sign-in is
-        // the location's.)
-        let locked = |e: &io::Error| trouble(e) == Trouble::Refused && !sign_in_refused(e);
-        self.with(locked, |p| {
-            p.opened.remove(key).inspect_err(|e| {
-                self.storage.removal_failed(USE, &self.id, e);
-            })
-        })
+        let here = self.open()?;
+        self.kept.remove(&here, key).map_err(for_voice)
     }
+}
+
+/// `e`, of a call made in the location, as Voice takes it ([`kind_for_voice`]).
+fn for_voice(e: io::Error) -> io::Error {
+    io::Error::new(kind_for_voice(&e), e.to_string())
 }
 
 /// The kind Voice tells a refusal from a location out of reach by. A refused sign-in is the
@@ -240,7 +217,17 @@ impl ClipStore for InLocation {
 
     fn has(&self, key: &str) -> ClipFuture<'_, bool> {
         let key = key.to_owned();
-        self.off(move |s| s.has(&key))
+        self.off(move |s| Ok(s.size(&key)?.is_some()))
+    }
+
+    fn size(&self, key: &str) -> ClipFuture<'_, ClipSize> {
+        let key = key.to_owned();
+        self.off(move |s| Ok(s.size(&key)?.map_or(ClipSize::Missing, ClipSize::Bytes)))
+    }
+
+    fn piece(&self, key: &str, start: u64, len: u64) -> ClipFuture<'_, Option<Vec<u8>>> {
+        let key = key.to_owned();
+        self.off(move |s| s.piece(&key, start, len))
     }
 
     fn delete(&self, key: &str) -> ClipFuture<'_, ()> {

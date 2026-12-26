@@ -5,11 +5,12 @@
 //! at the stop ([`last`]) what was finished since. Nothing on
 //! redb, where the folder is the store.
 //!
-//! A folder's store is registered while its Site Manager runs ([`register`], ended by
-//! [`unregister`]; or [`keep_store`], ended when its guard is dropped); a write in a folder
+//! A folder's store is registered while its Site Manager runs ([`keep_store`], ended when
+//! its guard is dropped); a write in a folder
 //! with none (a test's panel, `--setup`) sends nothing.
 
 use idn_common::sync::LockOk as _;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,18 +28,12 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// `dir`'s store, while its Site Manager runs; what goes wrong sending the folder's files
 /// to it said after `log_name` when there is one. Returns the registration's number.
-pub(crate) fn register(dir: &Path, store: &idn_store::Store, log_name: Option<String>) -> u64 {
+fn register(dir: &Path, store: &idn_store::Store, log_name: Option<String>) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut s = STORES.lock_ok();
     s.retain(|(d, ..)| d != dir);
     s.push((dir.to_owned(), store.clone(), id, log_name));
     id
-}
-
-/// `dir`'s store let go (its Site Manager stopping: the database closes with its last
-/// handle).
-pub(crate) fn unregister(dir: &Path) {
-    STORES.lock_ok().retain(|(d, ..)| d != dir);
 }
 
 /// A store registered for its folder while this is held ([`keep_store`]); dropped, let go.
@@ -122,6 +117,60 @@ pub(crate) fn voice_store_of(dir: &Path) -> Option<idn_store::Store> {
         .map(|(_, s)| s.clone())
 }
 
+/// How long the store's copy of the folder isn't whole before the site is told: a file
+/// written just now, or a database away for a moment, is no news.
+const BEHIND_FOR_MS: i64 = 2 * 60 * 1000;
+
+/// The site told while its store's copy of the state folder isn't whole
+/// ([`idn_store::Store::files_behind`]): one event as it begins, one once it is over. (Only
+/// the log said it, and a new container started without those files days later.)
+#[derive(Default)]
+pub(crate) struct BehindTold {
+    since: Option<i64>,
+}
+
+impl BehindTold {
+    /// One look, every few seconds.
+    pub(crate) fn look(&mut self, store: &idn_store::Store, journal: &crate::journal::Journal) {
+        // (A database that gives no answer takes no event either; the health says that.)
+        if store.unreachable_since_ms().is_some() {
+            return;
+        }
+        let now = i64::try_from(idn_common::epoch::millis()).unwrap_or(i64::MAX);
+        if let Some((level, text, fields)) = self.news(store.files_behind(), now) {
+            journal.emit("store_files_behind", level, &text, fields);
+        }
+    }
+
+    fn news(
+        &mut self,
+        behind: Option<idn_store::FilesBehind>,
+        now: i64,
+    ) -> Option<(&'static str, String, serde_json::Value)> {
+        match (behind, self.since) {
+            (Some(b), None) if now - b.since_ms >= BEHIND_FOR_MS => {
+                self.since = Some(b.since_ms);
+                Some((
+                    "error",
+                    "the database's copy of the Site Manager's folder is not up to date (its \
+                     log says which files, and why)"
+                        .into(),
+                    serde_json::json!({"files": b.files, "since": b.since_ms}),
+                ))
+            }
+            (None, Some(since)) => {
+                self.since = None;
+                Some((
+                    "ok",
+                    "the database's copy of the Site Manager's folder is up to date again".into(),
+                    serde_json::json!({"over": true, "since": since}),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The last of what changed in `dir` sent to its store at a stop, if one is registered,
 /// once everything that writes there has finished
 /// ([`idn_store::Store::files_sync_last`]): no file begun after `until`. A failure is
@@ -148,5 +197,78 @@ pub(crate) fn changed(dir: &Path) {
         && let Err(e) = s.files_sync(dir)
     {
         crate::link::server::log_as(name.as_deref(), &format!("site manager: store: files: {e}"));
+    }
+}
+
+/// Ends what the file `name` of the Site Manager's folder `dir` says by being there
+/// ([`says`]): it is taken away, or emptied while the state is in Postgres. (Taken away while
+/// the database couldn't be reached, it came back from there at the next start: a metrics
+/// token turned off opened the metrics again.)
+pub(crate) fn end(dir: &Path, name: &str) -> io::Result<()> {
+    let path = dir.join(name);
+    let ended = if crate::backups::on_postgres(dir) {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => idn_common::fsutil::write_private(&path, b""),
+            Err(e) => Err(e),
+        }
+    } else {
+        std::fs::remove_file(&path)
+    };
+    match ended {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => {
+            changed(dir);
+            Ok(())
+        }
+    }
+}
+
+/// Whether the file `name` of the folder `dir` is there and says something: an empty one is
+/// ended ([`end`]). One that can't be read now counts as there.
+pub(crate) fn says(dir: &Path, name: &str) -> bool {
+    match std::fs::read(dir.join(name)) {
+        Ok(b) => !b.trim_ascii().is_empty(),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file that says something by being there: not once it is empty (as one ended on
+    /// Postgres is), nor once it is gone.
+    #[test]
+    fn an_empty_mark_says_nothing() {
+        let d = idn_common::testing::TempDir::new("idn-sm-files-mark");
+        assert!(!says(&d, "mark"));
+        std::fs::write(d.join("mark"), b"pending\n").unwrap();
+        assert!(says(&d, "mark"));
+        std::fs::write(d.join("mark"), b"").unwrap();
+        assert!(!says(&d, "mark"));
+        if !crate::backups::on_postgres(&d) {
+            end(&d, "mark").unwrap();
+            assert!(!d.join("mark").exists());
+            end(&d, "mark").expect("ended already");
+        }
+    }
+
+    /// The site is told once that the store's copy lags, not for a moment's, and once that it
+    /// is whole again.
+    #[test]
+    fn a_copy_that_lags_is_told_once() {
+        let mut told = BehindTold::default();
+        let behind = Some(idn_store::FilesBehind {
+            since_ms: 1000,
+            files: 2,
+        });
+        assert!(told.news(behind, 1000 + BEHIND_FOR_MS - 1).is_none());
+        assert!(told.news(None, 1000 + BEHIND_FOR_MS).is_none());
+        let (level, _, fields) = told.news(behind, 1000 + BEHIND_FOR_MS).unwrap();
+        assert_eq!((level, &fields["files"]), ("error", &serde_json::json!(2)));
+        assert!(told.news(behind, 1000 + 2 * BEHIND_FOR_MS).is_none());
+        let (level, _, fields) = told.news(None, 1000 + 2 * BEHIND_FOR_MS).unwrap();
+        assert_eq!((level, &fields["over"]), ("ok", &serde_json::json!(true)));
+        assert!(told.news(None, 1000 + 2 * BEHIND_FOR_MS).is_none());
     }
 }

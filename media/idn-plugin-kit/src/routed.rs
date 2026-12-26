@@ -210,14 +210,17 @@ fn run(
             info(&format!("routed audio {name:?}: {want_ms} ms buffer"));
             playing_ms = want_ms;
         }
-        if Instant::now() >= next_note {
-            let l = lanes.lock_ok();
-            let underruns: u64 = l.iter().map(|(_, x)| x.stats().underruns).sum();
+        // (The lanes taken out with a try, else at the next block, and let go before the
+        // host's log: the routes' threads waited for the log, and this block for a push.)
+        if Instant::now() >= next_note
+            && let Some(held) = lanes.try_lock_ok().map(|l| l.handles())
+        {
+            let figures: Vec<_> = held.iter().map(|(tx, x)| (tx, x.stats())).collect();
+            let underruns: u64 = figures.iter().map(|(_, st)| st.underruns).sum();
             if underruns != noted {
-                let detail: Vec<String> = l
+                let detail: Vec<String> = figures
                     .iter()
-                    .map(|(tx, x)| {
-                        let st = x.stats();
+                    .map(|(tx, st)| {
                         format!(
                             "{tx}: {} underruns, +{:.0} ms after underruns, {}",
                             st.underruns,

@@ -128,6 +128,10 @@ pub struct SecureArgs {
     /// Print the status lines (site trust, the IDN Node) to stderr, not stdout: for a
     /// tool whose stdout is data (`idn doctor --json`).
     pub status_to_stderr: bool,
+    /// The tool sends sound or pictures: while the machine's IDN Node doesn't answer it
+    /// waits for it ([`node_to_send`]), never sending unencrypted because the Node was
+    /// late.
+    pub sends: bool,
     /// A connection to the machine's IDN Node the tool has open already: used instead
     /// of connecting again.
     pub node: Option<std::sync::Arc<crate::node::Node>>,
@@ -139,6 +143,74 @@ fn say(stderr: bool, msg: &str) {
         eprintln!("{msg}");
     } else {
         println!("{msg}");
+    }
+}
+
+/// The machine's IDN Node for a program that sends sound or pictures with its encryption,
+/// connected as `app`: asked again with growing waits until it answers, which is said once
+/// on standard error. `None` only where the Node is turned off for the program
+/// (`IDN_NODE=off`); with `--no-node` a program doesn't ask. (One started before the Node
+/// sent unencrypted for as long as it ran.)
+pub fn node_to_send(app: &str) -> Option<crate::node::Node> {
+    let said = |why: &str| eprintln!("{}", waiting_for_node(app, why));
+    node_to_send_with(app, said, || false)
+}
+
+/// What a program says while it waits for the IDN Node, which didn't answer because of
+/// `why`.
+pub fn waiting_for_node(app: &str, why: &str) -> String {
+    format!(
+        "{app}: waiting for the IDN Node, nothing is sent until it answers ({why}); --no-node: \
+         without it, unencrypted"
+    )
+}
+
+/// As [`node_to_send`], the reason of the first try that failed given to `said`, and the
+/// wait over once `stop` says so: then `None` too.
+pub fn node_to_send_with(
+    app: &str,
+    said: impl FnOnce(&str),
+    stop: impl Fn() -> bool,
+) -> Option<crate::node::Node> {
+    if crate::node::endpoints().is_empty() {
+        return None;
+    }
+    let waits = idn_common::backoff::Backoff::new(
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(4),
+    );
+    ask_until(|| crate::node::Node::connect(app), waits, said, stop)
+}
+
+/// `ask` until it gives something, with the waits of `waits` between; its first error to
+/// `said`. `None` once `stop` says so.
+fn ask_until<T>(
+    mut ask: impl FnMut() -> std::io::Result<T>,
+    mut waits: idn_common::backoff::Backoff,
+    said: impl FnOnce(&str),
+    stop: impl Fn() -> bool,
+) -> Option<T> {
+    /// How often `stop` is looked at during a wait.
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut said = Some(said);
+    loop {
+        match ask() {
+            Ok(got) => return Some(got),
+            Err(e) => {
+                if let Some(said) = said.take() {
+                    said(&e.to_string());
+                }
+            }
+        }
+        let mut left = waits.next();
+        while !left.is_zero() {
+            if stop() {
+                return None;
+            }
+            let nap = left.min(LOOK);
+            std::thread::sleep(nap);
+            left -= nap;
+        }
     }
 }
 
@@ -230,7 +302,8 @@ impl SecureArgs {
 
     /// The machine's IDN Node, when one runs and no encryption options were given
     /// (spec/extensions/idn-node.md §N.5): its site identity and passphrase, said on the
-    /// first line. Quiet when there is none, unless `IDN_NODE` names one.
+    /// first line. Quiet when there is none, unless `IDN_NODE` names one; waited for by a
+    /// tool that [`sends`](Self::sends).
     fn node_config(&self) -> Option<crate::secure::SecureConfig> {
         let stderr = self.status_to_stderr;
         let h = match &self.node {
@@ -247,7 +320,12 @@ impl SecureArgs {
                             .into_owned()
                     })
                     .unwrap_or_else(|| "IDN tool".into());
-                match crate::node::Node::connect(&app) {
+                let asked = if self.sends {
+                    Ok(node_to_send(&app)?)
+                } else {
+                    crate::node::Node::connect(&app)
+                };
+                match asked {
                     Ok(h) => std::sync::Arc::new(h),
                     Err(e) => {
                         if crate::switches::value("IDN_NODE")
@@ -378,5 +456,37 @@ mod version_flag_tests {
         assert!(!of(&[]));
         assert!(!of(&["make", "--version", "1.2.0"]));
         assert!(!of(&["update", "carrier", "p", "--version", "1"]));
+    }
+}
+
+#[cfg(test)]
+mod node_wait_tests {
+    use super::ask_until;
+    use idn_common::backoff::Backoff;
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    fn waits() -> Backoff {
+        Backoff::new(Duration::from_millis(1), Duration::from_millis(4))
+    }
+
+    /// Asked until it answers, the first reason said and no other; not at all once told to
+    /// stop.
+    #[test]
+    fn a_sender_waits_for_its_node_and_says_so_once() {
+        let (tries, told) = (Cell::new(0), RefCell::new(Vec::new()));
+        let ask = || {
+            tries.set(tries.get() + 1);
+            match tries.get() {
+                n @ 1..=3 => Err(std::io::Error::other(format!("not there {n}"))),
+                n => Ok(n),
+            }
+        };
+        let said = |why: &str| told.borrow_mut().push(why.to_owned());
+        assert_eq!(ask_until(ask, waits(), said, || false), Some(4));
+        assert_eq!(*told.borrow(), ["not there 1"]);
+
+        let never = || Err::<(), _>(std::io::Error::other("not there"));
+        assert_eq!(ask_until(never, waits(), |_| {}, || true), None);
     }
 }

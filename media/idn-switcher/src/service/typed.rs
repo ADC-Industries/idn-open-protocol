@@ -49,6 +49,11 @@ pub enum Command {
         /// A stream's address as an input (SRT, RTMP, RTSP, HLS…).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stream: Option<String>,
+        /// The channels a stream's sound is sent as, 1 to 8 (default 2: stereo, surround
+        /// mixed down). More than 2: the stream's own, unmixed, the first so many. The
+        /// switcher itself plays the first two.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channels: Option<u32>,
         /// A list of videos and pictures as one input.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         list: Option<ListSpec>,
@@ -732,8 +737,8 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         floor_mbps: Option<f64>,
     },
-    /// Records one input on its own (ISO); answers its id and the file written (its full
-    /// path: " (2)" etc. after a name already taken).
+    /// Records one input on its own (ISO); answers its id, the file written (its full
+    /// path: " (2)" etc. after a name already taken) and its `place`.
     IsoAdd {
         /// The input's id.
         input: u32,
@@ -746,6 +751,13 @@ pub enum Command {
         /// Split into parts every so many megabytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         split_mb: Option<u64>,
+    },
+    /// Where recordings go from the next one on; answers `recordings_place` and
+    /// `recordings_dir`.
+    Recordings {
+        /// `library`: under `Recordings` of the media library on this machine, while there
+        /// is one (else the switcher's own folder); `folder`: the switcher's own folder.
+        recordings_place: String,
     },
     /// Answers an address the state shows masked (a stream key, a camera's password) whole,
     /// as `address`: give one of input, destination, stream, cue or template. An
@@ -842,9 +854,9 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invert: Option<bool>,
     },
-    /// Pauses or resumes a stream or recording.
+    /// Pauses or resumes a recording (a stream isn't paused: refused).
     StreamPause {
-        /// The stream's id.
+        /// The recording's id.
         id: u64,
         /// Paused or not (default true).
         #[serde(default, skip_serializing_if = "Option::is_none")]

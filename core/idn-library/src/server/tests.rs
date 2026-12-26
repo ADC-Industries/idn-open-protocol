@@ -1,4 +1,5 @@
 use super::*;
+use idn_common::code::LIBRARY_FOLDER_AWAY;
 
 /// A file moved out of the library by hand and back: `removed`, then the same id
 /// `added` again, on the feed.
@@ -186,6 +187,21 @@ fn admins_only_and_a_place_past_the_newest() {
         json!({"on": false, "height": 540, "kbps": 900})
     );
     assert!(!s.index.lock_ok().previews().on);
+    // Switchers' recordings in the backup or not: administrators only too, true or false.
+    let backup = |v: Value, token: Option<&str>| {
+        let mut b = json!({"backup_switcher_recordings": v});
+        if let Some(t) = token {
+            b["token"] = json!(t);
+        }
+        ask(kinds::SETTINGS, b)
+    };
+    assert!(matches!(backup(json!(false), None), Some(Reply::Error(_))));
+    let no = backup(json!("no"), Some(&admin));
+    assert!(matches!(no, Some(Reply::Error(_))));
+    assert!(s.index.lock_ok().backup_switcher_recordings());
+    let off = backup(json!(false), Some(&admin));
+    assert!(matches!(off, Some(Reply::Ok(_))));
+    assert!(!s.index.lock_ok().backup_switcher_recordings());
     // The trash's days out of bounds: refused.
     assert!(matches!(
         ask(kinds::SETTINGS, json!({"trash_days": 0, "token": admin})),
@@ -238,40 +254,108 @@ fn one_open_at_a_time_and_more_formats() {
     drop(s);
 }
 
-/// An upload offered and never sent ends after UPLOAD_IDLE without a byte, its place
-/// among the uploads (and its room) given back; one whose bytes keep coming stays.
+/// An upload offered and never sent ends after a while without a byte, its place among the
+/// uploads (and its room) given back; one whose bytes keep coming stays. One machine has
+/// only its part of the places: with all of them taken another still uploads.
 #[test]
 fn an_upload_never_sent_ends_once_idle() {
     let base = idn_common::testing::TempDir::new("lib-upload-idle");
     let s = LibraryServer::open(&base.join("library"), "MyLibrary").unwrap();
-    let peer = Peer {
-        fingerprint: "f".into(),
-        name: "Presenter".into(),
-        kind: "app".into(),
-    };
     let v = json!({"name": "Clip.mp4", "folder": "", "size": 1000});
-    let offer = || s.request(&peer, kinds::UPLOAD, v.to_string().as_bytes());
-    let mut tokens = Vec::new();
-    for _ in 0..256 {
-        let Some(Reply::Ok(b)) = offer() else {
-            panic!("an offer refused")
+    let offer = |fp: &str| {
+        let peer = Peer {
+            fingerprint: fp.into(),
+            name: "Presenter".into(),
+            kind: "app".into(),
         };
-        let a: Value = serde_json::from_slice(&b).unwrap();
-        tokens.push(a["token"].as_str().unwrap().to_owned());
+        s.request(&peer, kinds::UPLOAD, v.to_string().as_bytes())
+    };
+    let mut tokens = Vec::new();
+    for fp in ["a", "b", "c", "d"] {
+        for _ in 0..UPLOADS_OF_ONE {
+            let Some(Reply::Ok(b)) = offer(fp) else {
+                panic!("an offer refused")
+            };
+            let a: Value = serde_json::from_slice(&b).unwrap();
+            tokens.push(a["token"].as_str().unwrap().to_owned());
+        }
+        if fp == "a" {
+            assert!(matches!(offer(fp), Some(Reply::Error(e)) if e.contains("too many")));
+        }
     }
-    assert!(matches!(offer(), Some(Reply::Error(e)) if e.contains("too many")));
+    assert_eq!(tokens.len(), UPLOADS_MOST);
+    assert!(matches!(offer("e"), Some(Reply::Error(e)) if e.contains("too many")));
     // One arriving: a byte more since it was last looked at.
     {
         let mut ups = s.inbound.uploads.lock_ok();
         let u = ups.get_mut(&tokens[0]).unwrap();
         u.state = "receiving";
         u.done.store(1, Ordering::Relaxed);
+        *u.latest.lock_ok() = 1;
+        // One cut: kept longer than those never begun.
+        let u = ups.get_mut(&tokens[1]).unwrap();
+        u.state = "cut";
+        *u.latest.lock_ok() = 1;
     }
-    s.end_old_uploads(Instant::now() + UPLOAD_IDLE + Duration::from_secs(1));
-    let left: Vec<String> = s.inbound.uploads.lock_ok().keys().cloned().collect();
-    assert_eq!(left, [tokens[0].clone()]);
-    assert!(matches!(offer(), Some(Reply::Ok(_))));
-    drop(s);
+    let left = || -> std::collections::BTreeSet<String> {
+        s.inbound.uploads.lock_ok().keys().cloned().collect()
+    };
+    let now = Instant::now();
+    s.end_old_uploads(now + UPLOAD_UNSENT + Duration::from_secs(1));
+    assert_eq!(left(), tokens[..2].iter().cloned().collect());
+    s.end_old_uploads(now + UPLOAD_IDLE + Duration::from_secs(1));
+    assert_eq!(left(), tokens[..1].iter().cloned().collect());
+    assert!(matches!(offer("e"), Some(Reply::Ok(_))));
+}
+
+/// Uploads that ended take no place: hundreds one after another all pass, and only the
+/// newest are still told of.
+#[test]
+fn ended_uploads_take_no_place() {
+    let base = idn_common::testing::TempDir::new("lib-upload-many");
+    let s = LibraryServer::open(&base.join("library"), "MyLibrary").unwrap();
+    let mut last = String::new();
+    for n in 0..300 {
+        let v = json!({"name": format!("{n}.mp4"), "folder": "", "size": 1000});
+        let Some(Reply::Ok(b)) = s.request(&peer(), kinds::UPLOAD, v.to_string().as_bytes()) else {
+            panic!("upload {n} refused")
+        };
+        let a: Value = serde_json::from_slice(&b).unwrap();
+        last = a["token"].as_str().unwrap().to_owned();
+        let mut ups = s.inbound.uploads.lock_ok();
+        let u = ups.get_mut(&last).unwrap();
+        (u.state, u.active) = ("done", Instant::now());
+    }
+    s.end_old_uploads(Instant::now());
+    let ups = s.inbound.uploads.lock_ok();
+    assert_eq!(ups.len(), UPLOADS_ENDED_OF_ONE);
+    assert!(ups.contains_key(&last));
+}
+
+/// What one machine announced and hasn't sent leaves every other its part of the room.
+#[test]
+fn announced_uploads_leave_others_room() {
+    let base = idn_common::testing::TempDir::new("lib-upload-room");
+    let s = LibraryServer::open(&base.join("library"), "MyLibrary").unwrap();
+    const GB: u64 = 1_000_000_000;
+    let v = json!({"name": "Big.mp4", "folder": "", "size": 1000});
+    let r = s.request(&peer(), kinds::UPLOAD, v.to_string().as_bytes());
+    assert!(matches!(r, Some(Reply::Ok(_))));
+    // (As if it had announced all the room there is.)
+    for u in s.inbound.uploads.lock_ok().values_mut() {
+        u.size = 80 * GB;
+    }
+    let free = 80 * GB + KEEP_FREE;
+    let own = peer().fingerprint;
+    assert!(
+        s.fits_in(free, Some(&own), 1)
+            .unwrap_err()
+            .contains("no room")
+    );
+    s.fits_in(free, Some("another"), 5 * GB).unwrap();
+    // More than its part only while it really fits.
+    assert!(s.fits_in(free, Some("another"), 11 * GB).is_err());
+    s.fits_in(free + 11 * GB, Some("another"), 11 * GB).unwrap();
 }
 
 /// A push cut part way leaves its upload `cut`, its bytes kept: the same file offered
@@ -1213,6 +1297,70 @@ fn a_hosted_library_serves_play_links() {
     assert!(std::net::TcpListener::bind(addr).is_ok());
 }
 
+/// The listened-to log names who made a play link: the user of the request's site token. A
+/// link asked with no token, or one that isn't good, is given all the same and names no one.
+#[test]
+fn the_listened_log_names_the_tokens_user() {
+    use idn_common::listened::ListenedPick;
+    use idn_open_protocol::trust::pki::KeyFile;
+    use idn_open_protocol::trust::token::{self, Claims, Scope};
+    let base = idn_common::testing::TempDir::new("lib-listened-user");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("talk.mp4"), b"some video bytes").unwrap();
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    let id = s.id_of("talk.mp4").unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    s.serve_links(l, &format!("http://{addr}")).unwrap();
+    s.set_listened(true, 365).unwrap();
+    let key = KeyFile::generate().unwrap();
+    let site = key.fingerprint()[..16].to_owned();
+    let make = |key: &KeyFile, user: &str, scope: Scope| {
+        let now = idn_common::epoch::secs();
+        let c = Claims::new(&site, user, user, ADMIN_ENGINE, "*", scope, now, 600).unwrap();
+        token::sign(&c, key).unwrap()
+    };
+    let (public, s2) = (key.public, site.clone());
+    s.set_admin_check(
+        idn_web::TokenCheck::builder(ADMIN_ENGINE)
+            .keys(move || {
+                Some(idn_web::SiteKeys {
+                    ca_public: public,
+                    site: s2.clone(),
+                    machine: "lib".into(),
+                    options: Default::default(),
+                })
+            })
+            .build(),
+    );
+    let link = |ask: &str| {
+        assert!(
+            matches!(
+                s.request(&peer(), kinds::LINK, ask.as_bytes()),
+                Some(Reply::Ok(_))
+            ),
+            "a link"
+        );
+    };
+    link(&json!({"id": id, "token": make(&key, "ann", Scope::Read)}).to_string());
+    link(&json!({"id": id, "token": make(&key, "bob", Scope::Control)}).to_string());
+    link(&json!({"id": id}).to_string());
+    link(&id);
+    let other = KeyFile::generate().unwrap();
+    link(&json!({"id": id, "token": make(&other, "eve", Scope::Read)}).to_string());
+    let page = s.listened(&ListenedPick::default());
+    let users: Vec<&str> = page.entries.iter().map(|e| e.user.as_str()).collect();
+    assert_eq!(users, ["ann", "bob", "", "", ""]);
+    let anns = s.listened(&ListenedPick {
+        user: Some("ann".into()),
+        ..ListenedPick::default()
+    });
+    assert_eq!(anns.len(), 1);
+    assert_eq!(anns.entries[0].id, id);
+    s.close().unwrap();
+}
+
 /// `bytes` put at library path `path` in the library at `dir` with time `mtime` (Unix
 /// seconds), as a restore puts a copy's file: written under a name the library doesn't
 /// take, given its time, then renamed into its place.
@@ -1275,14 +1423,16 @@ fn a_copy_s_items_come_back_with_their_files() {
     std::fs::write(dir.join("Sunday/Song.mp3"), b"another song").unwrap();
     s.rescan();
     assert_eq!(s.free_place_for("Sunday/Song.mp3"), "Sunday/Song (2).mp3");
-    let r = s.expect_back(
-        &copy,
-        &[
-            ("Sunday/Welcome.mp4".into(), "Sunday/Welcome.mp4".into()),
-            ("Sunday/Song.mp3".into(), "Sunday/Song (2).mp3".into()),
-            ("Sunday/Nothing.mp4".into(), "Sunday/Nothing.mp4".into()),
-        ],
-    );
+    let r = s
+        .expect_back(
+            &copy,
+            &[
+                ("Sunday/Welcome.mp4".into(), "Sunday/Welcome.mp4".into()),
+                ("Sunday/Song.mp3".into(), "Sunday/Song (2).mp3".into()),
+                ("Sunday/Nothing.mp4".into(), "Sunday/Nothing.mp4".into()),
+            ],
+        )
+        .unwrap();
     assert_eq!((r.expected, r.in_use, r.unknown, r.skipped), (2, 0, 1, 0));
     let time = |p: &str| {
         r.times
@@ -1325,13 +1475,15 @@ fn a_copy_s_item_whose_id_is_used_here_comes_in_as_a_new_one() {
     let b = s.id_of("b.mp4").unwrap();
     let copy = readable_copy(&s);
     s.delete(&b, "test", None).unwrap();
-    let r = s.expect_back(
-        &copy,
-        &[
-            ("a.mp4".into(), "a (2).mp4".into()),
-            ("b.mp4".into(), "b.mp4".into()),
-        ],
-    );
+    let r = s
+        .expect_back(
+            &copy,
+            &[
+                ("a.mp4".into(), "a (2).mp4".into()),
+                ("b.mp4".into(), "b.mp4".into()),
+            ],
+        )
+        .unwrap();
     assert_eq!((r.expected, r.in_use, r.unknown, r.skipped), (1, 1, 0, 0));
     assert_eq!((r.times.len(), r.times[0].0.as_str()), (1, "b.mp4"));
     assert!(!s.index.lock_ok().trash.contains_key(&b));
@@ -1368,7 +1520,9 @@ fn an_item_in_the_trash_comes_back_from_a_copy_as_itself() {
     s.delete(&film, "ann", None).unwrap();
     assert_eq!(s.index.lock_ok().trash.len(), 2);
     let pair = |p: &str| (p.to_owned(), p.to_owned());
-    let r = s.expect_back(&copy, &[pair("a/film.mp4"), pair("a/film.srt")]);
+    let r = s
+        .expect_back(&copy, &[pair("a/film.mp4"), pair("a/film.srt")])
+        .unwrap();
     assert_eq!((r.expected, r.in_use, r.skipped), (2, 0, 0));
     for (path, mtime, _) in &r.times {
         let bytes: &[u8] = if path.ends_with(".mp4") {
@@ -1438,11 +1592,11 @@ fn a_recording_comes_back_from_a_copy_as_itself() {
         })
         .collect();
     // Here still: nothing to expect, its files' times told all the same.
-    let r = s.expect_back(&copy, &pairs);
+    let r = s.expect_back(&copy, &pairs).unwrap();
     assert_eq!((r.expected, r.in_use, r.unknown, r.skipped), (0, 0, 0, 0));
     assert_eq!(r.times.len(), files.len());
     s.delete(&id, "ann", None).unwrap();
-    let r = s.expect_back(&copy, &pairs);
+    let r = s.expect_back(&copy, &pairs).unwrap();
     assert_eq!((r.expected, r.in_use, r.unknown, r.skipped), (1, 0, 0, 0));
     let put = |file: &str| {
         let path = format!("Recordings/Sunday/{file}");
@@ -1534,7 +1688,7 @@ fn a_copy_s_side_files_come_back_with_their_items() {
             ".library/facts.copy.json".to_owned(),
         )])
         .collect();
-    assert_eq!(s.side_files_wanted(&copy, &there), want);
+    assert_eq!(s.side_files_wanted(&copy, &there).unwrap(), want);
     // The copy's facts, in: those of an item as it is here.
     let e = s.index.lock_ok().get(&a).cloned().unwrap();
     let facts = json!({
@@ -1543,7 +1697,7 @@ fn a_copy_s_side_files_come_back_with_their_items() {
     });
     let copied = dir.join(".library/facts.copy.json");
     std::fs::write(&copied, facts.to_string()).unwrap();
-    s.sidecars_changed();
+    s.sidecars_changed().unwrap();
     assert!(!copied.exists());
     let kept = load_facts(&dir);
     assert_eq!(kept[&a].2["duration"], 12.5);
@@ -1569,18 +1723,20 @@ fn what_a_copy_s_index_can_t_expect_back_is_skipped() {
         {"id": "2123456789abcdef", "path": "new.mp4", "size": 4, "mtime": 1000},
     ]});
     let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
-    let r = s.expect_back(
-        &copy,
-        &[
-            pair("old.mp4", "old.mp4"),
-            pair("Recordings/Sunday", "Recordings/Sunday"),
-            pair("new.mp4", "here.mp4"),
-            pair("new.mp4", "../new.mp4"),
-            pair("new.mp4", "new.mp4"),
-            pair("new.mp4", "new (2).mp4"),
-            pair("gone.mp4", "gone.mp4"),
-        ],
-    );
+    let r = s
+        .expect_back(
+            &copy,
+            &[
+                pair("old.mp4", "old.mp4"),
+                pair("Recordings/Sunday", "Recordings/Sunday"),
+                pair("new.mp4", "here.mp4"),
+                pair("new.mp4", "../new.mp4"),
+                pair("new.mp4", "new.mp4"),
+                pair("new.mp4", "new (2).mp4"),
+                pair("gone.mp4", "gone.mp4"),
+            ],
+        )
+        .unwrap();
     assert_eq!((r.expected, r.in_use, r.unknown, r.skipped), (1, 0, 1, 5));
     assert_eq!(r.times, vec![("new.mp4".to_owned(), 1000, 4)]);
     assert_eq!(r.archived, 1);
@@ -1637,11 +1793,11 @@ fn a_copy_s_archived_items_come_back_archived() {
         "sets": [{"id": set, "name": "Sunday", "rev": 1, "items": [old]}],
         "top_sets": [set],
     });
-    let r = s.expect_back(&copy, &[]);
+    let r = s.expect_back(&copy, &[]).unwrap();
     assert_eq!((r.archived, r.expected, r.skipped), (2, 0, 0));
-    assert_eq!(s.take_sets(&copy, false), 1);
+    assert_eq!(s.take_sets(&copy, false).unwrap(), 1);
     // Asked again: nothing doubled.
-    assert_eq!(s.expect_back(&copy, &[]).archived, 0);
+    assert_eq!(s.expect_back(&copy, &[]).unwrap().archived, 0);
     s.rescan();
     s.close().unwrap();
     let s = LibraryServer::open(&dir, "Lib").unwrap();
@@ -1666,6 +1822,7 @@ fn a_copy_s_archived_items_come_back_archived() {
     assert!(s.item(old).unwrap().archived);
     let op = Caller {
         machine: String::new(),
+        fingerprint: String::new(),
         user: "ann".into(),
         role: "operator".into(),
     };
@@ -1695,7 +1852,7 @@ fn a_copy_s_archived_item_deleted_here_with_its_file_comes_back_archived() {
     s.delete(&a, "ann", None).unwrap();
     let copy = json!({"items": [{"id": a, "path": "a.mp4", "size": 4, "mtime": 1000,
         "archived": {"at": 5, "key": "k/a.mp4"}}]});
-    assert_eq!(s.expect_back(&copy, &[]).archived, 1);
+    assert_eq!(s.expect_back(&copy, &[]).unwrap().archived, 1);
     assert!(s.is_archived(&a));
     let trash: Vec<index::Trashed> = s.index.lock_ok().trash();
     assert_eq!(trash.len(), 1);
@@ -1747,6 +1904,7 @@ fn an_item_put_aside_comes_back_as_itself_with_a_copy_s_file() {
     s.set_info(&x, "Here", &["new".into()]).unwrap();
     let op = Caller {
         machine: String::new(),
+        fingerprint: String::new(),
         user: "ann".into(),
         role: "operator".into(),
     };
@@ -1785,7 +1943,9 @@ fn an_item_put_aside_comes_back_as_itself_with_a_copy_s_file() {
     }
     let copy = json!({"items": [{"id": x, "path": "a/b.wav", "size": 16, "mtime": 1_000_000,
         "title": "From the copy", "tags": ["old"], "kind": "sound"}]});
-    let r = s.expect_back(&copy, &[("a/b.wav".into(), "a/b.wav".into())]);
+    let r = s
+        .expect_back(&copy, &[("a/b.wav".into(), "a/b.wav".into())])
+        .unwrap();
     assert_eq!((r.expected, r.in_use), (1, 0));
     put_with_time(&dir, "a/b.wav", b"the copy's sound", 1_000_000);
     s.rescan();
@@ -1922,11 +2082,14 @@ fn a_set_changed_during_a_restore_keeps_the_items_still_coming() {
         "sets": [{"id": set, "name": "Sunday", "rev": 1, "items": [coming, never]}],
         "top_sets": [set],
     });
-    let r = s.expect_back(&copy, &[("b.wav".into(), "b.wav".into())]);
+    let r = s
+        .expect_back(&copy, &[("b.wav".into(), "b.wav".into())])
+        .unwrap();
     assert_eq!(r.expected, 1);
-    assert_eq!(s.take_sets(&copy, false), 1);
+    assert_eq!(s.take_sets(&copy, false).unwrap(), 1);
     let op = Caller {
         machine: String::new(),
+        fingerprint: String::new(),
         user: "ann".into(),
         role: "operator".into(),
     };
@@ -1969,7 +2132,8 @@ fn a_restore_s_items_are_listed_as_coming_until_their_files_are_here() {
             "title": "Second", "tags": [], "kind": "sound"},
     ]});
     let pair = |p: &str| (p.to_owned(), p.to_owned());
-    s.expect_back(&copy, &[pair("Sunday/a.wav"), pair("Sunday/b.wav")]);
+    s.expect_back(&copy, &[pair("Sunday/a.wav"), pair("Sunday/b.wav")])
+        .unwrap();
     assert!(s.catalog().items.is_empty(), "expected is not listed yet");
     assert!(
         s.coming_first(&["1111111111111111".into()]).is_err(),
@@ -1978,7 +2142,8 @@ fn a_restore_s_items_are_listed_as_coming_until_their_files_are_here() {
     let rescan = || s.local(&json!({"op": "rescan"})).unwrap();
     assert!(rescan().get("coming").is_none(), "no restore runs");
     let (_, at, _) = s.changes(0, Duration::ZERO);
-    s.coming_begin(&[("Sunday/a.wav".into(), 5), ("Sunday/b.wav".into(), 7)]);
+    s.coming_begin(&[("Sunday/a.wav".into(), 5), ("Sunday/b.wav".into(), 7)])
+        .unwrap();
     let told = |at: u64| -> (Vec<(&'static str, String)>, u64) {
         let (c, at, _) = s.changes(at, Duration::ZERO);
         (c.iter().map(|c| (c.kind, c.id.clone())).collect(), at)
@@ -2197,7 +2362,7 @@ fn library_on_a_disk(dir: &Path) -> String {
         let mut ix = s.index.lock_ok();
         let e = ix.get(&id).unwrap();
         facts.insert(id.clone(), (e.size, e.mtime, json!({"duration": 5.0})));
-        s.work.facts_dirty.store(true, Ordering::Relaxed);
+        s.work.facts_changed();
         ix.sets.insert(
             DISK_SET.into(),
             index::Set {
@@ -2308,4 +2473,1066 @@ fn a_disk_gone_a_while_loses_no_items() {
     std::fs::remove_file(dir.join("Talk.mp4")).unwrap();
     s.rescan();
     assert!(s.id_of("Talk.mp4").is_none());
+}
+
+/// While the library's disk is away, what would change it is refused with `busy`, in one
+/// place for the requests and the host's own; what only reads answers from memory. Taken
+/// again once the same disk is back.
+#[test]
+fn changes_wait_for_the_librarys_disk() {
+    let base = idn_common::testing::TempDir::new("lib-disk-busy");
+    let (dir, away) = (base.join("library"), base.join("away"));
+    let id = library_on_a_disk(&dir);
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    let peer = Peer {
+        fingerprint: "f".into(),
+        name: "Presenter".into(),
+        kind: "app".into(),
+    };
+    let ask = |kind, v: Value| s.request(&peer, kind, v.to_string().as_bytes());
+    let titled = |t: &str| ask(kinds::SET, json!({"id": id, "title": t, "tags": []}));
+    let new = base.join("New.mp4");
+    std::fs::write(&new, b"a new clip").unwrap();
+    assert!(matches!(titled("Before"), Some(Reply::Ok(_))));
+
+    std::fs::rename(&dir, &away).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    s.rescan();
+    assert!(matches!(titled("Lost"), Some(Reply::Error(e)) if e == LIBRARY_AWAY));
+    let offer = json!({"name": "New.mp4", "folder": "", "size": 10});
+    assert!(matches!(ask(kinds::UPLOAD, offer), Some(Reply::Error(e)) if e == LIBRARY_AWAY));
+    let e = s
+        .local(&json!({"op": "set", "id": id, "title": "Lost", "tags": []}))
+        .unwrap_err();
+    assert_eq!(idn_common::code::Refusal::from(e).code, Code::Busy);
+    let e = s.import(&new, "", true).unwrap_err();
+    assert!(e.to_string().contains(LIBRARY_AWAY), "{e}");
+    // Read from memory, and nothing put into the empty folder.
+    assert!(matches!(
+        ask(kinds::ITEM, json!({"id": id})),
+        Some(Reply::Ok(_))
+    ));
+    assert!(matches!(ask(kinds::CATALOG, json!({})), Some(Reply::Ok(_))));
+    assert_eq!(s.item(&id).unwrap().title, "Before");
+    let put: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(put.is_empty(), "{put:?}");
+
+    std::fs::remove_dir(&dir).unwrap();
+    std::fs::rename(&away, &dir).unwrap();
+    s.rescan();
+    assert!(matches!(titled("After"), Some(Reply::Ok(_))));
+    assert_eq!(Index::load(&dir).unwrap().get(&id).unwrap().title, "After");
+
+    // Gone since the last look: known from the first write that fails.
+    std::fs::rename(&dir, &away).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let mut ix = s.index.lock_ok();
+        ix.items.get_mut(&id).unwrap().title = "Not written".into();
+        assert!(!s.saved_whether(&ix));
+    }
+    assert!(matches!(titled("Lost"), Some(Reply::Error(e)) if e == LIBRARY_AWAY));
+}
+
+/// A file being taken in when the library closes is given up at once, not read to its end:
+/// the close doesn't wait for it, and nothing of it is left.
+#[test]
+fn an_import_ends_when_the_library_closes() {
+    let base = idn_common::testing::TempDir::new("lib-close-import");
+    let dir = base.join("library");
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    // (Its bytes take minutes to read, and no room on the disk.)
+    let big = base.join("Big.mp4");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(1 << 38)
+        .unwrap();
+    let import = std::thread::spawn({
+        let (s, big) = (s.clone(), big.clone());
+        move || s.import(&big, "", true).map(|e| e.path)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let from = Instant::now();
+    s.close().unwrap();
+    assert!(from.elapsed() < OPEN_WAIT);
+    let e = import.join().unwrap().unwrap_err();
+    assert!(e.to_string().contains(LIBRARY_CLOSING), "{e}");
+    assert!(big.exists() && !dir.join("Big.mp4").exists());
+}
+
+/// A host's direct calls are refused as the requests are while the library's disk is away,
+/// and nothing of them is kept; taken once it is back.
+#[test]
+fn a_hosts_direct_calls_wait_for_the_librarys_disk() {
+    let base = idn_common::testing::TempDir::new("lib-disk-direct");
+    let (dir, away) = (base.join("library"), base.join("away"));
+    let id = library_on_a_disk(&dir);
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    let peer = Peer {
+        fingerprint: "f".into(),
+        name: "Presenter".into(),
+        kind: "app".into(),
+    };
+    let copy = json!({
+        "items": [{"id": "1111111111111111", "path": "New.mp4", "size": 3, "mtime": 1000}],
+        "sets": [{"id": "5e70000000000002", "name": "Easter", "rev": 1, "items": []}],
+        "top_sets": ["5e70000000000002"],
+    });
+    let new = [("New.mp4".to_owned(), "New.mp4".to_owned())];
+    let side = [format!("{META_DIR}/{FACTS_FILE}")];
+    let trash_days = s.space()["trash_days"].clone();
+    let title = s.item(&id).unwrap().title;
+
+    std::fs::rename(&dir, &away).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    s.rescan();
+    let who = Caller::local(&json!({}));
+    let ids = std::slice::from_ref(&id);
+    let put = b"{\"id\": \"x\", \"file\": \"mix.A.jsonl\"}\n{}";
+    let refused = [
+        ("set_info", s.set_info(&id, "Lost", &[]).err()),
+        ("delete", s.delete(&id, "ann", None).err()),
+        ("move_item", s.move_item(&id, "Else", None).err()),
+        ("marks", s.marks("show", "add", ids).err()),
+        ("add_root", s.add_root("NAS", &base).err()),
+        ("remove_root", s.remove_root("NAS").err()),
+        ("set_share", s.set_share("NAS", &json!({})).err()),
+        ("restore", s.restore(&id).err()),
+        ("set_trash_days", s.set_trash_days(3).err()),
+        ("set_previews", s.set_previews(&json!({"on": true})).err()),
+        (
+            "set_backup_switcher_recordings",
+            s.set_backup_switcher_recordings(false).err(),
+        ),
+        ("merge", s.merge(&who, &id, ids, "ann", None, true).err()),
+        (
+            "replaced_restore",
+            s.replaced_restore(&who, "v", crate::merge::Rev::default(), None)
+                .err(),
+        ),
+        ("pin", s.pin(&id, true).err()),
+        ("protect", s.protect(&id, true, "ann").err()),
+        ("archive", s.archive(Some(&id), None).err()),
+        ("archive_restore", s.archive_restore(Some(&id), None).err()),
+        ("archive_rule_now", s.archive_rule_now().err()),
+        ("check_start", s.check_start().err()),
+        ("recording_put", s.recording_put(&peer, put).err()),
+        (
+            "recording_hold",
+            s.recording_hold(&peer, &json!({"id": "x"})).err(),
+        ),
+        ("put_aside", s.put_aside("Talk.mp4", "restore").err()),
+        (
+            "put_aside_all",
+            s.put_aside_all(&[("Talk.mp4", true)], "restore")
+                .remove(0)
+                .and_then(Result::err),
+        ),
+        ("expect_back", s.expect_back(&copy, &new).err()),
+        ("take_sets", s.take_sets(&copy, true).err()),
+        (
+            "coming_begin",
+            s.coming_begin(&[("New.mp4".into(), 3)]).err(),
+        ),
+        ("side_files_wanted", s.side_files_wanted(&copy, &side).err()),
+        ("sidecars_changed", s.sidecars_changed().err()),
+    ];
+    for (call, why) in refused {
+        assert_eq!(why.as_deref(), Some(LIBRARY_AWAY), "{call}");
+    }
+    // Its last use is only noted, a restore's end only listed.
+    s.note_used(&id);
+    s.coming_end();
+    holds_the_disks(&s, &id);
+    assert_eq!(s.item(&id).unwrap().title, title);
+    assert_eq!(s.space()["trash_days"], trash_days);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    std::fs::remove_dir(&dir).unwrap();
+    std::fs::rename(&away, &dir).unwrap();
+    s.rescan();
+    s.set_trash_days(3).unwrap();
+    assert_eq!(s.marks("show", "add", ids), Ok(1));
+    assert_eq!(s.take_sets(&copy, false), Ok(1));
+    s.set_info(&id, "After", &[]).unwrap();
+    assert_eq!(Index::load(&dir).unwrap().get(&id).unwrap().title, "After");
+}
+
+/// Stopped, also twice and by one that goes on holding it, the library ends a long request
+/// without waiting for it; closed after that by each that holds it.
+#[test]
+fn a_stop_ends_a_long_request_and_the_close_follows() {
+    let base = idn_common::testing::TempDir::new("lib-stop-import");
+    let dir = base.join("library");
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    // (Its bytes take minutes to read, and no room on the disk.)
+    let big = base.join("Big.mp4");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(1 << 38)
+        .unwrap();
+    let import = std::thread::spawn({
+        let (s, big) = (s.clone(), big.clone());
+        move || {
+            let r = s.import(&big, "", true).map(|e| e.path);
+            // (By the request's own thread too.)
+            s.stop();
+            r
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    s.stop();
+    s.stop();
+    let e = import.join().unwrap().unwrap_err();
+    assert!(e.to_string().contains(LIBRARY_CLOSING), "{e}");
+    let other = s.clone();
+    let closes = std::thread::spawn(move || other.close());
+    s.close().unwrap();
+    closes.join().unwrap().unwrap();
+    LibraryServer::open(&dir, "MyLibrary")
+        .unwrap()
+        .close()
+        .unwrap();
+}
+
+/// Work that panics is begun again, and ends when it returns or the library stops.
+#[test]
+fn work_that_panics_is_begun_again() {
+    let stop = AtomicBool::new(false);
+    let mut runs = 0;
+    kept_running("test", &stop, || {
+        runs += 1;
+        assert!(runs > 1, "the first run panics");
+    });
+    assert_eq!(runs, 2);
+    assert_eq!(unharmed("test", || 7), Some(7));
+}
+
+/// A file moved into the trash that no index lists (a stop before the write): listed there at
+/// the next open, as the item it was, and restorable.
+#[test]
+fn a_file_a_stop_left_in_the_trash_is_listed_there() {
+    let base = idn_common::testing::TempDir::new("lib-trash-left");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mp4"), b"aaaa").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let a = s.id_of("a.mp4").unwrap();
+    s.close().unwrap();
+    let trash = dir.join(META_DIR).join(index::TRASH_DIR);
+    let unknown = "00000000000000ff";
+    for id in [a.as_str(), unknown] {
+        std::fs::create_dir_all(trash.join(id)).unwrap();
+    }
+    std::fs::rename(dir.join("a.mp4"), trash.join(&a).join("a.mp4")).unwrap();
+    std::fs::write(trash.join(unknown).join("b.mp4"), b"bb").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    assert!(s.id_of("a.mp4").is_none());
+    assert_eq!(s.trash()["items"].as_array().unwrap().len(), 2);
+    assert_eq!(s.restore(&a).unwrap().path, "a.mp4");
+    assert_eq!(s.restore(unknown).unwrap().path, "b.mp4");
+    assert_eq!(std::fs::read(dir.join("a.mp4")).unwrap(), b"aaaa");
+}
+
+/// While the index can't be written: said with the space, and changes are refused; taken
+/// again once it can be.
+#[test]
+fn a_library_that_cant_save_says_so_and_takes_no_changes() {
+    let base = idn_common::testing::TempDir::new("lib-unsaved");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mp4"), b"aaaa").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let a = s.id_of("a.mp4").unwrap();
+    s.set_info(&a, "One", &[]).unwrap();
+    assert!(s.space()["unsaved"].is_null());
+    // A folder in the journal's place: it can't be written.
+    let log = dir.join(META_DIR).join(index::JOURNAL_FILE);
+    let aside = log.with_extension("log.aside");
+    let was = {
+        let _ix = s.index.lock_ok();
+        let was = std::fs::rename(&log, &aside).is_ok();
+        std::fs::create_dir(&log).unwrap();
+        was
+    };
+    // (The write that fails is this one's own.)
+    let _ = s.set_info(&a, "Two", &[]);
+    assert!(s.space()["unsaved"].is_string());
+    assert!(s.set_info(&a, "Three", &[]).is_err());
+    {
+        let _ix = s.index.lock_ok();
+        std::fs::remove_dir(&log).unwrap();
+        if was {
+            std::fs::rename(&aside, &log).unwrap();
+        }
+    }
+    s.rescan();
+    s.set_info(&a, "Four", &[]).unwrap();
+    let space = s.space();
+    assert!(space["unsaved"].is_null() && space["away"].is_null());
+}
+
+/// `s` checks site tokens from now on: what makes them, of the library's own site or
+/// (`own` false) of another's.
+fn site_tokens(
+    s: &LibraryServer,
+) -> impl Fn(bool, idn_open_protocol::trust::token::Scope) -> String + use<> {
+    use idn_open_protocol::trust::pki::KeyFile;
+    use idn_open_protocol::trust::token::{self, Claims};
+    let (key, other) = (KeyFile::generate().unwrap(), KeyFile::generate().unwrap());
+    let site = key.fingerprint()[..16].to_owned();
+    let (public, name) = (key.public, site.clone());
+    s.set_admin_check(
+        idn_web::TokenCheck::builder(ADMIN_ENGINE)
+            .keys(move || {
+                Some(idn_web::SiteKeys {
+                    ca_public: public,
+                    site: name.clone(),
+                    machine: "lib".into(),
+                    options: Default::default(),
+                })
+            })
+            .build(),
+    );
+    move |own, scope| {
+        let now = idn_common::epoch::secs();
+        let c = Claims::new(&site, "ann", "Ann", ADMIN_ENGINE, "*", scope, now, 600).unwrap();
+        token::sign(&c, if own { &key } else { &other }).unwrap()
+    }
+}
+
+/// A caller's role over the site is its token's: `control` an administrator's, one that
+/// only reads a viewer's; without one an operator's.
+#[test]
+fn a_site_tokens_scope_is_the_callers_role() {
+    use idn_open_protocol::trust::token::Scope;
+    let base = idn_common::testing::TempDir::new("lib-roles");
+    let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
+    let token = site_tokens(&s);
+    let who = |t: Option<String>| {
+        let c = s.caller(&peer(), &json!({"token": t})).unwrap();
+        assert_eq!(c.machine, "Presenter");
+        (c.role, c.user)
+    };
+    let is = |role: &str, user: &str| (role.to_owned(), user.to_owned());
+    assert_eq!(who(Some(token(true, Scope::Control))), is("admin", "ann"));
+    assert_eq!(who(Some(token(true, Scope::Read))), is("viewer", "ann"));
+    let bus = Scope::Bus("main".into());
+    assert_eq!(who(Some(token(true, bus))), is("viewer", "ann"));
+    assert_eq!(who(None), is("operator", ""));
+}
+
+/// A fetch is written in the listened-to log with the user of the token it carries; one with
+/// none, or with one that isn't good, names nobody and is served all the same.
+#[test]
+fn a_fetch_names_the_user_of_its_token() {
+    use crate::listened::ListenedPick;
+    use crate::stream::LibraryStream;
+    use idn_open_protocol::trust::token::Scope;
+    let base = idn_common::testing::TempDir::new("lib-fetch-user");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mp4"), b"some video bytes").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.set_listened(true, 30).unwrap();
+    let token = site_tokens(&s);
+    let id = s.id_of("a.mp4").unwrap();
+    let file = format!("{FILE_PREFIX}{id}");
+    let (good, theirs) = (token(true, Scope::Read), token(false, Scope::Read));
+    for t in [None, Some(theirs.as_str()), Some(good.as_str())] {
+        assert!(s.file_for(&peer(), &file, t).unwrap().is_some());
+    }
+    // A program's own fetch sends the token it was given.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let served = Arc::downgrade(&s);
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let (Ok(mut c), Some(s)) = (c, served.upgrade()) else {
+                return;
+            };
+            let _ = s.serve_stream(&peer(), &mut c);
+        }
+    });
+    let dial = move |_bulk: bool| -> io::Result<Box<dyn LibraryStream>> {
+        Ok(Box::new(std::net::TcpStream::connect(addr)?))
+    };
+    let lib = crate::Library::over(dial, Duration::from_secs(5)).unwrap();
+    for (t, to) in [(None, "one.mp4"), (Some(good.as_str()), "two.mp4")] {
+        lib.set_admin_token(t);
+        lib.fetch(&id, &base.join(to), &mut |_, _| {}).unwrap();
+    }
+    let page = s.listened(&ListenedPick {
+        to: u64::MAX,
+        limit: 10,
+        ..ListenedPick::default()
+    });
+    let users: Vec<&str> = page.entries.iter().map(|e| e.user.as_str()).collect();
+    assert_eq!(users, ["", "", "ann", "", "ann"]);
+    assert!(page.entries.iter().all(|e| e.how == "fetch"));
+}
+
+/// A token that isn't good (run out, revoked, another engine's or site's, none of ours) is
+/// refused with why, never taken as none; so is a good one a library has nothing to check
+/// with. Without one the requests pass, and an upload's own token is no site token.
+#[test]
+fn a_token_that_isnt_good_is_refused() {
+    use idn_open_protocol::trust::pki::KeyFile;
+    use idn_open_protocol::trust::token::{self, Claims, Scope};
+    use idn_open_protocol::trust::{OptionScope, SiteOptions};
+    let base = idn_common::testing::TempDir::new("lib-bad-tokens");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mp4"), b"some video bytes").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let id = s.id_of("a.mp4").unwrap();
+    let (key, other) = (KeyFile::generate().unwrap(), KeyFile::generate().unwrap());
+    let site = key.fingerprint()[..16].to_owned();
+    let now = idn_common::epoch::secs();
+    let claims = |engine: &str, at: u64| {
+        Claims::new(&site, "ann", "Ann", engine, "*", Scope::Read, at, 600).unwrap()
+    };
+    let gone = claims(ADMIN_ENGINE, now);
+    let mut options = SiteOptions::default();
+    options
+        .set(
+            &OptionScope::Site,
+            &token::revoked_key(&gone.jti),
+            &(now + 600).to_string(),
+            "",
+        )
+        .unwrap();
+    let options = Arc::new(options);
+    let signed = |c: &Claims, k: &KeyFile| token::sign(c, k).unwrap();
+    let good = signed(&claims(ADMIN_ENGINE, now), &key);
+    let refused = |kind: &str, payload: &str| {
+        let r = s.request(&peer(), kind, payload.as_bytes());
+        matches!(r, Some(Reply::Error(e)) if e.starts_with(LIBRARY_TOKEN))
+    };
+    let all = |tok: &str| {
+        for (kind, v) in [
+            (kinds::DELETE, json!({"id": id})),
+            (kinds::UPLOAD, json!({"name": "b.mp4", "size": 10})),
+            (kinds::RECORDING_HOLD, json!({"id": id, "open": ["x"]})),
+            (kinds::CHANGES, json!({"since": 0})),
+            (kinds::SETS, json!({})),
+            (kinds::HELLO, json!({})),
+            (kinds::CATALOG, json!({})),
+            (kinds::ITEM, json!({"id": id})),
+            (kinds::TRASH, json!({})),
+            (kinds::SPACE, json!({})),
+            (kinds::ROOTS, json!({})),
+            (kinds::MARKS, json!({"how": "list", "holder": "show"})),
+        ] {
+            let mut v = v;
+            v["token"] = json!(tok);
+            assert!(refused(kind, &v.to_string()), "{kind}");
+        }
+        let head = json!({"id": id, "file": "mix.a.jsonl", "token": tok});
+        assert!(refused(kinds::RECORDING_PUT, &format!("{head}\n{{}}\n")));
+    };
+    all(&good); // (nothing to check it with)
+    let (public, name) = (key.public, site.clone());
+    s.set_admin_check(
+        idn_web::TokenCheck::builder(ADMIN_ENGINE)
+            .keys(move || {
+                Some(idn_web::SiteKeys {
+                    ca_public: public,
+                    site: name.clone(),
+                    machine: "lib".into(),
+                    options: options.clone(),
+                })
+            })
+            .build(),
+    );
+    for bad in [
+        signed(&claims(ADMIN_ENGINE, now - 7200), &key),
+        signed(&gone, &key),
+        signed(&claims("data", now), &key),
+        signed(&claims(ADMIN_ENGINE, now), &other),
+        "nonsense".to_owned(),
+        String::new(),
+    ] {
+        all(&bad);
+    }
+    assert!(dir.join("a.mp4").is_file());
+    assert!(s.inbound.uploads.lock_ok().is_empty());
+    // A good one, and none.
+    for v in [json!({"token": good}), json!({})] {
+        let r = s.request(&peer(), kinds::CATALOG, v.to_string().as_bytes());
+        assert!(matches!(r, Some(Reply::Ok(_))), "the catalog");
+    }
+    assert_eq!(
+        s.caller(&peer(), &json!({"token": good})).unwrap().role,
+        "viewer"
+    );
+    let v = json!({"name": "b.mp4", "size": 10});
+    let Some(Reply::Ok(b)) = s.request(&peer(), kinds::UPLOAD, v.to_string().as_bytes()) else {
+        panic!("an upload without a token refused")
+    };
+    let offer: Value = serde_json::from_slice(&b).unwrap();
+    let ask = json!({"token": offer["token"]}).to_string();
+    let r = s.request(&peer(), kinds::UPLOAD_STATE, ask.as_bytes());
+    assert!(matches!(r, Some(Reply::Ok(_))));
+    // (Another program's request is not the library's to refuse.)
+    let r = s.request(&peer(), "other.kind", br#"{"token": "theirs"}"#);
+    assert!(r.is_none());
+}
+
+/// Who protected an item is a machine's key and a user, not the name shown: another machine
+/// of the same name doesn't unprotect it.
+#[test]
+fn a_machine_of_the_same_name_doesnt_unprotect() {
+    let base = idn_common::testing::TempDir::new("lib-same-name");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mp4"), b"some video bytes").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let ask = json!({"id": s.id_of("a.mp4").unwrap()}).to_string();
+    let same = Peer {
+        fingerprint: "g".into(),
+        ..peer()
+    };
+    let go = |p: &Peer, kind| matches!(s.request(p, kind, ask.as_bytes()), Some(Reply::Ok(_)));
+    assert!(go(&peer(), kinds::PROTECT));
+    // (Kept so through a restart too.)
+    let kept = {
+        let ix = s.index.lock_ok();
+        ix.items.values().next().unwrap().to_json()
+    };
+    assert_eq!(kept["protected"]["key"], "f");
+    assert!(!go(&same, kinds::UNPROTECT));
+    assert!(go(&peer(), kinds::UNPROTECT));
+    // One protected by the program itself: an administrator's to take off.
+    s.protect(&s.id_of("a.mp4").unwrap(), true, "Presenter")
+        .unwrap();
+    assert!(!go(&peer(), kinds::UNPROTECT));
+}
+
+/// Every request that changes something is refused to a viewer, over the site and here, but
+/// those that look at the caller's rights themselves; an operator's isn't.
+#[test]
+fn a_viewer_changes_nothing() {
+    use idn_open_protocol::trust::token::Scope;
+    let base = idn_common::testing::TempDir::new("lib-viewer");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mp4"), b"some video bytes").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let token = site_tokens(&s);
+    let (id, reader) = (s.id_of("a.mp4").unwrap(), token(true, Scope::Read));
+    let refused = |r: Option<Reply>| matches!(r, Some(Reply::Error(e)) if e == LIBRARY_VIEWER);
+    // (What each of those that also only tell needs to change something, all in one.)
+    let v = |id: &str| {
+        json!({"id": id, "folder": "Sunday", "title": "Lost", "how": "start", "add": "NAS",
+            "path": "/", "trash_days": 1, "holder": "show", "ids": [id]})
+    };
+    let kinds: Vec<&str> = kinds::changing()
+        .iter()
+        .copied()
+        .filter(|k| kinds::not_for_viewers(k))
+        .collect();
+    assert!(kinds.len() > 20 && kinds.contains(&kinds::DELETE));
+    for kind in &kinds {
+        let mut over = v(&id);
+        over["token"] = json!(reader);
+        let ask = |v: &Value| s.request(&peer(), kind, v.to_string().as_bytes());
+        assert!(refused(ask(&over)), "{kind}");
+        // An operator's: answered, or refused for another reason (no such item).
+        assert!(!refused(ask(&v("0123456789abcdef"))), "{kind}");
+        let mut here = v(&id);
+        here["op"] = json!(kind.strip_prefix("idn.library.").unwrap());
+        here["as"] = json!({"role": "viewer"});
+        assert_eq!(s.local(&here).unwrap_err(), LIBRARY_VIEWER, "{kind}");
+    }
+    for mut here in [
+        json!({"op": "import", "path": "x"}),
+        json!({"op": "previews", "on": false}),
+        json!({"op": "backup_switcher_recordings", "on": false}),
+        json!({"op": "restore", "id": id, "how": "new"}),
+    ] {
+        here["as"] = json!({"role": "viewer"});
+        assert_eq!(s.local(&here).unwrap_err(), LIBRARY_VIEWER, "{here}");
+    }
+    // A mix version put into a recording says who asks in its first line.
+    let head = json!({"id": id, "file": "mix.a.jsonl", "token": reader});
+    let r = s.request(
+        &peer(),
+        kinds::RECORDING_PUT,
+        format!("{head}\n{{}}\n").as_bytes(),
+    );
+    assert!(refused(r));
+    // Nothing happened, and reading is a viewer's too.
+    // (Its title may be an operator's by now: one of the requests above reads it from the
+    // file's name.)
+    let it = s.item(&id).unwrap();
+    assert_eq!(it.path.as_str(), "a.mp4");
+    assert_ne!(it.title.as_str(), "Lost");
+    assert!(dir.join("a.mp4").is_file());
+    let reads = json!({"op": "trash", "as": {"role": "viewer"}});
+    assert!(
+        s.local(&reads).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// What was deleted is listed and brought back by a program on the library's machine, who
+/// it acts for said with each request.
+#[test]
+fn the_trash_is_listed_and_emptied_back_here() {
+    let base = idn_common::testing::TempDir::new("lib-local-trash");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mp4"), b"some video bytes").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let id = s.id_of("a.mp4").unwrap();
+    let ask = |mut v: Value| {
+        v["as"] = json!({"role": "operator", "user": "ann"});
+        s.local(&v)
+    };
+    ask(json!({"op": "delete", "id": id, "by": "ann"})).unwrap();
+    assert_eq!(ask(json!({"op": "trash"})).unwrap()["items"][0]["id"], id);
+    let back = ask(json!({"op": "restore", "id": id})).unwrap();
+    assert_eq!((&back["id"], &back["path"]), (&json!(id), &json!("a.mp4")));
+    let items = ask(json!({"op": "catalog"})).unwrap();
+    assert_eq!(items["items"].as_array().unwrap().len(), 1);
+    assert!(ask(json!({"op": "changes"})).is_err());
+}
+
+/// An indexed folder is taken out, or opened for writing, by the site's administrators only.
+#[test]
+fn only_administrators_remove_or_share_an_indexed_folder() {
+    use idn_open_protocol::trust::token::Scope;
+    let base = idn_common::testing::TempDir::new("lib-share-admin");
+    let nas = base.join("nas");
+    std::fs::create_dir_all(&nas).unwrap();
+    let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
+    s.add_root("NAS", &nas).unwrap();
+    let token = site_tokens(&s);
+    let ask = |mut v: Value, token: Option<&str>| {
+        if let Some(t) = token {
+            v["token"] = json!(t);
+        }
+        s.request(&peer(), kinds::ROOTS, v.to_string().as_bytes())
+    };
+    let share = json!({"share": "NAS", "write": true});
+    let remove = json!({"remove": "NAS"});
+    let before = s.roots();
+    let (reader, other) = (token(true, Scope::Read), token(false, Scope::Control));
+    for v in [&share, &remove] {
+        for t in [None, Some(reader.as_str()), Some(other.as_str())] {
+            assert!(matches!(ask(v.clone(), t), Some(Reply::Error(_))), "{v}");
+        }
+    }
+    assert_eq!(s.roots(), before);
+    let admin = token(true, Scope::Control);
+    assert!(matches!(ask(share, Some(&admin)), Some(Reply::Ok(_))));
+    assert_eq!(s.roots()["shares"]["NAS"]["write"], true);
+    assert!(matches!(ask(remove, Some(&admin)), Some(Reply::Ok(_))));
+    assert!(s.roots()["roots"].as_object().unwrap().is_empty());
+}
+
+/// An upload's file is taken from the machine that offered it only, at the size offered.
+#[test]
+fn only_the_offering_machine_pushes_an_upload() {
+    let base = idn_common::testing::TempDir::new("lib-push-whose");
+    let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
+    let v = json!({"name": "Clip.mp4", "folder": "", "size": 1000});
+    let Some(Reply::Ok(b)) = s.request(&peer(), kinds::UPLOAD, v.to_string().as_bytes()) else {
+        panic!("an offer refused")
+    };
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    let mut info = FileInfo {
+        id: v["file_id"].as_str().unwrap().to_owned(),
+        name: "Clip.mp4".into(),
+        size: 1000,
+        version: "0".repeat(64),
+    };
+    let other = Peer {
+        fingerprint: "g".into(),
+        ..peer()
+    };
+    assert!(s.on_push(&other, &info).is_none());
+    info.size = 999;
+    assert!(s.on_push(&peer(), &info).is_none());
+    info.size = 1000;
+    assert!(s.on_push(&peer(), &info).is_some());
+}
+
+/// A program here has only files of the uploads folder taken in: not another file of the
+/// machine, however its path is written, nor a folder.
+#[test]
+fn an_import_is_of_the_uploads_folder_alone() {
+    let base = idn_common::testing::TempDir::new("lib-import-inside");
+    let dir = base.join("library");
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let up = dir.join(META_DIR).join(UPLOADS_DIR);
+    std::fs::create_dir_all(up.join("Folder.mp4")).unwrap();
+    let (outside, beside) = (base.join("x.mp4"), up.parent().unwrap().join("y.mp4"));
+    std::fs::write(&outside, b"another program's").unwrap();
+    std::fs::write(&beside, b"the library's own").unwrap();
+    let import = |p: &Path| s.local(&json!({"op": "import", "path": p, "folder": ""}));
+    assert!(import(&outside).is_err());
+    assert!(import(&up.join("../y.mp4")).is_err());
+    assert!(import(&up.join("Folder.mp4")).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, up.join("Link.mp4")).unwrap();
+        assert!(import(&up.join("Link.mp4")).is_err());
+    }
+    assert!(outside.is_file() && beside.is_file() && up.join("Folder.mp4").is_dir());
+    std::fs::write(up.join("Clip.mp4"), b"some video bytes").unwrap();
+    assert_eq!(import(&up.join("Clip.mp4")).unwrap()["path"], "Clip.mp4");
+}
+
+/// A link in the library, or in an indexed folder open for writing, that leads out of it:
+/// nothing is imported, uploaded, moved or put in the trash through it, nor is a folder made.
+#[cfg(unix)]
+#[test]
+fn nothing_is_written_through_a_link_out_of_the_library() {
+    use std::os::unix::fs::symlink;
+    let base = idn_common::testing::TempDir::new("lib-links-out");
+    let (dir, nas, away) = (base.join("library"), base.join("nas"), base.join("away"));
+    std::fs::create_dir_all(&nas).unwrap();
+    std::fs::create_dir_all(&away).unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.add_root("NAS", &nas).unwrap();
+    s.set_share("NAS", &json!({"write": true})).unwrap();
+    let src = base.join("Clip.mp4");
+    std::fs::write(&src, b"some video bytes").unwrap();
+    let e = s.import(&src, "Good", true).unwrap();
+    symlink(&away, dir.join("x")).unwrap();
+    symlink(&away, nas.join("x")).unwrap();
+    symlink(base.join("nowhere"), dir.join("y")).unwrap();
+    // (Bytes the library doesn't hold yet: what it holds is answered with, not imported.)
+    let new = base.join("New.mp4");
+    std::fs::write(&new, b"more video bytes").unwrap();
+    for folder in ["x", "x/new", "y/new"] {
+        assert!(s.import(&new, folder, true).is_err(), "{folder}");
+    }
+    for folder in ["x", "x/new", "@NAS/x", "@NAS/x/new"] {
+        assert!(s.move_item(&e.id, folder, None).is_err(), "{folder}");
+        assert!(s.index.lock_ok().folder_place(folder).is_err(), "{folder}");
+    }
+    // A link that stays inside is a folder like another.
+    symlink(dir.join("Good"), dir.join("z")).unwrap();
+    assert!(s.index.lock_ok().folder_place("z").is_ok());
+    // What comes in is written nowhere else either.
+    let incoming = dir.join(META_DIR).join(INCOMING_DIR);
+    let _ = std::fs::remove_dir_all(&incoming);
+    symlink(&away, &incoming).unwrap();
+    std::fs::write(&src, b"other video bytes").unwrap();
+    assert!(s.import(&src, "Good", true).is_err());
+    assert!(std::fs::read_dir(&away).unwrap().next().is_none());
+    assert!(!base.join("nowhere").exists());
+    drop(s);
+    // Nor is a library opened whose own folder is one.
+    let other = base.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    symlink(&away, other.join(META_DIR)).unwrap();
+    assert!(LibraryServer::open(&other, "Lib").is_err());
+    assert!(std::fs::read_dir(&away).unwrap().next().is_none());
+}
+
+/// Over the site no folder of the system, of the host's own state, or one programs keep their
+/// files in is indexed or opened for writing, by an administrator's token either.
+#[cfg(unix)]
+#[test]
+fn the_site_indexes_no_folder_of_the_system_or_the_hosts_own() {
+    use idn_open_protocol::trust::token::Scope;
+    let base = idn_common::testing::TempDir::new("lib-roots-kept-out");
+    let (state, nas) = (base.join("host/state"), base.join("nas"));
+    std::fs::create_dir_all(state.join("sites")).unwrap();
+    std::fs::create_dir_all(nas.join(".app")).unwrap();
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&state, &link).unwrap();
+    let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
+    s.set_kept_out(vec![state.clone()]);
+    let admin = site_tokens(&s)(true, Scope::Control);
+    let ask = |mut v: Value| {
+        v["token"] = json!(admin);
+        s.request(&peer(), kinds::ROOTS, v.to_string().as_bytes())
+    };
+    for p in [
+        PathBuf::from("/etc"),
+        PathBuf::from("/"),
+        state.clone(),
+        state.join("sites"),
+        base.join("host"),
+        link,
+        nas.join(".app"),
+    ] {
+        let Some(Reply::Error(e)) = ask(json!({"add": "No", "path": p})) else {
+            panic!("{} indexed", p.display())
+        };
+        assert!(e.contains("can't be indexed from the site"), "{e}");
+    }
+    assert!(s.roots()["roots"].as_object().unwrap().is_empty());
+    assert!(matches!(
+        ask(json!({"add": "NAS", "path": nas})),
+        Some(Reply::Ok(_))
+    ));
+    // One the host's own program indexed is read, not opened for writing.
+    s.add_root("Own", &state).unwrap();
+    assert!(matches!(
+        ask(json!({"share": "Own", "write": true})),
+        Some(Reply::Error(_))
+    ));
+    assert_ne!(s.roots()["shares"]["Own"]["write"], true);
+    assert!(matches!(
+        ask(json!({"share": "NAS", "write": true})),
+        Some(Reply::Ok(_))
+    ));
+}
+
+/// A share's index file made a pipe nobody writes into: whoever opens it waits.
+#[cfg(unix)]
+struct HungIndex {
+    index: PathBuf,
+    kept: PathBuf,
+    pipe: PathBuf,
+}
+
+#[cfg(unix)]
+impl HungIndex {
+    /// That of the share `nas`, with `base` for the files meanwhile. `None`: no pipe can be
+    /// made here.
+    fn of(base: &Path, nas: &Path) -> Option<HungIndex> {
+        let (kept, pipe) = (base.join("kept"), base.join("pipe"));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        if !made.is_ok_and(|m| m.success()) {
+            return None;
+        }
+        let index = nas.join(META_DIR).join("index.cbor");
+        std::fs::rename(&index, &kept).unwrap();
+        std::fs::rename(&pipe, &index).unwrap();
+        Some(HungIndex { index, kept, pipe })
+    }
+
+    /// The file back, and the read under way ended.
+    fn answer(self) {
+        std::fs::rename(&self.index, &self.pipe).unwrap();
+        std::fs::rename(&self.kept, &self.index).unwrap();
+        // (Opened and closed.)
+        let pipe = std::fs::OpenOptions::new().write(true).open(&self.pipe);
+        drop(pipe.unwrap());
+    }
+}
+
+/// The library at `dir` opened, within a few seconds.
+fn opened_soon(dir: &Path) -> Arc<LibraryServer> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = dir.to_owned();
+    std::thread::spawn(move || {
+        let _ = tx.send(LibraryServer::open(&dir, "Lib"));
+    });
+    rx.recv_timeout(Duration::from_secs(15))
+        .expect("the library opened while a share hangs")
+        .unwrap()
+}
+
+/// A library with an indexed folder that hangs, every call on it, opens all the same: the
+/// folder is away, changes to it are refused, the library's own items are there. Its items
+/// are there, with the same ids, once it answers.
+#[test]
+fn a_library_opens_while_a_share_hangs() {
+    use idn_common::testing::{TempDir, wait_for};
+    for shared in [true, false] {
+        let base = TempDir::new("lib-open-hangs");
+        let (dir, nas) = (base.join("library"), base.join("nas"));
+        for (d, f) in [(&dir, "own.mp4"), (&nas, "x.mp4")] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join(f), f).unwrap();
+        }
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        s.add_root("NAS", &nas).unwrap();
+        s.set_share("NAS", &json!({"write": true, "shared_index": shared}))
+            .unwrap();
+        let [own, x] = ["own.mp4", "@NAS/x.mp4"].map(|p| s.id_of(p).unwrap());
+        s.set_info(&x, "Kept", &[]).unwrap();
+        s.close().unwrap();
+
+        let hung = index::reach::hang::hang(&nas);
+        let s = opened_soon(&dir);
+        assert_eq!(s.roots()["shares"]["NAS"]["away"], "it doesn't answer");
+        assert!(s.catalog().item(&own).is_some());
+        let other = json!({"shared_index": !shared});
+        let why = s.set_share("NAS", &other).unwrap_err();
+        assert!(why.starts_with(LIBRARY_FOLDER_AWAY), "{why}");
+        assert_eq!(idn_common::code::Refusal::from(why).code, Code::Busy);
+
+        drop(hung);
+        wait_for("the share's items", Duration::from_secs(60), || {
+            s.roots()["shares"]["NAS"]["away"].is_null()
+                && s.item(&x).is_some_and(|i| i.title == "Kept")
+        });
+        assert_eq!(s.id_of("@NAS/x.mp4").as_deref(), Some(x.as_str()));
+        s.close().unwrap();
+    }
+}
+
+/// So does one with a share that answers, and hangs once its own index is read.
+#[cfg(unix)]
+#[test]
+fn a_library_opens_while_a_shares_index_hangs() {
+    use idn_common::testing::{TempDir, skip, wait_for};
+    let base = TempDir::new("lib-open-index-hangs");
+    let (dir, nas) = (base.join("library"), base.join("nas"));
+    std::fs::create_dir_all(&nas).unwrap();
+    std::fs::write(nas.join("x.mp4"), b"some video bytes").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.add_root("NAS", &nas).unwrap();
+    s.set_share("NAS", &json!({"write": true, "shared_index": true}))
+        .unwrap();
+    let x = s.id_of("@NAS/x.mp4").unwrap();
+    wait_for("the share's index", Duration::from_secs(20), || {
+        Index::load(&nas).is_ok_and(|ix| ix.get(&x).is_some())
+    });
+    s.close().unwrap();
+
+    let Some(hung) = HungIndex::of(&base, &nas) else {
+        skip("host", "no mkfifo to make a pipe with");
+        return;
+    };
+    let s = opened_soon(&dir);
+    assert_eq!(s.roots()["shares"]["NAS"]["away"], "it doesn't answer");
+    hung.answer();
+    wait_for("the share's items", Duration::from_secs(60), || {
+        s.id_of("@NAS/x.mp4").as_deref() == Some(x.as_str())
+    });
+    s.close().unwrap();
+}
+
+/// A share that begins to hang while its index is read: every request is answered meanwhile,
+/// the share is said to be away, and changes to its items are taken once it answers again.
+#[cfg(unix)]
+#[test]
+fn a_share_that_hangs_holds_up_no_request() {
+    use idn_common::testing::{TempDir, skip, wait_for};
+    let base = TempDir::new("lib-share-hangs");
+    let (dir, nas) = (base.join("library"), base.join("nas"));
+    std::fs::create_dir_all(&nas).unwrap();
+    std::fs::write(nas.join("x.mp4"), b"some video bytes").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.add_root("NAS", &nas).unwrap();
+    s.set_share("NAS", &json!({"write": true, "shared_index": true}))
+        .unwrap();
+    let x = s.id_of("@NAS/x.mp4").unwrap();
+    let holds =
+        |holder: &str| Index::load(&nas).is_ok_and(|ix| ix.holders(&x).iter().any(|h| h == holder));
+    s.marks("first", "add", std::slice::from_ref(&x)).unwrap();
+    wait_for("the share's index", Duration::from_secs(20), || {
+        holds("first")
+    });
+
+    let Some(hung) = HungIndex::of(&base, &nas) else {
+        skip("host", "no mkfifo to make a pipe with");
+        return;
+    };
+    let mut longest = Duration::ZERO;
+    let away = || s.roots()["shares"]["NAS"]["away"].clone();
+    wait_for("the share said to be away", Duration::from_secs(30), || {
+        let t = Instant::now();
+        let now = away();
+        longest = longest.max(t.elapsed());
+        now == "it doesn't answer"
+    });
+    // (What would change its items is refused at once.)
+    let t = Instant::now();
+    let e = s
+        .marks("second", "add", std::slice::from_ref(&x))
+        .unwrap_err();
+    assert!(e.starts_with(LIBRARY_FOLDER_AWAY), "{e}");
+    longest = longest.max(t.elapsed());
+    assert!(longest < Duration::from_secs(2), "{longest:?}");
+
+    hung.answer();
+    wait_for("the share back", Duration::from_secs(30), || {
+        away().is_null()
+    });
+    s.marks("second", "add", std::slice::from_ref(&x)).unwrap();
+    wait_for("the mark on the share", Duration::from_secs(30), || {
+        holds("second")
+    });
+}
+
+/// An indexed folder whose share is no longer mounted (an empty mount point): said to be away
+/// at the first change asked of it, its items' changes refused with `busy` and nothing written
+/// there; the library's own items and another folder's are changed as ever. Taken again, with
+/// the same ids, once it is back.
+#[test]
+fn changes_wait_for_an_indexed_folder_that_is_away() {
+    use idn_common::testing::{TempDir, wait_for};
+    for shared in [true, false] {
+        let base = TempDir::new("lib-root-away");
+        let (dir, nas, disk) = (base.join("library"), base.join("nas"), base.join("disk"));
+        for (d, f) in [(&dir, "own.mp4"), (&nas, "x.mp4"), (&disk, "d.mp4")] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join(f), f).unwrap();
+        }
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        s.add_root("NAS", &nas).unwrap();
+        s.add_root("DISK", &disk).unwrap();
+        s.set_share("NAS", &json!({"write": true, "shared_index": shared}))
+            .unwrap();
+        let [own, x, d] = ["own.mp4", "@NAS/x.mp4", "@DISK/d.mp4"].map(|p| s.id_of(p).unwrap());
+        s.set_info(&x, "Before", &[]).unwrap();
+        if shared {
+            wait_for("the share's index", Duration::from_secs(20), || {
+                Index::load(&nas).is_ok_and(|ix| ix.get(&x).is_some_and(|e| e.title == "Before"))
+            });
+        }
+
+        let away = base.join("away");
+        std::fs::rename(&nas, &away).unwrap();
+        std::fs::create_dir(&nas).unwrap();
+        let ids = std::slice::from_ref(&x);
+        let who = Caller::local(&json!({}));
+        let data = json!({"op": "item_data", "id": x, "holder": "show", "data": 1});
+        let other = json!({"shared_index": !shared});
+        let refused = [
+            ("set_info", s.set_info(&x, "Lost", &[]).err()),
+            ("marks", s.marks("show", "add", ids).err()),
+            ("delete", s.delete(&x, "ann", None).err()),
+            ("move out", s.move_item(&x, "", None).err()),
+            ("move in", s.move_item(&own, "@NAS", None).err()),
+            ("protect", s.protect(&x, true, "ann").err()),
+            ("item_data", s.local(&data).err()),
+            (
+                "merge",
+                s.merge(&who, &x, std::slice::from_ref(&own), "ann", None, true)
+                    .err(),
+            ),
+            ("set_share", s.set_share("NAS", &other).err()),
+        ];
+        for (call, why) in refused {
+            let why = why.unwrap_or_default();
+            assert!(why.starts_with(LIBRARY_FOLDER_AWAY), "{call}: {why:?}");
+            assert_eq!(idn_common::code::Refusal::from(why).code, Code::Busy);
+        }
+        assert!(s.roots()["shares"]["NAS"]["away"].is_string());
+        assert!(s.roots()["shares"]["DISK"]["away"].is_null());
+        assert!(s.space()["away"].is_null());
+        // The rest goes on, and what names none of its items anew.
+        s.set_info(&own, "Own", &[]).unwrap();
+        s.set_info(&d, "Disk", &[]).unwrap();
+        assert_eq!(s.marks("show", "set", &[own.clone(), d.clone()]), Ok(2));
+        s.rescan();
+        assert_eq!(s.item(&x).unwrap().title, "Before");
+        assert_eq!(std::fs::read_dir(&nas).unwrap().count(), 0);
+
+        std::fs::remove_dir(&nas).unwrap();
+        std::fs::rename(&away, &nas).unwrap();
+        s.set_info(&x, "After", &[]).unwrap();
+        assert!(s.roots()["shares"]["NAS"]["away"].is_null());
+        assert_eq!(s.id_of("@NAS/x.mp4").as_deref(), Some(x.as_str()));
+        s.close().unwrap();
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        assert_eq!(s.item(&x).unwrap().title, "After");
+    }
 }

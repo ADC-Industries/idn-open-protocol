@@ -51,6 +51,7 @@ use crate::index::{
 use crate::merge::Rev;
 use crate::server::{Caller, LibraryServer};
 use crate::{Library, kinds};
+use idn_common::code::LIBRARY_VIEWER;
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -257,6 +258,15 @@ fn rights_of(v: &Value, who: &Caller) -> Result<Option<Rights>, String> {
         );
     }
     Ok(Some(rights))
+}
+
+/// The refusal to `who`, whom the rights of set `s` don't let change it: a viewer's as for any
+/// other change to the library.
+fn not_theirs(who: &Caller, s: &Set) -> String {
+    match who.role.as_str() {
+        "viewer" => LIBRARY_VIEWER.into(),
+        _ => format!("not allowed to change set {:?}", s.name),
+    }
 }
 
 /// Set `s` may be changed by `who` as request `v` says: not owned, an administrator, or

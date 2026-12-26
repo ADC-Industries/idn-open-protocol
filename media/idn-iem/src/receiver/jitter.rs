@@ -9,6 +9,9 @@
 //!   played *without* moving on, so the buffer grows by a frame, and the target's margin
 //!   by one too (up to `max_ms`). After 200 ms of nothing the flow has stopped: silence,
 //!   and a fresh start when frames come again.
+//! - **Frames lost while nothing was here:** concealed already, one for one, by the frames
+//!   played waiting: when sound comes again, play moves past as many as it waited, as long
+//!   as the target stays buffered, and conceals only the rest.
 //! - **Too much buffered:** when, over a whole second, a frame more than the target was
 //!   always waiting, one frame is taken out (two played as one, crossfaded): this follows
 //!   the desk's clock drifting from the phone's. Three frames or more over it for 200 ms
@@ -100,7 +103,8 @@ pub struct Counters {
     pub duplicates: u64,
     /// Packets that came after their frame's turn.
     pub late: u64,
-    /// Frames missing at their turn (later ones there): concealed.
+    /// Frames that never came (later ones there): concealed at their turn, or already by the
+    /// wait before (an underrun).
     pub lost: u64,
     /// Frames played concealed (lost and underruns).
     pub concealed: u64,
@@ -112,6 +116,9 @@ pub struct Counters {
     pub skips: u64,
     /// Fresh starts (the flow stopped and came back, or jumped).
     pub restarts: u64,
+    /// Frames played concealed because the buffer was held by another thread at their turn
+    /// (the audio thread never waits for it).
+    pub held: u64,
 }
 
 /// After this long with nothing to play, the flow has stopped.
@@ -188,6 +195,11 @@ impl Jitter {
     /// What it aims to keep (ms).
     pub fn target_ms(&self) -> f32 {
         self.frame_ms + self.margin_ms
+    }
+
+    /// The target in whole frames (at least 1).
+    fn target_frames(&self) -> u64 {
+        ((self.target_ms() - 0.01) / self.frame_ms).ceil().max(1.0) as u64
     }
 
     /// The share of packets lost lately (0 to 1; about the last second).
@@ -281,7 +293,7 @@ impl Jitter {
                 };
                 // The target's worth of the newest frames: older ones (waiting while
                 // nothing played yet) are passed over.
-                let keep = ((self.target_ms() - 0.01) / self.frame_ms).ceil().max(1.0) as u64;
+                let keep = self.target_frames();
                 if n - first + 1 < keep {
                     return Pop::Silence;
                 }
@@ -295,6 +307,21 @@ impl Jitter {
             }
         };
         let mut p = p;
+        // Sound again after a wait, its first frames lost: the wait concealed as many
+        // already. (They were concealed a second time, and the delay stayed up by the
+        // length of the gap.) No further than leaves the target buffered.
+        if self.stalls > 0 && n > p {
+            let first = self.slots.range(p..).next().map_or(p, |(&k, _)| k);
+            let skip = (first - p)
+                .min(u64::from(self.stalls))
+                .min((n - p + 1).saturating_sub(self.target_frames()));
+            for _ in 0..skip {
+                self.note_loss(1.0);
+            }
+            self.counters.lost += skip;
+            p += skip;
+            self.play = Some(p);
+        }
         let mut ahead_ms = if n >= p {
             (n - p + 1) as f32 * self.frame_ms
         } else {
@@ -457,6 +484,60 @@ mod tests {
         assert_eq!(j.counters.late, 1);
         assert_eq!(j.counters.lost, 1);
         assert_eq!(j.counters.underruns, 1);
+    }
+
+    /// 60 ms lost with 15 ms buffered: what the wait concealed isn't concealed again, and
+    /// the delay is the target once the sound is back, not the target and the gap.
+    #[test]
+    fn frames_lost_in_a_wait_are_concealed_once() {
+        let mut j = Jitter::new(5.0, 15.0, 10.0, 100.0);
+        for s in 0..53 {
+            j.insert(pkt(s));
+            if s >= 2 {
+                assert_eq!(seq_of(&j.pop()), Some(s - 2));
+            }
+        }
+        // Frames 53 to 64 never come.
+        assert_eq!(seq_of(&j.pop()), Some(51));
+        assert_eq!(seq_of(&j.pop()), Some(52));
+        for _ in 0..10 {
+            assert!(matches!(j.pop(), Pop::Stall));
+        }
+        assert_eq!(j.target_ms(), 20.0);
+        for s in 65..68 {
+            j.insert(pkt(s));
+            assert!(matches!(j.pop(), Pop::Lost), "{s}");
+        }
+        for s in 68..100 {
+            j.insert(pkt(s));
+            assert_eq!(seq_of(&j.pop()), Some(s - 3), "20 ms held: the target");
+        }
+        assert_eq!(j.counters.lost, 12);
+        assert_eq!(j.counters.concealed, 13);
+        assert_eq!(j.counters.underruns, 1);
+        assert_eq!(j.counters.late, 0);
+    }
+
+    /// Only late, not lost (a burst after a wait): every frame plays.
+    #[test]
+    fn frames_late_after_a_wait_all_play() {
+        let mut j = Jitter::new(5.0, 15.0, 10.0, 100.0);
+        for s in 0..3 {
+            j.insert(pkt(s));
+        }
+        for s in 0..3 {
+            assert_eq!(seq_of(&j.pop()), Some(s));
+        }
+        for _ in 0..6 {
+            assert!(matches!(j.pop(), Pop::Stall));
+        }
+        for s in 3..12 {
+            j.insert(pkt(s));
+        }
+        for s in 3..12 {
+            assert_eq!(seq_of(&j.pop()), Some(s));
+        }
+        assert_eq!(j.counters.lost, 0);
     }
 
     /// Steady arrivals with a frame always spare: the buffer gives it back (crossfaded),

@@ -16,7 +16,6 @@
 //! again when it ends while running.
 
 use crate::capture::{State, Work};
-use idn_common::cmd::RunWithin as _;
 use idn_common::sync::LockOk as _;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead as _, Read as _};
@@ -105,18 +104,30 @@ pub(crate) fn aim_mismatch(
     })
 }
 
-fn pactl(args: &[&str]) -> io::Result<String> {
-    let out = without_aim(Command::new("pactl").args(args)).output_within(std::time::Duration::from_secs(5)).map_err(|e| {
-        io::Error::new(e.kind(), format!("pactl: {e} (the desktop's sound server, PipeWire or PulseAudio, and pactl are needed)"))
-    })?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "pactl {}: {}",
-            args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+/// `pactl args`: its output, or why it failed ([`crate::app_linux::run`]); one that
+/// couldn't be run says what is needed.
+pub(crate) fn pactl(args: &[&str]) -> io::Result<String> {
+    crate::app_linux::run("pactl", args).map_err(|e| match e.kind() {
+        // (It ran and refused: its own words.)
+        io::ErrorKind::Other => e,
+        kind => io::Error::new(
+            kind,
+            format!(
+                "{e} (the desktop's sound server, PipeWire or PulseAudio, and pactl are needed)"
+            ),
+        ),
+    })
+}
+
+/// A module of the sound server loaded (`pactl load-module args`): its number.
+pub(crate) fn load_module<S: AsRef<str>>(args: &[S]) -> io::Result<u32> {
+    let a: Vec<&str> = std::iter::once("load-module")
+        .chain(args.iter().map(|s| s.as_ref()))
+        .collect();
+    pactl(&a)?
+        .trim()
+        .parse()
+        .map_err(|_| io::Error::other("pactl load-module: no module number"))
 }
 
 /// How long a starting `parec` is given to send its first sound or end (one the sound
@@ -334,6 +345,9 @@ impl DesktopSound {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // (Started again from the same command: not by `spawn_owned`, which takes it. It ends
+        // with this process all the same, its output's reader gone.)
+        idn_common::supervisor::scrub_secrets(&mut cmd);
         let child = Arc::new(Mutex::new(None::<Child>));
         let stop = Arc::new(AtomicBool::new(false));
         let first = spawn_run(&mut cmd, &tool, &child, &stop)?
@@ -453,7 +467,9 @@ impl Reader {
     fn run(self, mut cmd: Command, first: Run, mut work: Work) {
         idn_common::rt::audio_this_thread_quick();
         let mut waits = reopen_waits();
-        let mut retries = idn_open_protocol::log::Throttle::new(RETRY_LINES);
+        let retries: crate::said::Often = Arc::new(Mutex::new(
+            idn_open_protocol::log::Throttle::new(RETRY_LINES),
+        ));
         let (mut next, mut reopened) = (Ok(first), false);
         loop {
             let began = Instant::now();
@@ -497,9 +513,9 @@ impl Reader {
             // An end after sound at once; starts that end again without sound at most
             // once a minute.
             if sound {
-                idn_open_protocol::log::log(&line);
+                crate::said::say(line);
             } else {
-                retries.log(&line, "ends without sound");
+                crate::said::say_often(&retries, line, "ends without sound");
             }
             // The pause; the capture's stop ends it at once.
             if !matches!(
@@ -544,7 +560,7 @@ impl Reader {
                         if let Some(tx) = self.answer.lock_ok().take() {
                             let _ = tx.send(Ok(()));
                         } else if reopened {
-                            idn_open_protocol::log::log(&format!(
+                            crate::said::say(format!(
                                 "audio capture: desktop sound: {} started again, sound coming",
                                 self.tool
                             ));
@@ -715,14 +731,7 @@ impl VirtualDevice {
         remove_stale(&node);
         let mut modules = Vec::new();
         for args in module_args(kind, pipewire, &node, description, channels) {
-            let mut a = vec!["load-module"];
-            a.extend(args.iter().map(String::as_str));
-            let loaded = pactl(&a).and_then(|out| {
-                out.trim()
-                    .parse::<u32>()
-                    .map_err(|_| io::Error::other("pactl load-module: no module number"))
-            });
-            match loaded {
+            match load_module(&args) {
                 Ok(m) => modules.push(m),
                 Err(e) => {
                     // (What was loaded before it taken out again.)

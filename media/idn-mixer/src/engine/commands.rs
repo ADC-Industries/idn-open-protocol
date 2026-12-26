@@ -5,6 +5,23 @@ use crate::desk::PAIR_OWN;
 use serde_json::Map;
 
 impl Console {
+    /// `snapshot_save` and `preset_save`, `v` their body: the plugins whose state couldn't
+    /// be read ([`Console::snapshot_save`]).
+    pub(super) fn save_command(&self, cmd: &str, v: &Value) -> Result<Vec<Value>, String> {
+        typed::parse(cmd, v)?;
+        let name = v["name"].as_str().unwrap_or("");
+        if cmd == "preset_save" {
+            let n = v["n"].as_u64().ok_or("n: the channel, from 1")?;
+            return self.preset_save(name, n as usize);
+        }
+        // With "include_iem": true, the IEM mixes and marks too (§M.26).
+        match &v["include_iem"] {
+            Value::Null => self.snapshot_save(name),
+            Value::Bool(iem) => self.snapshot_save_with(name, *iem),
+            _ => Err("include_iem: true or false".into()),
+        }
+    }
+
     /// Does an API command (`POST /api/v1/<cmd>`'s body, spec §M.5) — the panel's, the
     /// OSC control's (§M.16) and an embedding program's one way in. The caller checks
     /// the lock (§M.11).
@@ -84,16 +101,7 @@ impl Console {
             // Feedback detection's notches cleared (§M.31): one bus's, or every bus's.
             "feedback_clear" => self.feedback_clear(v),
             // Multitrack recording and virtual soundcheck (§M.13).
-            "record_start" => {
-                let channels = v["channels"].as_array().map(|a| {
-                    a.iter()
-                        .filter_map(|n| n.as_u64())
-                        .map(|n| n as usize)
-                        .collect()
-                });
-                self.record_start(channels, v["name"].as_str().filter(|n| !n.is_empty()))
-                    .map(|_| ())
-            }
+            "record_start" => self.record_start_command(v).map(|_| ()),
             "record_stop" => self.record_stop().map(|_| ()),
             // Markers (§M.13): placed while recording, or on any recording.
             "record_marker" | "marker_add" | "marker_set" | "marker_delete" => {
@@ -152,10 +160,7 @@ impl Console {
                 Some(n) => self.command_preamp(n, v),
                 None => Err("n: the channel, from 1".into()),
             },
-            "preset_save" => match num("n") {
-                Some(n) => self.preset_save(&name(), n),
-                None => Err("n: the channel, from 1".into()),
-            },
+            "preset_save" | "snapshot_save" => self.save_command(cmd, v).map(drop),
             "preset_load" => match num("n") {
                 Some(n) => self.preset_load(&name(), n),
                 None => Err("n: the channel, from 1".into()),
@@ -201,13 +206,7 @@ impl Console {
             },
             "dca" => match v["dca"].as_u64() {
                 Some(k) => self.dca(k as usize, &patch("dca")),
-                None => Err("dca: the group, 1 to 8".into()),
-            },
-            // With "include_iem": true, the IEM mixes and marks too (§M.26).
-            "snapshot_save" => match &v["include_iem"] {
-                Value::Null => self.snapshot_save(&name()),
-                Value::Bool(iem) => self.snapshot_save_with(&name(), *iem),
-                _ => Err("include_iem: true or false".into()),
+                None => Err(format!("dca: the group, 1 to {DCA}")),
             },
             // The IEM mixes (§M.26).
             "iem_mix_add" => self.iem_mix_add(&name(), v["id"].as_str()).map(|_| ()),
@@ -250,6 +249,17 @@ impl Console {
             "plugin_window" => self.plugin_editor(v).map(|_| ()),
             other => Err(format!("no command {other:?}")),
         }
+    }
+
+    /// `record_start`, `v` its body: the recording's folder name.
+    pub(super) fn record_start_command(&self, v: &Value) -> Result<String, String> {
+        let channels = v["channels"].as_array().map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_u64())
+                .map(|n| n as usize)
+                .collect()
+        });
+        self.record_start(channels, v["name"].as_str().filter(|n| !n.is_empty()))
     }
 
     /// `soundcheck_transport`: the virtual soundcheck's play, pause, locate or loop.
@@ -914,8 +924,6 @@ impl Console {
     }
 }
 
-/// An identify command's `seconds` (absent or null: 10); not a whole number: refused.
-/// (Out of range: refused by the command.)
 /// The `desk` keys where null means nothing (the typed `desk` takes it as unchanged).
 const DESK_NULL_UNCHANGED: &[&str] = &[
     "solo_afl",
@@ -929,6 +937,7 @@ const DESK_NULL_UNCHANGED: &[&str] = &[
     "clock",
     "iem_control",
     "iem_meter_hz",
+    "feedback",
     "record_format",
     "recordings_place",
     "edit_history_max",
@@ -947,6 +956,8 @@ fn desk_without_nulls(patch: &Value) -> Value {
     p
 }
 
+/// An identify command's `seconds` (absent or null: 10); not a whole number: refused.
+/// (Out of range: refused by the command.)
 fn identify_seconds(v: &Value) -> Result<u32, String> {
     use idn_open_protocol::ext::Identify;
     match &v["seconds"] {

@@ -275,6 +275,9 @@ fn mixer_actions_by_desk_or_address() {
         let a = json!({"do": "switcher", "command": c});
         assert!(Action::from_json(&a).is_err(), "{c}");
     }
+    // Nor one there isn't: said as the cue is made, not as it fires.
+    let e = Action::from_json(&json!({"do": "switcher", "command": "progam"})).unwrap_err();
+    assert!(e.contains("no command"), "{e}");
     let e = Action::from_json(&json!({"do": "mixer", "snapshot": "Band"})).unwrap_err();
     assert!(e.contains("desk"), "{e}");
     let e = Action::from_json(&json!({"do": "mixer", "desk": "FOH (Mixer)"})).unwrap_err();
@@ -316,7 +319,7 @@ fn osc_and_mixer_actions_reach_the_network() {
     assert!(e.starts_with("http://127.0.0.1:9/x"), "{e}");
 }
 
-/// A cue's web request to this machine is refused unless allowed (`--local-cue-web`),
+/// A cue's web request to this machine is refused unless allowed (`local_cue_web`),
 /// and the refusal is the action's error.
 #[test]
 fn a_cue_web_request_to_this_machine_needs_local_cue_web() {
@@ -343,13 +346,13 @@ fn a_cue_web_request_to_this_machine_needs_local_cue_web() {
     });
     let url = format!("http://127.0.0.1:{port}/next");
     let e = http_action("POST", &url, "{}", false).unwrap_err();
-    assert!(e.contains("--local-cue-web"), "{e}");
+    assert!(e.contains("local_cue_web"), "{e}");
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     http_action("POST", &url, "{}", true).unwrap();
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// A cue's OSC message to this machine is refused unless allowed (`--local-cue-web`,
+/// A cue's OSC message to this machine is refused unless allowed (`local_cue_web`,
 /// which covers OSC too), nothing sent; allowed, it arrives.
 #[test]
 fn a_cue_osc_message_to_this_machine_needs_local_cue_web() {
@@ -359,14 +362,14 @@ fn a_cue_osc_message_to_this_machine_needs_local_cue_web() {
     let to = rx.local_addr().unwrap().to_string();
     let args = [json!(1), json!("go")];
     let e = osc_action(&to, "/next", &args, false).unwrap_err();
-    assert!(e.contains("--local-cue-web"), "{e}");
+    assert!(e.contains("local_cue_web"), "{e}");
     let mut buf = [0u8; 512];
     assert!(rx.recv_from(&mut buf).is_err(), "nothing sent");
     // Also by name, and the unspecified address.
     let port = rx.local_addr().unwrap().port();
     for to in [format!("localhost:{port}"), format!("0.0.0.0:{port}")] {
         let e = osc_action(&to, "/next", &args, false).unwrap_err();
-        assert!(e.contains("--local-cue-web"), "{e}");
+        assert!(e.contains("local_cue_web"), "{e}");
     }
     assert!(rx.recv_from(&mut buf).is_err(), "nothing sent");
     // No port: said.

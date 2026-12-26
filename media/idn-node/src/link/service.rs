@@ -3,12 +3,13 @@
 //!
 //! - The link client ([`LinkClient`]) always starts; it follows the Node's active
 //!   remembered site (§N.43) and keeps the link up while that site has link addresses (a
-//!   token join, `idn-node join --token` or `POST /join`, gives it some).
+//!   token join, `idn-node join --token` or `POST /join`, gives it some). One that can't
+//!   start now (a full disk, its outbox still in use) is tried again until it does.
 //! - The modules ([`Supervisor`]) run on every Node, each only when on (§N.47).
 //! - The local API (§N.46) on [`listen_default`] (`idn-node run --api-listen`), with the
 //!   API token (`api.token`): a token that is there but can't be read leaves the API off
 //!   (never replaced on its own), and the rest runs.
-//! - The local MQTT endpoint when `[mqtt] enabled = true` (§N.47.5).
+//! - The local MQTT endpoint when `[mqtt] enabled = true` (§N.47.5), tried again too.
 //! - On Windows, as the service: the per-user helper's desktop worker
 //!   (`idn-session --desktop`, §N.12.2) kept running on the interactive desktop for remote
 //!   support, each launch with a one-time secret in its environment
@@ -24,6 +25,7 @@
 
 use crate::cloud::CloudCopy;
 use crate::link::client::{LinkClient, LinkConfig};
+use crate::link::endpoint::Endpoint;
 use crate::link::modules::Supervisor;
 use crate::link::sites::SiteStore;
 use idn_common::sync::LockOk as _;
@@ -40,7 +42,7 @@ pub fn listen_default() -> SocketAddr {
 }
 
 /// The local API's address must be a loopback one (`127.x.y.z`, `::1`): `idn-node run
-/// --api-listen` and [`crate::host::Config::link`] refuse any other.
+/// --api-listen` and [`crate::host::Config::local_api`] refuse any other.
 pub fn check_listen(a: SocketAddr) -> io::Result<()> {
     if a.ip().to_canonical().is_loopback() {
         Ok(())
@@ -89,6 +91,15 @@ pub fn default_machine_name() -> String {
 /// How long a [`Running`] dropped waits for a start still under way.
 const START_ENDS: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The waits before a start that failed is tried again: from the first to the longest.
+const START_AGAIN: (std::time::Duration, std::time::Duration) = (
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(60),
+);
+
+/// How long the Node's site loop waits for its Site Manager's answer over the link.
+const SITE_ANSWER: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What [`start`] runs, once it has started; everything stops when it is dropped, a start
 /// still under way too (waited for, at most [`START_ENDS`]).
 pub struct Running {
@@ -101,14 +112,38 @@ pub struct Running {
 #[derive(Default)]
 pub(crate) struct Slot {
     pub(crate) started: Option<Started>,
-    stopped: bool,
+    /// Why the last try to start it failed, while it is tried again.
+    pub(crate) why_not: Option<String>,
+    /// The machine's settings were read at last while it was starting: taken up once it has.
+    pub(crate) settings_read: bool,
+    pub(crate) stopped: bool,
 }
+
+/// What of the link isn't as it should be, for the Node's problems (§N.41.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Troubles {
+    /// The link couldn't start, why: it is tried again.
+    pub not_started: Option<String>,
+    /// The outbox was damaged at this start: where it was set aside, and what was wrong.
+    pub outbox_damaged: Option<(String, String)>,
+    /// The local MQTT endpoint is on and couldn't start, why: it is tried again.
+    pub mqtt_down: Option<String>,
+}
+
+/// Reads the link's troubles now ([`Running::troubles_reader`]).
+pub type TroublesReader = Arc<dyn Fn() -> Troubles + Send + Sync>;
+
+/// Why the local API doesn't answer, while it is meant to: shared with what serves it.
+pub(crate) type ApiDown = Arc<std::sync::Mutex<Option<String>>>;
 
 /// What [`start_now`] started.
 pub(crate) struct Started {
     node: LinkClient,
     supervisor: Arc<Supervisor>,
+    mqtt: Arc<Endpoint>,
     api_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Why the local API doesn't answer.
+    api_down: ApiDown,
     /// With no local API (a hosted Node, idn-link.md §L.9.1): the Site Manager's
     /// commands for the program hosting it ([`crate::link::handle::LinkHandle`]).
     host_commands: Option<crate::link::handle::HostCommands>,
@@ -121,9 +156,29 @@ impl Started {
         &self.node
     }
 
+    pub(crate) fn api_down(&self) -> ApiDown {
+        self.api_down.clone()
+    }
+
+    pub(crate) fn modules(&self) -> Arc<Supervisor> {
+        self.supervisor.clone()
+    }
+
     pub(crate) fn host_commands(&self) -> Option<crate::link::handle::HostCommands> {
         self.host_commands.clone()
     }
+
+    /// What takes the machine's settings up, read at last ([`take_settings`]).
+    fn settings_takers(&self) -> (Arc<Supervisor>, Arc<Endpoint>) {
+        (self.supervisor.clone(), self.mqtt.clone())
+    }
+}
+
+/// The machine's settings, which couldn't be read at the start, taken up by the modules and
+/// the local MQTT endpoint. (No lock held: a reload reads through the Node's sites.)
+fn take_settings((modules, mqtt): (Arc<Supervisor>, Arc<Endpoint>)) {
+    modules.settings_read();
+    mqtt.look();
 }
 
 impl Running {
@@ -143,6 +198,9 @@ impl Running {
     /// dropped. A start still under way gives up from here on.
     pub fn close_link(&self) {
         self.slot.lock_ok().stopped = true;
+        if let Some(t) = &self.starting {
+            t.thread().unpark();
+        }
         if let Some(c) = self.client() {
             c.stop();
         }
@@ -155,6 +213,26 @@ impl Running {
             .started
             .as_ref()
             .map(|s| s.supervisor.clone())
+    }
+
+    /// Reads what of the link isn't as it should be, for the Node's problems: through the
+    /// slot, as [`sql_reader`](Self::sql_reader).
+    pub fn troubles_reader(&self) -> TroublesReader {
+        let weak = Arc::downgrade(&self.slot);
+        Arc::new(move || {
+            let Some(slot) = weak.upgrade() else {
+                return Troubles::default();
+            };
+            let g = slot.lock_ok();
+            Troubles {
+                not_started: g.why_not.clone(),
+                outbox_damaged: g.started.as_ref().and_then(|s| {
+                    let a = s.node.outbox_set_aside()?;
+                    Some((a.file.display().to_string(), a.error.clone()))
+                }),
+                mqtt_down: g.started.as_ref().and_then(|s| s.mqtt.down()),
+            }
+        })
     }
 
     /// Reads the SQL module's queries and their states (idn-node.md §N.47.6.4) for the
@@ -193,6 +271,8 @@ impl Drop for Running {
         let Some(t) = self.starting.take() else {
             return;
         };
+        // (Waiting for its next try: it ends now.)
+        t.thread().unpark();
         let end = std::time::Instant::now() + START_ENDS;
         while !t.is_finished() && std::time::Instant::now() < end {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -214,6 +294,7 @@ impl Drop for Started {
         if let Some(s) = self.api_stop.take() {
             let _ = s.send(());
         }
+        self.mqtt.stop();
         // The modules first (each ends at its next look), then the link, then its outbox
         // let go: parts of a stopped Node may live a little longer in the process (a
         // module's thread in its wait), and the outbox they share kept open made a Node
@@ -251,8 +332,11 @@ fn say(m: &str) {
 /// Started on a thread of its own: the Node's endpoint takes its programs meanwhile. The
 /// link's start opens its outbox database and writes the API's tokens; on a busy disk that
 /// took seconds, and programs connecting to a Node starting (or starting again) waited
-/// past their 5-second answer for it. A start that fails is logged; the Node runs on
-/// without the link. A `listen` that isn't a loopback address is refused at once.
+/// past their 5-second answer for it. A start that fails (a full disk) is logged and tried
+/// again until it works or the Node stops; the Node runs on without the link meanwhile, and
+/// says why ([`Running::troubles_reader`]). (It was tried once: the machine had no link, no
+/// modules and no local API until it was started again.) A `listen` that isn't a loopback
+/// address is refused at once.
 pub fn start(
     state: &Path,
     sites: Arc<dyn SiteStore>,
@@ -274,8 +358,29 @@ pub fn start(
             client_of(&weak).map(|c| serde_json::to_value(c.status()).unwrap_or_default())
         }));
         let weak = Arc::downgrade(&slot);
+        sites.set_site_ask(Arc::new(move |slot: &str, kind: &str, payload: Vec<u8>| {
+            client_of(&weak)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
+                .ask_site(slot, kind, payload, SITE_ANSWER)
+        }));
+        let weak = Arc::downgrade(&slot);
         sites.set_token_join(Arc::new(move |token: &str| {
             client_of(&weak).map(|c| c.enrol(token).map(|_| ()))
+        }));
+        let weak = Arc::downgrade(&slot);
+        sites.set_on_settings_read(Arc::new(move || {
+            let Some(slot) = weak.upgrade() else { return };
+            let takers = {
+                let mut g = slot.lock_ok();
+                match g.started.as_ref().map(Started::settings_takers) {
+                    Some(t) => t,
+                    None => {
+                        g.settings_read = true;
+                        return;
+                    }
+                }
+            };
+            take_settings(takers);
         }));
     }
     let (to, state) = (slot.clone(), state.to_owned());
@@ -283,16 +388,49 @@ pub fn start(
         .name("idn-link-start".into())
         .spawn(move || {
             let stopped = || to.lock_ok().stopped;
-            let r = start_now(&state, sites, name, listen, service, cloud, &stopped);
-            let mut g = to.lock_ok();
-            match r {
-                Ok(Some(s)) if !g.stopped => g.started = Some(s),
-                // The Node stopped meanwhile: stopped again at once (outside the lock).
-                Ok(s) => {
-                    drop(g);
-                    drop(s);
+            let mut waits = idn_common::backoff::Backoff::new(START_AGAIN.0, START_AGAIN.1);
+            loop {
+                // (What is read from here on is read by this try.)
+                to.lock_ok().settings_read = false;
+                let (sites, name, cloud) = (sites.clone(), name.clone(), cloud.clone());
+                let r = start_now(&state, sites, name, listen, service, cloud, &stopped);
+                let mut g = to.lock_ok();
+                match r {
+                    Ok(Some(s)) if !g.stopped => {
+                        if g.why_not.take().is_some() {
+                            say("started at last");
+                        }
+                        let takers =
+                            std::mem::take(&mut g.settings_read).then(|| s.settings_takers());
+                        g.started = Some(s);
+                        drop(g);
+                        if let Some(t) = takers {
+                            take_settings(t);
+                        }
+                        return;
+                    }
+                    // The Node stopped meanwhile: stopped again at once (outside the lock).
+                    Ok(s) => {
+                        drop(g);
+                        drop(s);
+                        return;
+                    }
+                    Err(e) => {
+                        // (Said once for each reason, not at every try.)
+                        let why = e.to_string();
+                        if g.why_not.as_ref() != Some(&why) {
+                            say(&format!(
+                                "not started, the Node runs on without it: {why}; tried again \
+                                 until it starts"
+                            ));
+                            g.why_not = Some(why);
+                        }
+                        drop(g);
+                    }
                 }
-                Err(e) => say(&format!("not started, the Node runs on without it: {e}")),
+                if stopped_within(&to, waits.next()) {
+                    return;
+                }
             }
         })?;
     Ok(Running {
@@ -301,8 +439,23 @@ pub fn start(
     })
 }
 
-/// [`start`]'s work; `None` when `stopped` said, between two steps, that the Node stopped
-/// meanwhile (what was started is stopped again).
+/// Waits `wait` (on the start's own thread), or until the Node stopped: whether it did.
+fn stopped_within(slot: &std::sync::Mutex<Slot>, wait: std::time::Duration) -> bool {
+    let end = std::time::Instant::now() + wait;
+    loop {
+        if slot.lock_ok().stopped {
+            return true;
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::park_timeout(left);
+    }
+}
+
+/// [`start`]'s work; an error leaves nothing running. `None` when `stopped` said, between
+/// two steps, that the Node stopped meanwhile (what was started is stopped again).
 fn start_now(
     state: &Path,
     sites: Arc<dyn SiteStore>,
@@ -340,43 +493,10 @@ fn start_now(
     // while the Node was stopped comes as soon as the link connects and waits for it, and
     // the modules' start (every module a `module on node` turned on: SQL, remote
     // support, polls) mustn't hold it back.
-    let mqtt = crate::link::modules::load(state)
-        .settings
-        .mqtt
-        .unwrap_or_default();
-    if mqtt.enabled {
-        // Never fatal: the link, the outbox and the modules run without it (a Site
-        // Manager on the same machine has the MQTT port, say).
-        match crate::link::bridge::start(&node, state, &mqtt) {
-            Ok(addr) => say(&format!("local MQTT on {addr}")),
-            Err(e) => {
-                // What is sent down isn't held for it any longer.
-                node.no_downlink();
-                let at = mqtt
-                    .loopback
-                    .as_deref()
-                    .unwrap_or(crate::link::bridge::default_loopback(
-                        state,
-                        sites.site_manager_beside(),
-                    ));
-                // Another port than the one taken (it said 1885 when 1885 was taken).
-                let instead = match crate::link::bridge::other_loopback(at) {
-                    Some(p) => format!("set [mqtt] loopback = \"127.0.0.1:{p}\" (free now)"),
-                    None => "set [mqtt] loopback = \"127.0.0.1:PORT\", a port no other \
-                             program uses,"
-                        .to_owned(),
-                };
-                say(&format!(
-                    "no local MQTT endpoint: {at} ({e}). Another program has the port (a Site \
-                 Manager on this machine?): {instead} in node.toml, or turn the module off"
-                ))
-            }
-        }
-    } else {
-        // (Off as read now: nothing is held for an endpoint that won't start.)
-        node.no_downlink();
-    }
+    let mqtt = Endpoint::new(node.clone(), state.to_owned());
+    mqtt.look();
     if stopped() {
+        mqtt.stop();
         give_up(&node);
         return Ok(None);
     }
@@ -403,7 +523,9 @@ fn start_now(
         return Ok(Some(Started {
             node,
             supervisor: sup,
+            mqtt,
             api_stop: None,
+            api_down: ApiDown::default(),
             host_commands: Some(Arc::new(crate::link::handle::HostQueue {
                 rx: tokio::sync::Mutex::new(commands),
                 taking,
@@ -416,9 +538,11 @@ fn start_now(
     // The programs' token: one that is there but can't be read is never replaced on its
     // own (the programs have it); the link, the modules and MQTT run, the local API
     // doesn't, and the log says how to mend it.
+    let api_down = ApiDown::default();
     let token = match crate::link::local_api::token(state) {
         Ok(t) => Some(t),
         Err(e) => {
+            *api_down.lock_ok() = Some(format!("its token can't be read: {e}"));
             say(&format!(
                 "local API OFF: the API token {} can't be read (or, the first time, made) \
                  ({e}); one there is never replaced on its own. Mend the file's access, or \
@@ -445,7 +569,7 @@ fn start_now(
                 crate::link::local_api::router_with(node.clone(), t, commands, Some(sup.clone()));
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             api_stop = Some(tx);
-            crate::link::client::runtime().spawn(serve_api(listen, router, rx));
+            crate::link::client::runtime().spawn(serve_api(listen, router, rx, api_down.clone()));
         }
         // Without the API, the commands for programs are answered "unknown" as they come.
         None => drop(commands),
@@ -460,7 +584,9 @@ fn start_now(
     Ok(Some(Started {
         node,
         supervisor: sup,
+        mqtt,
         api_stop,
+        api_down,
         host_commands: None,
         #[cfg(windows)]
         _desktop: desktop,
@@ -474,6 +600,7 @@ async fn serve_api(
     listen: SocketAddr,
     router: axum::Router,
     mut stop: tokio::sync::oneshot::Receiver<()>,
+    down: ApiDown,
 ) {
     let mut waits = idn_common::backoff::Backoff::new(
         std::time::Duration::from_secs(1),
@@ -490,6 +617,7 @@ async fn serve_api(
                     ));
                     failed = true;
                 }
+                *down.lock_ok() = Some(format!("{listen}: {e}"));
                 tokio::select! {
                     _ = tokio::time::sleep(waits.next()) => {}
                     _ = &mut stop => return,
@@ -497,6 +625,7 @@ async fn serve_api(
             }
         }
     };
+    *down.lock_ok() = None;
     say(&format!(
         "local API on http://{listen}{}",
         if failed {
@@ -510,6 +639,7 @@ async fn serve_api(
     };
     if let Err(e) = crate::link::local_api::serve(l, router, stopped).await {
         say(&format!("local API ended: {e}"));
+        *down.lock_ok() = Some(format!("it ended: {e}"));
     }
 }
 
@@ -608,7 +738,6 @@ fn start_desktop_worker(
     // seconds: a stalled query doesn't hold the link and the local API from starting.
     if let Some((name, like)) = leftover_worker_match(&helper) {
         use idn_common::cmd::RunWithin;
-        use std::os::windows::process::CommandExt;
         let query = format!(
             "Get-CimInstance Win32_Process -Filter \"Name='{name}'\" | \
              Where-Object {{ $_.CommandLine -like '{like}' }} | \
@@ -616,7 +745,6 @@ fn start_desktop_worker(
         );
         let ended = std::process::Command::new(crate::service::powershell())
             .args(["-NoProfile", "-NonInteractive", "-Command", &query])
-            .creation_flags(idn_common::supervisor::CREATE_NO_WINDOW)
             .output_within(std::time::Duration::from_secs(10));
         if let Err(e) = ended {
             say(&format!(
@@ -705,6 +833,68 @@ mod tests {
             again.close_outbox();
             again.let_go();
         }
+    }
+
+    fn started_in(d: &std::path::Path) -> super::Running {
+        let sites = std::sync::Arc::new(crate::link::sites::Standalone::open(d).unwrap());
+        let cloud = crate::cloud::CloudCopy::new(d);
+        super::start(d, sites, Some("PC".into()), None, false, cloud).unwrap()
+    }
+
+    fn wait(what: &str, done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// A start that fails (a folder where the outbox is) says why and is tried again: up
+    /// once it can be, without a new start.
+    #[test]
+    fn a_start_that_failed_is_tried_again() {
+        let d = idn_common::testing::TempDir::new("idn-node-link-start-again");
+        let outbox = d.join("outbox.redb");
+        std::fs::create_dir(&outbox).unwrap();
+        let r = started_in(d.path());
+        let troubles = r.troubles_reader();
+        wait("said", || troubles().not_started.is_some());
+        assert!(r.client().is_none());
+        let e = r.handle().status().unwrap_err().to_string();
+        assert!(e.contains("tried again"), "{e}");
+        assert!(outbox.is_dir(), "left where it is");
+        std::fs::remove_dir(&outbox).unwrap();
+        wait("started", || r.client().is_some());
+        assert_eq!(troubles(), super::Troubles::default());
+    }
+
+    /// A stop while a failed start waits for its next try returns at once.
+    #[test]
+    fn a_stop_ends_the_tries() {
+        let d = idn_common::testing::TempDir::new("idn-node-link-start-stop-tries");
+        std::fs::create_dir(d.join("outbox.redb")).unwrap();
+        let r = started_in(d.path());
+        let troubles = r.troubles_reader();
+        wait("said", || troubles().not_started.is_some());
+        // (Some tries in: the wait is 4 s by now.)
+        std::thread::sleep(std::time::Duration::from_millis(3500));
+        let t = std::time::Instant::now();
+        r.close_link();
+        drop(r);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    /// A damaged outbox doesn't keep the link off: set aside whole, and said.
+    #[test]
+    fn a_damaged_outbox_does_not_keep_the_link_off() {
+        let d = idn_common::testing::TempDir::new("idn-node-link-outbox-damaged");
+        let bytes = vec![b'x'; 8192];
+        std::fs::write(d.join("outbox.redb"), &bytes).unwrap();
+        let r = started_in(d.path());
+        wait("started", || r.client().is_some());
+        let (file, error) = r.troubles_reader()().outbox_damaged.expect("said");
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+        assert!(!error.is_empty());
     }
 
     /// The local API listens on loopback only.

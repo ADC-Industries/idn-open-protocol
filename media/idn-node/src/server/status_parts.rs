@@ -181,7 +181,8 @@ pub(crate) struct TrustNow {
     pub(crate) connected: Option<bool>,
     /// The comparison code while joining.
     pub(crate) code: Option<String>,
-    /// Why, in `error`.
+    /// Why, in `error`; enrolled and not connected, that its server's name can't be looked
+    /// up now.
     pub(crate) error: Option<String>,
     /// The passphrase key's id, when one is set.
     pub(crate) key_id: Option<String>,
@@ -308,7 +309,29 @@ impl NodeCore {
 
     /// The site membership's state now (§N.4.3).
     pub(crate) fn trust_now(&self) -> TrustNow {
-        trust_of(&self.member.read_ok())
+        let revoked = self.revoked_over_the_link(&self.settings());
+        trust_of(&self.member.read_ok()).revoked_if(revoked)
+    }
+
+    /// Whether the active site is one joined by token that revoked this machine: after a
+    /// restart there is no membership to say so (its certificate went with the
+    /// revocation), only the site's record. (It read as joined by token again.)
+    pub(super) fn revoked_over_the_link(&self, s: &Settings) -> bool {
+        self.link_only_site(s)
+            && s.site
+                .as_ref()
+                .is_some_and(|slot| self.record(slot).revoked)
+    }
+}
+
+impl TrustNow {
+    /// `revoked` for a state of none, when the active site's record says so
+    /// ([`NodeCore::revoked_over_the_link`]).
+    pub(super) fn revoked_if(mut self, revoked: bool) -> Self {
+        if revoked && self.state == "none" {
+            self.state = "revoked".to_owned();
+        }
+        self
     }
 }
 
@@ -323,6 +346,9 @@ pub(super) fn trust_of(m: &Member) -> TrustNow {
             match &st {
                 TrustState::Enrolled { connected } => {
                     t.connected = Some(*connected);
+                    if !connected {
+                        t.error = en.lookup_error();
+                    }
                     en.watch_directory();
                     t.site_devices = en.site_devices();
                 }

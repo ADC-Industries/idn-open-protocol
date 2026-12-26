@@ -16,7 +16,6 @@ use idn_web::engine::{Engine, Refusal};
 use idn_web::events::Sequencer;
 use idn_web::{Who, audit};
 use serde_json::Value;
-use std::time::Instant;
 
 /// POSTs the Site Manager answers itself: a session's own (logging in and out) and those
 /// that send or answer a file (a backup, a restore, a release's pieces).
@@ -82,7 +81,7 @@ impl State {
         Ok(())
     }
 
-    /// A change's line in the audit, with how it was answered: why it failed, if it did.
+    /// A change's line in the audit, with how it was answered (why it failed, if it did).
     pub(super) fn audit_answer(
         &self,
         user: &str,
@@ -90,12 +89,11 @@ impl State {
         cmd: &str,
         body: &Value,
         resp: &Response,
-    ) -> Option<String> {
+    ) {
         let error = (!resp.status.starts_with('2')).then(|| web::refusal_of(resp).text);
         self.users
             .audit_store()
             .write(user, peer, client, cmd, body, error.as_deref());
-        error
     }
 
     /// The caller's role now (none: not logged in, or no longer a user).
@@ -104,21 +102,6 @@ impl State {
             return None;
         }
         self.users.role(&who.user)
-    }
-}
-
-/// An answer's status as the front's [`Refusal`] takes it.
-fn status_of(s: &str) -> &'static str {
-    match s.get(..3).unwrap_or("") {
-        "403" => "403 Forbidden",
-        "404" => "404 Not Found",
-        "409" => "409 Conflict",
-        "423" => "423 Locked",
-        "429" => "429 Too Many Requests",
-        "500" => "500 Internal Server Error",
-        "503" => "503 Service Unavailable",
-        "504" => "504 Gateway Timeout",
-        _ => "400 Bad Request",
     }
 }
 
@@ -140,17 +123,27 @@ impl Engine for State {
     }
 
     fn wait_change(&self, after: u64, timeout: Duration) {
-        let end = Instant::now() + timeout;
-        // (Not waited out once the site is stopping: a long poll kept its files open.)
-        while self.version() <= after && Instant::now() < end && !self.authority.closing() {
-            std::thread::sleep(Duration::from_millis(250));
-        }
+        let (version, closing) = (|| self.version(), || self.closing());
+        self.status_cache
+            .wait_past(after, timeout, version, closing);
+    }
+
+    /// Once the site is stopping (a long poll kept its files open).
+    fn closing(&self) -> bool {
+        self.authority.closing()
     }
 
     /// The push channel's state (`GET /api/v1/state` is answered in [`Engine::route`]
     /// below, with the running numbers as they are now).
     fn state_for(&self, who: &Who) -> Value {
         self.pushed_status_for(&who.user, self.role_of(who))
+    }
+
+    /// What a caller sees besides the state itself is theirs by their name and role
+    /// (`me`, the broker's logins).
+    fn seen_as(&self, who: &Who) -> Option<String> {
+        let role = self.role_of(who).map_or("", users::Role::as_str);
+        Some(format!("{role} {}", who.user))
     }
 
     fn schema(&self) -> Value {
@@ -197,21 +190,8 @@ impl Engine for State {
         }
         let resp = self.command(cmd, body, &who.user, self.role_of(who));
         self.status_changed();
-        match self.audit_answer(&who.user, (&who.peer, &who.client), cmd, body, &resp) {
-            None => Ok(
-                match serde_json::from_slice(&resp.body).unwrap_or(Value::Null) {
-                    Value::Object(mut m) => {
-                        m.remove("ok");
-                        Value::Object(m)
-                    }
-                    _ => Value::Null,
-                },
-            ),
-            Some(_) => Err(Refusal::coded(
-                status_of(resp.status),
-                web::refusal_of(&resp),
-            )),
-        }
+        self.audit_answer(&who.user, (&who.peer, &who.client), cmd, body, &resp);
+        Refusal::answer_of(&resp)
     }
 
     fn route(this: &Arc<Self>, r: &Request, who: &Who) -> Option<Response> {
@@ -239,15 +219,5 @@ impl Engine for State {
             return None;
         }
         Some(this.answer_as(r.clone(), logged_in.then(|| who.user.clone())))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn answers_keep_their_status() {
-        assert_eq!(super::status_of("409 Conflict"), "409 Conflict");
-        assert_eq!(super::status_of("403 Forbidden"), "403 Forbidden");
-        assert_eq!(super::status_of("418 I'm a teapot"), "400 Bad Request");
     }
 }

@@ -52,6 +52,9 @@ impl Format {
     }
 }
 
+/// The check for a feed that must not reach this machine. ([`not_this_machine`] is for what is
+/// sent to equipment: it lets IPv4 link-local addresses through.)
+pub use idn_common::net::elsewhere;
 /// The rules for an address: its redirect limit and which addresses it may connect to
 /// ([`ReadOptions::web`]).
 pub use idn_web::httpc::{Policy, not_this_machine, public_only};
@@ -67,8 +70,9 @@ pub struct ReadOptions {
     /// Google Sheets link fails, as Google answers its export with a redirect) and which
     /// addresses may be connected to. The check is made on every connection, the first
     /// and each redirect's, against the addresses of one name lookup (no second lookup to
-    /// differ from); e.g. `Policy::default().allowing(not_this_machine)` keeps every read
-    /// off this machine, redirects included.
+    /// differ from); e.g. `Policy::default().allowing(elsewhere)` keeps every read
+    /// off this machine and off link-local addresses (a cloud machine's metadata service is
+    /// at one), redirects included.
     pub web: Policy,
 }
 
@@ -609,12 +613,16 @@ mod tests {
             super::read_table_with("/etc/hostname", super::Format::Auto, &web_only).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
         let off_here = super::ReadOptions {
-            web: super::Policy::default().allowing(super::not_this_machine),
+            web: super::Policy::default().allowing(super::elsewhere),
             ..Default::default()
         };
-        let e = super::read_table_with("http://127.0.0.1:9/x.csv", super::Format::Auto, &off_here)
-            .unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+        for from in [
+            "http://127.0.0.1:9/x.csv",
+            "http://169.254.169.254/latest/x.csv",
+        ] {
+            let e = super::read_table_with(from, super::Format::Auto, &off_here).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+        }
     }
 
     use super::*;

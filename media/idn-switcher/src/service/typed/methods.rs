@@ -79,6 +79,7 @@ impl Command {
         "pco_import",
         "stream_add",
         "iso_add",
+        "recordings",
         "address_whole",
         "add_mix",
         "remove_mix",

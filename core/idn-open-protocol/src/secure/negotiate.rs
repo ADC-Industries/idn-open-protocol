@@ -172,6 +172,24 @@ fn site_reason(peer: Option<&crate::control::Element>, who: &str) -> String {
     }
 }
 
+/// What a source that requires encryption tells an IDN receiver that offers none
+/// ([`tell_refused`]): a receiver knows the case by it.
+pub const REQUIRES: &str = "this source requires encryption";
+
+/// What a sender whose encryption is its IDN Node's tells an IDN receiver while no Node has
+/// answered ([`SecureConfig::refusing`]): it is no member's fault, and passes by itself.
+pub const WAITS: &str = "this source is waiting for its IDN Node";
+
+/// Whether the source says, in the moment after its version, that it only waits for its
+/// Node ([`WAITS`]): what it is refused for otherwise names the wrong fault.
+fn source_waits(s: &mut TcpStream, end: std::time::Instant) -> bool {
+    let wait = std::time::Duration::from_millis(500);
+    read_until(s, "x_idn_refused", wait, end)
+        .ok()
+        .and_then(|(_, told)| told)
+        .is_some_and(|t| t.attr("reason") == Some(WAITS))
+}
+
 /// Tells the peer why it is refused, in a control message it prints (`x_idn_refused`),
 /// before the connection closes. Only to IDN peers.
 pub(crate) fn tell_refused(mut s: &TcpStream, reason: &str) {
@@ -270,6 +288,12 @@ pub fn negotiate_receiver(
         end,
     )?;
     let Some(creds) = peer.as_ref().and_then(|p| cfg.choose(&ours, p)) else {
+        let unencrypted = !cfg.sticky_refuses(source) && !cfg.site_refuses(peer.as_ref());
+        if (cfg.requires() || !unencrypted) && source_waits(&mut s, end) {
+            return Err(refuse(
+                "the source is waiting for its IDN Node (it sends once its Node runs)",
+            ));
+        }
         if cfg.requires() {
             return Err(refuse(&format!(
                 "{}, and \"require encryption\" is on",
@@ -351,7 +375,22 @@ pub fn negotiate_sender(
         end,
     )?;
     let Some(creds) = peer.as_ref().and_then(|p| cfg.choose(&ours, p)) else {
+        let idn = peer.as_ref().is_some_and(|p| p.attr("x_idn_ext").is_some());
+        if cfg.is_refusing() {
+            if idn {
+                tell_refused(&s, WAITS);
+            }
+            std::thread::sleep(REFUSAL_HOLD);
+            return Err(refuse(
+                "the receiver is refused: this sender waits for its IDN Node, and has nothing to encrypt with until it runs",
+            ));
+        }
         if cfg.requires() {
+            // An IDN receiver is told why (one that shows sources to others then stops
+            // showing this one); an NDI receiver gets nothing it doesn't know.
+            if idn {
+                tell_refused(&s, REQUIRES);
+            }
             // Hold the refused connection a while before closing (§E.8.5): NDI receivers
             // retry at once, and this turns a storm of attempts into one every ~2 s.
             std::thread::sleep(REFUSAL_HOLD);

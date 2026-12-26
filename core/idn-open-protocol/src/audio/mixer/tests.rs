@@ -28,12 +28,17 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         underruns: AtomicU64::new(0),
         pauses: AtomicU64::new(0),
         jitter_underruns: AtomicU64::new(0),
+        held_silent: AtomicU64::new(0),
         errors: Arc::new(AtomicU64::new(0)),
         dev_ch: 2,
         dev_rate: 48000,
         cb_mono: Arc::new(AtomicI64::new(0)),
         out_delay_ns: Arc::new(AtomicI64::new(0)),
+        looked_mono: AtomicI64::new(0),
         through: false,
+        between: false,
+        made_mono: AtomicI64::new(0),
+        made_block: AtomicU32::new(0),
         site_paced: Arc::new(AtomicBool::new(false)),
         ending: AtomicBool::new(false),
         sync: Arc::default(),
@@ -45,6 +50,7 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
     let inner = Inner {
         rate: None,
         needed: needed::Needed::default(),
+        made: Default::default(),
         servo: Servo::with_gains(10.0, 0.08, 0.0, 1000.0),
         last: None,
         hold_until: None,
@@ -177,14 +183,22 @@ fn edges(out: &[f32], from: usize) -> Vec<(usize, f32)> {
 fn planar_mixing_matches_interleaved() {
     let dev_ch = 4;
     let have = 6;
-    for (cols, fade) in [
+    let lanes = [
         (vec![0, 1, 2, 3], 0),
         (vec![0, 1, 2, 3], 3),
         (vec![2, 0, 9], 2),
-    ] {
+        // Two columns into one channel, one alone, all of it faded.
+        (vec![1, 1], 0),
+        (vec![3], 6),
+    ];
+    // (Wherever the ring's halves part, in the middle of a frame too.)
+    for (cols, fade, part) in lanes
+        .into_iter()
+        .flat_map(|(cols, fade)| (0..=have * cols.len()).map(move |p| (cols.clone(), fade, p)))
+    {
         let w = cols.len();
         let samples: Vec<f32> = (0..have * w).map(|i| i as f32 * 0.01 - 0.1).collect();
-        let (a, b) = samples.split_at(5);
+        let (a, b) = samples.split_at(part);
         let mut inter = vec![0.5f32; have * dev_ch];
         add_frames(
             &mut Mix::Interleaved(&mut inter),
@@ -210,7 +224,7 @@ fn planar_mixing_matches_interleaved() {
                 assert_eq!(
                     *v,
                     inter[f * dev_ch + c],
-                    "cols {cols:?} fade {fade}: ({f}, {c})"
+                    "cols {cols:?} fade {fade} parted at {part}: ({f}, {c})"
                 );
             }
         }

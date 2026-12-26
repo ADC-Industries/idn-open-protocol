@@ -97,7 +97,7 @@ const KEYS: &[(&str, &str)] = &[
     ("adapt.floor", "u32:1-100"),
     ("adapt.loss_pct", "number"),
     ("quality", "u32:1-100"),
-    ("codec.policy", "offer|force"),
+    ("codec.policy", "offer|auto|force"),
     ("codec.codecs", "list"),
     ("codec.use", "never|allow|prefer"),
     ("codec.prefer", "list"),
@@ -380,7 +380,7 @@ impl SiteOptions {
     }
 
     /// The devices set as a remote site's link end (`sitelink.mode` = `remote` for that
-    /// device): they relay their campus's trust connections (X.12.2).
+    /// device): they relay their campus's trust connections (idn-node.md §N.14.2).
     pub fn remote_ends(&self) -> Vec<&str> {
         self.devices
             .iter()
@@ -515,6 +515,17 @@ mod tests {
             back.for_device("ab12").get("future.thing"),
             Some("whatever")
         );
+    }
+
+    /// Every codec policy there is can be a site's option (`auto` was refused, though it is
+    /// the default and one more than `offer`).
+    #[test]
+    fn every_codec_policy_can_be_set() {
+        use crate::codec::CodecPolicy;
+        for p in [CodecPolicy::Offer, CodecPolicy::Auto, CodecPolicy::Force] {
+            validate("codec.policy", p.name()).unwrap();
+        }
+        assert!(validate("codec.policy", "never").is_err());
     }
 
     #[test]

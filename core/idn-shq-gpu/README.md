@@ -88,7 +88,7 @@ back to you as an `Err` rather than panicking wgpu's default handler.
 
 ## Build
 
-`cargo build -p idn-shq-gpu`. Requires **wgpu `=30.0.1`** (pinned; the switcher pins the
-same version, so an app embedding both agrees on one wgpu). wgpu pulls the platform's
+`cargo build -p idn-shq-gpu`. Requires **wgpu 31** (the switcher's version too, so an app
+embedding both agrees on one wgpu; `Cargo.toml` has the exact one). wgpu pulls the platform's
 Vulkan, DX12 or Metal backend. There are no codecs here — only the inverse DCT; reading
 the bitstream into coefficients is in `idn-open-protocol` (`shq`).

@@ -308,8 +308,9 @@ pub fn parse_rx_page(d: &[u8], start: u16) -> Result<Page<RxChannel>, Malformed>
     })
 }
 
-/// The transmit channels' friendly names, by channel number (§7.3).
-pub fn parse_tx_names(d: &[u8]) -> Result<Vec<(u16, String)>, Malformed> {
+/// The transmit channels' friendly names asked from channel `start`, by channel number
+/// (§7.3).
+pub fn parse_tx_names(d: &[u8], start: u16) -> Result<Vec<(u16, String)>, Malformed> {
     const W: &str = "transmitter friendly names";
     let h = envelope(d, op::TX_NAMES, &[OK, MORE], W)?;
     let body = &d[10..];
@@ -338,8 +339,10 @@ pub fn parse_tx_names(d: &[u8]) -> Result<Vec<(u16, String)>, Malformed> {
         for i in 0..count {
             let r = 12 + i * 6;
             let number = u16_at(d, r + 2).ok_or_else(|| bad(W, "cut short"))?;
-            if usize::from(number) != 1 + i {
-                return Err(bad(W, format!("channel {number} where {} was due", 1 + i)));
+            // (From the channel asked for: a page from 33 was refused, held to start at 1.)
+            let due = usize::from(start) + i;
+            if usize::from(number) != due {
+                return Err(bad(W, format!("channel {number} where {due} was due")));
             }
             let p = usize::from(u16_at(d, r + 4).unwrap_or(0));
             let name =
@@ -652,7 +655,7 @@ pub fn parse_settings(d: &[u8]) -> Result<DeviceSettings, Malformed> {
     if h.opcode != 0x1100 {
         return Err(bad(format!("opcode {:#06x}", h.opcode)));
     }
-    if ![0x27FF, 0x2729, 0x2809, 0x280C, 0x280F].contains(&h.protocol) {
+    if ![0x27FF, 0x2729, 0x2801, 0x2809, 0x280C, 0x280F].contains(&h.protocol) {
         return Err(bad(format!("protocol {:#06x}", h.protocol)));
     }
     if h.result != OK {

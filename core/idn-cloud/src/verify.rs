@@ -18,6 +18,10 @@
 //! - every file is read back whole (its hash worked out from its bytes): one that can't
 //!   be read is `unreadable`. Without an index, the hash read is the one the remote keeps
 //!   for its files where it keeps one cheaply ([`Place::kept_sums`]), and compared with it.
+//!   A file that a copy running meanwhile replaced or moved away isn't judged.
+//!
+//! A place that goes away under it is waited for ([`AWAY_MOST`]); one that stays away ends the
+//! check, saying so: the files not read then count as nothing, neither read nor unreadable.
 //!
 //! Every kind of location is read the same way, as a [`Place`]: a folder and an S3 store
 //! with no rclone, the other kinds through the location's rclone, which reads the files back
@@ -28,19 +32,28 @@
 
 use crate::backup::READABLE_INDEX;
 use crate::own::{Limiter, case};
-use crate::restore::with_place;
+use crate::restore::{INDEX_MOST, copy_there, place_failed, read_index, with_place};
 use crate::{Location, Storage};
+use idn_common::backoff::Backoff;
 use idn_rclone::path::join;
-use idn_rclone::place::{Place, Sums, on_its_way, stopped, wait_unless_stopped};
+use idn_rclone::place::{
+    Place, Sums, Trouble, on_its_way, stopped, told, trouble, wait_unless_stopped,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// At most this many paths are named in each of a copy's lists (all are counted).
 pub const NAMED_MOST: usize = 50;
+/// How long a check waits for a place that went away, in all, before it ends.
+const AWAY_MOST: Duration = Duration::from_secs(60);
+/// The first wait before it is asked again; each after it is twice as long, up to 15 s.
+const AWAY_FIRST: Duration = Duration::from_secs(1);
+/// How often one file is read when its read is cut.
+const READ_TRIES: u32 = 3;
 /// The folder beside the copies that older versions kept other files in: never a copy.
 const OLD_SYNC_FOLDER: &str = "sync";
 
@@ -89,8 +102,10 @@ pub struct CopyCheck {
     /// ends in `/`). Not counted in `listed`.
     pub not_copied: Vec<(String, String)>,
     /// Why the copy couldn't be checked whole ("" it could): its listing refused, its
-    /// index unreadable, the read-back failing.
+    /// index unreadable, the read-back failing, the place going away.
     pub error: String,
+    /// The place went away under it: what kind of trouble, and its text.
+    pub gone: Option<(Trouble, String)>,
 }
 
 impl CopyCheck {
@@ -140,8 +155,11 @@ pub struct Report {
     /// It was stopped before the end (what was checked till then is in `copies`).
     pub stopped: bool,
     /// Why it couldn't be done ("" it could): rclone not starting, the location refusing,
-    /// no copy found.
+    /// no copy found; it went away before the end (what was checked till then is in
+    /// `copies`).
     pub error: String,
+    /// It went away before the end: what kind of trouble, and its text.
+    pub gone: Option<(Trouble, String)>,
 }
 
 impl Report {
@@ -199,7 +217,8 @@ pub fn verify(
 ) -> Report {
     let began = Instant::now();
     let started = idn_common::epoch::secs();
-    let mut report = with_place(storage, location, stop, |place, limit| {
+    let lost = |r: &Report| r.gone.clone().map(|(kind, text)| told(kind, text));
+    let mut report = with_place(storage, location, stop, lost, |place, limit| {
         verify_place(place, limit, folder, only, stop, progress)
     })
     .unwrap_or_else(|e| Report {
@@ -241,7 +260,15 @@ fn verify_place(
     for (n, c) in copies.iter().enumerate() {
         progress(n, copies.len(), &c.folder);
         match check_copy(place, limit, c, stop) {
-            Ok(cc) => report.copies.push(cc),
+            Ok(cc) => {
+                report.gone.clone_from(&cc.gone);
+                report.copies.push(cc);
+                // (The others would each wait for it, to say the same.)
+                if let Some((_, why)) = &report.gone {
+                    report.error = format!("the location went away before the end: {why}");
+                    break;
+                }
+            }
             Err(Halted) => {
                 report.stopped = true;
                 break;
@@ -313,7 +340,11 @@ fn check_copy(
         Ok(())
     });
     go_on(stop)?;
+    // Whether the place is away, and not only what `e` was met with refused.
+    let away = |e: &io::Error| may_be_away(e) && copy_there(place, &copy.folder).is_err();
+    let lost = |e: &io::Error| Some((trouble(e), e.to_string()));
     if let Err(e) = all {
+        cc.gone = if away(&e) { lost(&e) } else { None };
         cc.error = format!("its files can't be listed: {e}");
         return Ok(cc);
     }
@@ -333,16 +364,11 @@ fn check_copy(
     let mut kept: Option<(String, Sums)> = None;
     if listed.contains_key(READABLE_INDEX) {
         cc.index = true;
-        let mut bytes = Vec::new();
-        let got = place
-            .read(&join(&current, READABLE_INDEX), &mut |b| {
-                bytes.extend_from_slice(b);
-                paced(b.len())
-            })
-            .and_then(|n| match n {
-                Some(_) => index_items(&bytes),
-                None => Err(io::Error::new(io::ErrorKind::NotFound, "not there")),
-            });
+        let at = join(&current, READABLE_INDEX);
+        let got = read_index(place, &at, INDEX_MOST, &mut &paced).and_then(|bytes| match bytes {
+            Some(bytes) => index_items(&bytes),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "not there")),
+        });
         match got {
             Ok(items) => index = Some(items),
             Err(e) => errors.push(format!("its index ({READABLE_INDEX}) can't be read: {e}")),
@@ -355,53 +381,161 @@ fn check_copy(
     }
     go_on(stop)?;
     let kind = kept.as_ref().map_or("sha256", |(k, _)| k.as_str());
-    let (sums, same_kind) = match place.read_sums(&current, kind) {
-        Ok(Some(s)) => (s, true),
+    let (back, same_kind) = match place.read_sums(&current, kind) {
+        Ok(Some(sums)) => {
+            let back = Back {
+                sums,
+                ..Default::default()
+            };
+            (back, true)
+        }
         Ok(None) => (
-            read_back(place, &current, &listed, &paced, stop)?,
+            read_back(place, &copy.folder, &listed, &paced, stop, AWAY_MOST)?,
             kind == "sha256",
         ),
         Err(e) => {
             errors.push(format!("its files can't be read back: {e}"));
-            (Sums::new(), false)
+            let back = Back {
+                gone: away(&e).then_some(e),
+                ..Default::default()
+            };
+            (back, false)
         }
     };
     go_on(stop)?;
+    let Back {
+        sums,
+        changed,
+        unread,
+        gone,
+    } = back;
+    if let Some(e) = &gone {
+        cc.gone = lost(e);
+        if errors.is_empty() {
+            errors.push(format!("not all its files were read back: {e}"));
+        }
+    }
+    // What can be judged: not a file a copy running meanwhile replaced, nor, the place gone,
+    // one that wasn't read.
+    let judged = |p: &str| {
+        !changed.contains(p) && (gone.is_none() || sums.contains_key(p) || unread.contains(p))
+    };
+    // (An index names files by their own paths, in a place that may have them in another case.)
+    if let Some(items) = &mut index {
+        items.retain(|i| judged(&i.path) && (gone.is_none() || listed.contains_key(&i.path)));
+    }
     if let Some(items) = &mut index
         && items.iter().any(|i| !listed.contains_key(&i.path))
         && place.ignores_case()
     {
         cc.not_copied = as_named_there(items, &listed);
     }
+    listed.retain(|p, _| judged(p));
     let kept = kept.filter(|_| same_kind).map(|(_, s)| s);
     compare(&mut cc, &listed, index.as_deref(), &sums, kept.as_ref());
     cc.error = errors.join("; ");
     Ok(cc)
 }
 
-/// Each file of `listed` (path, size) in the folder `current` read whole, `paced` told each
-/// piece: the SHA-256 of those that could be read.
+/// Whether `e` may be the place gone: it fails, or a folder of it isn't there.
+fn may_be_away(e: &io::Error) -> bool {
+    place_failed(e) || trouble(e) == Trouble::NotThere
+}
+
+/// What came of reading a copy's files back ([`read_back`]).
+#[derive(Debug, Default)]
+struct Back {
+    /// The hash of each that was read whole.
+    sums: Sums,
+    /// Those that aren't there any more as they were listed: a copy made meanwhile.
+    changed: BTreeSet<String>,
+    /// Those that are there and couldn't be read.
+    unread: BTreeSet<String>,
+    /// The place went away before the end, and stayed away.
+    gone: Option<io::Error>,
+}
+
+/// Each file of `listed` (path, size) of the copy in `folder` read whole, `paced` told each
+/// piece. A place that goes away is waited for, `most` in all each time. (Each file left was
+/// called unreadable then, with the copy as good as ever.)
 fn read_back(
     place: &dyn Place,
-    current: &str,
+    folder: &str,
     listed: &BTreeMap<String, u64>,
     paced: &dyn Fn(usize) -> io::Result<()>,
     stop: &AtomicBool,
-) -> Result<Sums, Halted> {
-    let mut sums = Sums::new();
+    most: Duration,
+) -> Result<Back, Halted> {
+    let current = join(folder, "current");
+    let mut back = Back::default();
     for (path, size) in listed {
-        let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
-        let read = place.read(&join(current, path), &mut |b| {
-            sha.update(b);
-            paced(b.len())
-        });
-        go_on(stop)?;
-        // (Not there any more, cut short or refused: not read back.)
-        if read.is_ok_and(|n| n == Some(*size)) {
-            sums.insert(path.clone(), idn_common::hex::hex(sha.finish().as_ref()));
+        let at = join(&current, path);
+        let mut tries = 1;
+        loop {
+            let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut came = 0u64;
+            let read = place.read(&at, &mut |b| {
+                // (Not the file listed, whatever follows: one without end was read for ever.)
+                came += b.len() as u64;
+                if came > *size {
+                    return Err(idn_common::err::invalid_data("more came than was listed"));
+                }
+                sha.update(b);
+                paced(b.len())
+            });
+            go_on(stop)?;
+            let again = match read {
+                Ok(n) if n == Some(*size) => {
+                    let sum = idn_common::hex::hex(sha.finish().as_ref());
+                    back.sums.insert(path.clone(), sum);
+                    break;
+                }
+                Err(e) if may_be_away(&e) => {
+                    if !there_again(place, folder, stop, most)? {
+                        back.gone = Some(e);
+                        return Ok(back);
+                    }
+                    // (This file alone refused: no use in asking for it again.)
+                    trouble(&e) != Trouble::Refused
+                }
+                _ => false,
+            };
+            if again && tries < READ_TRIES {
+                tries += 1;
+                continue;
+            }
+            // (Looked at now: it may not be the file that was listed.)
+            match place.size(&at) {
+                Ok(n) if n != Some(*size) => back.changed.insert(path.clone()),
+                _ => back.unread.insert(path.clone()),
+            };
+            break;
         }
     }
-    Ok(sums)
+    Ok(back)
+}
+
+/// Whether the copy in `folder` can be listed, asked again with growing waits for `most`.
+fn there_again(
+    place: &dyn Place,
+    folder: &str,
+    stop: &AtomicBool,
+    most: Duration,
+) -> Result<bool, Halted> {
+    let began = Instant::now();
+    let mut waits = Backoff::new(AWAY_FIRST.min(most), Duration::from_secs(15));
+    loop {
+        if copy_there(place, folder).is_ok() {
+            return Ok(true);
+        }
+        go_on(stop)?;
+        if began.elapsed() >= most {
+            return Ok(false);
+        }
+        if !wait_unless_stopped(waits.next(), stop) {
+            return Err(Halted);
+        }
+    }
 }
 
 /// A file a library's index says its copy should hold.

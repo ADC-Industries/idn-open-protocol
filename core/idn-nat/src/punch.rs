@@ -244,43 +244,21 @@ impl SharedUdp {
         };
         let tx = stun::new_txid();
         let req = stun::request(&tx);
-        let (got, mut answer) = oneshot::channel();
+        let (got, answer) = oneshot::channel();
         self.asked.lock_ok().waiting.insert(tx, (server, got));
         let _waiter = Waiter {
             asked: &self.asked,
             tx,
         };
-        let start = tokio::time::Instant::now();
-        let deadline = start + timeout;
-        // Collected, not a lazy iterator: one held across the awaits below made the
-        // future not `Send` for every lifetime (a closure over `&u64`).
-        let mut resend: std::collections::VecDeque<tokio::time::Instant> = stun::RESEND_MS
-            .iter()
-            .map(|ms| start + Duration::from_millis(*ms))
-            .collect();
-        let r = loop {
-            if resend
-                .front()
-                .is_some_and(|at| *at <= tokio::time::Instant::now())
-            {
-                resend.pop_front();
-                self.send_raw(&req, server);
-                continue;
-            }
-            let until = resend.front().copied().unwrap_or(deadline).min(deadline);
-            tokio::select! {
-                a = &mut answer => break a.map_err(|_| io::Error::other("STUN: dropped")),
-                _ = tokio::time::sleep_until(until) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        break Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("STUN {server}: no answer"),
-                        ));
-                    }
-                }
-            }
+        let send = || {
+            self.send_raw(&req, server);
+            std::future::ready(Ok(()))
         };
-        stun::parse_response(&r?, &tx).map_err(|e| io::Error::other(format!("STUN {server}: {e}")))
+        let answer = async { answer.await.map_err(|_| io::Error::other("dropped")) };
+        let b = crate::ask::ask(server, &stun::RESEND, timeout, send, answer)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("STUN: {e}")))?;
+        stun::parse_response(&b, &tx).map_err(|e| io::Error::other(format!("STUN {server}: {e}")))
     }
 
     /// Sends punching packets to `to` from the socket, every `o.every` (no more often than

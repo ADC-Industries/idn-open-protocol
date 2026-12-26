@@ -89,11 +89,13 @@ impl NodeCore {
 
     /// Forgets a link (fingerprint, whole or its first 16 digits).
     pub fn pair_remove(&self, fp: &str) -> Result<(), Refusal> {
-        if !self.pairs.remove(fp) {
+        let gone = self.pairs.remove(fp);
+        if matches!(gone, Ok(false)) {
             return Err(Code::NotFound.why("no such linked computer"));
         }
+        // (Not saved: unlinked all the same, and the programs are told.)
         (self.pairs_changed())();
-        Ok(())
+        gone.map(|_| ())
     }
 
     /// Linked computers (§N.32).

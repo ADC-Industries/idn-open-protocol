@@ -173,9 +173,13 @@ impl SourceSide {
         true
     }
 
-    /// Starts receiving with `cfg` into `sink`, the tally kept from before. Returns the
+    /// Starts receiving with `cfg` into `sink`, the tally kept from before; one that
+    /// receives already is stopped first, and waited for ([`Self::stop`]). Returns the
     /// new thread's tally, for the host's tally list.
     pub fn start(&self, cfg: SourceSettings, sink: Box<dyn SourceSink>) -> TallyHandle {
+        // (Left running, the one before went on giving its pictures until the program's
+        // end: nothing could stop it any more.)
+        self.stop();
         let shared = {
             let mut cur = self.shared();
             *cur = Shared::new(
@@ -188,6 +192,7 @@ impl SourceSide {
         *self.thread.lock_ok() = std::thread::Builder::new()
             .name("idn-kit-source".into())
             .spawn(move || receiving::receive(cfg, thread_shared, sink))
+            .inspect_err(|e| crate::warn(&format!("source: its receiving thread: {e}")))
             .ok();
         TallyHandle(shared)
     }

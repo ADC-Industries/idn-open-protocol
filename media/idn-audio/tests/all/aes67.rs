@@ -147,7 +147,7 @@ fn the_jitter_buffer_reorders_and_fills_gaps() {
     tx.send_to(&packet(70, 96), (group, port)).unwrap();
     std::thread::sleep(Duration::from_millis(100));
     let st = rx.stats();
-    let left = got.lock_ok().0.clone();
+    let (left, stamps) = got.lock_ok().clone();
     println!("{st:?}, {} samples", left.len());
     assert_eq!((st.lost, st.late, st.foreign), (1, 1, 1), "{st:?}");
     // In order, the lost packet silence, across the sequence numbers' wrap (65530 + k).
@@ -159,6 +159,93 @@ fn the_jitter_buffer_reorders_and_fills_gaps() {
     for (k, (a, b)) in per_packet.iter().zip(&want).enumerate() {
         assert!((a - b).abs() < 1e-5, "packet {k}: {a} (want {b})");
     }
+    // Every block 2 ms after the one before, over the lost packet and the wrap.
+    assert!(
+        stamps.windows(2).all(|w| (w[1] - w[0] - 20_000).abs() <= 1),
+        "{stamps:?}"
+    );
+}
+
+/// A mono stream to a group kept on this machine, and packets for it: `(ssrc, seq, value)`,
+/// 48 samples of the value.
+fn crafted(group: Ipv4Addr) -> (Sdp, impl Fn(u32, u16, f32)) {
+    let port = free_port();
+    let sdp = Sdp {
+        name: "crafted".into(),
+        session_id: 1,
+        version: 1,
+        origin: Ipv4Addr::LOCALHOST,
+        group,
+        ttl: 0,
+        port,
+        payload: 97,
+        encoding: Encoding::L24,
+        rate: 48_000,
+        channels: 1,
+        ptime_us: 1000,
+        ptp: None,
+        offset: 0,
+        source: None,
+    };
+    let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
+    tx.set_multicast_ttl_v4(0).unwrap();
+    tx.set_multicast_loop_v4(true).unwrap();
+    let send = move |ssrc, seq: u16, value: f32| {
+        let mut b = Vec::new();
+        encode(&[value; 48], Encoding::L24, &mut b);
+        let p = rtp_packet(97, seq, u32::from(seq) * 48, ssrc, &b);
+        tx.send_to(&p, (group, port)).unwrap();
+    };
+    (sdp, send)
+}
+
+/// One sender at a time: another on the group is left out while the first is heard, and
+/// taken once the first has been quiet for a second (a sender started again).
+#[test]
+fn another_sender_is_taken_once_the_first_is_quiet() {
+    unsafe_node_off();
+    let (sdp, send) = crafted(Ipv4Addr::new(239, 69, 250, 10));
+    let (rx, got) = receive(&sdp, 4);
+    for k in 0..20 {
+        send(9, 1000 + k, 0.25);
+    }
+    for k in 0..10 {
+        send(10, 5 + k, -0.5);
+    }
+    std::thread::sleep(Duration::from_millis(1200));
+    let st = rx.stats();
+    assert_eq!((st.packets, st.foreign), (20, 10), "{st:?}");
+    for k in 0..20 {
+        send(10, 5 + k, 0.5);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let st = rx.stats();
+    assert_eq!((st.packets, st.foreign), (40, 10), "{st:?}");
+    assert_eq!((st.lost, st.late), (0, 0), "{st:?}");
+    let left = got.lock_ok().0.clone();
+    let want = [vec![0.25; 20 * 48], vec![0.5; 20 * 48]].concat();
+    assert!(left == want, "{} samples", left.len());
+}
+
+/// A sender started again on numbers far below its last: at most 20 of its packets are
+/// taken as late, then it is heard.
+#[test]
+fn a_sender_back_on_lower_numbers_is_heard() {
+    unsafe_node_off();
+    let (sdp, send) = crafted(Ipv4Addr::new(239, 69, 250, 11));
+    let (rx, got) = receive(&sdp, 4);
+    for k in 0..20 {
+        send(9, 5000 + k, 0.25);
+    }
+    for k in 0..40 {
+        send(9, 100 + k, 0.5);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let st = rx.stats();
+    assert!(st.late <= 20 && st.lost == 0, "{st:?}");
+    let left = got.lock_ok().0.clone();
+    let heard = left.iter().filter(|&&x| x == 0.5).count();
+    assert!(heard >= 20 * 48, "{heard} samples, {st:?}");
 }
 
 /// A stream announced again with a new grandmaster (its description's next version) is

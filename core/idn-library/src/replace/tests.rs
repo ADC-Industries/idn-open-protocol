@@ -1,5 +1,7 @@
 use super::*;
+use crate::META_DIR;
 use crate::index::JOURNAL_FILE;
+use crate::server::INCOMING_DIR;
 use idn_common::testing::TempDir;
 use idn_common::text::base64;
 use idn_open_protocol::channel::{FileInfo, Reply};
@@ -166,7 +168,7 @@ fn new_bytes_in_the_request_keep_the_item() {
     // A viewer may not; nor more than the inline limit; nor neither way.
     let viewer = lib.local(&json!({"op": "replace", "as": {"role": "viewer"}, "id": a,
             "content": base64(b"x")}));
-    assert_eq!(viewer.unwrap_err(), VIEWER);
+    assert_eq!(viewer.unwrap_err(), LIBRARY_VIEWER);
     let big = vec![0u8; MAX_INLINE_BYTES + 1];
     assert!(
         ask(
@@ -358,7 +360,7 @@ fn an_entry_made_with_its_file_is_one_record() {
     let viewer = lib.local(&json!({"op": "set_entry_make", "as": {"role": "viewer"},
             "set": set, "kind": "presentation", "name": "x",
             "content": {"name": "Other.pptx", "base64": base64(b"x")}}));
-    assert_eq!(viewer.unwrap_err(), VIEWER);
+    assert_eq!(viewer.unwrap_err(), LIBRARY_VIEWER);
     assert_eq!(lib.catalog().items.len(), items);
     assert!(!lib.dir.join("Shows/Other.pptx").exists());
     assert_eq!(entries(&lib, &set).len(), 1);
@@ -411,7 +413,7 @@ fn the_host_makes_an_entry_with_a_file_from_a_path() {
     let ask = |v: Value, p: &Path| lib.set_entry_make_from(&v, p);
     let viewer = json!({"set": set, "kind": "presentation", "name": "x",
             "as": {"role": "viewer"}});
-    assert_eq!(ask(viewer, &next).unwrap_err(), VIEWER);
+    assert_eq!(ask(viewer, &next).unwrap_err(), LIBRARY_VIEWER);
     let both = json!({"set": set, "kind": "presentation", "name": "x", "item": item});
     assert!(ask(both, &next).is_err());
     let bad = json!({"set": set, "kind": "Not A Kind", "name": "x"});
@@ -600,4 +602,44 @@ fn deleting_entries_with_their_items_keeps_those_still_held() {
     assert!(got.get("trashed").is_none());
     assert!(lib.item(y).is_some());
     drop(lib);
+}
+
+/// The bytes an item had, set aside for new ones that couldn't take their place, and not to be
+/// put back either: the item is in the trash with them, not removed.
+#[test]
+fn a_replace_that_fails_keeps_the_old_bytes() {
+    let base = TempDir::new("lib-replace-kept");
+    let (lib, ids) = library(&base);
+    {
+        let mut ix = lib.index.lock_ok();
+        let e = ix.get(&ids[0]).unwrap().clone();
+        let v = ix.keep_replaced("item", &e.id, json!({"path": e.path, "file": true}), "ann");
+        let d = ix.trash_dir_of(&e.path).join(&v);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::rename(lib.dir.join("a.mp4"), d.join("a.mp4")).unwrap();
+        let why = ix.keep_what_it_had(&e, Some(&v), &d, "ann", "the share went");
+        assert!(
+            why.starts_with("the share went") && why.contains("trash"),
+            "{why}"
+        );
+        assert!(ix.replaced(None).is_empty() && ix.get(&e.id).is_none());
+        ix.save().unwrap();
+    }
+    assert_eq!(lib.restore(&ids[0]).unwrap().path, "a.mp4");
+    assert_eq!(bytes_of(&lib, &ids[0]), b"the bytes of a");
+}
+
+/// New bytes that can't be read: refused, with the item and its file as they were and no
+/// version kept.
+#[test]
+fn a_replace_with_no_file_changes_nothing() {
+    let base = TempDir::new("lib-replace-none");
+    let (lib, ids) = library(&base);
+    let r = lib
+        .index
+        .lock_ok()
+        .replace_file(&ids[0], &base.join("none"), &sha_of(b"none"), "ann");
+    assert!(r.is_err());
+    assert_eq!(bytes_of(&lib, &ids[0]), b"the bytes of a");
+    assert!(versions(&lib, &ids[0]).is_empty());
 }

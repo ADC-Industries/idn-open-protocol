@@ -83,7 +83,7 @@ impl State {
             only.machine.clone_from(f);
         }
         let plan = s.plan(location, self.own_folder(&s));
-        let started = self.cloud.runner.check(&plan, only).map_err(busy)?;
+        let started = self.cloud.runner.check(&plan, only)?;
         self.log("cloud backup: a check of the copies began");
         Ok(json!({"ok": true, "started": started}))
     }

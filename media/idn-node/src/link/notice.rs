@@ -55,7 +55,10 @@ impl Drop for Banner {
     fn drop(&mut self) {
         idn_open_protocol::log::log(&format!("remote: notice taken off (ended): {}", self.text));
         #[cfg(target_os = "linux")]
-        linux::notify(&format!("Ended. {}", self.text.replacen(" is ", " was ", 1)));
+        linux::notify(&format!(
+            "Ended. {}",
+            self.text.replacen(" is ", " was ", 1)
+        ));
     }
 }
 
@@ -64,13 +67,16 @@ mod linux {
     /// The text with `&`, `<` and `>` as entities: notification servers read markup in a
     /// notification's body, and a name must show as typed.
     fn escaped(t: &str) -> String {
-        t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        t.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
     }
 
     /// A desktop notification in the user's session (no wait for it): `notify-send`,
     /// else (missing, or no notification service to take it) zenity's. The notice is in
     /// the log too, whether or not a desktop showed it.
     pub(super) fn notify(text: &str) {
+        use idn_common::cmd::RunWithin as _;
         idn_open_protocol::log::log(&format!("remote: notice: {text}"));
         let body = escaped(text);
         let _ = std::thread::Builder::new()
@@ -84,18 +90,23 @@ mod linux {
                 let mut c = std::process::Command::new("notify-send");
                 c.args(["-a", "IDN", "-u", "critical", "IDN remote support", &body]);
                 quiet(&mut c);
-                // (notify-send ends at once: with an error when nothing takes it.)
-                if c.status().is_ok_and(|s| s.success()) {
+                // (notify-send ends at once: with an error when nothing takes it. One that
+                // hangs is given up.)
+                let limit = std::time::Duration::from_secs(10);
+                if c.status_within(limit).is_ok_and(|s| s.success()) {
                     return;
                 }
                 let mut c = std::process::Command::new("zenity");
                 c.args(["--notification", &format!("--text={body}")]);
                 quiet(&mut c);
-                if c.status().is_err() {
-                    idn_open_protocol::log::log(
+                // (It may stay for as long as it is shown: no limit, but it ends with the
+                // Node.)
+                match idn_common::supervisor::spawn_owned(&mut c) {
+                    Ok(mut shown) => drop(shown.wait()),
+                    Err(_) => idn_open_protocol::log::log(
                         "remote: no desktop notification could be shown (notify-send and \
                          zenity missing or refused): the notice is in the log only",
-                    );
+                    ),
                 }
             });
     }
@@ -117,10 +128,10 @@ mod imp {
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
         HWND_TOPMOST, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_CREATE,
-        WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_PAINT,
+        WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WS_VISIBLE,
     };
 
     /// The bar's height and widest width, in pixels.

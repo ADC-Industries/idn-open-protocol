@@ -3,9 +3,67 @@
 //! an embedder may serve it from its own server.
 
 use super::*;
+use idn_common::code::Code;
+use idn_web::engine::Refusal;
 use idn_web::{Request, Response, Who, audit};
 
+/// What the switcher's own texts say: nothing such, or not as things are now.
+fn said(e: &str) -> Option<Code> {
+    const NOTHING_SUCH: &[&str] = &[
+        "no desk ",
+        "no destination ",
+        "no global layer ",
+        "no input ",
+        "no mix ",
+        "no output ",
+        "no setup ",
+        "no show ",
+        "no starter ",
+        "no stream ",
+        "no such ",
+        "no title template ",
+        "the scene has no layer ",
+    ];
+    const NOT_NOW: &[&str] = &[
+        "no cue before this one",
+        "not while it streams or records",
+        "nothing to redo",
+        "nothing to undo",
+        "the inputs' settings are being changed",
+        "the show changed meanwhile",
+        "the show is at its end",
+    ];
+    let starts = |l: &[&str]| l.iter().any(|t| e.starts_with(t));
+    if starts(NOT_NOW) {
+        Some(Code::Conflict)
+    // (`input: no such input`: the field's name before it.)
+    } else if starts(NOTHING_SUCH) || e.contains(": no such ") && !e.contains("no such field") {
+        Some(Code::NotFound)
+    } else {
+        None
+    }
+}
+
+/// `e`, why a command was refused, with its status and code: nothing such 404 `not_found`;
+/// right, but not as things are now 409 `conflict`; else 400, `bad_request` or the code its
+/// text has.
+fn refusal_of(e: String) -> Refusal {
+    match said(&e) {
+        Some(Code::NotFound) => Refusal::coded("404 Not Found", Code::NotFound.why(e)),
+        Some(c) => Refusal::coded("409 Conflict", c.why(e)),
+        None => e.into(),
+    }
+}
+
 impl Service {
+    /// As [`refusal_of`]; a saved file that can't be read now 503 `busy`.
+    fn refusal(&self, e: String) -> Refusal {
+        if self.store.says_unread(&e) {
+            return Refusal::coded("503 Service Unavailable", Code::Busy.why(e));
+        }
+        refusal_of(e)
+    }
+
     /// Answers one API request (`GET /api/v1/state`, `POST /api/v1/<command>`,
     /// `GET /api/v1/events`, …) from this machine ([`local_caller`](Self::local_caller)):
     /// everything allowed, audited as `local`; a site token it carries counts as its
@@ -70,7 +128,7 @@ impl Service {
 
     /// The version a client holds: the engine's (the timers' seconds count), the show's and
     /// undo's, the streams'.
-    fn quick_version(&self) -> u64 {
+    pub(super) fn quick_version(&self) -> u64 {
         self.sw.version()
             + self.show_version.load(std::sync::atomic::Ordering::Relaxed)
             + *self.streams.version.lock_ok()
@@ -159,6 +217,7 @@ impl idn_web::engine::Engine for Service {
                 + *self.streams.version.lock_ok()
         };
         let outside_v = self.outside_version();
+        // (Not waited on once the service is being closed: whoever waits holds it.)
         for _ in 0..timeout.as_secs().max(1) {
             let others = beside();
             // (The engine's version moves on the timers' seconds too.)
@@ -169,10 +228,15 @@ impl idn_web::engine::Engine for Service {
                 > after
                 || beside() != others
                 || self.outside_version() != outside_v
+                || self.is_closing()
             {
                 break;
             }
         }
+    }
+
+    fn closing(&self) -> bool {
+        self.is_closing()
     }
 
     fn state_for(&self, _who: &Who) -> Value {
@@ -197,13 +261,8 @@ impl idn_web::engine::Engine for Service {
         Some(super::state_schema::state_schema())
     }
 
-    fn run_for(
-        &self,
-        who: &Who,
-        cmd: &str,
-        body: &Value,
-    ) -> Result<Value, idn_web::engine::Refusal> {
-        self.command_as(who, cmd, body).map_err(Into::into)
+    fn run_for(&self, who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal> {
+        self.command_as(who, cmd, body).map_err(|e| self.refusal(e))
     }
 
     /// Typed failure events (§S.37).
@@ -248,21 +307,26 @@ impl idn_web::engine::Engine for Service {
                         .collect();
                 Response::json(json!({"addresses": a}).to_string())
             }
+            // The recordings here, the library's first.
+            ("GET", "/api/v1/recordings") => {
+                Response::json(json!({"recordings": this.recordings()}).to_string())
+            }
             // The sound cards with inputs, for the sound's source.
             ("GET", "/api/v1/cards") => {
+                // And those that play, for the monitor (§S.24): both from one listing.
                 #[cfg(feature = "card")]
-                let cards: Vec<Value> = idn_audio::devices()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|d| d.input.map(|i| json!({"name": d.name, "id": d.id, "channels": i.channels, "default": d.default_input})))
-                    .collect();
-                // Playback devices, for the monitor (§S.24).
-                #[cfg(feature = "card")]
-                let outputs: Vec<Value> = idn_audio::devices()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|d| d.output.map(|o| json!({"name": d.name, "id": d.id, "channels": o.channels, "default": d.default_output})))
-                    .collect();
+                let (cards, outputs): (Vec<Value>, Vec<Value>) = {
+                    let all = idn_audio::devices().unwrap_or_default();
+                    let cards = all.iter().filter_map(|d| {
+                        let i = d.input.as_ref()?;
+                        Some(json!({"name": d.name, "id": d.id, "channels": i.channels, "default": d.default_input}))
+                    });
+                    let outputs = all.iter().filter_map(|d| {
+                        let o = d.output.as_ref()?;
+                        Some(json!({"name": d.name, "id": d.id, "channels": o.channels, "default": d.default_output}))
+                    });
+                    (cards.collect(), outputs.collect())
+                };
                 #[cfg(not(feature = "card"))]
                 let (cards, outputs): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
                 Response::json(json!({"cards": cards, "outputs": outputs}).to_string())
@@ -383,4 +447,40 @@ pub(super) fn admin_permits(who: &Who, cmd: &str) -> Result<(), String> {
     Err(format!(
         "{cmd}: a setting for this machine or the switcher's password (an administrator's), not a site token"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client tells what isn't there, and what can't be now, from a request that is wrong.
+    #[test]
+    fn a_refusal_has_its_status_and_code() {
+        for (text, status, code) in [
+            ("no input \"Cam\"", "404 Not Found", Code::NotFound),
+            ("input: no such input", "404 Not Found", Code::NotFound),
+            ("no stream 9", "404 Not Found", Code::NotFound),
+            ("nothing to undo", "409 Conflict", Code::Conflict),
+            (
+                "the inputs' settings are being changed (filters): save the setup again",
+                "409 Conflict",
+                Code::Conflict,
+            ),
+            (
+                "not while it streams or records: stop them first",
+                "409 Conflict",
+                Code::Conflict,
+            ),
+            ("no command \"x\"", "400 Bad Request", Code::BadRequest),
+            (
+                "cut: no such field \"id\"",
+                "400 Bad Request",
+                Code::BadRequest,
+            ),
+            ("channels: 1 to 8", "400 Bad Request", Code::BadRequest),
+        ] {
+            let r = refusal_of(text.to_owned());
+            assert_eq!((r.status, r.code, r.why.as_str()), (status, code, text));
+        }
+    }
 }

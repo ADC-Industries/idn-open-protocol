@@ -339,6 +339,79 @@ fn set_asides_never_replace_each_other_and_the_oldest_go() {
     assert!(dir.join("desk.json.bad-notes").exists());
 }
 
+/// A copy set aside is the file as it was, the newest few kept or all of them; one that
+/// can't be made leaves nothing, and removes no older one.
+#[test]
+fn a_copy_is_set_aside_before_older_ones_go() {
+    let dir = crate::testing::TempDir::new("copy-aside");
+    let p = dir.join("list.json");
+    for i in 0..KEEP_SET_ASIDE + 2 {
+        std::fs::write(&p, format!("{i}")).unwrap();
+        let aside = super::copy_aside_keeping(&p, usize::MAX).unwrap();
+        assert_eq!(std::fs::read(aside).unwrap(), std::fs::read(&p).unwrap());
+    }
+    assert_eq!(super::set_aside_copies(&p).len(), KEEP_SET_ASIDE + 2);
+    std::fs::remove_file(&p).unwrap();
+    assert!(super::copy_aside(&p).is_err());
+    assert_eq!(super::set_aside_copies(&p).len(), KEEP_SET_ASIDE + 2);
+    std::fs::write(&p, "last").unwrap();
+    let aside = super::copy_aside(&p).unwrap();
+    let left = super::set_aside_copies(&p);
+    assert_eq!(left.len(), KEEP_SET_ASIDE);
+    assert_eq!(left.last(), Some(&aside));
+    assert!(p.is_file());
+}
+
+/// A file kept under a second name stays as it was when it is written anew, in place of
+/// the one kept before; on Unix it is the same file, not a copy.
+#[test]
+fn a_file_is_kept_as_it_was() {
+    let dir = crate::testing::TempDir::new("keep-as");
+    let (p, kept) = (dir.join("moves"), dir.join("moves.bak"));
+    super::keep_as(&p, &kept).unwrap();
+    assert!(!kept.exists(), "nothing to keep");
+    for (old, new) in [("one", "two"), ("two", "three")] {
+        std::fs::write(&p, old).unwrap();
+        super::keep_as(&p, &kept).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let id = |p: &Path| std::fs::metadata(p).unwrap().ino();
+            assert_eq!(id(&p), id(&kept));
+        }
+        // (Kept already: nothing changes, and nothing is left over.)
+        super::keep_as(&p, &kept).unwrap();
+        write_atomic(&p, new.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), old);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), new);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        std::fs::remove_file(&p).unwrap();
+    }
+    // (A folder in its place can't be kept: said, and the one kept before stays.)
+    std::fs::create_dir(&p).unwrap();
+    assert!(super::keep_as(&p, &kept).is_err());
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "two");
+}
+
+/// A finished part takes the place of the file there; one that can't leaves both.
+#[test]
+fn a_part_is_put_in_place() {
+    let dir = crate::testing::TempDir::new("put-in-place");
+    let (part, to) = (dir.join("a.part"), dir.join("a"));
+    std::fs::write(&to, "old").unwrap();
+    assert!(super::put_in_place(&part, &to).is_err());
+    assert_eq!(std::fs::read(&to).unwrap(), b"old");
+    std::fs::write(&part, "new").unwrap();
+    super::put_in_place(&part, &to).unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), b"new");
+    assert!(!part.exists());
+    // (A folder is there: a file isn't renamed over it.)
+    std::fs::write(&part, "new").unwrap();
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    assert!(super::put_in_place(&part, &dir.join("folder")).is_err());
+    assert!(part.is_file());
+}
+
 #[test]
 fn a_file_saved_while_it_was_read_is_not_set_aside() {
     let dir = crate::testing::TempDir::new("set-aside-race");
@@ -478,6 +551,43 @@ fn a_folder_not_made_yet_has_no_settings_to_copy() {
     assert!(made.join("desk.json").exists());
 }
 
+/// A desk's snapshots pass 4 MB, and are in the copy.
+#[test]
+fn large_settings_are_in_the_daily_copy() {
+    let d = crate::testing::TempDir::new("daily-copy-large");
+    let snapshots = vec![b' '; 5 << 20];
+    std::fs::write(d.join("snapshots.json"), &snapshots).unwrap();
+    let made = super::daily_settings_copy(&d, 14).unwrap().unwrap();
+    assert_eq!(
+        std::fs::metadata(made.join("snapshots.json"))
+            .unwrap()
+            .len(),
+        snapshots.len() as u64
+    );
+}
+
+/// A file over the limit is left out and told, the others copied; also when it is the
+/// only one, and there is nothing to copy.
+#[test]
+fn a_file_left_out_of_the_daily_copy_is_told() {
+    let d = crate::testing::TempDir::new("daily-copy-over");
+    std::fs::write(d.join("big.json"), [b' '; 11]).unwrap();
+    let mut out = Vec::new();
+    assert!(
+        super::settings_copy(&d, 14, 10, &mut out)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, d.join("big.json"));
+    assert!(out[0].1.contains("10 bytes"), "{}", out[0].1);
+    std::fs::write(d.join("desk.json"), [b' '; 10]).unwrap();
+    out.clear();
+    let made = super::settings_copy(&d, 14, 10, &mut out).unwrap().unwrap();
+    assert!(made.join("desk.json").exists() && !made.join("big.json").exists());
+    assert_eq!(out.len(), 1);
+}
+
 #[test]
 fn a_failed_days_working_folder_goes_with_the_next_copy() {
     let d = crate::testing::TempDir::new("daily-copy-part");
@@ -588,5 +698,144 @@ fn stale_temporary_files_are_cleared_and_nothing_else() {
     assert!(fresh.exists(), "a fresh one (a write going on) stays");
     for p in &not_ours {
         assert!(p.exists(), "{} isn't one of ours", p.display());
+    }
+}
+
+/// What a program keeps of a file it couldn't read: said once, every change refused as
+/// `busy` with nothing written, and what the file holds taken up once it can be read.
+#[test]
+fn a_file_kept_in_memory_is_taken_up_once_it_can_be_read() {
+    use super::{Unread, read_or_busy};
+    use crate::code::Code;
+    let dir = crate::testing::TempDir::new("read-or-busy");
+    let p = dir.join("list.json");
+    let said = std::cell::Cell::new(0);
+    let read = || {
+        read_or_busy(
+            &p,
+            |_| said.set(said.get() + 1),
+            |b| serde_json::from_slice::<Vec<u32>>(b).ok(),
+        )
+    };
+    std::fs::create_dir(&p).unwrap();
+    let (list, mut unread) = Unread::start(read());
+    assert!(list.is_empty() && unread.is());
+    assert_eq!(unread.again(read).unwrap_err().code, Code::Busy);
+    assert_eq!(said.get(), 1, "said once");
+    std::fs::remove_dir(&p).unwrap();
+    std::fs::write(&p, b"[1,2]").unwrap();
+    assert_eq!(unread.look(read), None, "tried a moment ago");
+    unread.look_now();
+    assert_eq!(unread.look(read), Some(vec![1, 2]));
+    assert!(!unread.is());
+    assert_eq!(unread.again(read), Ok(None), "read before");
+    // A damaged one is set aside and said: there is none then.
+    std::fs::write(&p, b"[1,").unwrap();
+    let (list, unread) = Unread::start(read());
+    assert!(list.is_empty() && !unread.is());
+    assert_eq!((said.get(), p.exists()), (2, false));
+}
+
+/// The links in a folder go, at any depth, and what they lead to stays as it is; every
+/// folder of the tree is handled before it is looked into, and none outside it.
+#[cfg(unix)]
+#[test]
+fn links_are_removed_and_not_followed() {
+    use std::os::unix::fs::symlink;
+    let d = crate::testing::TempDir::new("fsutil-links");
+    let (dir, outside) = (d.join("dir"), d.join("outside"));
+    std::fs::create_dir_all(dir.join("a/b")).unwrap();
+    std::fs::create_dir_all(outside.join("deep")).unwrap();
+    std::fs::write(outside.join("file"), b"x").unwrap();
+    std::fs::write(dir.join("a/kept"), b"x").unwrap();
+    symlink(&outside, dir.join("top")).unwrap();
+    symlink(&outside, dir.join("a/b/below")).unwrap();
+    symlink(outside.join("file"), dir.join("a/file")).unwrap();
+    symlink(d.join("nowhere"), dir.join("a/broken")).unwrap();
+    let seen = std::sync::Mutex::new(Vec::new());
+    super::remove_links(&dir, &|p| seen.lock().unwrap().push(p.to_owned())).unwrap();
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort();
+    assert_eq!(seen, [dir.clone(), dir.join("a"), dir.join("a/b")]);
+    for gone in ["top", "a/b/below", "a/file", "a/broken"] {
+        assert!(dir.join(gone).symlink_metadata().is_err(), "{gone}");
+    }
+    assert!(dir.join("a/kept").is_file());
+    assert!(outside.join("file").is_file() && outside.join("deep").is_dir());
+}
+
+/// A share is known by its computer and its name, however the path is written: only the
+/// share a root is on is opened, no other computer.
+#[test]
+fn only_a_roots_own_share_is_opened() {
+    let share = |s: &str| share_of(Path::new(s));
+    let nas = Some(("nas".to_owned(), "media".to_owned()));
+    for same in [
+        r"\\nas\media",
+        r"\\NAS\Media\sub\a.mp4",
+        "//nas/media/a.mp4",
+        r"\\?\UNC\nas\media\a.mp4",
+    ] {
+        assert_eq!(share(same), nas, "{same}");
+    }
+    for none in [
+        r"C:\media",
+        r"\\.\pipe\x",
+        r"\\?\C:\media",
+        r"\\nas",
+        r"\\nas\",
+        "media/a.mp4",
+    ] {
+        assert_eq!(share(none), None, "{none}");
+    }
+    let roots = [PathBuf::from(r"D:\media"), PathBuf::from(r"\\nas\media")];
+    let on = |p: &str| on_a_share_of(&roots, Path::new(p));
+    assert!(on(r"\\nas\media\sub\a.mp4"));
+    assert!(!on(r"\\elsewhere\media\a.mp4"));
+    assert!(!on(r"\\nas\other\a.mp4"));
+    assert!(!on(r"\\.\pipe\x"));
+}
+
+/// A private file of ours that others may read is made private again and read; another
+/// account's is read as it is.
+#[cfg(unix)]
+#[test]
+fn a_private_file_others_may_read_is_made_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = crate::testing::TempDir::new("fsutil-read-private");
+    let key = d.join("a.key");
+    write_private(&key, b"secret").unwrap();
+    assert_eq!(read_private(&key).unwrap(), b"secret");
+    for mode in [0o644, 0o640, 0o602] {
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(read_private(&key).unwrap(), b"secret", "{mode:o}");
+        let now = std::fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(now & 0o777, 0o600, "{mode:o}");
+    }
+    // One that something else opens; a folder is left alone.
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    make_private(&key).unwrap();
+    assert_eq!(mode(&key), 0o600);
+    let was = mode(d.path());
+    make_private(d.path()).unwrap();
+    assert_eq!(mode(d.path()), was);
+    // SAFETY: geteuid has no preconditions and can't fail.
+    if unsafe { libc::geteuid() } != 0 {
+        let theirs = Path::new("/etc/passwd");
+        let mode = || std::fs::metadata(theirs).unwrap().permissions().mode();
+        let was = mode();
+        assert_eq!(
+            read_private(theirs).unwrap(),
+            std::fs::read(theirs).unwrap()
+        );
+        assert_eq!(mode(), was);
+    }
+    let e = read_private(&d.join("none")).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    // What is said of one used though others can read it.
+    let line = not_private(Path::new("/keys/site.key"), 0, 1000, 0o640);
+    for part in ["/keys/site.key", "user 0", "640", "chown 1000", "chmod 600"] {
+        assert!(line.contains(part), "{part}: {line}");
     }
 }

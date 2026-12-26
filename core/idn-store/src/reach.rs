@@ -161,6 +161,8 @@ struct State {
     why: String,
     /// Goes up when it goes and when it is back.
     changes: u64,
+    /// When it last did.
+    changed: Option<Instant>,
     /// It is being asked now, or again and again while it is away.
     asking: bool,
     /// When it last answered the question.
@@ -212,6 +214,11 @@ impl Reach {
     /// is not to be waited for.
     pub(crate) fn changes(&self) -> u64 {
         self.state.lock_ok().changes
+    }
+
+    /// Whether the server went or came back at `t` or later, as this store saw it.
+    pub(crate) fn changed_since(&self, t: Instant) -> bool {
+        self.state.lock_ok().changed.is_some_and(|c| c >= t)
     }
 
     /// The error of a call cut off as the server went (it may be back already).
@@ -272,6 +279,7 @@ impl Reach {
             let away = s.away_since_ms.take();
             if away.is_some() {
                 s.changes += 1;
+                s.changed = Some(Instant::now());
             }
             away
         };
@@ -295,6 +303,7 @@ impl Reach {
         s.away_since_ms = Some(now_ms());
         s.why = why;
         s.changes += 1;
+        s.changed = Some(Instant::now());
     }
 
     /// Where the server is by its config now (its names looked up).
@@ -484,6 +493,8 @@ pub(crate) mod tests {
         let r = Reach::waiting(s.config(), Some(SHORT), SHORT);
         r.at(vec![s.place()]);
         let at_first = r.begin().unwrap();
+        let began = Instant::now();
+        assert!(!r.changed_since(began));
         // Not asked before a call has waited long enough.
         r.wonder(SHORT / 2);
         assert!(!r.state.lock_ok().asking);
@@ -494,6 +505,7 @@ pub(crate) mod tests {
         assert_eq!(e.to_string(), r.error().to_string());
         assert!(!e.to_string().contains("secret") && !e.to_string().contains("127.0.0.1"));
         assert_ne!(r.changes(), at_first);
+        assert!(r.changed_since(began) && !r.changed_since(Instant::now()));
         s.answers.store(true, Ordering::SeqCst);
         until("found back", || r.away_since_ms().is_none());
         assert!(r.begin().unwrap() > at_first + 1);

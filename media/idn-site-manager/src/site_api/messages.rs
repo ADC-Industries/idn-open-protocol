@@ -52,9 +52,11 @@ pub const INBOX_DEFAULT: usize = 100;
 pub const INBOX_MOST: usize = 1000;
 
 /// `GET /api/inbox?after=&limit=` (operators): the stored items after `after`, oldest
-/// first, at most `limit` ([`INBOX_DEFAULT`] when not given, [`INBOX_MOST`] at most):
-/// `[{seq, machine, arrived_ms, op, id, time_ms, type, payload}]`. Nothing after the last
-/// number there can be, or none asked for: none.
+/// first, at most `limit` ([`INBOX_DEFAULT`] when not given, [`INBOX_MOST`] at most), each
+/// as the event stream gives it ([`SiteManager::stream_item`]) without its `msg`: one item
+/// has one form however it is read. (Here it had another: the machine's fingerprint as
+/// `machine`, `op` a number, and a binary payload as text its bytes couldn't be got back
+/// from.) Nothing after the last number there can be, or none asked for: none.
 pub(crate) async fn inbox_list(
     sm: &SiteManager,
     after: u64,
@@ -64,17 +66,20 @@ pub(crate) async fn inbox_list(
     if limit == 0 || after == u64::MAX {
         return Ok(Vec::new());
     }
-    let items = off_workers(sm, move |sm| sm.inbox(after, limit)).await?;
-    Ok(items
-        .into_iter()
-        .map(|(seq, fp, at, it)| {
-            serde_json::json!({
-                "seq": seq, "machine": fp, "arrived_ms": at, "op": it.op,
-                "id": it.id_hex(), "time_ms": it.time_ms, "type": it.kind,
-                "payload": String::from_utf8_lossy(&it.payload),
+    off_workers(sm, move |sm| {
+        let items = sm.inbox(after, limit)?;
+        Ok(items
+            .into_iter()
+            .map(|(seq, fp, at, it)| {
+                let mut v = sm.stream_item(seq, &fp, at, &it);
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("msg");
+                }
+                v
             })
-        })
-        .collect())
+            .collect())
+    })
+    .await
 }
 
 /// `POST /api/inbox/{seq}/done` (admins): an inbox item taken, by `by`; audited
@@ -242,7 +247,8 @@ pub(crate) fn command_timeout(timeout_s: Option<f64>) -> Duration {
 
 /// `POST /api/machines/{fp}/command {type, payload, timeout_s?}` (operators): a request
 /// sent to the connected machine's program ([`command_kind_ok`], [`payload_bytes`],
-/// [`command_timeout`]), its answer waited for: `{status, ok, payload}`, with
+/// [`command_timeout`]), its answer waited for: `{status, ok, payload}`, the payload as
+/// text (and its bytes in `payload_b64` when they aren't UTF-8), with
 /// the `error` and `code` of one that isn't ok ([`machine_refusal`](crate::machine_ops::machine_refusal)).
 /// No such machine: 404; one not on the link now: 503.
 /// Audited `machine.command` under `by` whatever its answer.
@@ -278,6 +284,9 @@ pub(crate) async fn command_send(
         "ok": st == idn_link::wire::ST_OK,
         "payload": String::from_utf8_lossy(&p),
     });
+    if std::str::from_utf8(&p).is_err() {
+        said["payload_b64"] = idn_common::text::base64(&p).into();
+    }
     if st != idn_link::wire::ST_OK {
         let no = crate::machine_ops::machine_refusal(&p);
         said["error"] = no.text.into();
@@ -309,13 +318,15 @@ pub(crate) fn down_topic_ok(topic: &str, qos: u8) -> Result<(), ApiError> {
 }
 
 /// What a message for a machine's own broker asks: its topic there (no `idn/` prefix),
-/// its payload as the body gives it ([`payload_bytes`]), retained or not, its QoS (1 when
-/// not given).
+/// its payload as the body gives it (`payload_b64`, bytes, before `payload`,
+/// [`payload_bytes`]), retained or not, its QoS (1 when not given).
 pub(crate) struct DownMessage {
     /// The topic on the machine's broker.
     pub topic: String,
     /// The payload as the request gives it.
     pub payload: serde_json::Value,
+    /// The payload's bytes in base64 (400 when it isn't base64).
+    pub payload_b64: Option<String>,
     /// Retained on the machine's broker.
     pub retain: bool,
     /// 0 or 1; 1 when not given.
@@ -351,7 +362,11 @@ pub(crate) async fn down_send(
     let m = down_open(sm, fp)?;
     let qos = d.qos.unwrap_or(1);
     down_topic_ok(&d.topic, qos)?;
-    let msg = idn_mqtt::Msg::new(&d.topic, payload_bytes(d.payload), qos, d.retain);
+    let payload = match d.payload_b64 {
+        Some(b64) => answer_payload(Some(b64), None)?,
+        None => payload_bytes(d.payload),
+    };
+    let msg = idn_mqtt::Msg::new(&d.topic, payload, qos, d.retain);
     let it = idn_link::wire::Item::new(
         idn_link::wire::OP_MESSAGE,
         crate::link::server::KIND_MQTT,

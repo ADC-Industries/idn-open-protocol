@@ -48,6 +48,16 @@ pub const ALL: &[Switch] = &[
         Value,
         "the network audio device: plain leaves its sample-rate and encoding capability bits clear (a controller then says it doesn't support them; the default sets them, shown as fixed)",
     ),
+    s(
+        "IDN_AOIP_CONTROLLERS",
+        Value,
+        "the network audio device: the IPv4 addresses (separated by commas) whose controllers may change it (default: any)",
+    ),
+    s(
+        "IDN_AOIP_LOCKED",
+        Opt,
+        "the network audio device: no controller may change it (default: any may)",
+    ),
     s("IDN_API_KEY", Secret, "Site Manager: the API key"),
     s(
         "IDN_AUDIO_HOST",
@@ -124,6 +134,11 @@ pub const ALL: &[Switch] = &[
     ),
     s("IDN_CARD_PIN", Secret, "idn-release: the YubiKey's PIN"),
     s(
+        "IDN_CARD_REALTIME",
+        Default,
+        "sound cards: the thread a card calls with or for its samples asks for real-time scheduling",
+    ),
+    s(
         "IDN_CHANNEL_TCP_RETRY_S",
         Value,
         "channel/1: seconds between QUIC tries for a peer reached over TCP (default 60)",
@@ -144,6 +159,11 @@ pub const ALL: &[Switch] = &[
         "the desk's and the switcher's clocks: one panic about 5 s in, to see them restart",
     ),
     s(
+        "IDN_CLOCK_LEADERS",
+        Value,
+        "the site clock: the identities (16 hex digits, separated by commas) of the clocks it may follow (default: any)",
+    ),
+    s(
         "IDN_CLOCK_PORTS",
         Value,
         "the Node: the PTP ports (event,general), for tests",
@@ -154,9 +174,14 @@ pub const ALL: &[Switch] = &[
         "Site Manager: the cloudflared program its tunnel runs (default: cloudflared on the PATH)",
     ),
     s(
+        "IDN_CLOUD_S3_UPLOADS",
+        Value,
+        "copies to an S3 store: files sent, or moved in it, at once (1 to 16, default 4); the plan's speed limit is for all of them together",
+    ),
+    s(
         "IDN_CLOUD_SPEED_SHARE",
-        Opt,
-        "off: this program's cloud transfers keep the plan's whole speed limit, not sharing it with the machine's other programs",
+        Default,
+        "cloud transfers share the location's speed limit with the machine's other programs (off: this program keeps the whole limit to itself)",
     ),
     s(
         "IDN_CODEC_INGEST_URL",
@@ -184,6 +209,16 @@ pub const ALL: &[Switch] = &[
         "ASIO on Linux: another folder than /etc/cwASIO for cwASIO's list of drivers (asio-interface.md §A.5)",
     ),
     s("IDN_DATA", Value, "Site Manager: its data folder"),
+    s(
+        "IDN_DATA_DOWNLOAD_KEEP_FREE_GB",
+        Value,
+        "IDN Data: a download is stopped when it leaves less than this many GB free on the media disk (default 2)",
+    ),
+    s(
+        "IDN_DATA_DOWNLOAD_MAX_GB",
+        Value,
+        "IDN Data: a download bigger than this many GB is stopped (default 64; 0: no limit)",
+    ),
     s(
         "IDN_DATA_PANEL_KEY",
         Secret,
@@ -311,6 +346,11 @@ pub const ALL: &[Switch] = &[
         "the napi package's tests (tests/helpers.mjs): the idn-fake-machine program to run",
     ),
     s(
+        "IDN_FILES_MACHINE_SHARE",
+        Value,
+        "Site Manager: the most of its large files' room promised to one machine for files it offered, percent (default 50, 1 to 100); an offer past it refused",
+    ),
+    s(
         "IDN_FILES_MAX_GB",
         Value,
         "Site Manager: all the large files it keeps, GiB (default 100); a new one beyond it refused",
@@ -403,6 +443,16 @@ pub const ALL: &[Switch] = &[
     ),
     s("IDN_HTTP", Value, "Site Manager: its web address"),
     s(
+        "IDN_HTTP_CONNECTIONS",
+        Value,
+        "Site Manager: connections at once on the link's HTTP port, WebSockets not counted (default 1024; 0: no limit); one more is closed",
+    ),
+    s(
+        "IDN_HTTP_PER_ADDRESS",
+        Value,
+        "Site Manager: of those, from one remote address (default 256; 0: no limit; a quarter of it while many are open); the proxies trusted (loopback, IDN_TRUST_PROXY) aren't limited by it",
+    ),
+    s(
         "IDN_INBOX_MAX_ITEMS",
         Value,
         "Site Manager: the most items one machine may have waiting in the inbox (default 100000); past it the oldest become inbox_full dead letters",
@@ -415,7 +465,7 @@ pub const ALL: &[Switch] = &[
     s(
         "IDN_INPUT_OPEN_RETRY_S",
         Value,
-        "idn-display, OBS plugin: the longest wait in seconds between tries to open an input whose local ports couldn't be opened (default 30)",
+        "Displays, the OBS plugin, a switcher's desks, a desk's switcher: the longest wait in seconds between tries to open an input whose local ports couldn't be opened (default 30)",
     ),
     s(
         "IDN_INPUT_RECORD",
@@ -436,6 +486,11 @@ pub const ALL: &[Switch] = &[
         "IDN_KIT",
         Script,
         "package.sh, setup-windows-kit.sh: the Windows build kit's folder (default build-kit/windows)",
+    ),
+    s(
+        "IDN_LANE_BETWEEN",
+        Default,
+        "sound lanes count what a source has made since its last block into the level they hold, so the level moves with the clocks and never by a block at once",
     ),
     s(
         "IDN_LANE_THROUGH",
@@ -608,6 +663,11 @@ pub const ALL: &[Switch] = &[
         "idn codec listen: the listeners' password",
     ),
     s(
+        "IDN_LISTEN_PER_ADDRESS",
+        Value,
+        "idn codec listen: listeners from one address at once (default 64)",
+    ),
+    s(
         "IDN_LOGIN_HOURS",
         Value,
         "every program with a panel or an API session, and Voice's page: hours a login lasts (default 12; 1 to 720)",
@@ -630,7 +690,7 @@ pub const ALL: &[Switch] = &[
     s(
         "IDN_MACHINE_NUMBERS",
         Value,
-        "machine/1: frames' numbers an output keeps for its rings (64-16384; default 1024); a receiver's thread further behind leaves its frame out of the rings. This process's memory only, not the rings' shared layout",
+        "machine/1: frames' numbers an output keeps for its rings (64-16384; default 2048); a receiver's thread further behind leaves its frame out of the rings. This process's memory only, not the rings' shared layout",
     ),
     s(
         "IDN_MALLOC_ARENAS",
@@ -662,11 +722,26 @@ pub const ALL: &[Switch] = &[
         Value,
         "Site Manager: text messages in IDN Voice (on/off; unset: as IDN_VOICE); on with IDN_VOICE off: Voice runs with messages alone",
     ),
+    s(
+        "IDN_MIXER_PLAYER_CACHE_GB",
+        Value,
+        "the desk's track player: tracks at another rate kept once converted at most, GB (default 20; 0: only those of the set list loaded); past it those not loaded for longest go",
+    ),
     s("IDN_MQTT", Value, "Site Manager: its MQTT address"),
     s(
         "IDN_MQTT_COMMANDS",
         Opt,
         "Site Manager: act on commands published to its MQTT broker (`idn/<machine>/cmd/…`, `res/`, `nack/`, `to/`; idn-site-manager.md §SM.6); off unless set, the broker carrying what is published and the HTTP API being the command path",
+    ),
+    s(
+        "IDN_MQTT_RETAINED_MAX",
+        Value,
+        "MQTT broker (the Site Manager's and a Node's local one): messages retained at most, all topics together; a client's past it is refused (default 100000)",
+    ),
+    s(
+        "IDN_MQTT_RETAINED_MB",
+        Value,
+        "MQTT broker (the Site Manager's and a Node's local one): MiB of retained messages at most; a client's past it is refused (default 256)",
     ),
     s(
         "IDN_NATIVE",
@@ -736,7 +811,11 @@ pub const ALL: &[Switch] = &[
         Script,
         "package.sh: builds the Node.js add-on's release file too, as --napi does (on unless empty or off)",
     ),
-    s("IDN_PASSPHRASE", Secret, "the site's passphrase"),
+    s(
+        "IDN_PASSPHRASE",
+        Secret,
+        "the site's passphrase, at least 8 characters: a machine that knows it joins the site by itself, nobody asked, and media between machines that know it is encrypted (the site's keys are not)",
+    ),
     s(
         "IDN_PLAYER_10BIT",
         Default,
@@ -795,11 +874,21 @@ pub const ALL: &[Switch] = &[
         "IDN Site Manager: the largest release file it takes (LAN and link), in GiB (default 8)",
     ),
     s(
+        "IDN_REQUESTS_PER_MACHINE",
+        Value,
+        "Site Manager: the most requests one machine may have waiting for an answer (default 16, 1 to 256); one more is refused",
+    ),
+    s(
         "IDN_REVOCATIONS_FIRST",
         Value,
         "Site Manager: sidecar: machine links wait after each start until the application applies its revocations (on/off, default on)",
     ),
     s("IDN_ROUTING_LOG", Opt, "routing: log each route's notes"),
+    s(
+        "IDN_SEEN_PER_MACHINE",
+        Value,
+        "Site Manager: the most ids of one machine's items kept to tell a repeat by, for a day (default 1000000, 1000 to 100000000); past it the machine's oldest go",
+    ),
     s(
         "IDN_SETTINGS_RETRY_S",
         Value,
@@ -854,6 +943,11 @@ pub const ALL: &[Switch] = &[
         "IDN_SITE_LINK_RELAY",
         Value,
         "idn link connect: the IDN Node's loopback relay to the site's door (set by the Node)",
+    ),
+    s(
+        "IDN_SITE_LINK_SOURCES",
+        Value,
+        "idn link: the most sources of one far end offered here (default 256, 1 to 1024); the rest are left out, said once in the log",
     ),
     s(
         "IDN_SITE_LINK_TOKEN",
@@ -942,6 +1036,16 @@ pub const ALL: &[Switch] = &[
         "Site Manager: make the Postgres store's schema and tables at the start",
     ),
     s(
+        "IDN_STORE_POOL",
+        Value,
+        "stores on Postgres: how many connections for reads the stores of one process that connect to the same database with the same settings share at the most, one store one less (default 8, at least 2; 0: none shared, each store has up to 4 of its own)",
+    ),
+    s(
+        "IDN_STORE_READER_IDLE",
+        Value,
+        "a store on Postgres: how long, in seconds, a connection beyond those at rest (each store's writer, and one for reads) stays open unused (default 300; 0: for good)",
+    ),
+    s(
         "IDN_STORE_SCHEMA",
         Value,
         "Site Manager: the Postgres store's schema (one per tenant; default idn)",
@@ -1002,6 +1106,11 @@ pub const ALL: &[Switch] = &[
         "switcher: mixes sent from the GPU while taken there",
     ),
     s(
+        "IDN_SWITCHER_GPU_PREVIEW",
+        Default,
+        "switcher: the preview output drawn and sent on its GPU",
+    ),
+    s(
         "IDN_SWITCHER_GRID_PICK",
         Default,
         "switcher: a faster source's pictures picked by the site's grid while both are on the site's time (off: taken as they come)",
@@ -1035,6 +1144,11 @@ pub const ALL: &[Switch] = &[
         "IDN_SYNC_MAX_NEED_MS",
         Value,
         "sync: the most a receiver may ask to wait",
+    ),
+    s(
+        "IDN_SYNC_MAX_OPEN_NEED_MS",
+        Value,
+        "sync: the most a receiver without the site's credentials may ask to wait, ms (default 500)",
     ),
     s(
         "IDN_TEMP_LEFTOVER_S",
@@ -1119,9 +1233,19 @@ pub const ALL: &[Switch] = &[
     ),
     s("IDN_VAAPI_DEVICE", Value, "VA-API: the render node"),
     s(
+        "IDN_VALUES_PER_MACHINE",
+        Value,
+        "Site Manager: the most values kept as one machine's newest, retained on MQTT (default 10000, 1 to 1000000); a new name past it isn't kept",
+    ),
+    s(
         "IDN_VIEW_HOSTS",
         Value,
         "viewing and listening pages without a password: other names they answer to (comma-separated)",
+    ),
+    s(
+        "IDN_VIEW_ORIGINS",
+        Value,
+        "idn codec view: pages on other origins that may use it without a password (comma-separated, http://HOST:PORT)",
     ),
     s(
         "IDN_VIEW_PASSWORD",
@@ -1147,6 +1271,11 @@ pub const ALL: &[Switch] = &[
         "IDN_VOICE_HTTPS",
         Value,
         "IDN Voice at the Site Manager: its HTTPS listener, and IDN's link on the same UDP address (ADDR:PORT, PORT, or off; default 0.0.0.0:29203)",
+    ),
+    s(
+        "IDN_VOICE_ORIGINS",
+        Value,
+        "IDN Voice: other origins whose web pages may use it, guests included (comma-separated https://HOST[:PORT]; unset: the site's own pages alone)",
     ),
     s(
         "IDN_VOICE_REC_DELETE_TRIES",
@@ -1305,6 +1434,58 @@ mod tests {
         }
         for v in ["1", "on", "yes", "true", "f32"] {
             assert!(!says_off(v), "{v}");
+        }
+    }
+
+    /// What is on unless set off is a [`Kind::Default`]: an [`Kind::Opt`] is off while not
+    /// set. (Sharing the cloud's speed limit was an `Opt`, and so never on by itself.)
+    #[test]
+    fn what_is_described_by_its_off_is_on_by_default() {
+        for s in ALL.iter().filter(|s| s.kind == Kind::Opt) {
+            assert!(!s.what.starts_with("off:"), "{}", s.name);
+        }
+        assert_eq!(known("IDN_CLOUD_SPEED_SHARE").kind, Kind::Default);
+        if std::env::var_os("IDN_CLOUD_SPEED_SHARE").is_none() {
+            assert!(on("IDN_CLOUD_SPEED_SHARE"));
+        }
+    }
+
+    /// A variable whose name says it holds a secret is one ([`Kind::Secret`]: kept out of
+    /// the programs IDN starts), but for the few listed here; and those whose name doesn't
+    /// say so.
+    #[test]
+    fn names_that_sound_secret_are_secret() {
+        const WORDS: [&str; 12] = [
+            "KEY",
+            "KEYS",
+            "TOKEN",
+            "TOKENS",
+            "PASSWORD",
+            "PASSWORDS",
+            "PASSPHRASE",
+            "PASSPHRASES",
+            "SECRET",
+            "SECRETS",
+            "PIN",
+            "PINS",
+        ];
+        // Public keys, and two numbers.
+        const NOT_SECRET: [&str; 3] = [
+            "IDN_RELEASE_KEYS",
+            "IDN_TOKENS_KEPT_DAYS",
+            "IDN_TOKENS_PER_USER",
+        ];
+        // Addresses that may hold a login.
+        const SECRET_TOO: [&str; 3] = ["IDN_CODEC_INGEST_URL", "IDN_NODE_INPUT", "IDN_STORE"];
+        for name in NOT_SECRET.iter().chain(&SECRET_TOO) {
+            assert!(ALL.iter().any(|s| s.name == *name), "{name} is gone");
+        }
+        for s in ALL {
+            let sounds = s.name.split('_').any(|w| WORDS.contains(&w));
+            let want = (sounds && !NOT_SECRET.contains(&s.name)) || SECRET_TOO.contains(&s.name);
+            if want {
+                assert_eq!(s.kind, Kind::Secret, "{}", s.name);
+            }
         }
     }
 

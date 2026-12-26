@@ -231,6 +231,24 @@ fn direct_outs_from_every_tap_point() {
     assert_eq!(d.settings().output_label(1), "Ch 1 (pre-EQ)");
 }
 
+/// A channel whose input a recording is played in place of is in use with nothing routed
+/// to it, for as long as the recording is loaded.
+#[test]
+fn a_soundchecks_inputs_are_in_use_unrouted() {
+    let mut d = Desk::new(2);
+    let s = plain(&d);
+    d.set(s, false);
+    d.set_routed(vec![false, false]);
+    assert!(!d.active(0) && !d.active(1));
+    d.set_played(&[0]);
+    let input = |b: usize| vec![sine(500.0, 0.5, b * BLOCK), sine(500.0, 0.5, b * BLOCK)];
+    let out = run(&mut d, 20, input);
+    assert!(d.active(0) && !d.active(1));
+    assert!(level(&out[0], 0.5).abs() < 0.2, "channel 1 alone");
+    d.set_played(&[]);
+    assert!(!d.active(0));
+}
+
 #[test]
 fn parked_and_hidden_channels_send_nothing() {
     let mut d = Desk::new(2);

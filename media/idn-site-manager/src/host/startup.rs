@@ -3,10 +3,43 @@
 use super::*;
 
 /// Starts the Site Manager in this process. `say` gets its lines (what it did, the
-/// authority's events: join requests, approvals, refusals), as the program prints them.
-pub fn start(mut cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::Result<Handle> {
-    let say: Arc<dyn Fn(String) + Send + Sync> = Arc::new(say);
+/// authority's events: join requests, approvals, refusals), as the program prints them. A
+/// folder without a site gets a new one ([`Handle::new_site`]); see [`start_existing`].
+pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::Result<Handle> {
+    start_in(cfg, say, false)
+}
+
+/// [`start`] for a site that is there: refused (`no_site`) when neither the folder nor the
+/// database holds one, and nothing made. For a host that knows its site was set up before: a
+/// folder whose disk isn't mounted looks like a new one, and would get a site of its own,
+/// with new keys no machine knows.
+pub fn start_existing(
+    cfg: Config,
+    say: impl Fn(String) + Send + Sync + 'static,
+) -> io::Result<Handle> {
+    start_in(cfg, say, true)
+}
+
+fn start_in(
+    mut cfg: Config,
+    say: impl Fn(String) + Send + Sync + 'static,
+    existing: bool,
+) -> io::Result<Handle> {
+    let say = guarded(say);
     let log_name = cfg.log_name();
+    // (Its link component was started without it, unsaid: machines waited for no
+    // revocations, and the application's stream answered that there is none.)
+    if cfg
+        .link
+        .as_ref()
+        .is_some_and(|l| l.server.endpoint.is_some())
+    {
+        return Err(crate::Code::Unsupported.io_as(
+            io::ErrorKind::InvalidInput,
+            "link.server.endpoint: an application's own endpoint runs by itself \
+             (link::server::SiteManager::start), not in a hosted Site Manager",
+        ));
+    }
     // One name for all of its lines, the link component's among them.
     if let Some(l) = &mut cfg.link {
         l.server.log_name = log_name.clone();
@@ -18,11 +51,28 @@ pub fn start(mut cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> i
     // A share of the record of login tokens out of range: refused here, where the host
     // sees it.
     crate::tokens::per_user_from_env()?;
+    // Where the site's store is: named by the program for its link component, else the
+    // environment's. (The program's was passed over here, and the site's state went into
+    // the folder's own database unsaid.)
+    let store_at = cfg
+        .link
+        .as_ref()
+        .map(|l| l.server.store.clone())
+        .unwrap_or_default();
+    let store_file = cfg.dir.join(crate::site_lists::STORE_FILE);
+    let backend = store_at.backend(&store_file, log_name.as_deref())?;
+    crate::restores::refuse_other_file(&backend, &cfg.dir)?;
+    let on_file = backend.redb_file().is_some();
+    let ca_key = cfg.dir.join("ca.key");
+    let staged = cfg.dir.join(idn_open_protocol::backup::STAGED).is_dir();
+    if existing && on_file && !staged && !ca_key.exists() {
+        return Err(crate::restores::no_site(&cfg.dir));
+    }
     std::fs::create_dir_all(&cfg.dir)?;
+    crate::restores::refuse_under_way(&cfg.dir)?;
     // A backup the API staged at the last run put in place before anything in the folder
     // is opened (the store included).
     let mut restored = cfg.restored;
-    let staged = cfg.dir.join(idn_open_protocol::backup::STAGED).is_dir();
     if crate::site_lists::apply_staged(&cfg.dir)? {
         say("restored the backup the panel staged".into());
         restored = true;
@@ -43,113 +93,79 @@ pub fn start(mut cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> i
     // whichever way the backup came (the panel's staged one, `--restore`, `--setup`; kept
     // in memory alone, a renewal that failed once was never tried again, and one restored
     // with `--setup` never renewed at all).
-    if cfg.restored && idn_open_protocol::backup::renew_pending(&cfg.dir).is_none() {
+    let mut renew = crate::restores::pending_renewal(&cfg.dir)?;
+    if cfg.restored && renew.is_none() {
         idn_open_protocol::backup::mark_renew(&cfg.dir, "")?;
+        renew = Some(String::new());
     }
-    let renew = idn_open_protocol::backup::renew_pending(&cfg.dir);
     restored |= renew.is_some();
     // The site's one store first (§SM.2, idn-store.md §ST.6): on Postgres it puts the
     // folder's files back (the site CA's keys and lists, the users, the settings) before
     // the site authority opens them, so a new container on the same database is the same
     // site, not a new CA. What the Site Manager writes there is sent at once
     // (`crate::files::changed`), what libraries write within 30 s.
-    let backend = idn_store::Backend::from_env(&cfg.dir.join("site.redb"))?
-        .program("idn-site-manager")
-        .log_name(log_name.as_deref());
+    if on_file {
+        crate::restores::refuse_lost_store(&store_file, &cfg.dir, &cfg.dir)?;
+    }
     let store = idn_store::Store::open(&backend)?;
+    crate::backups::sweep_half_made(&cfg.dir);
+    crate::netaudio_pool::forget(&cfg.dir);
     // The folders the store's copy leaves out. (Which of Voice's recordings it has, Voice
     // says once it runs: until then every one stays, and is written back.)
     let recordings = voice_recordings(&cfg)?;
     store.files_skip(recordings.folders_left_out(&cfg.dir));
     store.files_start(&cfg.dir)?;
+    // (With the state in Postgres, its keys are in the folder by now.)
+    let new_site = !ca_key.exists();
+    if existing && new_site {
+        return Err(crate::restores::no_site(&cfg.dir));
+    }
     store.files_sync_every(cfg.dir.clone(), Duration::from_secs(30));
-    crate::files::register(&cfg.dir, &store, log_name.clone());
+    // (Let go when this start fails, by a panic too: the folder would count as running for
+    // the process's life, its store held open.)
+    let store_kept = crate::files::keep_store(&cfg.dir, &store, log_name.clone());
     // A site moving from the built-in database to Postgres: its `site.redb` copied in now,
     // before the settings and the site authority below write their first rows there. The
     // move only happens into a store with no rows, so done later (by the link component)
     // it found the new site's options there and never ran: the site started with no
     // machines and an empty revocation list.
-    match crate::link::server::sidecar::move_redb_into(&store, &cfg.dir) {
-        Ok(Some(rows)) => say(format!(
+    if let Some(rows) = crate::link::server::sidecar::move_redb_into(&store, &cfg.dir)? {
+        say(format!(
             "the site's store moved into Postgres ({rows} rows)"
-        )),
-        Ok(None) => {}
-        Err(e) => {
-            crate::files::unregister(&cfg.dir);
-            return Err(e);
-        }
+        ));
     }
     // A backup's store put back (§SM.8; on Postgres the database the application put
     // back and marked restored, idn-store.md §ST.10.3): what a restore renews (a new
     // stream id, unused enrolment tokens voided), as after a snapshot's, with the link
-    // component or without. The database's mark is cleared once that is done, so the
-    // next start's `files_start` doesn't put the folder back from the database again.
-    let db_restored = match store.restored() {
-        Ok(r) => r,
-        Err(e) => {
-            crate::files::unregister(&cfg.dir);
-            return Err(e);
-        }
-    };
+    // component or without.
+    let db_restored = store.restored()?;
     let mut renewed = true;
     if (restored && !store.is_postgres()) || db_restored {
-        match crate::link::server::sidecar::renew_after_restore_store(&store, log_name.as_deref()) {
-            Ok(_) => {
-                if db_restored && let Err(e) = store.clear_restored() {
-                    say(format!("the database's restore mark not cleared: {e}"));
-                }
-            }
-            Err(e) => {
-                renewed = false;
-                say(format!(
-                    "the restored store not renewed (tried again at the next start): {e}"
-                ));
-            }
-        }
-    }
-    // The backup's API keys switched off, unless the person restoring kept them: listed
-    // as revoked here, stopped when the panel starts (`tokens::mend_revoked_keys`).
-    if let Some(note) = &renew {
-        // Every person's tokens too, unless kept: marked here, withdrawn below once the
-        // site authority is open (`tokens::switch_off_logins`).
-        if !crate::tokens::note_has(note, crate::tokens::KEEP_LOGIN_TOKENS)
-            && let Err(e) = crate::tokens::mark_logins_off(&cfg.dir)
-        {
+        // (The events that waited for the store are another moment's too, or another
+        // site's: gone before the event log reads them.)
+        if let Err(e) = crate::restores::forget_late_events(&cfg.dir).and_then(|()| {
+            crate::link::server::sidecar::renew_after_restore_store(&store, log_name.as_deref())
+                .map(drop)
+        }) {
             renewed = false;
             say(format!(
-                "restored: the backup's login tokens not marked to be switched off (tried \
-                 again at the next start): {e}"
+                "the restored store not renewed (tried again at the next start): {e}"
             ));
         }
-        if !crate::tokens::note_has(note, crate::tokens::KEEP_API_KEYS) {
-            match crate::tokens::switch_off_api_keys(&cfg.dir) {
-                Ok(0) => {}
-                Ok(n) => say(format!(
-                    "restored: the backup's {n} API keys switched off (make new ones)"
-                )),
-                Err(e) => {
-                    renewed = false;
-                    say(format!(
-                        "restored: the backup's API keys not switched off (tried again at \
-                         the next start): {e}"
-                    ));
-                }
-            }
-        }
-        if renewed && let Err(e) = idn_open_protocol::backup::renewed(&cfg.dir) {
-            say(format!("the restore's mark not cleared: {e}"));
-        }
+    }
+    // The backup's API keys and login tokens switched off, unless the person restoring kept
+    // them (a restored database's always). The database's mark is cleared once all that is
+    // done, so the next start's `files_start` doesn't put the folder back from the database
+    // again.
+    if db_restored {
+        crate::restores::finish_database(&store, &cfg.dir, renewed, &*say);
+    } else if let Some(note) = &renew {
+        crate::restores::finish(&cfg.dir, note, renewed, &*say);
     }
     // The site's one settings store (E6, idn-site-manager.md §SM.5.4), on the store: the
     // site authority keeps its options there from its first moment.
-    let settings = match crate::site_settings::SiteSettings::open(&store) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::files::unregister(&cfg.dir);
-            return Err(e);
-        }
-    };
-    let a = match open_authority(
+    let settings = crate::site_settings::SiteSettings::open(&store)?;
+    let a = open_authority(
         &cfg.dir,
         cfg.passphrase.clone(),
         restored,
@@ -157,13 +173,13 @@ pub fn start(mut cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> i
         &settings,
         &*say,
         log_name.as_deref(),
-    ) {
-        Ok(a) => a,
-        Err(e) => {
-            crate::files::unregister(&cfg.dir);
-            return Err(e);
-        }
-    };
+    )?;
+    if new_site {
+        say(format!(
+            "a new site was made in {} (it held none)",
+            cfg.dir.display()
+        ));
+    }
     // A site CA made at this start, sent at once.
     crate::files::changed(&cfg.dir);
     // The site password changed while the Site Manager was stopped (the `admin-password`
@@ -175,18 +191,29 @@ pub fn start(mut cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> i
     // A restore that didn't keep the backup's login tokens: every person's withdrawn now,
     // before anything is served (§SM.8).
     crate::tokens::switch_off_logins_at_start(&a, &cfg.dir, &*say);
+    // And its API keys, listed as revoked by now: stopped, with the panel or without.
+    crate::tokens::stop_revoked_keys_at_start(&a, &cfg.dir, &*say);
     // Login tokens chosen at the command line while stopped (`revoke-token`, the
     // `admin-password` command's advanced choice): revoked now, before anything is
     // served (§SM.3.5).
     crate::tokens::revoke_pending_at_start(&a, &cfg.dir, &store, &*say);
     // The site's one list of users (§SM.3.1), shared by the API, the link and Voice.
     let users = Arc::new(crate::users::Users::new(&cfg.dir, log_name));
-    let dir = cfg.dir.clone();
-    let r = start_with(cfg, say, a, (store, backend, settings), users);
-    if r.is_err() {
-        crate::files::unregister(&dir);
-    }
-    r
+    let mut h = start_with(cfg, say, a, (store, backend, settings), users)?;
+    h.new_site = new_site;
+    h.store_kept = Some(store_kept);
+    Ok(h)
+}
+
+/// The host's `say`, a panic in it kept to itself. (One ended the thread that said the
+/// line: the site's events, its machines' comings and goings, stopped until a restart.)
+pub(super) fn guarded(
+    say: impl Fn(String) + Send + Sync + 'static,
+) -> Arc<dyn Fn(String) + Send + Sync> {
+    Arc::new(move |line: String| {
+        // (The panic hook has reported it.)
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| say(line)));
+    })
 }
 
 /// [`start`] once the store, the settings on it and the site authority are open. The
@@ -248,7 +275,8 @@ pub(super) fn start_with(
             &users,
             &backend,
             (link.as_ref(), api.as_ref()),
-            &*say,
+            &parts.journal,
+            &say,
         )
     } else {
         None
@@ -285,6 +313,7 @@ pub(super) fn start_with(
     let events = EventsThread {
         a: a.clone(),
         stop: stop.clone(),
+        beat: Default::default(),
         say: say_too,
         api: api.clone(),
         journal: parts.journal.clone(),
@@ -315,6 +344,8 @@ pub(super) fn start_with(
         link_error,
         voice,
         log_name,
+        new_site: false,
+        store_kept: None,
     })
 }
 
@@ -330,21 +361,10 @@ pub(super) fn wire_parts(
     users: &Arc<crate::users::Users>,
     log_name: Option<String>,
 ) -> io::Result<crate::SiteParts> {
-    let journal = crate::journal::Journal::open(store, log_name.clone())?;
+    let journal = crate::journal::Journal::open(store, dir, log_name.clone())?;
     journal.take_alerts(a);
     let updates = crate::updates::Updates::new(dir, a.clone(), store.clone(), log_name.clone());
-    {
-        let u = users.clone();
-        updates.set_audit(Arc::new(
-            move |by: &str, fp: &str, action: &str, detail: serde_json::Value| {
-                let mut detail = detail;
-                if !fp.is_empty() {
-                    detail["machine"] = fp.into();
-                }
-                u.audit(by, "", action, &detail, None);
-            },
-        ));
-    }
+    updates.set_audit(crate::updates::audit_of(users));
     Ok(crate::SiteParts {
         journal,
         updates,
@@ -399,8 +419,9 @@ pub(crate) fn follow_password(
 /// Postgres its note put in the folder first, [`crate::take_password_note`]), and login
 /// tokens chosen to be revoked (the folder's file, `tokens::apply_pending_revokes`; the
 /// notes in Postgres, `tokens::apply_revoke_notes`). With the panel, its own look does
-/// this and ends the sessions too (`State::follow_command_line`). Before,
-/// nothing followed until a panel request, or the next start.
+/// this and ends the sessions too (`State::follow_command_line`): the same look
+/// ([`look_at_marks`]), the password followed its way. Before, nothing followed until a
+/// panel request, or the next start.
 #[derive(Default)]
 pub(crate) struct CommandLineFollow {
     /// The password file as last followed (`None`: not yet).
@@ -421,80 +442,103 @@ impl CommandLineFollow {
         }
     }
 
-    /// One look: the password file read, the file of tokens to revoke looked for, and in
-    /// Postgres the notes read once. What was done said; what went wrong said once.
+    /// One look ([`look_at_marks`]), a changed password file followed as at a start.
     pub(crate) fn look(&mut self, a: &Authority, dir: &std::path::Path, store: &idn_store::Store) {
-        let name = self.log_name.clone();
-        let say = |line: String| {
-            crate::link::server::log_as(name.as_deref(), &format!("site manager: {line}"))
-        };
-        let mut wrong = Vec::new();
-        let notes = if store.is_postgres() {
-            match store.notes("") {
-                Ok(n) => n,
-                Err(e) => {
-                    wrong.push(format!("the command line's notes not read: {e}"));
-                    Vec::new()
+        let CommandLineFollow {
+            password,
+            said,
+            log_name,
+        } = self;
+        let name = log_name.as_deref();
+        look_at_marks(said, name, a, dir, store, |say| {
+            // (While the file can't be read, nothing is followed: not "no password".)
+            let followed = crate::read_password_file(dir).and_then(|now| {
+                if password.as_ref() != Some(&now) {
+                    if crate::users::follow_site_password(a, dir, store, name)? {
+                        say("the site password was changed: the administrator's tokens \
+                             withdrawn"
+                            .into());
+                    }
+                    *password = Some(now);
                 }
-            }
-        } else {
-            Vec::new()
-        };
-        if notes.iter().any(|(k, _)| k == crate::PASSWORD_NOTE)
-            && let Err(e) = crate::take_password_note(store, dir)
-        {
-            wrong.push(format!(
-                "the site password reset from the command line: {e}"
-            ));
-        }
-        // (While the file can't be read, nothing is followed: not "no password".)
-        let followed = crate::read_password_file(dir).and_then(|now| {
-            if self.password.as_ref() != Some(&now) {
-                if crate::users::follow_site_password(a, dir, store, name.as_deref())? {
-                    say("the site password was changed: the administrator's tokens \
-                         withdrawn"
-                        .into());
-                }
-                self.password = Some(now);
-            }
-            Ok(())
+                Ok(())
+            });
+            followed.err().map(not_followed).into_iter().collect()
         });
-        if let Err(e) = followed {
-            wrong.push(format!(
-                "the site password not checked for a change (tried again): {e}"
-            ));
+    }
+}
+
+/// Why a change of the site password wasn't followed at a look.
+pub(crate) fn not_followed(e: io::Error) -> String {
+    format!("the site password not checked for a change (tried again): {e}")
+}
+
+/// One look at what the command line left for a running Site Manager (`admin-password`,
+/// `revoke-token`), every 5 seconds, with the panel (`State::follow_command_line`) and
+/// without it ([`CommandLineFollow`]): with the state in Postgres, a site password reset's
+/// note put in the folder ([`crate::take_password_note`]); the password file followed with
+/// `password` (given what says a line; it returns what went wrong), a reset written
+/// straight into the folder too; then the login tokens chosen to be revoked, from the
+/// folder's file ([`crate::tokens::apply_pending_revokes`]) and in Postgres from their
+/// notes ([`crate::tokens::apply_revoke_notes`]). A file read and a look for another; in
+/// Postgres one query of the notes. What was done is said, what went wrong once until it
+/// changes (`said`), after `log_name` when there is one.
+pub(crate) fn look_at_marks(
+    said: &mut String,
+    log_name: Option<&str>,
+    a: &Authority,
+    dir: &std::path::Path,
+    store: &idn_store::Store,
+    password: impl FnOnce(&dyn Fn(String)) -> Vec<String>,
+) {
+    let say =
+        |line: String| crate::link::server::log_as(log_name, &format!("site manager: {line}"));
+    let mut wrong = Vec::new();
+    let notes = if store.is_postgres() {
+        match store.notes("") {
+            Ok(n) => n,
+            Err(e) => {
+                wrong.push(format!("the command line's notes not read: {e}"));
+                Vec::new()
+            }
         }
-        match crate::tokens::apply_pending_revokes(a, dir) {
-            Ok(0) => {}
-            Ok(n) => say(format!(
-                "{n} login token(s) chosen at the command line revoked (every machine refuses them)"
-            )),
+    } else {
+        Vec::new()
+    };
+    if notes.iter().any(|(k, _)| k == crate::PASSWORD_NOTE)
+        && let Err(e) = crate::take_password_note(store, dir)
+    {
+        wrong.push(format!(
+            "the site password reset from the command line: {e}"
+        ));
+    }
+    wrong.extend(password(&say));
+    match crate::tokens::apply_pending_revokes(a, dir) {
+        Ok(0) => {}
+        Ok(n) => say(format!(
+            "{n} login token(s) chosen at the command line revoked (every machine refuses them)"
+        )),
+        Err(e) => wrong.push(format!(
+            "login tokens chosen at the command line not revoked (tried again): {e}"
+        )),
+    }
+    if notes
+        .iter()
+        .any(|(k, _)| k.starts_with(crate::tokens::REVOKE_NOTE))
+    {
+        match crate::tokens::apply_revoke_notes(a, store) {
             Err(e) => wrong.push(format!(
-                "login tokens chosen at the command line not revoked (tried again): {e}"
+                "login tokens chosen at the command line not all revoked (tried again): {e}"
             )),
+            r => crate::tokens::say_revoke_notes(r, &say),
         }
-        if notes
-            .iter()
-            .any(|(k, _)| k.starts_with(crate::tokens::REVOKE_NOTE))
-        {
-            match crate::tokens::apply_revoke_notes(a, store) {
-                Ok(0) => {}
-                Ok(n) => say(format!(
-                    "{n} login token(s) chosen at the command line revoked (every machine \
-                     refuses them)"
-                )),
-                Err(e) => wrong.push(format!(
-                    "login tokens chosen at the command line not all revoked (tried again): {e}"
-                )),
-            }
+    }
+    let wrong = wrong.join("; ");
+    if wrong != *said {
+        if !wrong.is_empty() {
+            say(wrong.clone());
         }
-        let wrong = wrong.join("; ");
-        if wrong != self.said {
-            if !wrong.is_empty() {
-                say(wrong.clone());
-            }
-            self.said = wrong;
-        }
+        *said = wrong;
     }
 }
 
@@ -571,6 +615,15 @@ pub(crate) fn open_authority(
         "site authority: CA fingerprint {}",
         a.ca_fingerprint()
     ));
+    if a.passphrase_joins() == idn_authority::PassphraseJoins::On
+        && a.join_mode() != idn_open_protocol::trust::JoinMode::CodeAndApproval
+    {
+        say(
+            "a site passphrase is set: any machine that knows it joins by itself, nobody asked \
+             (it encrypts nothing in the site's folder)"
+                .into(),
+        );
+    }
     let machine = match host {
         Some((spki, name)) => match idn_common::hex::unhex(spki.trim()) {
             Some(k) => Some((k, name.clone())),

@@ -144,30 +144,24 @@ async fn run(
     let mut stopped = stopped;
     let Some(mut replaced) = sm.stream_take_over() else {
         // The channel is new and empty: this fits.
-        let _ = tx.try_send(serde_json::json!({ "msg": "closing",
-            "reason": "the Site Manager is stopping" }));
+        let _ = tx.try_send(sm.stream_closing());
         return;
     };
     if let Err(e) = pump(&sm, o, &tx, &items, &mut replaced, &mut stopped).await {
         idn_open_protocol::log::log(&format!("site manager: event stream: {e}"));
         let m = serde_json::json!({ "msg": "error", "error": e.to_string(),
             "code": idn_common::code::code_of(&e).as_str() });
-        send(&tx, m, &mut replaced, &mut stopped).await;
+        send(&sm, &tx, m, &mut replaced, &mut stopped).await;
     }
     sm.stream_ended();
 }
 
-/// The `closing` message a stream taken over (or stopping with the engine) is sent.
-fn closing() -> serde_json::Value {
-    serde_json::json!({ "msg": "closing",
-        "reason": "another stream took over, or the Site Manager is stopping" })
-}
-
-/// Sends one message, unless the stream ends while it waits for room (the application
+/// Sends one message of `sm`'s, unless the stream ends while it waits for room (the application
 /// not pulling): closed, taken over (`closing` then, if it fits), or nobody pulling any
 /// more. `false` when it ended, the message not sent: the task ends, freeing the
 /// endpoint's stream for the next.
 async fn send(
+    sm: &SiteManager,
     tx: &mpsc::Sender<serde_json::Value>,
     m: serde_json::Value,
     replaced: &mut tokio::sync::oneshot::Receiver<()>,
@@ -176,7 +170,7 @@ async fn send(
     tokio::select! {
         r = tx.send(m) => r.is_ok(),
         _ = &mut *replaced => {
-            let _ = tx.try_send(closing());
+            let _ = tx.try_send(sm.stream_closing());
             false
         }
         _ = stopped.wait_for(|s| *s) => false,
@@ -199,7 +193,7 @@ async fn pump(
         .await?;
     let handle = pump.handle();
     let _ = items.set(handle.clone());
-    if !send(tx, hello, replaced, stopped).await {
+    if !send(sm, tx, hello, replaced, stopped).await {
         return Ok(());
     }
     let mut sweep = tokio::time::interval(SWEEP_EVERY);
@@ -207,7 +201,7 @@ async fn pump(
     loop {
         let (due, more) = pump.due().await?;
         for m in due {
-            if !send(tx, m, replaced, stopped).await {
+            if !send(sm, tx, m, replaced, stopped).await {
                 return Ok(());
             }
         }
@@ -221,7 +215,7 @@ async fn pump(
             _ = &mut *replaced => {
                 // Waited for a little only: the application may have stopped pulling.
                 tokio::select! {
-                    _ = tokio::time::timeout(CLOSING_WAIT, tx.send(closing())) => {}
+                    _ = tokio::time::timeout(CLOSING_WAIT, tx.send(sm.stream_closing())) => {}
                     _ = stopped.wait_for(|s| *s) => {}
                 }
                 return Ok(());

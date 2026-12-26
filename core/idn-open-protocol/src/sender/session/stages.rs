@@ -110,6 +110,9 @@ pub(super) struct Rings<'a> {
     pub(super) switched: (u64, bool, bool),
     /// Since when the receiver hasn't answered the rings' offer ([`rings_unjoined`]).
     pub(super) waiting: Option<Instant>,
+    /// The timecode of the last sound sent over the connection, told where the sound
+    /// leaves it: the receiver plays the rings' after that.
+    pub(super) sound_sent: Option<i64>,
 }
 
 /// A receiver on this machine that took the rings (§E.26): the picture and the sound go
@@ -207,6 +210,9 @@ pub(super) fn through_rings<'a>(
                 }
                 if let (InRing::At(seq), false) = (sound, rings.switched.2) {
                     from += &format!(r#" sound="{seq}""#);
+                    if let Some(t) = rings.sound_sent {
+                        from += &format!(r#" sound_after="{t}""#);
+                    }
                     rings.switched.2 = true;
                 }
                 if !from.is_empty() {
@@ -323,15 +329,21 @@ pub(super) fn send_on_path(
             if let Some(r) = failed.lock_ok().clone() {
                 return Err(io::Error::other(r));
             }
-            // One item per frame: a receiver that is behind loses whole frames, never
-            // parts of one, and the loss is counted (§E.5 `v_skipped`).
+            // One item per frame: a receiver that is behind loses whole pictures, never
+            // parts of one, and sound only far behind; each loss is counted (§E.5
+            // `v_skipped`).
             let hx_key = f.hx_video.as_ref().map(|h| h.1);
             let frame = QuicFrame {
                 msgs,
                 hx_key,
                 regions_whole,
+                sound: crate::sender::queue::sound_len(f),
             };
-            if tx.try_send(frame).is_err() && has_video {
+            let (picture_goes, sound_goes) = tx.send(frame);
+            if !sound_goes {
+                client.audio_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            if !picture_goes && has_video {
                 through = false;
                 client.skipped.fetch_add(1, Ordering::Relaxed);
                 // HX: a lost frame breaks the stream until a keyframe (§7.1.4), which the

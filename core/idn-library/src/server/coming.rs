@@ -12,8 +12,11 @@ use super::*;
 use std::collections::{BTreeSet, HashMap};
 
 /// The library looks at its folder again at most this often for files a restore put in
-/// place: a look walks the whole folder.
-const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// place, and after [`LOOK_REST`] times what its last look took, whichever is longer: a look
+/// walks the whole folder and writes the index.
+pub const COMING_LOOK_EVERY: Duration = Duration::from_secs(10);
+/// How many times what a look took the library rests before the next one.
+const LOOK_REST: u32 = 20;
 
 /// Why an item listed as coming can't be played or fetched yet (the refusal begins so).
 pub const COMING: &str = "coming: the item's files are still being restored";
@@ -58,7 +61,13 @@ pub(super) struct ComingItems {
     /// How often that was said in this restore.
     said: u64,
     counts: ComingCounts,
-    looked: Option<Instant>,
+    /// When the last look for them ended (or began, while it runs), and how long it took.
+    looked: Option<(Instant, Duration)>,
+}
+
+/// How long the library rests after a look that took `took`.
+fn rest_after(took: Duration) -> Duration {
+    COMING_LOOK_EVERY.max(took * LOOK_REST)
 }
 
 impl ComingItems {
@@ -74,9 +83,12 @@ impl ComingItems {
 
     /// Whether the folder is to be looked at now, for items whose files are all in.
     fn look_due(&mut self) -> bool {
-        let due = !self.whole.is_empty() && self.looked.is_none_or(|t| t.elapsed() >= LOOK_EVERY);
+        let due = !self.whole.is_empty()
+            && self
+                .looked
+                .is_none_or(|(at, took)| at.elapsed() >= rest_after(took));
         if due {
-            self.looked = Some(Instant::now());
+            self.looked = Some((Instant::now(), Duration::ZERO));
         }
         due
     }
@@ -86,8 +98,10 @@ impl LibraryServer {
     /// The files a restore is about to fetch, each with its path here and its bytes
     /// (after [`expect_back`](Self::expect_back)): the items they belong to are listed
     /// from now on, each with what is owed of it, told on the feed as `added` (a recording
-    /// that is here in part: `changed`).
-    pub fn coming_begin(&self, files: &[(String, u64)]) {
+    /// that is here in part: `changed`). Refused, none listed, while the library's disk is
+    /// away.
+    pub fn coming_begin(&self, files: &[(String, u64)]) -> Result<(), String> {
+        self.may_change()?;
         let mut ix = self.index.lock_ok();
         let mut now = ComingItems::default();
         {
@@ -130,10 +144,11 @@ impl LibraryServer {
         if any {
             self.saved(&ix);
         }
+        Ok(())
     }
 
     /// The file at `path` here is in its place. Once an item's files all are, the library
-    /// takes it in at its next look, at most [`LOOK_EVERY`] apart: it is an item as any
+    /// takes it in at its next look, at most [`COMING_LOOK_EVERY`] apart (a slow look rests longer): it is an item as any
     /// other then, told as `changed`.
     pub fn coming_fetched(&self, path: &str) {
         let look = {
@@ -156,7 +171,7 @@ impl LibraryServer {
             c.look_due()
         };
         if look {
-            self.rescan();
+            self.look_for_coming();
         }
     }
 
@@ -175,7 +190,17 @@ impl LibraryServer {
             c.look_due()
         };
         if look {
-            self.rescan();
+            self.look_for_coming();
+        }
+    }
+
+    /// The look for items whose files are all in; the next one waits by how long it took.
+    fn look_for_coming(&self) {
+        let began = Instant::now();
+        self.rescan();
+        // (Not of a restore that ended meanwhile.)
+        if let Some(looked) = &mut self.coming.lock_ok().looked {
+            *looked = (Instant::now(), began.elapsed());
         }
     }
 
@@ -205,7 +230,8 @@ impl LibraryServer {
     }
 
     /// The restore ended: what didn't come is listed no more (told as `removed`; a
-    /// recording here in part `changed`). The counts stay until the next begins.
+    /// recording here in part `changed`). The counts stay until the next begins. (Also while
+    /// the library's disk is away: only what is listed changes, nothing of the library.)
     pub fn coming_end(&self) {
         let mut ix = self.index.lock_ok();
         let left = {

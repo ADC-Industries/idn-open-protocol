@@ -275,6 +275,35 @@ fn unread_changes_merge_per_source() {
     );
 }
 
+/// Two addresses of one interface (the loopback one): the second can only join the group
+/// once the first has left it, and the socket goes on hearing through the change.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_changed_address_keeps_the_browsers_membership() {
+    let (old, new) = (Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 2));
+    let mut q = MdnsQuerier::open(&BrowseOptions {
+        interface: Some(old),
+    })
+    .unwrap();
+    if q.joined != [old] {
+        idn_common::testing::skip("network", "no multicast on the loopback interface here");
+        return;
+    }
+    q.use_interfaces(vec![new]);
+    assert_eq!(q.joined, [new]);
+    assert!(q.shared.is_some());
+}
+
+/// The preferred interface is chosen again when asked, and says whether it changed.
+#[test]
+fn the_preferred_interface_is_chosen_again() {
+    // (An address no interface has: none is preferred.)
+    let mut cache = Cache::preferring(Some(Ipv4Addr::new(192, 0, 2, 1)));
+    let real = super::mdns::preferred_interface(None);
+    assert_eq!(cache.prefer_again(None), real.is_some());
+    assert!(!cache.prefer_again(None), "the same one again");
+}
+
 #[test]
 fn a_browser_picks_up_interfaces_that_come_up_later() {
     let real = mdns_interfaces(&BrowseOptions { interface: None });

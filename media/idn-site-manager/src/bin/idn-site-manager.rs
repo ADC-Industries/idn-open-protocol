@@ -680,6 +680,16 @@ fn backup_or_restore(
         // the person keeps them (§SM.8).
         let keep_keys = idn_site_manager::keep_api_keys_asked(keep_keys);
         let keep_logins = idn_site_manager::keep_login_tokens_asked(keep_logins);
+        // Refused for the files there: nothing written, no mark either.
+        if !replace && files.iter().any(|(rel, _)| data.join(rel).exists()) {
+            idn_open_protocol::backup::restore(&files, &data, false)?;
+        }
+        // Marked as being restored until the end: cut off before, the folder doesn't start
+        // as a site with half of this done.
+        idn_site_manager::restore_begins(
+            &data,
+            &idn_site_manager::restore_note(keep_keys, keep_logins),
+        )?;
         idn_open_protocol::backup::restore(&files, &data, replace)?;
         // A new stream id and the tokens unused at the backup's moment voided, as after a
         // snapshot's restore (idn-site-manager-sidecar.md).
@@ -697,6 +707,7 @@ fn backup_or_restore(
         // owner, so the service can open them.
         #[cfg(unix)]
         same_owner_as_dir(&data)?;
+        idn_site_manager::restore_ends(&data)?;
         Ok(format!(
             "restored {} files of the backup of {} into {}{}",
             files.len(),
@@ -749,6 +760,7 @@ fn same_owner_as_dir(dir: &std::path::Path) -> std::io::Result<()> {
 /// each.
 mod tenants {
     use super::*;
+    use idn_site_manager::link::http::{HttpLimits, serve_until};
     use idn_site_manager::link::kept_api_key;
     use idn_site_manager::link::private_volume;
     use idn_site_manager::link::server::{
@@ -1150,26 +1162,19 @@ mod tenants {
             entries.len(),
             file.display()
         ));
-        use axum::serve::ListenerExt;
-        let listener = tokio::net::TcpListener::bind(http).await?.tap_io(|tcp| {
-            let _ = tcp.set_nodelay(true);
-            idn_open_protocol::mux::limit_unsent(tcp);
-        });
+        let listener = tokio::net::TcpListener::bind(http).await?;
         // A stop: every tenant's links closed and commits finished (together), then the
         // HTTP server, as with one Site Manager.
-        use std::future::IntoFuture as _;
-        let (go, gone) = tokio::sync::watch::channel(false);
-        let serve = axum::serve(
-            listener,
-            tenants
-                .router()
-                .into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let mut gone = gone;
+        let (go, mut gone) = tokio::sync::watch::channel(false);
+        // (The port is every tenant's, and so are the proxies in front of it: each one's own
+        // are known only from the tenants file, as it is at the start.)
+        let mut limits = HttpLimits::from_env();
+        for ip in entries.iter().filter_map(|e| e.trust_proxy.as_ref()) {
+            limits.trust.addrs.extend(ip);
+        }
+        let serve = serve_until(listener, tenants.router(), limits, async move {
             let _ = gone.wait_for(|g| *g).await;
-        })
-        .into_future();
+        });
         let reloading = reloads(
             file.to_owned(),
             tenants.clone(),

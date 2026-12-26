@@ -11,12 +11,18 @@
 //!
 //! - `GET /api/v1/state`: [`state`].
 //! - `POST /api/v1/settings` with some of the settings as a JSON object:
-//!   [`change_settings`], answered with the new state; 400 with `{"ok": false, "error"}`
-//!   when it is refused. It needs the header `X-IDN-OBS: 1`, which no web page elsewhere
-//!   can send (403 without).
+//!   [`change_settings`], answered with the new state; 400 with
+//!   `{"ok": false, "error", "code"}` when it is refused, 503 and the code `busy` while the
+//!   settings' file can't be read. It needs the header `X-IDN-OBS: 1`, which no web page elsewhere
+//!   can send (403 without). The keys that say what an output encrypts with
+//!   ([`HOST_ONLY`]) are not changed here (403, `not_allowed`): any program of any user of
+//!   this machine reaches the port. They are OBS's own to change, through
+//!   [`change_settings`].
 
 use crate::entry::guarded;
 use crate::{ffi, log, names};
+use idn_common::code::{Code, Refusal};
+use idn_common::fsutil::{Unread, read_or_busy};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::Output;
 use idn_plugin_kit::output_page;
@@ -24,12 +30,18 @@ use idn_web::{Handler, Request, Response, serve};
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
 
 /// The local API's port (a fixed one, so a program that uses it finds it; another free
 /// one if a second OBS has it).
 const PORT: u16 = idn_common::ports::OBS_PANEL;
+
+/// The settings the local API doesn't change: with them, a program that only reaches the
+/// port could turn an output's encryption off, or have this one sign in to another
+/// machine.
+const HOST_ONLY: [&str; 4] = ["use_node", "passphrase", "server", "trust_dir"];
 
 /// Which of the two outputs: OBS's program, or its preview. Both are made, started,
 /// stopped and told of in the same way; what differs is here.
@@ -101,6 +113,8 @@ struct Side {
     running: Option<Running>,
     /// The running output's library side (receivers), from `output.rs`.
     live: Weak<Output>,
+    /// Started, but nothing is sent yet: it waits for the IDN Node (why).
+    waiting: Option<String>,
     error: Option<String>,
 }
 
@@ -110,6 +124,9 @@ struct State {
     /// `video_threads`, `use_node`, `passphrase`, `server`, `trust_dir`), `enabled`, and
     /// the preview's `preview_enabled` and `preview_name`.
     settings: Value,
+    /// Whether their file couldn't be read: `settings` are the defaults then, and no change
+    /// is saved over it.
+    unread: Unread,
     program: Side,
     preview: Side,
     /// The local API's address (`http://127.0.0.1:PORT/api/v1/`), empty when it couldn't
@@ -124,6 +141,26 @@ impl State {
             Which::Preview => &mut self.preview,
         }
     }
+
+    /// Before a change of the settings: `file` read again if it couldn't be; refused while
+    /// it can't be.
+    fn known(&mut self, file: Option<&Path>) -> Result<(), Refusal> {
+        if let Some(saved) = self.unread.again(|| read_settings(file))? {
+            self.settings = output_page::with_defaults(Some(&saved));
+        }
+        Ok(())
+    }
+}
+
+/// The settings saved in `file` (`None`: none yet). A damaged file is set aside
+/// (`idn-output.json.bad-SECS-PID-N`). The error: it can't be read now.
+fn read_settings(file: Option<&Path>) -> Result<Option<Value>, Refusal> {
+    let Some(file) = file else { return Ok(None) };
+    read_or_busy(
+        file,
+        |e| log(ffi::LOG_WARNING, &format!("IDN Output settings: {e}")),
+        |b| serde_json::from_slice(b).ok(),
+    )
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -149,8 +186,13 @@ fn config_file() -> Option<std::path::PathBuf> {
 
 fn save(settings: &Value) {
     let Some(f) = config_file() else { return };
-    if let Some(dir) = f.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Some(dir) = f.parent()
+        && let Err(e) = idn_common::fsutil::private_dir(dir)
+    {
+        log(
+            ffi::LOG_WARNING,
+            &format!("IDN Output settings: {}: {e}", dir.display()),
+        );
     }
     // (The site's passphrase is in it: readable by this user only.)
     if let Err(e) = idn_common::fsutil::write_private(
@@ -170,25 +212,29 @@ pub(crate) fn note(preview: bool, live: Option<&Arc<Output>>, error: Option<Stri
     if let Some(s) = STATE.lock_ok().as_mut() {
         let side = s.side(Which::of(preview));
         side.live = live.map(Arc::downgrade).unwrap_or_default();
+        side.waiting = None;
         if error.is_some() || live.is_some() {
             side.error = error;
         }
     }
 }
 
+/// From `output.rs`: the program's (or the preview's) output started and waits for the IDN
+/// Node, sending nothing.
+pub(crate) fn note_waiting(preview: bool, why: &str) {
+    if let Some(s) = STATE.lock_ok().as_mut() {
+        let side = s.side(Which::of(preview));
+        side.live = Weak::new();
+        side.waiting = Some(why.to_owned());
+        side.error = None;
+    }
+}
+
 /// After the frontend exists: the settings, the local API, and the outputs started with
 /// OBS if they were on.
 pub(crate) fn start() {
-    // A damaged file is set aside (`idn-output.json.bad-SECS-PID-N`), never saved over.
-    let saved = match config_file().map(|f| idn_common::fsutil::load_json::<Value>(&f)) {
-        Some(Ok(v)) => v,
-        Some(Err(e)) => {
-            log(ffi::LOG_WARNING, &format!("IDN Output settings: {e}"));
-            None
-        }
-        None => None,
-    };
-    let settings = output_page::with_defaults(saved.as_ref());
+    let (saved, unread) = Unread::start(read_settings(config_file().as_deref()));
+    let settings = output_page::with_defaults(Some(&saved));
     let listener = std::net::TcpListener::bind(("127.0.0.1", PORT))
         .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)));
     let api = match listener {
@@ -213,12 +259,32 @@ pub(crate) fn start() {
     }
     *STATE.lock_ok() = Some(State {
         settings,
+        unread,
         api,
         ..Default::default()
     });
+    if unread.is() {
+        std::thread::spawn(read_later);
+    }
     // SAFETY: from `obs_module_post_load` on OBS's UI thread; a callback that lives as
     // long as the (pinned) library.
     unsafe { ffi::obs_frontend_add_event_callback(Some(on_event), std::ptr::null_mut()) };
+}
+
+/// The settings that couldn't be read at the start tried again every few seconds; once they
+/// can be, the outputs they have on start.
+fn read_later() {
+    loop {
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+        }
+        if change_settings(&json!({})).is_ok() {
+            return;
+        }
+    }
 }
 
 /// At unload: the outputs stopped and let go.
@@ -484,7 +550,9 @@ fn on_ui(which: Which, op: Op) {
 ///   `passphrase`, `server`, `trust_dir`, and the preview's `preview_enabled` and
 ///   `preview_name`;
 /// - the program output's `running`, `full_name` (as receivers see it, or null),
-///   `receivers`, `frames`, `dropped` and `error` (the last, or null);
+///   `receivers`, `frames`, `dropped`, `error` (the last, or null) and `waiting`: why
+///   nothing is sent yet although it runs (the IDN Node, whose encryption the settings
+///   ask for, doesn't answer), or null;
 /// - `preview`: the same for the preview's output;
 /// - `api`: the local API's address (empty when it couldn't start).
 ///
@@ -527,14 +595,16 @@ fn side_state(side: &Side) -> Value {
         "frames": frames,
         "dropped": dropped,
         "error": side.error,
+        "waiting": side.waiting,
     })
 }
 
 /// A change (checked by the kit), saved. Says for each output (as [`Which::ALL`] lists
 /// them) what is to be done with it, if anything.
-fn apply(v: &Value) -> Result<[Option<Op>; 2], String> {
+fn apply(v: &Value) -> Result<[Option<Op>; 2], Refusal> {
     let mut st = STATE.lock_ok();
     let s = st.as_mut().ok_or("not ready")?;
+    s.known(config_file().as_deref())?;
     let before = s.settings.clone();
     // Into a copy, taken only once every key is right: a refused request changes nothing.
     let next = output_page::apply_patch(&s.settings, v)?;
@@ -571,7 +641,8 @@ fn what_to_do(on: bool, running: bool, changed: bool) -> Option<Op> {
 /// Changes the outputs' settings, as `POST /api/v1/settings` does: `patch` is a JSON
 /// object with some of the keys of [`state`]'s `settings`, each of the right kind (a
 /// name not blank, at most 100 bytes, trimmed; `passphrase: ""` removes the passphrase). A wrong key
-/// or value refuses the whole change (the error names it) and nothing changes. Taken, it
+/// or value refuses the whole change (the error names it) and nothing changes; so does
+/// (`busy`) a settings file that can't be read now, never saved over. Taken, it
 /// is saved in the plugin's OBS configuration at once; an output turned on starts, one
 /// turned off stops, and a running one whose settings changed starts again with them.
 /// Answers the new [`state`].
@@ -579,13 +650,23 @@ fn what_to_do(on: bool, running: bool, changed: bool) -> Option<Op> {
 /// Callable from any thread, OBS's UI thread too (the outputs are started and stopped
 /// there; from another thread this waits for it). Before the frontend has loaded: an
 /// error ("not ready").
-pub fn change_settings(patch: &Value) -> Result<Value, String> {
+pub fn change_settings(patch: &Value) -> Result<Value, Refusal> {
     for (which, op) in Which::ALL.into_iter().zip(apply(patch)?) {
         if let Some(op) = op {
             on_ui(which, op);
         }
     }
     Ok(state())
+}
+
+/// Whether `patch` may come over the local API: none of [`HOST_ONLY`] in it.
+fn over_http(patch: &Value) -> Result<(), Refusal> {
+    match HOST_ONLY.iter().find(|k| patch.get(**k).is_some()) {
+        Some(k) => {
+            Err(Code::NotAllowed.why(format!("{k}: changed in OBS only, not over this API")))
+        }
+        None => Ok(()),
+    }
 }
 
 /// The local API (on 127.0.0.1 only).
@@ -609,9 +690,15 @@ fn handle(r: Request) -> Response {
                 Ok(v) => v,
                 Err(e) => return err("400 Bad Request", &format!("bad JSON: {e}")),
             };
+            if let Err(e) = over_http(&v) {
+                return Response::json_coded("403 Forbidden", &e);
+            }
             match change_settings(&v) {
                 Ok(state) => Response::json(state.to_string()),
-                Err(e) => err("400 Bad Request", &e),
+                Err(e) if e.code == Code::Busy => {
+                    Response::json_coded("503 Service Unavailable", &e)
+                }
+                Err(e) => Response::json_coded("400 Bad Request", &e),
             }
         }
         _ => err("404 Not Found", "no such page"),
@@ -632,6 +719,43 @@ mod tests {
         assert_eq!(what_to_do(false, false, true), None);
     }
 
+    /// The settings an output encrypts with are refused over the local API, alone or among
+    /// others, and nothing changes; the rest get past.
+    #[test]
+    fn encryption_is_not_changed_over_the_local_api() {
+        // (The check itself: the whole handler needs OBS's frontend, which a test has not.)
+        for k in HOST_ONLY {
+            let e = over_http(&json!({"quality": 80, k: ""})).unwrap_err();
+            assert_eq!(e.code, Code::NotAllowed, "{k}");
+        }
+        assert!(over_http(&json!({"quality": 80})).is_ok());
+        // The host's own way takes them.
+        let s = output_page::defaults();
+        assert!(output_page::apply_patch(&s, &json!({"use_node": false})).is_ok());
+    }
+
+    /// Settings that can't be read (a folder in their file's place) are not changed over; once
+    /// they can be, they are the saved ones.
+    #[test]
+    fn settings_that_cant_be_read_are_not_changed() {
+        let dir = idn_common::testing::TempDir::new("obs-settings-unread");
+        let file = dir.join("idn-output.json");
+        std::fs::create_dir(&file).unwrap();
+        let (saved, unread) = Unread::start(read_settings(Some(&file)));
+        let mut s = State {
+            settings: output_page::with_defaults(Some(&saved)),
+            unread,
+            ..Default::default()
+        };
+        assert_eq!(s.known(Some(&file)).unwrap_err().code, Code::Busy);
+        assert!(file.is_dir());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, r#"{"enabled": true, "name": "Hall"}"#).unwrap();
+        s.known(Some(&file)).unwrap();
+        assert!(Which::Program.enabled(&s.settings));
+        assert_eq!(s.settings["name"], "Hall");
+    }
+
     /// Each output reads its own switch.
     #[test]
     fn each_output_has_its_own_switch() {
@@ -647,7 +771,14 @@ mod tests {
         s.side(Which::of(true)).error = Some("why".into());
         assert_eq!(side_state(&s.program)["error"], Value::Null);
         assert_eq!(side_state(&s.preview)["error"], "why");
-        for key in ["running", "full_name", "receivers", "frames", "dropped"] {
+        for key in [
+            "running",
+            "full_name",
+            "receivers",
+            "frames",
+            "dropped",
+            "waiting",
+        ] {
             assert!(side_state(&s.program).get(key).is_some(), "{key}");
         }
     }

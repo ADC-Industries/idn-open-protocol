@@ -4,17 +4,18 @@
 
 use super::state::Shared;
 use crate::LockOk as _;
-use crate::data::{DataAnswer, Joiner, Payload, ToSend, id_ok, topic_ok};
+use crate::data::{DataAnswer, Joiner, Payload, ToSend, id_ok, join, topic_ok};
 use crate::event::Event;
 use crate::framing::MAX_FRAME;
 use idn_common::code::{Code, Refusal};
+use idn_voice_audio::hello as H;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 /// What is told of a request's end.
 pub(crate) type Done = Box<dyn FnOnce(Result<DataAnswer, Refusal>) + Send>;
@@ -37,7 +38,10 @@ impl DataLink {
 
 /// The site's limits until told others, bytes: a payload at most, and the longest message
 /// that goes whole on a WebSocket.
-const LIMITS: (usize, usize) = (16_384, 4_096);
+const LIMITS: (usize, usize) = (
+    H::DATA_MAX_BYTES.default as usize,
+    H::DATA_PIECE_BYTES.default as usize,
+);
 
 /// A request's id: the library's own a number, the app's a text (echoed as it was sent).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -166,7 +170,7 @@ impl Shared {
         match d.send(topic, payload, id) {
             Ok((id, serial, bytes)) => {
                 // (Ahead of the next ping on the way: it is given time for them.)
-                self.written.fetch_add(bytes as u64, Ordering::Relaxed);
+                self.uplink.lock_ok().wrote(bytes, Instant::now());
                 let key = id.clone();
                 let timer = rt
                     .spawn(async move {
@@ -232,11 +236,12 @@ impl Shared {
         if hello {
             d.limits = LIMITS;
         }
-        if let Some(v) = link["data_max_bytes"].as_u64() {
-            d.limits.0 = v.clamp(1_024, 32_768) as usize;
+        let get = |s: H::Setting| link[s.name].as_u64().map(|v| s.clamp(v) as usize);
+        if let Some(v) = get(H::DATA_MAX_BYTES) {
+            d.limits.0 = v;
         }
-        if let Some(v) = link["data_piece_bytes"].as_u64() {
-            d.limits.1 = v.clamp(1_024, 16_384) as usize;
+        if let Some(v) = get(H::DATA_PIECE_BYTES) {
+            d.limits.1 = v;
         }
     }
 
@@ -249,7 +254,7 @@ impl Shared {
         let text = |v: &Value| v.as_str().map(str::to_owned);
         match v["t"].as_str() {
             Some("data_part") => {
-                let whole = self.data.lock_ok().joiner.take(v);
+                let whole = join(&mut self.data.lock_ok().joiner, v);
                 // (Only app data comes in pieces, and no piece is itself in pieces.)
                 if let Some(v) = whole.and_then(|w| serde_json::from_str::<Value>(&w).ok())
                     && v["t"] != "data_part"

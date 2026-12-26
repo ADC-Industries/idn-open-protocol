@@ -4,7 +4,8 @@ const FP: &str = "3F1A00112233445566778899AABBCCDDEEFF00112233445566778899AABBCC
 
 fn info() -> Value {
     json!({"https": "https://192.168.1.5:29203", "cert_sha256": FP,
-               "link": {"port": 29203, "addrs": ["192.168.1.5:29203"], "cert_sha256": FP},
+               "link": {"port": 29206, "addrs": ["192.168.1.5:29206"], "cert_sha256": FP,
+                        "server_name": "3f1a.site.idn"},
                "latency": "low", "talkback": ["Band talkback"]})
 }
 
@@ -12,7 +13,8 @@ fn info() -> Value {
 fn the_site_managers_answer_is_where_voice_is() {
     let v = VoiceInfo::from_json(&info()).unwrap();
     assert_eq!(v.https, "https://192.168.1.5:29203");
-    assert_eq!(v.link_addrs, ["192.168.1.5:29203"]);
+    assert_eq!(v.link_addrs, ["192.168.1.5:29206"]);
+    assert_eq!(v.link_server_name, "3f1a.site.idn");
     assert_eq!((v.latency.as_str(), v.talkback.len()), ("low", 1));
     assert_eq!(VoiceInfo::from_json(&v.to_json()).unwrap(), v);
     assert!(VoiceInfo::from_json(&json!({"enabled": false})).is_err());
@@ -30,9 +32,10 @@ fn a_configuration_becomes_the_voice_clients() {
     let vc = c.voice_config().unwrap();
     assert_eq!(vc.credential, "idn1.a.b");
     assert_eq!(vc.urls, ["wss://192.168.1.5:29203/voice/ws"]);
-    assert_eq!(vc.link, ["192.168.1.5:29203"]);
+    assert_eq!(vc.link, ["192.168.1.5:29206"]);
     assert_eq!(vc.cert_sha256.unwrap()[0], 0x3f);
     assert_eq!(vc.link_cert_sha256, vc.cert_sha256);
+    assert_eq!(vc.link_server_name.as_deref(), Some("3f1a.site.idn"));
     assert_eq!((vc.app.as_str(), vc.app_version.as_str()), ("Stage", "1.0"));
 
     let mut none = c.clone();

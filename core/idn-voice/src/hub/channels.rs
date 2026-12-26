@@ -222,6 +222,20 @@ impl Hub {
 
     // ---- channels
 
+    /// Whether session `id` may ask for one more join now, counted: [`JOINS_PER_MINUTE`],
+    /// or twice the site's channels where that is more. (No such session: the join says so.)
+    pub(crate) fn may_join(&self, id: Sid) -> Result<(), Refusal> {
+        let mut st = self.st.lock_ok();
+        let limit = JOINS_PER_MINUTE.max(2 * st.channels.len());
+        match st.sessions.get_mut(&id) {
+            Some(s) => match s.joins.allow(Some(limit)) {
+                true => Ok(()),
+                false => Err(Code::TooMany.why("too many joins: wait a minute")),
+            },
+            None => Ok(()),
+        }
+    }
+
     /// Session `id` into `channel`: for its sound or its texts, whichever is on for it
     /// there (a channel's program: its sound); refused (`turned_off`) with neither.
     pub fn join(&self, id: Sid, channel: u32, password: Option<&str>) -> Result<(), Refusal> {
@@ -281,7 +295,8 @@ impl Hub {
             });
         };
         // (One in it already takes no more room.)
-        let inside = s.channels.contains_key(&channel);
+        let was = s.channels.get(&channel).copied();
+        let inside = was.is_some();
         let members = st
             .sessions
             .values()
@@ -293,7 +308,11 @@ impl Hub {
         if let Some(s) = st.sessions.get_mut(&id) {
             s.channels.insert(channel, talk);
         }
-        Self::members_changed(st, channel);
+        // (Joined again with the same right: nothing changed for the others. Each such join
+        // had the whole list sent to every member.)
+        if was != Some(talk) {
+            Self::members_changed(st, channel);
+        }
         // The one joining has the list at once; the others at the next tick.
         if let Some(s) = st.sessions.get(&id) {
             send(s, Self::members_message(st, channel, &s.who));
@@ -307,7 +326,8 @@ impl Hub {
     }
 
     /// Every few seconds, the signed-in sessions as the site has their users now: one
-    /// removed, or whose password changed since it started, is ended at once; one whose roles
+    /// removed, whose password changed since it started, or whose login has ended (logged
+    /// out, past its time), is ended at once; one whose roles
     /// changed has the new ones (and leaves channels it may no longer be in). A session
     /// signed in with a site token, or the site program's key, has that asked about again
     /// instead: one that no longer holds (expired, withdrawn, changed, its user gone)
@@ -333,7 +353,7 @@ impl Hub {
                 && !s.who.api
                 && s.who.site_token.is_none()
         };
-        let (names, tokens) = {
+        let (names, logins, tokens) = {
             let st = self.st.lock_ok();
             let names: BTreeSet<String> = st
                 .sessions
@@ -341,12 +361,18 @@ impl Hub {
                 .filter(|s| followed(s))
                 .map(|s| s.who.name.clone())
                 .collect();
+            let logins: Vec<(Sid, StillIn)> = st
+                .sessions
+                .iter()
+                .filter(|(_, s)| followed(s))
+                .filter_map(|(id, s)| Some((*id, s.who.login.clone()?)))
+                .collect();
             let tokens: Vec<(Sid, Held)> = st
                 .sessions
                 .iter()
                 .filter_map(|(id, s)| Some((*id, held(s)?)))
                 .collect();
-            (names, tokens)
+            (names, logins, tokens)
         };
         // (Asked of the host with the hub let go: it may read its files.)
         let tokens: Vec<(Sid, Held, Option<crate::User>)> = tokens
@@ -379,6 +405,13 @@ impl Hub {
         if names.is_empty() {
             return;
         }
+        // (Before the password stamps: a changed password, which ends the logins too, is
+        // what its sessions are told.)
+        let logged_out: BTreeSet<Sid> = logins
+            .into_iter()
+            .filter(|(_, l)| !(l.0)())
+            .map(|(id, _)| id)
+            .collect();
         let users = self.host.users();
         let stamps: HashMap<String, Option<u64>> = names
             .into_iter()
@@ -407,6 +440,10 @@ impl Hub {
                 None => self.end_session_locked(&mut st, id, "your account was removed"),
                 Some(_) if password_changed => {
                     self.end_session_locked(&mut st, id, "your password was changed")
+                }
+                // (It went on hearing and talking as the user after the logout.)
+                Some(_) if logged_out.contains(&id) => {
+                    self.end_session_locked(&mut st, id, people::EXPIRED)
                 }
                 Some(u) => self.user_now_locked(&mut st, id, u),
             }
@@ -493,7 +530,7 @@ impl Hub {
     /// Talk `t` no longer reaches `channel`: its recording there ends now, the others going
     /// on (it kept the talk's frames after the caller left the channel, or could no longer
     /// talk there).
-    fn unreach(&self, t: &mut Talk, channel: u32) {
+    pub(super) fn unreach(&self, t: &mut Talk, channel: u32) {
         t.reach.remove(&channel);
         let k = t.recordings.iter().position(|r| r.channel == Some(channel));
         if let Some(k) = k
@@ -518,9 +555,20 @@ impl Hub {
             .retain(|(c, _), holder| *c != channel || *holder != id);
     }
 
+    /// `id` leaves `channel`. Told `left` also when it wasn't in it: a client whose link
+    /// dropped asks on a new session, which never joined it, and waits for the answer. (It
+    /// kept the command, sent it again after a later join of the channel, and was out.)
     pub fn leave(&self, id: Sid, channel: u32) {
         let mut st = self.st.lock_ok();
-        self.leave_locked(&mut st, id, channel, reason::talk::LEFT);
+        let why = reason::talk::LEFT;
+        let was_in = st
+            .sessions
+            .get(&id)
+            .is_some_and(|s| s.channels.contains_key(&channel));
+        self.leave_locked(&mut st, id, channel, why);
+        if !was_in && let Some(s) = st.sessions.get(&id) {
+            send(s, json!({"t": "left", "channel": channel, "why": why}));
+        }
     }
 
     pub(super) fn leave_locked(&self, st: &mut State, id: Sid, channel: u32, why: &str) {
@@ -639,13 +687,13 @@ fn held(s: &Session) -> Option<Held> {
 
 #[cfg(test)]
 mod tests {
-    use crate::hub::{Hub, MAX_MEMBERS, Who};
+    use crate::hub::{Hub, MAX_MEMBERS, Out, Target, Who};
     use crate::store::Store;
     use crate::{Host, LoginRefused, User};
     use idn_common::code::Code;
     use idn_common::sync::LockOk as _;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     struct NoHost;
 
@@ -688,6 +736,67 @@ mod tests {
         assert_eq!(e.code, Code::TooMany);
     }
 
+    /// Joins in a loop: past a minute's many they are refused, and one of a channel the
+    /// session is in already has nothing sent to the others.
+    #[test]
+    fn joins_in_a_loop_are_limited() {
+        let d = idn_common::testing::TempDir::new("voice-joins");
+        let store = Store::open(d.path(), None).unwrap();
+        let hub = Hub::new(store, d.path().to_path_buf(), Arc::new(NoHost), None).unwrap();
+        let crew = serde_json::from_value(serde_json::json!({
+            "id": 0, "name": "Crew", "kind": "walkie", "access": "guest",
+        }))
+        .unwrap();
+        let crew = hub.put_channel(crew).unwrap().id;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let me = hub.connect(Who::default(), tx).unwrap().0;
+        hub.join(me, crew, None).unwrap();
+        assert!(hub.st.lock_ok().members_dirty.contains(&crew));
+        hub.tick();
+        told(&mut rx);
+        hub.join(me, crew, None).unwrap();
+        assert!(hub.st.lock_ok().members_dirty.is_empty());
+        assert!(told(&mut rx).0.iter().any(|m| m["t"] == "joined"));
+        for _ in 0..crate::hub::JOINS_PER_MINUTE {
+            hub.may_join(me).unwrap();
+        }
+        assert_eq!(hub.may_join(me).unwrap_err().code, Code::TooMany);
+        // (Another session has its own count.)
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let other = hub.connect(Who::default(), tx).unwrap().0;
+        hub.may_join(other).unwrap();
+    }
+
+    /// Leaving a channel the session isn't in is answered as leaving one it is in, once.
+    #[test]
+    fn leaving_is_always_answered() {
+        let d = idn_common::testing::TempDir::new("voice-leave");
+        let store = Store::open(d.path(), None).unwrap();
+        let hub = Hub::new(store, d.path().to_path_buf(), Arc::new(NoHost), None).unwrap();
+        let crew = serde_json::from_value(serde_json::json!({
+            "id": 0, "name": "Crew", "kind": "walkie", "access": "guest",
+        }))
+        .unwrap();
+        let crew = hub.put_channel(crew).unwrap().id;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let me = hub.connect(Who::default(), tx).unwrap().0;
+        hub.join(me, crew, None).unwrap();
+        let mut left = || {
+            let mut n = 0;
+            while let Ok(m) = rx.try_recv() {
+                if matches!(&m, crate::hub::Out::Json(v) if v["t"] == "left") {
+                    n += 1;
+                }
+            }
+            n
+        };
+        assert_eq!(left(), 0);
+        hub.leave(me, crew);
+        assert_eq!(left(), 1);
+        hub.leave(me, crew);
+        assert_eq!(left(), 1, "not in it any more");
+    }
+
     /// A settings save writes the store only once a change under way is done, so two at
     /// once leave the store and the running hub with the same one.
     #[test]
@@ -711,5 +820,169 @@ mod tests {
         t.join().unwrap().unwrap();
         assert_eq!(hub.store.settings().unwrap().plain_handsets, !was);
         assert_eq!(hub.settings().plain_handsets, !was);
+    }
+
+    /// A site whose users, and its own session of bob, a test changes.
+    #[derive(Default)]
+    struct Site {
+        users: std::sync::Mutex<Vec<User>>,
+        session: std::sync::atomic::AtomicBool,
+    }
+
+    impl Host for Site {
+        fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
+            self.session
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .then(|| User::with_role("bob", "operator", false))
+        }
+        fn login(&self, _: &str, _: &str, _: std::net::IpAddr) -> Result<User, LoginRefused> {
+            Err(LoginRefused::Wrong)
+        }
+        fn users(&self) -> Vec<User> {
+            self.users.lock_ok().clone()
+        }
+        fn audit(&self, _: &str, _: &str, _: serde_json::Value) {}
+    }
+
+    /// The signed-in sessions checked against the site now, not in a few seconds.
+    fn follow_now(hub: &Hub) {
+        let due = Instant::now().checked_sub(Duration::from_secs(6)).unwrap();
+        *hub.users_checked.lock_ok() = due;
+        hub.follow_users();
+    }
+
+    type Told = tokio::sync::mpsc::UnboundedReceiver<Out>;
+
+    /// What a session was told since the last look: its messages, and why it was closed.
+    fn told(rx: &mut Told) -> (Vec<serde_json::Value>, Option<String>) {
+        let (mut said, mut closed) = (Vec::new(), None);
+        while let Ok(o) = rx.try_recv() {
+            match o {
+                Out::Json(v) => said.push(v),
+                Out::Close(why) => closed = Some(why),
+                Out::Frame(_) => {}
+            }
+        }
+        (said, closed)
+    }
+
+    /// A session on follows its user: with another role it stops talking and leaves the
+    /// channels that role may not be in; with the account removed it ends.
+    #[test]
+    fn a_live_session_follows_its_users_role_and_removal() {
+        let d = idn_common::testing::TempDir::new("voice-follow-role");
+        let site = Arc::new(Site::default());
+        let bob = User::with_role("bob", "operator", false);
+        *site.users.lock_ok() = vec![bob.clone()];
+        let store = Store::open(d.path(), None).unwrap();
+        let hub = Hub::new(store, d.path().to_path_buf(), site.clone(), None).unwrap();
+        let ops = serde_json::from_value(serde_json::json!({
+            "id": 0, "name": "Ops", "kind": "walkie", "record": false,
+            "access": "auth", "allow": [{"role": "operator"}],
+        }))
+        .unwrap();
+        let ops = hub.put_channel(ops).unwrap().id;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sid = hub.connect(crate::http::who_of(&bob), tx).unwrap().0;
+        hub.join(sid, ops, None).unwrap();
+        hub.talk_start(sid, Target::Channel(ops), 0).unwrap();
+        follow_now(&hub);
+        assert!(hub.st.lock_ok().sessions[&sid].talk.is_some(), "as it was");
+        told(&mut rx);
+
+        *site.users.lock_ok() = vec![User::with_role("bob", "driver", false)];
+        follow_now(&hub);
+        let (said, closed) = told(&mut rx);
+        assert_eq!(closed, None);
+        let of = |t: &str| said.iter().find(|m| m["t"] == t).unwrap();
+        assert_eq!(of("talking")["on"], false);
+        assert_eq!(of("left")["why"], "your role changed");
+        assert!(hub.st.lock_ok().sessions[&sid].talk.is_none());
+        assert_eq!(hub.who(sid).unwrap().roles, ["driver"]);
+        let e = hub.join(sid, ops, None).unwrap_err();
+        assert_eq!(e.code, Code::NotAllowed);
+
+        site.users.lock_ok().clear();
+        follow_now(&hub);
+        assert_eq!(told(&mut rx).1.as_deref(), Some("your account was removed"));
+        assert!(hub.who(sid).is_none());
+    }
+
+    /// A session ends once the login it was opened with does: Voice's own logged out, or
+    /// the host's session gone.
+    #[test]
+    fn a_session_ends_with_its_login() {
+        let d = idn_common::testing::TempDir::new("voice-follow-login");
+        let site = Arc::new(Site::default());
+        let bob = User::with_role("bob", "operator", false);
+        *site.users.lock_ok() = vec![bob.clone()];
+        let cfg = crate::VoiceConfig::new(d.path().to_path_buf());
+        let v = crate::Voice::start(cfg, site.clone()).unwrap();
+        let connect = |headers: &axum::http::HeaderMap| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let who = crate::http::signed_in(&v, &bob, headers);
+            (v.hub.connect(who, tx).unwrap().0, rx)
+        };
+        // (Voice's own tick may be the one that checks.)
+        let ended = |sid, rx: &mut Told| {
+            follow_now(&v.hub);
+            idn_common::testing::wait_for("the end", Duration::from_secs(5), || {
+                v.hub.who(sid).is_none()
+            });
+            assert_eq!(told(rx).1.as_deref(), Some("your sign-in expired"));
+        };
+        let login = v.logins.create(bob.clone(), None);
+        let mut own = axum::http::HeaderMap::new();
+        let cookie = format!("{}={login}", idn_web::guard::VOICE.session());
+        own.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
+        let (by_own, mut own_rx) = connect(&own);
+        site.session
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (by_host, mut host_rx) = connect(&axum::http::HeaderMap::new());
+        follow_now(&v.hub);
+        assert!(v.hub.who(by_own).is_some() && v.hub.who(by_host).is_some());
+
+        v.logins.remove(&login);
+        ended(by_own, &mut own_rx);
+        assert!(v.hub.who(by_host).is_some(), "another login's");
+        site.session
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        ended(by_host, &mut host_rx);
+    }
+
+    /// Guests are held to `guests_all` over every address, and one leaving makes room; the
+    /// signed-in aren't counted.
+    #[test]
+    fn guests_are_limited_over_the_whole_site() {
+        let d = idn_common::testing::TempDir::new("voice-guests-all");
+        let store = Store::open(d.path(), None).unwrap();
+        let hub = Hub::new(store, d.path().to_path_buf(), Arc::new(NoHost), None).unwrap();
+        hub.st.lock_ok().settings.guests_all = 2;
+        let mut kept = Vec::new();
+        let mut connect = |who: Who| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            kept.push(rx);
+            hub.connect(who, tx).map(|(sid, _)| sid)
+        };
+        let guest = |n: u8| Who {
+            name: format!("Guest {n}"),
+            guest_from: Some(std::net::IpAddr::from([192, 0, 2, n])),
+            ..Default::default()
+        };
+        connect(crate::http::who_of(&User::with_role(
+            "bob", "operator", false,
+        )))
+        .unwrap();
+        let first = connect(guest(1)).unwrap();
+        connect(guest(2)).unwrap();
+        let e = connect(guest(3)).unwrap_err();
+        assert!(e.text.contains("too many guests on this site"), "{e}");
+        connect(crate::http::who_of(&User::with_role(
+            "dan", "driver", false,
+        )))
+        .unwrap();
+        hub.disconnect(first);
+        connect(guest(3)).unwrap();
+        assert!(connect(guest(4)).is_err());
     }
 }

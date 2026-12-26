@@ -3,7 +3,10 @@
 use super::*;
 
 /// 0x3010 (§3.9, D6 §6.1.1): records {0, RX channel (u8), channel pointer, device
-/// pointer}; both pointers set subscribes, either 0 unsubscribes. All or nothing.
+/// pointer}; both pointers set subscribes, either 0 unsubscribes. All or nothing. The
+/// source's name is another device's: any a subscription may carry (D6 §6.1), a rename's
+/// narrower rule isn't asked of it (one starting or ending with `-`, `:` or a space was
+/// refused, and the whole batch with it).
 pub(crate) fn subscribe(dev: &mut Device, h: Header, req: &[u8]) -> Answer {
     let refuse = Answer {
         reply: Some(reply(h, REFUSED, &[])),
@@ -33,7 +36,8 @@ pub(crate) fn subscribe(dev: &mut Device, h: Header, req: &[u8]) -> Answer {
                 string_at(req, usize::from(dp)),
             ) {
                 (Some(c), Some(d))
-                    if device::channel_name_ok(&c) && (d == "." || device::device_name_ok(&d)) =>
+                    if crate::control::channel_name_ok(&c)
+                        && (d == "." || device::device_name_ok(&d)) =>
                 {
                     // "." is this device itself (D6 §6.1).
                     let d = if d == "." {

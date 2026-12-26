@@ -59,8 +59,10 @@ pub struct EnrollmentConfig {
     pub name: String,
     /// App, output or input.
     pub role: DeviceRole,
-    /// The site passphrase: if set, the device joins without anyone approving it (and can
-    /// still be revoked on its own). Also enables `secure/1` with devices outside the site.
+    /// The site passphrase: if set, the device joins without anyone approving it, where the
+    /// site has the same one, until a device is revoked there (then by approval, until the
+    /// passphrase is changed). At least [`MIN_PASSPHRASE`](crate::secure::MIN_PASSPHRASE)
+    /// characters. Also enables `secure/1` with devices outside the site.
     pub passphrase: Option<String>,
 }
 
@@ -315,6 +317,10 @@ pub struct Enrollment {
     site: RwLock<Option<Arc<SiteKey>>>,
     creds: RwLock<Option<Arc<DeviceCreds>>>,
     state: Mutex<TrustState>,
+    /// Why the server's name can't be looked up now ([`Enrollment::lookup_error`]).
+    lookup_error: Mutex<Option<String>>,
+    /// Why the site certificate in its folder can't be read, while it can't.
+    creds_unread: Mutex<Option<String>>,
     events: (Mutex<VecDeque<TrustState>>, Condvar),
     sessions: Sessions,
     stop: AtomicBool,

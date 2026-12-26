@@ -62,8 +62,13 @@ impl LibraryServer {
     /// is at `path`, or it is archived (no file here), protected, a recording being made,
     /// or in an indexed folder read-only to the library. The trash's new entry's id.
     pub fn put_aside(&self, path: &str, by: &str) -> Result<String, String> {
+        self.may_change()?;
+        let copies = self.copied(|ix| {
+            ix.by_path(path)
+                .map_or_else(Vec::new, |e| ix.to_trash(&e.id))
+        });
         let mut ix = self.index.lock_ok();
-        let r = ix.put_aside(path, by);
+        let r = ix.with_copies(copies, |ix| ix.put_aside(path, by));
         if r.is_ok() {
             self.saved(&ix);
         }
@@ -76,6 +81,7 @@ impl LibraryServer {
     /// it, although held in use). What came of each, in their order; `None`: no item is
     /// at that path (any more: one attached to an item before it went with that one), and
     /// nothing was done. The folder is not looked at: [`rescan`](Self::rescan) first.
+    /// While the library's disk is away each is refused.
     ///
     /// Stopped at any point (a power cut), each file is at its place, or in the trash and
     /// listed there once the library is open again.
@@ -84,6 +90,13 @@ impl LibraryServer {
         files: &[(&str, bool)],
         by: &str,
     ) -> Vec<Option<Result<(), String>>> {
+        if let Err(away) = self.may_change() {
+            return files.iter().map(|_| Some(Err(away.clone()))).collect();
+        }
+        let copies = self.copied(|ix| {
+            let ids = files.iter().filter_map(|(path, _)| ix.by_path(path));
+            ids.flat_map(|e| ix.to_trash(&e.id)).collect()
+        });
         let mut ix = self.index.lock_ok();
         let (ids, noted) = ix.note_aside(files, by);
         if let Err(e) = &noted {
@@ -93,22 +106,24 @@ impl LibraryServer {
             ));
         }
         let mut out = Vec::with_capacity(files.len());
-        for ((path, coming), new) in files.iter().zip(ids) {
-            let Some(id) = ix.by_path(path).map(|e| e.id.clone()) else {
-                out.push(None);
-                continue;
-            };
-            let r = if *coming {
-                ix.put_aside_as(path, by, new).map(|_| ())
-            } else {
-                // (Held in use or not: the restore was asked for.)
-                ix.delete_in_use(&id, by, &id).map(|_| ())
-            };
-            if noted.is_err() && r.is_ok() {
-                self.saved(&ix);
+        ix.with_copies(copies, |ix| {
+            for ((path, coming), new) in files.iter().zip(ids) {
+                let Some(id) = ix.by_path(path).map(|e| e.id.clone()) else {
+                    out.push(None);
+                    continue;
+                };
+                let r = if *coming {
+                    ix.put_aside_as(path, by, new).map(|_| ())
+                } else {
+                    // (Held in use or not: the restore was asked for.)
+                    ix.delete_in_use(&id, by, &id).map(|_| ())
+                };
+                if noted.is_err() && r.is_ok() {
+                    self.saved(ix);
+                }
+                out.push(Some(r));
             }
-            out.push(Some(r));
-        }
+        });
         if noted.is_ok() && self.saved_whether(&ix) {
             ix.forget_aside_note();
         }
@@ -144,7 +159,14 @@ impl LibraryServer {
     /// SHA-256 is worked out: the item's again then, when the copy knew it. (A recording is
     /// itself at its place whatever is in it yet.) Each is expected for
     /// [`index::EXPECTED_KEPT_S`]; kept in the index's files meanwhile.
-    pub fn expect_back(&self, readable: &Value, files: &[(String, String)]) -> index::ExpectedBack {
+    ///
+    /// Refused, nothing expected, while the library's disk is away.
+    pub fn expect_back(
+        &self,
+        readable: &Value,
+        files: &[(String, String)],
+    ) -> Result<index::ExpectedBack, String> {
+        self.may_change()?;
         let busy = self.busy();
         // (Only read lately is not in use here: no file is moved.)
         let in_use = |id: &str, dir: &Path| {
@@ -161,7 +183,7 @@ impl LibraryServer {
         if r.expected > 0 || r.archived > 0 || r.put_right > 0 {
             self.saved(&ix);
         }
-        r
+        Ok(r)
     }
 
     /// The sets of a copy of the library taken in (`readable`: its index in its readable
@@ -169,15 +191,16 @@ impl LibraryServer {
     /// too put in place of those here (each kept as a version, by this machine). Sets only
     /// here stay. Their members are kept as the copy has them, also items not here yet
     /// (they are listed once their files are back). Told on the feed as `set_changed`.
-    /// How many sets were added or replaced.
-    pub fn take_sets(&self, readable: &Value, replace: bool) -> usize {
+    /// How many sets were added or replaced. Refused while the library's disk is away.
+    pub fn take_sets(&self, readable: &Value, replace: bool) -> Result<usize, String> {
+        self.may_change()?;
         let by = self.name.lock_ok().clone();
         let mut ix = self.index.lock_ok();
         let n = ix.take_sets(readable, replace, &by);
         if n > 0 {
             self.saved(&ix);
         }
-        n
+        Ok(n)
     }
 
     /// Whether `path` of a copy of the library (from its folder: `.library/…`) is kept per
@@ -195,11 +218,17 @@ impl LibraryServer {
     /// or size and time; a recording by its id), not here already. Each with the place
     /// it is to be put at, from the library's folder (another than its own for the facts,
     /// which the open library writes itself). Then [`sidecars_changed`](Self::sidecars_changed).
-    pub fn side_files_wanted(&self, readable: &Value, paths: &[String]) -> Vec<(String, String)> {
+    /// Refused while the library's disk is away: none could be put there.
+    pub fn side_files_wanted(
+        &self,
+        readable: &Value,
+        paths: &[String],
+    ) -> Result<Vec<(String, String)>, String> {
         if paths.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.rescan();
+        self.may_change()?;
         // (Transcripts of bytes an item no longer has go first: the copy's take their
         // places.)
         self.transcripts_tidy();
@@ -222,7 +251,7 @@ impl LibraryServer {
                 .collect()
         };
         let hashes: BTreeSet<String> = ids.iter().map(|id| crate::id_hash(id)).collect();
-        paths
+        Ok(paths
             .iter()
             .filter_map(|p| {
                 let to = match side_file(p)? {
@@ -235,7 +264,7 @@ impl LibraryServer {
                 let there = to.split('/').fold(self.dir.clone(), |d, part| d.join(part));
                 (!there.exists()).then(|| (p.clone(), to))
             })
-            .collect()
+            .collect())
     }
 
     /// What is kept per item in the library's [`META_DIR`] was put there while the library
@@ -248,8 +277,10 @@ impl LibraryServer {
     /// here are not taken. The facts in `library.json`, thumbnails and preview copies are
     /// read from their files when asked for: nothing more is needed for those. The
     /// facts in memory are written to `facts.json` again (those it had and those taken):
-    /// call it soon after putting that file in place.
-    pub fn sidecars_changed(&self) {
+    /// call it soon after putting that file in place. Refused while the library's disk is
+    /// away.
+    pub fn sidecars_changed(&self) -> Result<(), String> {
+        self.may_change()?;
         let copied = self.dir.join(META_DIR).join(COPY_FACTS_FILE);
         let disk = facts_in(&copied).into_iter().chain(load_facts(&self.dir));
         let mut taken = Vec::new();
@@ -282,7 +313,7 @@ impl LibraryServer {
             self.saved(&ix);
         }
         // (Written now: the file put in place holds only the copy's.)
-        self.work.facts_dirty.store(true, Ordering::Relaxed);
+        self.work.facts_changed();
         self.save_facts();
         if let Err(e) = std::fs::remove_file(&copied)
             && e.kind() != io::ErrorKind::NotFound
@@ -299,5 +330,6 @@ impl LibraryServer {
             c.wake();
         }
         self.transcripts_tidy();
+        Ok(())
     }
 }

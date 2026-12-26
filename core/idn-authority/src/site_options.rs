@@ -38,14 +38,18 @@ impl Authority {
         &self,
         store: Arc<dyn idn_open_protocol::trust::options::OptionsStore>,
     ) -> io::Result<()> {
+        // Read, and its devices named, before the options' lock: a slow store doesn't hold
+        // up those reading the options, and the devices' lists are locked before the
+        // options, never after. (Nothing else writes to `store` yet: what is read stays so.)
+        let mut kept = store.load()?;
+        if let Some(doc) = &mut kept {
+            doc.name_devices(|fp| self.device_name(fp));
+        }
         let pushed = {
-            // (The store read and written under the options' lock alone: a slow store no
-            // longer holds up joins and sessions.)
+            // (Its version against the document held now, which may have changed meanwhile.)
             let mut st = self.0.options.lock_ok();
-            let kept = store.load()?;
             let changed = match kept {
-                Some(mut doc) if doc.version >= st.options.version => {
-                    doc.name_devices(|fp| self.device_name(fp));
+                Some(doc) if doc.version >= st.options.version => {
                     let changed = doc != st.options;
                     st.options = doc;
                     changed

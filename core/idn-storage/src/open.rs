@@ -19,9 +19,14 @@ use std::time::Duration;
 /// How long after a stop it is seen while a transfer waits for its limit.
 const STOP_STEP: Duration = Duration::from_millis(100);
 
+/// The folder in the programs' work files that places are read by way of ([`Temp`]).
+const READING: &str = "reading";
+/// How long nothing came to a folder there before it counts as left behind.
+const READING_LEFT: Duration = Duration::from_secs(3600);
+
 /// The program that reaches a location for us: rclone, or a stand-in in a test.
 pub trait Program: Calls + Limited {
-    /// It ended for good and isn't started again.
+    /// It ended for good and isn't started again, or can't be reached any more.
     fn ended(&self) -> bool;
     /// Ended now, with all it does; every call after fails.
     fn halt(&self);
@@ -29,7 +34,7 @@ pub trait Program: Calls + Limited {
 
 impl Program for Rclone {
     fn ended(&self) -> bool {
-        self.gave_up()
+        self.gave_up() || self.is_deaf()
     }
     fn halt(&self) {
         Rclone::halt(self);
@@ -64,6 +69,7 @@ type Slot = Arc<Mutex<Weak<Running>>>;
 impl Programs {
     /// Their work files in `work`; `None`: rclone.
     pub(crate) fn new(work: &Path, start: Option<Starter>) -> Programs {
+        clear_reading(&work.join(READING), READING_LEFT);
         Programs {
             work: work.to_owned(),
             start: start.unwrap_or_else(|| {
@@ -200,13 +206,15 @@ pub(crate) fn open(
         Remote::Folder { .. } => {
             Box::new(FolderPlace::under(remote, &folder)?.noted_in(&programs.work))
         }
-        Remote::S3 { .. } => Box::new(S3Place::new(&remote.under(&folder))?),
+        Remote::S3 { .. } => {
+            Box::new(S3Place::new(&remote.under(&folder))?.stopped_by(stop.clone()))
+        }
         _ => {
             let r = programs.get(&location.id, speed)?;
             // (Read by way of a folder of its own: two uses never share a file there.)
             let temp = programs
                 .work
-                .join("reading")
+                .join(READING)
                 .join(idn_open_protocol::random::token_hex(16));
             let calls: Arc<dyn Calls> = r.program.clone();
             let place = RclonePlace::shared(calls, &remote.under(&folder), &temp, stop.clone());
@@ -250,10 +258,17 @@ impl Opened {
         &self.folder
     }
 
-    /// Whether the location is another now, or gone: to be opened again. (A new name, or a
-    /// new limit, which this has already, isn't such a change. A location that was never in
-    /// the list doesn't change.)
+    /// Whether this is to be opened again: the location [changed](Opened::changed), or the
+    /// program that reaches it for this ended for good (one kept open long went on with it,
+    /// every call failing).
     pub fn stale(&self) -> bool {
+        self.changed() || self.running.as_ref().is_some_and(|r| r.program.ended())
+    }
+
+    /// Whether the location is another now, or gone: what fails here says nothing of the one
+    /// in the list. (A new name, or a new limit, which this has already, isn't such a change. A
+    /// location that was never in the list doesn't change.)
+    pub fn changed(&self) -> bool {
         match (self.now)() {
             Some(l) => l.remote != self.location.remote || l.scope != self.location.scope,
             None => true,
@@ -286,40 +301,46 @@ impl Opened {
         self.busy(&self.down.1)
     }
 
-    /// [`Place::put`] within the location's limit, waiting while transfers are paused.
+    /// [`Place::put`] within the location's limit, waiting while transfers are paused. Given
+    /// up when `go_on` says no, which is asked while it waits too.
     pub fn send(
         &self,
         path: &str,
         from: &Path,
         with: PutAs<'_>,
+        go_on: &dyn Fn() -> bool,
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
         let _busy = self.sending();
         let mut told = 0;
         self.put(path, from, with, &mut |done, size| {
-            self.waited(&self.up.0, &mut told, done) && moved(done, size)
+            self.waited(&self.up.0, &mut told, done, go_on) && moved(done, size)
         })
     }
 
-    /// [`Place::fetch`] within the location's limit, waiting while transfers are paused.
+    /// [`Place::fetch`] within the location's limit, as [`Opened::send`]. What an earlier try
+    /// left of it (`NAME.part`) isn't fetched again, nor waited for.
     pub fn bring(
         &self,
         path: &str,
         to: &Path,
+        go_on: &dyn Fn() -> bool,
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<bool> {
         let _busy = self.fetching();
-        let mut told = 0;
+        let part = idn_rclone::place::beside(to, ".part")?;
+        let mut told = std::fs::metadata(part).map_or(0, |m| m.len());
         self.fetch(path, to, &mut |done, size| {
-            self.waited(&self.down.0, &mut told, done) && moved(done, size)
+            self.waited(&self.down.0, &mut told, done, go_on) && moved(done, size)
         })
     }
 
-    /// What the limit asks for the bytes since `told` waited, `false` when stopped.
-    fn waited(&self, limit: &Limiter, told: &mut u64, done: u64) -> bool {
+    /// What the limit asks for the bytes since `told` waited, `false` when stopped or when
+    /// `go_on` says no.
+    fn waited(&self, limit: &Limiter, told: &mut u64, done: u64, go_on: &dyn Fn() -> bool) -> bool {
         let mut wait = limit.owe(done.saturating_sub(*told));
         *told = done;
-        while !self.stop.load(Ordering::Relaxed) {
+        while go_on() && !self.stop.load(Ordering::Relaxed) {
             if wait.is_zero() {
                 return true;
             }
@@ -331,11 +352,46 @@ impl Opened {
     }
 }
 
+/// The folders of [`Temp`] in `dir` that a program ended in the middle of a read left behind,
+/// removed: those nothing came to for `left` (another program may read by way of its own there).
+fn clear_reading(dir: &Path, left: Duration) {
+    let old = |at: &Path| {
+        let changed = std::fs::metadata(at).and_then(|m| m.modified());
+        changed.is_ok_and(|t| t.elapsed().is_ok_and(|e| e > left))
+    };
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let at = e.path();
+        let files = std::fs::read_dir(&at).into_iter().flatten().flatten();
+        if old(&at) && files.into_iter().all(|f| old(&f.path())) {
+            let _ = std::fs::remove_dir_all(&at);
+        }
+    }
+}
+
 /// The folder a place is read by way of, removed with it.
 struct Temp(PathBuf);
 
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_read_cut_short_left_is_removed_once_old() {
+        let d = idn_common::testing::TempDir::new("storage-reading");
+        let one = d.join("reading/0123");
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::write(one.join("fetched-0"), b"half").unwrap();
+        clear_reading(&d.join("reading"), Duration::from_secs(60));
+        assert!(one.join("fetched-0").exists());
+        std::thread::sleep(Duration::from_millis(50));
+        clear_reading(&d.join("reading"), Duration::from_millis(10));
+        assert!(!one.exists() && d.join("reading").exists());
+        clear_reading(&d.join("none"), Duration::ZERO);
     }
 }

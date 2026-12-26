@@ -18,7 +18,7 @@ impl NodeCore {
         let now = self.settings();
         if now.server.is_some()
             || now.site.is_some()
-            || !now.auto_site
+            || !self.auto_site_on(&now)
             || self.own_site_manager.lock_ok().is_some()
         {
             return;

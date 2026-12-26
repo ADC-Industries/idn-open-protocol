@@ -121,7 +121,7 @@ pub fn live_tokens_stopped(
     let store = cli_store(dir, "the login tokens")?;
     // A restore's switch-off still to come ([`mark_logins_off`]): every person's tokens
     // issued until then go at the next start.
-    if dir.join(LOGINS_OFF_FILE).exists() {
+    if crate::files::says(dir, LOGINS_OFF_FILE) {
         return Ok(Vec::new());
     }
     let all = issued_in(&store)?;

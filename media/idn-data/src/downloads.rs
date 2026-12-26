@@ -2,14 +2,16 @@
 //! offered in plain words, then the chosen one fetched by yt-dlp ([`crate::ytdlp`]) into
 //! the media folder as an MP4 (video and sound joined by FFmpeg), with its progress.
 
-use crate::ytdlp::YtDlp;
-use idn_common::cmd::RunWithin as _;
+use crate::gate::{self, Gate};
+use crate::ytdlp::{self, YtDlp};
+use idn_common::cmd::{RunWithin as _, kill_all};
 use idn_common::ffmpeg::{Missing, Program, with_code};
 use idn_common::sync::LockOk as _;
+use idn_common::text::{UrlMask, url_masked};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,6 +49,136 @@ const NAMES: [(&str, &str, &str); 7] = [
     ("video:dynamic_range", "^SDR$", ""),
     ("video:dynamic_range", "^HDR.*", "HDR"),
 ];
+
+/// The most yt-dlp may answer about one link.
+const INFO_MOST: usize = 32 * 1024 * 1024;
+/// How much of what yt-dlp says of its errors is kept, the last of it.
+const ERRORS_KEPT: usize = 64 * 1024;
+/// The longest line read whole.
+const LINE_MOST: u64 = 64 * 1024;
+/// How often the room on the disk is looked at while a download runs.
+const ROOM_EVERY: Duration = Duration::from_secs(1);
+
+/// How big a download may be, and what it leaves free on the media disk.
+#[derive(Clone)]
+struct Limits {
+    /// Bytes; 0: no limit.
+    most: u64,
+    keep_free: u64,
+    /// The free bytes on a folder's disk (`None`: not known).
+    free: fn(&Path) -> Option<u64>,
+}
+
+impl Limits {
+    /// As the switches say: `IDN_DATA_DOWNLOAD_MAX_GB`, `IDN_DATA_DOWNLOAD_KEEP_FREE_GB`.
+    fn from_env() -> Limits {
+        let gb = |name: &str, or: u64| {
+            idn_common::switches::value(name)
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(or)
+                .saturating_mul(1 << 30)
+        };
+        Limits {
+            most: gb("IDN_DATA_DOWNLOAD_MAX_GB", 64),
+            keep_free: gb("IDN_DATA_DOWNLOAD_KEEP_FREE_GB", 2),
+            free: |at| idn_open_protocol::diag::free_space(at).map(|(free, _)| free),
+        }
+    }
+
+    /// Why nothing more is to be written into `folder`, if so.
+    fn no_room(&self, folder: &Path) -> Option<String> {
+        let free = (self.free)(folder).filter(|f| *f < self.keep_free)?;
+        Some(format!(
+            "no room: {} MB free on the media disk (and {} GB kept free)",
+            free / 1_000_000,
+            self.keep_free >> 30
+        ))
+    }
+
+    /// Why a download of `bytes` is too big, if so.
+    fn too_big(&self, bytes: u64) -> Option<String> {
+        (self.most > 0 && bytes > self.most).then(|| {
+            format!(
+                "too big: a download has at most {} GB (IDN_DATA_DOWNLOAD_MAX_GB)",
+                self.most >> 30
+            )
+        })
+    }
+}
+
+/// `url` as it is shown: no login, no query, no fragment (a sign-in or a signed key may be
+/// in any of them).
+fn shown(url: &str) -> String {
+    let mask = UrlMask {
+        mark: "•••",
+        keep_user: false,
+        query_keys: None,
+    };
+    url_masked(url.split('#').next().unwrap_or(url), &mask)
+}
+
+/// What yt-dlp said of `url`, the link in it as it is [`shown`], and no login or query of it
+/// elsewhere in the text.
+fn hidden(text: &str, url: &str) -> String {
+    let mut s = text.replace(url, &shown(url));
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (before, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let login = before.rsplit_once('@').map_or("", |(l, _)| l);
+    let password = login.split_once(':').map_or("", |(_, p)| p);
+    for secret in [login, password, query] {
+        // (A short one would take ordinary words out of the text.)
+        if secret.len() >= 4 {
+            s = s.replace(secret, "•••");
+        }
+    }
+    s
+}
+
+/// `url` as a line of yt-dlp's list of links ([`given`]): what isn't ASCII after its host is
+/// written `%XX` (the program reads its input in the system's code page).
+fn as_line(url: &str) -> Vec<u8> {
+    let host = url.find("://").map_or(0, |i| i + 3);
+    let host = url[host..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| host + i);
+    let mut line = url.as_bytes()[..host].to_vec();
+    for b in url[host..].bytes() {
+        if b.is_ascii() {
+            line.push(b);
+        } else {
+            line.extend_from_slice(format!("%{b:02X}").as_bytes());
+        }
+    }
+    line.push(b'\n');
+    line
+}
+
+/// yt-dlp reads its links from its input: an argument is shown to every user of the machine,
+/// with a sign-in in it.
+const LINKS_FROM_INPUT: [&str; 2] = ["--batch-file", "-"];
+
+/// The way out for `cmd` (yt-dlp, not started yet): a [`Gate`] that lets nothing through to
+/// this machine, open while the answer is held. None with `--local-feeds`, nor on a machine
+/// whose environment names a proxy for everything: then every request is that proxy's to
+/// make, on this machine's own behalf none.
+fn way_out(cmd: &mut Command) -> Result<Option<Gate>, String> {
+    if crate::LOCAL_FEEDS.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let set = |k: &str| {
+        [k.to_owned(), k.to_uppercase()]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+    };
+    if set("all_proxy") || (set("http_proxy") && set("https_proxy")) {
+        gate::without_exceptions(cmd);
+        return Ok(None);
+    }
+    let gate = Gate::open(Arc::new(|a| idn_common::net::elsewhere(a.ip())))
+        .map_err(|e| format!("the download's way out: {e}"))?;
+    gate.lead(cmd);
+    Ok(Some(gate))
+}
 
 /// The finished downloads and jobs kept in the list, at most.
 const MAX_JOBS: usize = 100;
@@ -248,6 +380,7 @@ struct Inner {
     jobs: Mutex<Vec<Job>>,
     next: AtomicU64,
     version: Arc<idn_common::sync::Version>,
+    limits: Limits,
 }
 
 /// The downloads, into `media`.
@@ -266,6 +399,15 @@ impl Downloads {
         media: PathBuf,
         version: Arc<idn_common::sync::Version>,
     ) -> Downloads {
+        Self::with_limits(tool, media, version, Limits::from_env())
+    }
+
+    fn with_limits(
+        tool: Arc<YtDlp>,
+        media: PathBuf,
+        version: Arc<idn_common::sync::Version>,
+        limits: Limits,
+    ) -> Downloads {
         Downloads {
             inner: Arc::new(Inner {
                 tool,
@@ -273,6 +415,7 @@ impl Downloads {
                 jobs: Mutex::new(Vec::new()),
                 next: AtomicU64::new(1),
                 version,
+                limits,
             }),
         }
     }
@@ -291,11 +434,10 @@ impl Downloads {
     pub fn formats(&self, url: &str) -> Result<Value, String> {
         check_url(url)?;
         let prog = self.inner.tool.program()?;
-        let out = Command::new(prog)
-            // (No config file read: one planted in the folder or the account's config
-            // could add `--exec`.)
+        let mut cmd = ytdlp::command(&prog);
+        let _gate = way_out(&mut cmd)?;
+        let out = cmd
             .args([
-                "--ignore-config",
                 "-J",
                 // What it writes to a pipe, as UTF-8 whatever the system's code page.
                 "--encoding",
@@ -304,13 +446,13 @@ impl Downloads {
                 "--no-warnings",
                 "--no-colors",
             ])
-            .arg(url)
-            .stdin(Stdio::null())
+            .args(LINKS_FROM_INPUT)
             // (A minute at most: a hanging site held the panel's thread for good.)
-            .output_within(std::time::Duration::from_secs(60))
+            .output_given(&as_line(url), std::time::Duration::from_secs(60), INFO_MOST)
             .map_err(|e| format!("yt-dlp: {e}"))?;
         if !out.status.success() {
-            return Err(last_error(&String::from_utf8_lossy(&out.stderr)));
+            let said = last_error(&String::from_utf8_lossy(&out.stderr));
+            return Err(hidden(&said, url));
         }
         let info: Value =
             serde_json::from_slice(&out.stdout).map_err(|e| format!("yt-dlp's answer: {e}"))?;
@@ -338,6 +480,9 @@ impl Downloads {
         check_url(url)?;
         let sel = selection(choice)?;
         let out = folder_in(&self.inner.media, folder)?;
+        if let Some(why) = self.inner.limits.no_room(&self.inner.media) {
+            return Err(why);
+        }
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
         {
             let mut jobs = self.inner.jobs.lock_ok();
@@ -361,7 +506,7 @@ impl Downloads {
                 choice: choice.to_owned(),
                 folder: out.clone(),
                 title: if title.trim().is_empty() {
-                    url.to_owned()
+                    shown(url)
                 } else {
                     title.trim().to_owned()
                 },
@@ -396,7 +541,7 @@ impl Downloads {
             .find(|j| j.id == id)
             .ok_or("no such download")?;
         if let Some(c) = j.child.take() {
-            stop(&mut c.lock_ok());
+            kill_all(&mut c.lock_ok());
             j.state = JobState::Cancelled;
         } else if !j.state.finished() {
             // Not started yet (yt-dlp still being fetched): it won't be (it went ahead).
@@ -438,7 +583,7 @@ impl Downloads {
             .iter()
             .rev()
             .map(|j| {
-                let mut v = json!({"id": j.id, "url": j.url, "choice": j.choice, "title": j.title,
+                let mut v = json!({"id": j.id, "url": shown(&j.url), "choice": j.choice, "title": j.title,
                                    "for_s": j.started.elapsed().as_secs()});
                 match &j.state {
                     JobState::Starting => v["state"] = json!("starting"),
@@ -542,26 +687,14 @@ fn check_url(url: &str) -> Result<(), String> {
         return Err("a link: an http:// or https:// address".into());
     }
     if !crate::LOCAL_FEEDS.load(Ordering::Relaxed) {
-        check_host(u, download_host_ok)?;
+        check_host(u, idn_common::net::elsewhere)?;
     }
     Ok(())
 }
 
-/// An address a download may come from: not this machine, and not IPv4 link-local
-/// (`169.254/16`, a cloud's metadata service among them) either, as the Node's
-/// `request_download` (the two differed). Feeds keep the LAN rule.
-fn download_host_ok(ip: std::net::IpAddr) -> bool {
-    let link_local = match ip.to_canonical() {
-        std::net::IpAddr::V4(a) => a.is_link_local(),
-        std::net::IpAddr::V6(_) => false,
-    };
-    !link_local && crate::feeds::not_this_machine(ip)
-}
-
-/// The link's host is looked up and every address it gives must pass `ok`: yt-dlp makes
-/// its own lookup, so any one of them could be the one it uses. Off with `--local-feeds`
-/// ([`crate::LOCAL_FEEDS`]), as for feeds. A redirect yt-dlp follows by itself (to this
-/// machine among others) isn't seen here.
+/// The link's host is looked up and every address it gives must pass `ok`, so that a link to
+/// this machine is refused at once. Off with `--local-feeds` ([`crate::LOCAL_FEEDS`]), as for
+/// feeds. What it leads to is checked as it is connected to ([`way_out`]).
 fn check_host(u: &str, ok: fn(std::net::IpAddr) -> bool) -> Result<(), String> {
     let (rest, port) = match u.split_once("://") {
         Some(("https", r)) => (r, 443),
@@ -575,7 +708,7 @@ fn check_host(u: &str, ok: fn(std::net::IpAddr) -> bool) -> Result<(), String> {
         .map_err(|e| format!("the link's host: {e}"))?;
     if addrs.iter().any(|a| !ok(a.ip())) {
         return Err(
-            "the link's host is this machine: not allowed (idn-data --local-feeds allows it)"
+            "the link's host is this machine or an address of this network only (loopback, link-local): not allowed (idn-data --local-feeds allows it)"
                 .into(),
         );
     }
@@ -613,24 +746,6 @@ fn explained(error: String, missing: Option<&Missing>) -> String {
     }
 }
 
-/// Stops a yt-dlp and what it started: its process group (Unix), its process tree
-/// (Windows).
-fn stop(child: &mut Child) {
-    let pid = child.id().to_string();
-    #[cfg(unix)]
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .stderr(Stdio::null())
-        .status_within(std::time::Duration::from_secs(10));
-    #[cfg(windows)]
-    let _ = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status_within(std::time::Duration::from_secs(10));
-    let _ = child.kill();
-}
-
 /// How long a failed download's last error lines are waited for once yt-dlp has ended
 /// (something it started may hold the pipe).
 const ERRORS_WAIT: Duration = Duration::from_secs(1);
@@ -642,7 +757,8 @@ fn lossy_lines(from: impl std::io::Read) -> impl Iterator<Item = String> {
     let mut line = Vec::new();
     std::iter::from_fn(move || {
         line.clear();
-        match from.read_until(b'\n', &mut line) {
+        // (One without end comes in pieces.)
+        match from.by_ref().take(LINE_MOST).read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => None,
             Ok(_) => Some(
                 String::from_utf8_lossy(&line)
@@ -708,9 +824,8 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
             JobState::Failed(format!("{}: {e}", out.display())),
         );
     }
-    let mut cmd = Command::new(prog);
+    let mut cmd = ytdlp::command(&prog);
     cmd.args([
-        "--ignore-config",
         // The file's name comes back through a pipe: as UTF-8 whatever the system's code
         // page.
         "--encoding",
@@ -733,25 +848,31 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
     for (field, from, to) in NAMES {
         cmd.args(["--replace-in-metadata", field, from, to]);
     }
-    // Its own process group, all stopped together ([`stop`]).
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // Its own process group, all stopped together ([`kill_all`]).
+    idn_common::cmd::own_group(&mut cmd);
     // (It joins video and sound with it. Without one a video that needs no joining is
     // still fetched: the failure of one that does says so, [`explained`].)
     let ffmpeg = Program::Ffmpeg.find();
     if let Ok(ff) = &ffmpeg {
         cmd.arg("--ffmpeg-location").arg(ff);
     }
-    let child = cmd
-        .arg(url)
-        .stdin(Stdio::null())
+    let _gate = match way_out(&mut cmd) {
+        Ok(g) => g,
+        Err(e) => return set(inner, id, JobState::Failed(e)),
+    };
+    cmd.args(LINKS_FROM_INPUT)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match child {
+        .stderr(Stdio::piped());
+    let mut child = match idn_common::supervisor::spawn_owned(&mut cmd) {
         Ok(c) => c,
         Err(e) => return set(inner, id, JobState::Failed(format!("yt-dlp: {e}"))),
     };
+    if let Some(mut links) = child.stdin.take() {
+        // (One line: a pipe holds it, read or not.)
+        let _ = links.write_all(&as_line(url));
+    }
+    let folder = out;
     let (out, err) = (child.stdout.take(), child.stderr.take());
     let child = Arc::new(Mutex::new(child));
     {
@@ -762,12 +883,38 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
             _ => {
                 drop(jobs);
                 let mut c = child.lock_ok();
-                stop(&mut c);
+                kill_all(&mut c);
                 // Reaped, or it stays a zombie until the Node ends.
                 let _ = c.wait();
                 return;
             }
         }
+    }
+    // Stopped by this side, and why: the disk full, the download too big.
+    let stopped: Arc<Mutex<Option<String>>> = Arc::default();
+    let give_up = {
+        let (stopped, child) = (stopped.clone(), child.clone());
+        move |why: String| {
+            let mut s = stopped.lock_ok();
+            if s.is_none() {
+                *s = Some(why);
+                kill_all(&mut child.lock_ok());
+            }
+        }
+    };
+    // (Looked at beside what yt-dlp says: FFmpeg fetches some streams without a word.)
+    let (running, ended) = std::sync::mpsc::channel::<()>();
+    {
+        let (give_up, limits) = (give_up.clone(), inner.limits.clone());
+        let folder = folder.to_path_buf();
+        std::thread::spawn(move || {
+            while ended.recv_timeout(ROOM_EVERY) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                if let Some(why) = limits.no_room(&folder) {
+                    return give_up(why);
+                }
+            }
+        });
     }
     let errors = Arc::new(Mutex::new(String::new()));
     // Closed once stderr has been read to its end.
@@ -779,11 +926,20 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
                 let mut e = errors.lock_ok();
                 e.push_str(&l);
                 e.push('\n');
+                if e.len() > 2 * ERRORS_KEPT {
+                    let mut from = e.len() - ERRORS_KEPT;
+                    while !e.is_char_boundary(from) {
+                        from += 1;
+                    }
+                    e.drain(..from);
+                }
             }
             drop(read_all);
         });
     }
     let (mut part, mut last_done, mut file) = (0u32, u64::MAX, None::<PathBuf>);
+    // The bytes of the parts before this one.
+    let mut before = 0u64;
     let mut said = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
@@ -792,9 +948,14 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
             if let Some((done, total, speed, eta)) = progress(&l) {
                 // A new part starts again from nothing.
                 if done < last_done || part == 0 {
-                    part += u32::from(done < last_done || part == 0);
+                    before += if part == 0 { 0 } else { last_done };
+                    part += 1;
                 }
                 last_done = done;
+                let whole = before.saturating_add(total.unwrap_or(0).max(done));
+                if let Some(why) = inner.limits.too_big(whole) {
+                    give_up(why);
+                }
                 let finished = total.is_some_and(|t| done >= t);
                 if finished || said.elapsed() >= Duration::from_millis(500) {
                     said = Instant::now();
@@ -829,10 +990,15 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
             Err(e) => break Err(e),
         }
     };
+    drop(running);
     if let Some(j) = inner.jobs.lock_ok().iter_mut().find(|j| j.id == id) {
         j.child = None;
     }
+    let given_up = stopped.lock_ok().take();
     let st = match (status, file) {
+        (Ok(s), _) if !s.success() && given_up.is_some() => {
+            JobState::Failed(given_up.unwrap_or_default())
+        }
         (Ok(s), Some(f)) if s.success() => {
             let size = std::fs::metadata(&f).map_or(0, |m| m.len());
             JobState::Done {
@@ -848,10 +1014,8 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
             // The reason is read after yt-dlp has ended: its last lines may still be on
             // the way.
             let _ = errors_read.recv_timeout(ERRORS_WAIT);
-            JobState::Failed(explained(
-                last_error(&errors.lock_ok()),
-                ffmpeg.err().as_ref(),
-            ))
+            let said = hidden(&last_error(&errors.lock_ok()), url);
+            JobState::Failed(explained(said, ffmpeg.err().as_ref()))
         }
     };
     set(inner, id, st);
@@ -1013,8 +1177,22 @@ mod tests {
         assert!(check_host("https://[2001:db8::1]:8443/v", local).is_ok());
         // Not a host at all.
         assert!(check_host("http:///x", local).is_err());
-        // The real rule: loopback is never acceptable.
+        // The real rule: this machine is never acceptable, nor is a link-local address (a
+        // cloud machine's metadata service has one).
         assert!(check_url("http://127.0.0.1/x").is_err());
+        for u in [
+            "http://127.0.0.1/x",
+            "http://169.254.169.254/latest/meta-data",
+            "http://169.254.1.2:8080/v",
+            "http://[::ffff:169.254.169.254]/v",
+        ] {
+            assert!(check_host(u, idn_common::net::elsewhere).is_err(), "{u}");
+            assert!(check_url(u).is_err(), "{u}");
+        }
+        assert!(check_url("http://[::1]/x").is_err());
+        assert!(check_url("http://192.0.2.7/v").is_ok());
+        assert!(check_host("http://[fe80::1]/v", idn_common::net::elsewhere).is_err());
+        assert!(check_host("http://192.0.2.7/v", idn_common::net::elsewhere).is_ok());
     }
 
     /// A yt-dlp that closed its output but runs on doesn't hold up a cancel (nor, the
@@ -1042,6 +1220,49 @@ mod tests {
         let t = Instant::now();
         dl.cancel(id).unwrap();
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        assert_eq!(dl.job_state(id), Some(JobState::Cancelled));
+    }
+
+    /// A cancel ends what yt-dlp started too (its FFmpeg), not yt-dlp alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_ends_what_the_download_started() {
+        use idn_common::testing::wait_for;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = idn_common::testing::TempDir::new("downloads-cancel-children");
+        let (fake, pid) = (dir.join(".fake-yt-dlp"), dir.join("pid"));
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--version*) echo 2026.1.1; exit 0;; esac\n\
+                 sleep 60 &\necho $! > '{}'\nwait\n",
+                pid.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dl = Downloads::new(
+            Arc::new(YtDlp::new(dir.join(".tools"), Some(fake))),
+            dir.to_path_buf(),
+        );
+        let id = dl.start("http://192.0.2.7/v", "1080p", "").unwrap();
+        let read = || std::fs::read_to_string(&pid).unwrap_or_default();
+        wait_for("the child's start", Duration::from_secs(20), || {
+            read().ends_with('\n')
+        });
+        let child = read().trim().to_owned();
+        // (Ended and not yet waited for, where nothing takes up orphans, is ended too.)
+        let runs = || {
+            let stat = std::fs::read_to_string(format!("/proc/{child}/stat"));
+            let there = Command::new("kill")
+                .args(["-0", &child])
+                .stderr(Stdio::null())
+                .status();
+            there.is_ok_and(|s| s.success()) && !stat.is_ok_and(|s| s.contains(") Z "))
+        };
+        assert!(runs());
+        dl.cancel(id).unwrap();
+        wait_for("the child's end", Duration::from_secs(20), || !runs());
         assert_eq!(dl.job_state(id), Some(JobState::Cancelled));
     }
 
@@ -1088,6 +1309,102 @@ mod tests {
             "printf 'Caf\\351\\n' >&2\necho 'ERROR: Video unavailable' >&2\nexit 1",
         );
         assert_eq!(failed, JobState::Failed("Video unavailable".into()));
+    }
+
+    /// The sign-in in a link is shown nowhere: not in the list, not in the title it gets, not
+    /// in an error that names it, nor on yt-dlp's command line, which gets it another way.
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_in_in_a_link_is_not_shown() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = idn_common::testing::TempDir::new("downloads-sign-in");
+        let (fake, args, input) = (dir.join(".fake"), dir.join("args"), dir.join("input"));
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--version*) echo 2026.1.1; exit 0;; esac\n\
+                 echo \"$*\" > '{}'\ncat > '{}'\n\
+                 echo \"ERROR: Unsupported URL: $(cat '{}') (s3cret, sig=abcd)\" >&2\nexit 1\n",
+                args.display(),
+                input.display(),
+                input.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dl = Downloads::new(
+            Arc::new(YtDlp::new(dir.join(".tools"), Some(fake))),
+            dir.to_path_buf(),
+        );
+        let url = "http://user:s3cret@192.0.2.7/v?sig=abcd";
+        let id = dl.start(url, "1080p", "").unwrap();
+        idn_common::testing::wait_for("the download's end", Duration::from_secs(20), || {
+            dl.job_state(id).is_some_and(|s| s.finished())
+        });
+        let state = dl.state()["downloads"].to_string();
+        assert!(state.contains("192.0.2.7/v"), "{state}");
+        let args = std::fs::read_to_string(args).unwrap();
+        for secret in ["s3cret", "abcd"] {
+            assert!(!state.contains(secret), "{state}");
+            assert!(!args.contains(secret), "{args}");
+        }
+        assert!(args.contains("--proxy http://127.0.0.1:"), "{args}");
+        assert_eq!(std::fs::read_to_string(input).unwrap(), format!("{url}\n"));
+        assert!(!dl.formats(url).unwrap_err().contains("s3cret"));
+        assert_eq!(
+            as_line("http://é.org/é?a"),
+            "http://é.org/%C3%A9?a\n".as_bytes()
+        );
+    }
+
+    /// A download is stopped when the disk runs out of room, or once it is over the size
+    /// limit, whatever size the server said; none is begun with no room.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_without_end_is_stopped() {
+        use std::os::unix::fs::PermissionsExt as _;
+        static FREE: AtomicU64 = AtomicU64::new(100);
+        let dir = idn_common::testing::TempDir::new("downloads-room");
+        let fake = dir.join(".fake");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ncase \"$*\" in *--version*) echo 2026.1.1; exit 0;; esac\n\
+             n=0\nwhile :; do n=$((n+10)); echo \"IDNPROG $n NA NA NA NA\"; sleep 0.05; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let with = |most: u64| {
+            Downloads::with_limits(
+                Arc::new(YtDlp::new(dir.join(".tools"), Some(fake.clone()))),
+                dir.to_path_buf(),
+                Arc::new(idn_common::sync::Version::at(1)),
+                Limits {
+                    most,
+                    keep_free: 50,
+                    free: |_| Some(FREE.load(Ordering::Relaxed)),
+                },
+            )
+        };
+        let why = |dl: &Downloads, id: u64| {
+            idn_common::testing::wait_for("the download's end", Duration::from_secs(20), || {
+                dl.job_state(id).is_some_and(|s| s.finished())
+            });
+            match dl.job_state(id) {
+                Some(JobState::Failed(e)) => e,
+                s => panic!("{s:?}"),
+            }
+        };
+        let dl = with(200);
+        let id = dl.start("http://192.0.2.7/v", "1080p", "").unwrap();
+        assert!(why(&dl, id).contains("too big"));
+        let dl = with(0);
+        let id = dl.start("http://192.0.2.7/v", "1080p", "").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(dl.job_state(id).is_some_and(|s| !s.finished()));
+        FREE.store(49, Ordering::Relaxed);
+        assert!(why(&dl, id).contains("no room"));
+        let e = dl.start("http://192.0.2.7/v", "1080p", "").unwrap_err();
+        assert!(e.contains("no room"), "{e}");
     }
 
     /// A `%` in the folder is written `%%` in yt-dlp's template; the file name's own

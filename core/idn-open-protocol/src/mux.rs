@@ -26,6 +26,14 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt as _, TokioAsyncReadC
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Streams open at once on one session, both ways.
 pub const MAX_STREAMS: usize = 512;
+/// The window every stream starts with and never goes under (yamux's own).
+const STREAM_CREDIT: usize = 256 << 10;
+/// Bytes a session may have received and not yet read, all its streams together: each stream's
+/// first window for as many as may be open (less isn't possible), and 32 MiB more, what the
+/// QUIC carriers give a connection, for the windows of the streams that need larger ones (a
+/// file or pictures on a long path). (Unset it was the library's 1 GiB: a peer could make a
+/// server hold that much for one connection whose streams it read slowly.)
+const RECEIVE_WINDOW: usize = MAX_STREAMS * STREAM_CREDIT + (32 << 20);
 /// Bytes queued in the priority writer before the session waits for the socket (each
 /// stream's window bounds its own share; this bounds them together).
 pub const QUEUED_MAX: usize = 8 << 20;
@@ -171,7 +179,9 @@ impl Mux {
     {
         let classes = Classes::default();
         let mut cfg = yamux::Config::default();
+        // (The streams first: the window must hold each one's first.)
         cfg.set_max_num_streams(MAX_STREAMS);
+        cfg.set_max_connection_receive_window(Some(RECEIVE_WINDOW));
         let io = Prio::new(io, classes.clone());
         let mut conn = yamux::Connection::new(io.compat(), cfg, mode);
         let (open, mut open_rx) = mpsc::channel::<oneshot::Sender<io::Result<yamux::Stream>>>(64);

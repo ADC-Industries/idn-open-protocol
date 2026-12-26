@@ -7,7 +7,7 @@ use idn_common::sync::LockOk as _;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Who a change made through the host is for, as the audit writes it (its `peer` and
 /// `client`): the address the host's user came from and the client they used (the host's
@@ -40,12 +40,22 @@ pub enum SiteEvent {
     },
     /// A request withdrawn (the device went away, the window closed) or answered.
     JoinCancelled { id: u64 },
-    /// A device joined the site (approved, by code or by token).
+    /// A request approved, but the device couldn't be put on the site (`reason`: its record
+    /// couldn't be kept): it isn't on it, and may ask again.
+    JoinFailed {
+        id: u64,
+        fingerprint: String,
+        name: String,
+        reason: String,
+    },
+    /// A device joined the site. `method`: `approval`, `code`, `token` or `passphrase` (by
+    /// the site's passphrase alone, nobody asked).
     #[serde(rename = "joined")]
     DeviceJoined {
         fingerprint: String,
         name: String,
         kind: String,
+        method: String,
     },
     /// A request denied.
     JoinDenied { fingerprint: String, name: String },
@@ -128,6 +138,7 @@ pub enum SiteEvent {
 /// One event: its place (ask from here next), when (seconds since 1970), its level
 /// (`error`, `warning`, `info`, `ok`), its text for people, and what it is.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SiteEventEntry {
     pub seq: u64,
     pub at: u64,
@@ -141,6 +152,7 @@ pub struct SiteEventEntry {
 /// than a page behind, 500 by default, gets the newest page: read the whole state again,
 /// then go on from `next`). They are the site's journal's (`crate::journal`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SiteEvents {
     pub events: Vec<SiteEventEntry>,
     pub next: u64,
@@ -181,10 +193,17 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
             by_code: v["by_code"] == true,
         },
         "join_cancelled" => SiteEvent::JoinCancelled { id: n("ref") },
+        "join_failed" => SiteEvent::JoinFailed {
+            id: n("ref"),
+            fingerprint: fp,
+            name,
+            reason: s("reason"),
+        },
         "joined" => SiteEvent::DeviceJoined {
             fingerprint: fp,
             name,
             kind: s("kind"),
+            method: s("method"),
         },
         "join_denied" => SiteEvent::JoinDenied {
             fingerprint: fp,
@@ -321,6 +340,7 @@ impl ApiKeyInfo {
 /// `version_mismatch`, `service_failed`, …), level and text; its fields as the state
 /// gives them.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct DeviceProblem {
     pub problem: String,
     pub level: String,
@@ -481,7 +501,7 @@ pub struct DeviceHealth {
 /// Each machine's last report kept (by fingerprint): when it came (seconds since 1970) and
 /// the report, so a machine gone offline still has its last-seen time and build.
 #[derive(Default)]
-pub(crate) struct LastSeen(Mutex<BTreeMap<String, (u64, idn_open_protocol::xml::Element)>>);
+pub(crate) struct LastSeen(Mutex<BTreeMap<String, (u64, Arc<idn_open_protocol::xml::Element>)>>);
 
 impl LastSeen {
     /// The reports now taken in.
@@ -520,7 +540,7 @@ impl LastSeen {
             .filter(|d| !d.revoked)
             .map(|d| {
                 let last = kept.get(&d.fingerprint);
-                let rep = last.map(|(_, r)| r);
+                let rep = last.map(|(_, r)| &**r);
                 let attr = |k: &str| {
                     rep.and_then(|r| r.attr(k))
                         .filter(|v| !v.is_empty())
@@ -729,6 +749,21 @@ mod tests {
             }
         );
         let e = entry(
+            10,
+            &crate::journal::complete(json!({"event": "join_failed", "id": 5,
+                "machine": "Stage PC", "name": "Stage PC", "fingerprint": "ab",
+                "reason": "no space"})),
+        );
+        assert_eq!(
+            e.event,
+            SiteEvent::JoinFailed {
+                id: 5,
+                fingerprint: "ab".into(),
+                name: "Stage PC".into(),
+                reason: "no space".into(),
+            }
+        );
+        let e = entry(
             9,
             &crate::journal::complete(json!({"type": "event", "event": "clock_unlocked",
                 "level": "warning", "text": "t", "at": 1, "fingerprint": "cd"})),
@@ -750,6 +785,9 @@ mod tests {
         for what in ["online", "offline", "joined", "left", "revoked"] {
             let mut v = crate::journal::machine_event(what, "ab", "Stage PC", Some("stage-pc"));
             v["kind"] = json!("app");
+            if what == "joined" {
+                v["method"] = json!("passphrase");
+            }
             let e = entry(1, &crate::journal::complete(v)).event;
             let (fingerprint, name) = (fingerprint.clone(), name.clone());
             let expected = match what {
@@ -759,6 +797,7 @@ mod tests {
                     fingerprint,
                     name,
                     kind: "app".into(),
+                    method: "passphrase".into(),
                 },
                 "left" => SiteEvent::DeviceLeft { fingerprint, name },
                 _ => SiteEvent::DeviceRemoved { fingerprint, name },

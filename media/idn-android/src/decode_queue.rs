@@ -12,9 +12,20 @@ use std::sync::Arc;
 
 /// A picture whose moment passed by more than this is dropped, not shown late.
 pub const LATE_NS: i64 = 40_000_000;
-/// Access units waiting at most (about 2 s at 60 fps): more and they are dropped up to
-/// the next keyframe (the decoder can't keep up).
+/// Access units whose time has come waiting at most (about 2 s at 60 fps): more and all
+/// that wait are dropped up to the next keyframe (the decoder can't keep up).
 pub const MAX_WAITING: usize = 120;
+/// Bytes of access units waiting only for their time (synced ones, however long the wall's
+/// delay and however many pictures a second) at most: 2 s of over 250 Mb/s. With that many
+/// they are dropped as past [`MAX_WAITING`], so that a feed can't fill the memory.
+pub const MAX_EARLY_BYTES: usize = 64 << 20;
+/// A decoder with pictures to work on that gives none for this long (ns) has gone silent:
+/// it is opened again. One just opened has [`FIRST_NS`] for its first.
+pub const SILENT_NS: i64 = 3_000_000_000;
+pub const FIRST_NS: i64 = 8_000_000_000;
+/// And only with at least this many units due since: a decoder may keep up to 16 pictures
+/// to put them in order, which on a feed of few pictures a second take longer than that.
+pub const SILENT_UNITS: usize = 32;
 /// Access units remembered in the decoder at most.
 pub const MAX_PENDING: usize = 64;
 
@@ -28,6 +39,15 @@ pub struct Waiting {
     pub size: (u32, u32),
     pub us: u64,
     pub at: Option<i64>,
+}
+
+impl Waiting {
+    /// Whether its time to go to the decoder has come at `now` (monotonic ns; synced:
+    /// `DECODE_AHEAD` before its moment; else at once).
+    fn is_due(&self, now: i64) -> bool {
+        self.at
+            .is_none_or(|at| at - DECODE_AHEAD.as_nanos() as i64 <= now)
+    }
 }
 
 /// Access units in one open decoder, in decode order: their presentation time (µs, as
@@ -89,6 +109,12 @@ pub struct Queue {
     overflows: u64,
     /// A picture went to the screen since the player last asked.
     shown_since: bool,
+    /// Since the last picture out (or the decoder's opening): when the first unit was due
+    /// for it (monotonic ns), and how many went into it or were dropped waiting for it.
+    quiet_from: Option<i64>,
+    quiet_units: usize,
+    /// The decoder open gave a picture.
+    came: bool,
     /// Waiting for a keyframe to start on (after a reset or an overflow).
     need_key: bool,
     /// That wait is for the first keyframe since the Surface came back: the pictures up to
@@ -118,6 +144,34 @@ impl Queue {
     /// What waits is let go, uncounted.
     pub fn clear(&mut self) {
         self.waiting.clear();
+        self.heard();
+    }
+
+    /// Nothing is owed by the decoder: counted anew.
+    fn heard(&mut self) {
+        self.quiet_from = None;
+        self.quiet_units = 0;
+    }
+
+    /// A decoder was opened.
+    pub fn opened(&mut self) {
+        self.heard();
+        self.came = false;
+    }
+
+    /// The first access unit waiting is offered to the open decoder at `now`.
+    pub fn offered(&mut self, now: i64) {
+        self.quiet_from.get_or_insert(now);
+    }
+
+    /// Whether the open decoder has gone silent at `now`: pictures given or waiting for it,
+    /// none out for [`SILENT_NS`], and no error (some stop like that until opened again).
+    /// Units waiting only for their time don't count.
+    pub fn silent(&self, now: i64) -> bool {
+        let most = if self.came { SILENT_NS } else { FIRST_NS };
+        self.quiet_from.is_some_and(|t| now - t >= most)
+            && self.quiet_units + self.waiting.iter().filter(|w| w.is_due(now)).count()
+                >= SILENT_UNITS
     }
 
     /// A new feed: nothing waits, and it is taken from whatever comes first.
@@ -127,7 +181,7 @@ impl Queue {
         self.coming_back = false;
     }
 
-    /// `take_shared` with a copy of the unit's own bytes.
+    /// `take_shared` at the clock's 0, with a copy of the unit's own bytes.
     #[cfg(test)]
     pub fn take(
         &mut self,
@@ -135,11 +189,26 @@ impl Queue {
         at: Option<i64>,
         pending: Option<&Pending>,
     ) -> bool {
-        self.take_shared(v, Arc::new(v.data.clone()), at, pending)
+        self.take_shared(v, Arc::new(v.data.clone()), at, pending, 0)
     }
 
-    /// Takes access unit `v`, to be on screen at `at` (monotonic ns; `None`: unsynced), with
-    /// `pending` in the open decoder. `false`: it was let go, a keyframe is waited for. Its
+    /// Whether as many wait at `now` as may: units the decoder should have had by now, or
+    /// too many bytes of early ones. (Early ones counted as if the decoder were behind: a
+    /// feed of many pictures a second on a wall with a long delay was dropped over and over.)
+    fn full(&self, now: i64) -> bool {
+        let (mut due, mut early_bytes) = (0, 0);
+        for w in &self.waiting {
+            if w.is_due(now) {
+                due += 1;
+            } else {
+                early_bytes += w.data.len();
+            }
+        }
+        due >= MAX_WAITING || early_bytes >= MAX_EARLY_BYTES
+    }
+
+    /// Takes access unit `v`, come at `now` to be on screen at `at` (both monotonic ns; no
+    /// `at`: unsynced), with `pending` in the open decoder. `false`: it was let go, a keyframe is waited for. Its
     /// bytes are `data` (`v.data` isn't read), shared with whoever else keeps them.
     pub fn take_shared(
         &mut self,
@@ -147,6 +216,7 @@ impl Queue {
         data: Arc<Vec<u8>>,
         at: Option<i64>,
         pending: Option<&Pending>,
+        now: i64,
     ) -> bool {
         if self.need_key && !v.keyframe {
             if !self.coming_back {
@@ -156,9 +226,10 @@ impl Queue {
         }
         self.need_key = false;
         self.coming_back = false;
-        if self.waiting.len() >= MAX_WAITING {
+        if self.full(now) {
             // The decoder can't keep up: what waits goes, up to a keyframe.
             let n = self.waiting.len() as u64;
+            self.quiet_units += self.waiting.iter().filter(|w| w.is_due(now)).count();
             self.waiting.clear();
             self.dropped += n;
             self.overflows += 1;
@@ -188,10 +259,7 @@ impl Queue {
     /// The first access unit waiting, if its time has come at `now` (monotonic ns; synced:
     /// `DECODE_AHEAD` before its moment; else at once).
     pub fn due(&self, now: i64) -> Option<&Waiting> {
-        let ahead = DECODE_AHEAD.as_nanos() as i64;
-        self.waiting
-            .front()
-            .filter(|w| w.at.is_none_or(|at| at - ahead <= now))
+        self.waiting.front().filter(|w| w.is_due(now))
     }
 
     /// What to do for the first access unit waiting (`None`: none waits), with a decoder
@@ -218,6 +286,7 @@ impl Queue {
     pub fn fed(&mut self, pending: &mut Pending) {
         if let Some(w) = self.waiting.pop_front() {
             pending.push(w.us, w.at);
+            self.quiet_units += 1;
         }
     }
 
@@ -230,6 +299,8 @@ impl Queue {
     /// What to do at `now` (monotonic ns) with the picture that came out of the decoder
     /// with time `us`: dropped when late, else shown. Counted here.
     pub fn release(&mut self, pending: &mut Pending, us: u64, now: i64) -> Release {
+        self.heard();
+        self.came = true;
         match pending.take(us) {
             Some(ns) if ns < now - LATE_NS => {
                 self.dropped += 1;
@@ -462,6 +533,45 @@ mod tests {
         assert!(q.take(&key(5020), None, None));
     }
 
+    /// Units that only wait for their moment are no sign of a slow decoder: a feed of many
+    /// pictures a second on a wall with a long delay keeps them all.
+    #[test]
+    fn early_units_are_not_an_overflow() {
+        let mut q = Queue::default();
+        let at = 2_000 * MS;
+        assert!(q.take(&key(0), Some(at), None));
+        for n in 1..200 {
+            assert!(q.take(&delta(n * 10), Some(at), None), "unit {n}");
+        }
+        assert_eq!(
+            (q.load().waiting, q.dropped, q.load().overflows),
+            (200, 0, 0)
+        );
+        // Their time come and none taken by the decoder: now it is behind.
+        let v = delta(5000);
+        assert!(!q.take_shared(&v, Arc::new(vec![7]), Some(at), None, at));
+        assert_eq!(
+            (q.load().waiting, q.dropped, q.load().overflows),
+            (0, 201, 1)
+        );
+    }
+
+    #[test]
+    fn early_units_are_held_to_their_bytes() {
+        let mut q = Queue::default();
+        let at = Some(2_000 * MS);
+        // (One block of bytes, shared.)
+        let quarter = Arc::new(vec![0; MAX_EARLY_BYTES / 4]);
+        assert!(q.take_shared(&key(0), quarter.clone(), at, None, 0));
+        for n in 1..4 {
+            assert!(q.take_shared(&delta(n * 10), quarter.clone(), at, None, 0));
+        }
+        assert_eq!((q.load().waiting, q.dropped), (4, 0));
+        assert!(!q.take_shared(&delta(40), quarter.clone(), at, None, 0));
+        assert_eq!((q.load().waiting, q.dropped, q.load().overflows), (0, 5, 1));
+        assert!(q.take_shared(&key(50), quarter, at, None, 0));
+    }
+
     #[test]
     fn a_picture_is_shown_at_its_moment_or_dropped_late() {
         let (mut q, mut inside) = (Queue::default(), Pending::default());
@@ -487,6 +597,37 @@ mod tests {
         assert_eq!((q.shown, q.dropped, q.load().late), (4, 1, 1));
         assert!(q.shown_since());
         assert!(!q.shown_since(), "said once");
+    }
+
+    /// A decoder that takes pictures and gives none is silent after a while, not one that
+    /// has little to work on or whose units wait for their moment.
+    #[test]
+    fn a_decoder_that_gives_nothing_is_silent() {
+        let (mut q, mut inside) = (Queue::default(), Pending::default());
+        let mut n = 0;
+        let mut feed = |q: &mut Queue, inside: &mut Pending, units: usize, now: i64| {
+            for _ in 0..units {
+                q.take(&key(n * 10), None, None);
+                n += 1;
+                q.offered(now);
+                q.fed(inside);
+            }
+        };
+        q.opened();
+        feed(&mut q, &mut inside, SILENT_UNITS, 0);
+        // The first picture may take longer.
+        assert!(!q.silent(SILENT_NS));
+        assert!(q.silent(FIRST_NS));
+        q.release(&mut inside, 1, SILENT_NS);
+        assert!(!q.silent(i64::MAX), "nothing owed");
+        feed(&mut q, &mut inside, SILENT_UNITS - 1, 0);
+        assert!(!q.silent(2 * FIRST_NS), "too few to say");
+        // One more that it doesn't take counts too, once due.
+        q.take(&key(9_000), Some(20 * FIRST_NS), None);
+        assert!(!q.silent(2 * FIRST_NS), "early");
+        assert!(q.silent(20 * FIRST_NS));
+        q.clear();
+        assert!(!q.silent(i64::MAX));
     }
 
     #[test]

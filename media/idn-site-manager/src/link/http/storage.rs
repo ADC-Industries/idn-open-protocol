@@ -15,85 +15,38 @@
 use super::*;
 use crate::link::server::sidecar::blocking;
 use idn_common::code::Code;
-use idn_common::sync::LockOk as _;
-use idn_rclone::Remote;
-use idn_storage::{Location, SITE_MANAGER, State as Works, Storage};
+use idn_storage::{Allowed, Location, SITE_MANAGER, State as Works, Storage};
 use serde_json::{Value, json};
 use std::io;
-use std::path::{Component, Path as FilePath, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::Arc;
 
-/// Held from the look at a change to its end: what was looked at is what is changed.
-static CHANGING: Mutex<()> = Mutex::new(());
-
-/// What a caller's locations may be.
-struct Allowed {
-    /// The host itself: anything.
+/// What a caller's locations may be: the host's settings, or anything for the host itself.
+struct By {
     host: bool,
     folders: Vec<PathBuf>,
     raw_rclone: bool,
 }
 
-impl Allowed {
-    fn to(app: &App, c: &Caller) -> Allowed {
+impl By {
+    fn of(app: &App, c: &Caller) -> By {
         let (folders, raw_rclone) = app.sm.storage_allowed();
-        Allowed {
+        By {
             host: c.host,
             folders: folders.to_vec(),
             raw_rclone,
         }
     }
 
-    /// An error unless a location may be at `r`.
-    fn check(&self, r: &Remote) -> io::Result<()> {
+    fn allowed(&self) -> Allowed<'_> {
         if self.host {
-            return Ok(());
+            return Allowed::ANY;
         }
-        let refused = |why: &str| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
-        match r {
-            Remote::Folder { path, .. } if !self.holds(path) => refused(
-                "path: not inside a folder this program lets storage locations be in \
-                 (storage_folders)",
-            ),
-            Remote::S3 { ca: Some(ca), .. } if !self.holds(ca) => refused(
-                "ca: not inside a folder this program lets storage locations be in \
-                 (storage_folders)",
-            ),
-            Remote::Rclone { .. } if !self.raw_rclone => refused(
-                "kind: rclone remotes aren't taken here (storage_raw_rclone is off); use \
-                 another kind",
-            ),
-            Remote::Folder { .. }
-            | Remote::S3 { .. }
-            | Remote::Smb { .. }
-            | Remote::Drive { .. }
-            | Remote::Rclone { .. } => Ok(()),
+        Allowed {
+            raw_rclone: self.raw_rclone,
+            folders: Some(&self.folders),
+            settings: Some(["storage_folders", "storage_raw_rclone"]),
         }
-    }
-
-    /// Whether `path` ends inside one of the folders, wherever the links in it lead: of what
-    /// is there now; the rest, still to be made, has no `..`.
-    fn holds(&self, path: &str) -> bool {
-        let path = FilePath::new(path);
-        // (A network path isn't looked at: that alone would connect there.)
-        if !path.is_absolute() || idn_common::fsutil::on_network(path) {
-            return false;
-        }
-        let there = path.ancestors().find_map(|a| match a.canonicalize() {
-            Ok(real) => Some(Some((real, a))),
-            // (A link that leads nowhere yet is there too.)
-            Err(e) if e.kind() == io::ErrorKind::NotFound && a.symlink_metadata().is_err() => None,
-            Err(_) => Some(None),
-        });
-        let Some(Some((real, at))) = there else {
-            return false;
-        };
-        let plain = path.strip_prefix(at).is_ok_and(|rest| {
-            let mut parts = rest.components();
-            parts.all(|c| matches!(c, Component::Normal(_)))
-        });
-        let mut roots = self.folders.iter().filter_map(|f| f.canonicalize().ok());
-        plain && roots.any(|f| real.starts_with(f))
     }
 }
 
@@ -177,7 +130,7 @@ pub(super) async fn list(State(app): State<App>, h: HeaderMap) -> Response {
 /// `POST /api/storage {name, remote, limit?, id?}` (admins) → `{ok, id, location}`. `id`:
 /// only for a location entered again whose id the settings still name.
 pub(super) async fn add(State(app): State<App>, c: Caller, Json(v): Json<Value>) -> Response {
-    let allowed = Allowed::to(&app, &c);
+    let by = By::of(&app, &c);
     change(
         &app,
         &c,
@@ -188,7 +141,7 @@ pub(super) async fn add(State(app): State<App>, c: Caller, Json(v): Json<Value>)
             let l =
                 Location::from_call(&v, SITE_MANAGER).map_err(idn_common::err::invalid_input)?;
             for_this_machine(&l)?;
-            allowed.check(&l.remote)?;
+            l.remote.allowed(&by.allowed())?;
             let answer = json!({"ok": true, "id": l.id, "location": l.public_json()});
             s.locations().add(l)?;
             Ok(answer)
@@ -207,7 +160,7 @@ pub(super) async fn put(
     Json(v): Json<Value>,
 ) -> Response {
     let of = id.clone();
-    let allowed = Allowed::to(&app, &c);
+    let by = By::of(&app, &c);
     let needs = link_needs("PUT", "storage.location_change");
     change(&app, &c, needs, json!({"action": "change"}), id, move |s| {
         if !v["scope"].is_null() || !v["machine"].is_null() {
@@ -215,11 +168,7 @@ pub(super) async fn put(
                 "scope and machine: a location here is this machine's",
             ));
         }
-        let _one = CHANGING.lock_ok();
-        if let Some(l) = s.locations().listed(&of).filter(|_| !v["remote"].is_null()) {
-            may_change(s, &l, &v, &allowed)?;
-        }
-        let l = s.locations().change(&of, &v)?;
+        let l = s.change(&of, &v, &by.allowed(), &[])?;
         Ok(json!({"ok": true, "id": l.id, "location": l.public_json()}))
     })
     .await
@@ -245,7 +194,6 @@ pub(super) async fn remove(
     let what = json!({"action": "remove", "force": q.force});
     let needs = link_needs("DELETE", "storage.location_remove");
     change(&app, &c, needs, what, id, move |s| {
-        let _one = CHANGING.lock_ok();
         if q.force {
             let used_by = s.remove_in_use(&of)?;
             return Ok(json!({"ok": true, "used_by": used_by}));
@@ -275,37 +223,6 @@ pub(super) async fn test(State(app): State<App>, c: Caller, Path(id): Path<Strin
     .await
 }
 
-/// An error where the change `v`, which gives the location `l` a `remote`, isn't `allowed`, or
-/// takes the place away from who uses it.
-fn may_change(
-    s: &Storage,
-    l: &idn_storage::Listed,
-    v: &Value,
-    allowed: &Allowed,
-) -> io::Result<()> {
-    let bad = |e: String| idn_common::err::invalid_input(e);
-    let new = l.remote_after(v).map_err(bad)?;
-    let new = Remote::from_json(&new).map_err(|e| bad(format!("remote: {e}")))?;
-    // (What the host set stays as it is.)
-    if !l.location.as_ref().is_ok_and(|old| old.remote == new) {
-        allowed.check(&new)?;
-    }
-    let used_by = s.used_by(&l.id);
-    let moved = v["moved"].as_bool().unwrap_or(false);
-    if !used_by.is_empty() && !moved && crate::storage::moves(l, v).map_err(io::Error::from)? {
-        return Err(Code::InUse.io_as(
-            io::ErrorKind::InvalidInput,
-            format_args!(
-                "remote: {} is in use by: {}, and this is another place (\"moved\": true: the \
-                 files were moved there, or may be left behind)",
-                l.name,
-                used_by.join(", ")
-            ),
-        ));
-    }
-    Ok(())
-}
-
 fn for_this_machine(l: &Location) -> io::Result<()> {
     match l.is_for(SITE_MANAGER) {
         true => Ok(()),
@@ -320,6 +237,8 @@ mod tests {
     use super::*;
     use crate::link::server::{Config, SidecarOptions};
     use idn_common::testing::TempDir;
+    use idn_rclone::Remote;
+    use std::path::Path as FilePath;
 
     fn folder(path: &FilePath) -> Remote {
         Remote::Folder {
@@ -336,12 +255,13 @@ mod tests {
         let (mine, other) = (d.join("mine"), d.join("other"));
         std::fs::create_dir_all(mine.join("sub")).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        let mut a = Allowed {
+        let mut a = By {
             host: false,
             folders: vec![mine.clone()],
             raw_rclone: false,
         };
-        let ok = |a: &Allowed, p: &FilePath| a.check(&folder(p)).is_ok();
+        let check = |a: &By, r: &Remote| r.allowed(&a.allowed());
+        let ok = |a: &By, p: &FilePath| check(a, &folder(p)).is_ok();
         for p in ["", "sub", "sub/../sub", "new", "new/deeper"] {
             assert!(ok(&a, &mine.join(p)), "{p}");
         }
@@ -360,8 +280,9 @@ mod tests {
                 assert!(!ok(&a, &mine.join(p)), "{p}");
             }
         }
-        let e = a.check(&folder(&other)).unwrap_err();
+        let e = check(&a, &folder(&other)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("storage_folders"), "{e}");
         let raw = Remote::Rclone {
             fs: "nas:media".into(),
         };
@@ -370,13 +291,13 @@ mod tests {
                 "access_key": "AKIDEXAMPLE1234", "secret_key": "s", "bucket": "b", "ca": ca}))
             .unwrap()
         };
-        assert!(a.check(&raw).is_err() && a.check(&store("/etc/passwd")).is_err());
-        assert!(a.check(&store("")).is_ok());
+        assert!(check(&a, &raw).is_err() && check(&a, &store("/etc/passwd")).is_err());
+        assert!(check(&a, &store("")).is_ok());
         // None named: no folder at all.
         a.folders.clear();
         assert!(!ok(&a, &mine));
         a.raw_rclone = true;
-        assert!(a.check(&raw).is_ok());
+        assert!(check(&a, &raw).is_ok());
         a.host = true;
         assert!(ok(&a, &other));
     }
@@ -391,6 +312,15 @@ mod tests {
         for f in [&mine, &other] {
             std::fs::create_dir_all(f).unwrap();
         }
+        // A location of an earlier run, whose list can't be read as the endpoint starts.
+        let old = json!({"id": "loc-old", "name": "Old",
+            "remote": {"kind": "folder", "path": mine.join("old")}});
+        let old = Location::from_call(&old, SITE_MANAGER).unwrap();
+        let site = d.join("site");
+        idn_storage::Locations::load(&site).add(old).unwrap();
+        let list = site.join(idn_storage::locations::FILE);
+        std::fs::rename(&list, d.join("away")).unwrap();
+        std::fs::create_dir(&list).unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -432,6 +362,14 @@ mod tests {
         };
         let disk = |id: &str, path: &FilePath| json!({"id": id, "name": id, "remote": {"kind": "folder", "path": path}});
         let raw = json!({"name": "Raw", "remote": {"kind": "rclone", "fs": "nas:media"}});
+        // It can be read again: a change is held to the host's folders at once. (Until the
+        // next look at the list none was known, and any place was taken.)
+        std::fs::remove_dir(&list).unwrap();
+        std::fs::rename(d.join("away"), &list).unwrap();
+        for to in [json!({"path": "/etc"}), raw["remote"].clone()] {
+            let (st, why) = call(outside, "PUT", "/loc-old", json!({"remote": to}));
+            assert_eq!(st, 403, "{why}");
+        }
         assert_eq!(call(outside, "POST", "", disk("loc-a", &other)).0, 403);
         assert_eq!(call(outside, "POST", "", raw.clone()).0, 403);
         assert_eq!(call(outside, "POST", "", disk("loc-a", &mine)).0, 200);
@@ -456,6 +394,9 @@ mod tests {
         let to = |moved: bool| json!({"remote": {"path": mine.join("x")}, "moved": moved});
         let (st, why) = call(outside, "PUT", "/loc-a", to(false));
         assert!(st == 400 && why.contains("voice recordings"), "{st} {why}");
+        let not_said = json!({"remote": {"path": mine.join("x")}, "moved": "yes"});
+        let (st, why) = call(outside, "PUT", "/loc-a", not_said);
+        assert!(st == 400 && why.contains("true or false"), "{st} {why}");
         assert_eq!(call(outside, "PUT", "/loc-a", to(true)).0, 200);
         // In use: removed only when that is meant, and not while something is on its way there.
         for path in ["/loc-a", "/loc-a?force=false"] {

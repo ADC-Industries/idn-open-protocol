@@ -103,6 +103,32 @@ codes! {
     Internal = "internal",
 }
 
+/// What the media library refuses a change with while its folder isn't there or can't be
+/// read (its disk not mounted): [`Code::Busy`], said as text alone too.
+pub const LIBRARY_AWAY: &str = "busy: the library's disk isn't there now, or can't be read: \
+                                nothing is changed until it is back";
+/// What the media library refuses a change to an item of an indexed folder with while that
+/// folder is out of reach (its share not mounted, or not answering), with the folder and why
+/// after it: [`Code::Busy`], said as text alone too. The rest of the library goes on.
+pub const LIBRARY_FOLDER_AWAY: &str = "busy: the indexed folder can't be reached now: nothing \
+                                       in it is changed until it is back";
+/// What the media library refuses a change with while its index can't be written (a full
+/// disk), with why after it: [`Code::Busy`], said as text alone too.
+pub const LIBRARY_UNSAVED: &str = "busy: the library's index can't be written now";
+/// What the media library refuses a caller of the `viewer` role with: [`Code::NotAllowed`],
+/// said as text alone too.
+pub const LIBRARY_VIEWER: &str = "not_allowed: a viewer changes nothing in the library";
+/// What the media library refuses a request with whose site token isn't good (any more), or
+/// that it can't check, with why after it: [`Code::NotSignedIn`], said as text alone too. The
+/// program signs in again.
+pub const LIBRARY_TOKEN: &str = "not_signed_in: the library doesn't take this site token";
+/// What a write into a folder outside the library whose disk isn't there is refused with,
+/// after the folder: [`Code::Busy`], said as text alone too.
+pub const FOLDER_AWAY: &str = "its disk isn't there now: nothing is written in it until it is back";
+/// What a long request of the media library ends with when the library closes meanwhile:
+/// [`Code::NotRunning`], said as text alone too.
+pub const LIBRARY_CLOSING: &str = "not_running: the library is closing";
+
 impl Code {
     /// This code with the text a person reads.
     pub fn why(self, text: impl fmt::Display) -> Refusal {
@@ -176,10 +202,32 @@ impl Code {
         Code::of_text(text).unwrap_or_else(|| Code::of_status(status))
     }
 
-    /// The one code a text alone tells: a missing FFmpeg program's, which passes through
-    /// many hands as its text.
+    /// The codes a text alone tells: a missing FFmpeg program's, the media library's
+    /// [`LIBRARY_AWAY`], [`LIBRARY_FOLDER_AWAY`], [`LIBRARY_UNSAVED`], [`LIBRARY_VIEWER`],
+    /// [`LIBRARY_TOKEN`] and [`LIBRARY_CLOSING`], and [`FOLDER_AWAY`], which pass through many
+    /// hands as their text.
     fn of_text(text: &str) -> Option<Code> {
-        crate::ffmpeg::code_of(text).map(|_| Code::FfmpegNotFound)
+        if crate::ffmpeg::code_of(text).is_some() {
+            Some(Code::FfmpegNotFound)
+        } else if [
+            LIBRARY_AWAY,
+            LIBRARY_FOLDER_AWAY,
+            LIBRARY_UNSAVED,
+            FOLDER_AWAY,
+        ]
+        .iter()
+        .any(|t| text.contains(t))
+        {
+            Some(Code::Busy)
+        } else if text.contains(LIBRARY_VIEWER) {
+            Some(Code::NotAllowed)
+        } else if text.contains(LIBRARY_TOKEN) {
+            Some(Code::NotSignedIn)
+        } else if text.contains(LIBRARY_CLOSING) {
+            Some(Code::NotRunning)
+        } else {
+            None
+        }
     }
 
     /// The code that goes with an error `e` that carries none.
@@ -262,7 +310,7 @@ impl<'de> serde::Deserialize<'de> for Code {
 ///
 /// A plain text made one (`From<String>`, `From<&str>`) is `bad_request`: what checks a
 /// request's fields says only what is wrong with them (a missing FFmpeg program's text has
-/// its own code).
+/// its own code, and so have the media library's own, [`LIBRARY_AWAY`] and those beside it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub code: Code,
@@ -455,6 +503,29 @@ mod tests {
         // The system's own error about a file here isn't the caller's "not found".
         let missing = std::fs::read("/no/such/folder/at/all").unwrap_err();
         assert_eq!(code_of(&missing), Code::Internal);
+    }
+
+    /// The library's texts keep their codes through hands that pass on the text alone.
+    #[test]
+    fn the_librarys_texts_have_their_codes() {
+        for (text, code) in [
+            (LIBRARY_AWAY, Code::Busy),
+            (LIBRARY_FOLDER_AWAY, Code::Busy),
+            (LIBRARY_UNSAVED, Code::Busy),
+            (LIBRARY_VIEWER, Code::NotAllowed),
+            (LIBRARY_TOKEN, Code::NotSignedIn),
+            (LIBRARY_CLOSING, Code::NotRunning),
+        ] {
+            assert!(text.starts_with(&format!("{code}: ")));
+            assert_eq!(Refusal::from(text), code.why(text));
+            assert_eq!(
+                code_of(&io::Error::other(format!("clip.mp4: {text}"))),
+                code
+            );
+        }
+        let folder = format!("busy: the folder /mnt/takes: {FOLDER_AWAY}");
+        assert_eq!(Refusal::from(folder.clone()), Code::Busy.why(folder));
+        assert_eq!(Refusal::from("busy: no").code, Code::BadRequest);
     }
 
     /// A text alone is about the request, a status alone says what it can; but for FFmpeg's.

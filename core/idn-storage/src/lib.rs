@@ -12,7 +12,7 @@
 //!   machine over the link to a machine that needs one, or in a recovery file
 //!   ([`recovery`]), and are shown nowhere.
 //! - [`Storage`]: a program's one way to all of it: the list, opening a location
-//!   ([`Storage::open`]), testing one, what works and what doesn't ([`Health`]), who uses
+//!   ([`Storage::open`]), keeping one open for a feature ([`Kept`]), testing one, what works and what doesn't ([`Health`]), who uses
 //!   what, one speed for each ([`Speed`]), and pausing or slowing transfers while the site
 //!   is live ([`Live`]).
 //!
@@ -26,7 +26,7 @@
 //! storage.set_use("library", Some(id));
 //! let stop = Arc::new(AtomicBool::new(false));
 //! let place = storage.open(id, "IDN/my-site/library", stop)?;
-//! let done = place.send("a/clip.mov", "/tmp/clip.mov".as_ref(), Default::default(), &mut |_, _| true);
+//! let done = place.send("a/clip.mov", "/tmp/clip.mov".as_ref(), Default::default(), &|| true, &mut |_, _| true);
 //! match &done {
 //!     Ok(()) => storage.report_ok(id),
 //!     Err(e) => storage.report_failed(id, e),
@@ -37,6 +37,7 @@
 //! ```
 
 pub mod health;
+pub mod kept;
 pub mod limit;
 pub mod live;
 pub mod location;
@@ -52,6 +53,7 @@ pub use health::{Event, Health, State};
 use idn_common::code::Code;
 pub use idn_rclone::Allowed;
 pub use idn_rclone::place::{Place, Space};
+pub use kept::Kept;
 pub use limit::Limiter;
 pub use live::{Live, LiveMode, LiveNow, LiveRule, Order};
 pub use location::{Location, SITE_MANAGER, Scope, THIS_MACHINE};

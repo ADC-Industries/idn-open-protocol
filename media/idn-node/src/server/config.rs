@@ -295,7 +295,7 @@ impl SitesSetting {
 }
 
 /// The site clock's settings (idn-clock.md §C.2, §C.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockSettings {
     /// Run PTP (default on).
     pub on: bool,
@@ -309,6 +309,26 @@ pub struct ClockSettings {
     /// (the clock of Dante-compatible equipment without AES67: follows its leader, or
     /// leads where none is), or both as a bridge (§C.7, roadmap R.31).
     pub protocol: idn_open_protocol::ptp::Protocol,
+    /// The clocks this one may follow, by identity (`ClockConfig::leaders`); empty: any (or
+    /// as the switch `IDN_CLOCK_LEADERS` says).
+    pub leaders: Vec<[u8; 8]>,
+    /// `clock.leader` as the settings file has it, where that can't be read: no clock is
+    /// followed until it is set again.
+    pub leaders_unread: Option<String>,
+}
+
+impl ClockSettings {
+    /// The leaders as `clock.leader` is written, separated by commas (none: empty).
+    pub fn leaders_text(&self) -> String {
+        if let Some(raw) = &self.leaders_unread {
+            return raw.clone();
+        }
+        self.leaders
+            .iter()
+            .map(idn_open_protocol::ptp::identity_str)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 impl Default for ClockSettings {
@@ -318,6 +338,8 @@ impl Default for ClockSettings {
             domain: 0,
             priority1: None,
             protocol: idn_open_protocol::ptp::Protocol::Auto,
+            leaders: Vec::new(),
+            leaders_unread: None,
         }
     }
 }
@@ -407,6 +429,8 @@ pub struct Change {
     pub clock_protocol: Option<idn_open_protocol::ptp::Protocol>,
     /// priority1; `Some(None)`: automatic.
     pub clock_priority: Option<Option<u8>>,
+    /// The clocks it may follow; none in it: any.
+    pub clock_leader: Option<Vec<[u8; 8]>>,
     /// The machine's own sample rate; `Some(None)`: the site's again.
     pub audio_rate: Option<Option<u32>>,
 }
@@ -455,6 +479,7 @@ impl std::fmt::Debug for Change {
             clock_domain,
             clock_protocol,
             clock_priority,
+            clock_leader,
             audio_rate,
         } = self;
         f.debug_struct("Change")
@@ -515,6 +540,7 @@ impl std::fmt::Debug for Change {
             .field("clock_domain", clock_domain)
             .field("clock_protocol", clock_protocol)
             .field("clock_priority", clock_priority)
+            .field("clock_leader", clock_leader)
             .field("audio_rate", audio_rate)
             .finish()
     }

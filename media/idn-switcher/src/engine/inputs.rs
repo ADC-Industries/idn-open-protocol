@@ -36,6 +36,9 @@ impl Slot {
     }
 }
 
+/// The waits between tries to open an input's connection: the first and the longest.
+const OPEN_AGAIN: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(2));
+
 /// A network input's worker (§S.3): connected while it is in use (or kept active), its
 /// pictures and sound received ([`receive`]); disconnected once it has been unused for
 /// [`SwitcherConfig::idle_after`], its last picture dropped, and connected again when it
@@ -48,7 +51,8 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
         Some(sh) => sh.cfg.idle_after,
         None => return,
     };
-    let mut refused = idn_open_protocol::log::Throttle::new(Duration::from_secs(30));
+    // (Short waits: the operator is waiting for it.)
+    let mut again = idn_open_protocol::input::Reopen::within(OPEN_AGAIN.0, OPEN_AGAIN.1);
     while !slot.link.stop.load(Ordering::Relaxed) {
         {
             // Unused: asleep until it comes into use (the frame clock), is kept active, or
@@ -87,11 +91,21 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
             });
         }
         let input = match Input::open(cfg) {
-            Ok(i) => Arc::new(i),
+            Ok(i) => {
+                if again.opened() {
+                    idn_open_protocol::log::log(&format!("switcher: input {}: opened", slot.id));
+                }
+                Arc::new(i)
+            }
             Err(e) => {
-                refused.log(&format!("switcher: input {}: {e}", slot.id), "errors");
+                if again.failed(&e) {
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: input {}: {e} (trying again)",
+                        slot.id
+                    ));
+                }
                 *slot.status.last_error.lock_ok() = Some((Instant::now(), e.to_string()));
-                std::thread::sleep(Duration::from_millis(500));
+                again.wait(|| slot.link.stop.load(Ordering::Relaxed));
                 continue;
             }
         };
@@ -130,7 +144,6 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
             bump(&mut s, &sh.changed);
         }
     }
-    refused.flush();
 }
 
 /// Whether a connection made with `cfg` takes the site's encryption once it is known: added
@@ -878,7 +891,7 @@ pub(super) fn store(slot: &Slot, mut f: Arc<Frame>, ts: Option<i64>) {
         return;
     }
     // Held back (its delays, §S.28): shown its hold after it came. At most `HELD_MOST`
-    // wait, and at most `held_bytes_most` of memory, here and on the GPU: the oldest go
+    // wait, and at most `held_most` of memory, here and on the GPU: the oldest go
     // at once, and the hold is said to be cut short.
     held.push_back(Held {
         came: now,
@@ -890,7 +903,7 @@ pub(super) fn store(slot: &Slot, mut f: Arc<Frame>, ts: Option<i64>) {
     slot.pics.holding.store(true, Ordering::Relaxed);
     let mut over = held.len().saturating_sub(HELD_MOST);
     let by_count = over > 0;
-    let most = held_bytes_most();
+    let most = slot.pics.held_most;
     let mut bytes: usize = held.iter().map(Held::bytes).sum();
     while bytes > most && over + 1 < held.len() {
         bytes -= held[over].bytes();
@@ -916,7 +929,7 @@ pub(super) fn store(slot: &Slot, mut f: Arc<Frame>, ts: Option<i64>) {
 }
 
 /// What cuts an input's hold short: the most pictures held (`HELD_MOST`), or the most
-/// memory (`IDN_SWITCHER_HELD_MB`).
+/// memory ([`SwitcherConfig::held_mb`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CutBy {
     Pictures,
@@ -961,7 +974,7 @@ fn cut_short(slot: &Slot, now: Instant, by: CutBy) {
     drop(cut);
     let most = match by {
         CutBy::Pictures => format!("{HELD_MOST} pictures"),
-        CutBy::Memory => format!("IDN_SWITCHER_HELD_MB, {} MiB", held_bytes_most() >> 20),
+        CutBy::Memory => format!("{} MiB, `held_mb`", slot.pics.held_most >> 20),
     };
     idn_open_protocol::log::log(&format!(
         "switcher: input {}: its picture delay is cut short, {} ms of {} ms: its held \
@@ -1026,16 +1039,14 @@ impl Held {
     }
 }
 
-/// The memory an input's held pictures may take at most, bytes (`IDN_SWITCHER_HELD_MB`,
-/// 64 to 65536 MiB; 2048 without it: 2 s of 2160p60 in 4:2:0 is 1.5 GiB).
-pub(super) fn held_bytes_most() -> usize {
-    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
-        let mb = idn_common::switches::value("IDN_SWITCHER_HELD_MB")
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(2048, |n| n.clamp(64, 65_536));
-        mb << 20
-    })
+/// The memory an input's held pictures may take at most, bytes: `set` MiB
+/// ([`SwitcherConfig::held_mb`]), else `IDN_SWITCHER_HELD_MB`'s, 64 to 65536; else 2048.
+pub(super) fn held_bytes_most(set: Option<u32>) -> usize {
+    let mb = set.map(|n| n as usize).or_else(|| {
+        let v = idn_common::switches::value("IDN_SWITCHER_HELD_MB")?;
+        v.trim().parse::<usize>().ok()
+    });
+    mb.map_or(2048, |n| n.clamp(64, 65_536)) << 20
 }
 
 /// Pictures held back at most, per input (2.5 s at 120 a second).

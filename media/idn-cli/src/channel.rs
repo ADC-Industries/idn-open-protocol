@@ -59,7 +59,7 @@ impl Handler for App {
             _ => Reply::Unknown,
         }
     }
-    fn file(&self, from: &Peer, id: &str) -> Result<Option<PathBuf>, String> {
+    fn file(&self, from: &Peer, id: &str, _: Option<&str>) -> Result<Option<PathBuf>, String> {
         let p = self
             .offers
             .lock_ok()

@@ -26,8 +26,9 @@
 use idn_common::compat;
 use idn_common::sync::LockOk as _;
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,18 @@ pub const KEPT_DEFAULT: u64 = 100_000;
 /// (`IDN_EVENTS_PAGE`): one further behind gets the newest this many and is told it
 /// missed some (it reads the whole state again).
 pub const PAGE_DEFAULT: usize = 500;
+/// The largest event kept ([`bounded`]).
+const EVENT_MOST: usize = 256 << 10;
+/// Bytes of events kept at most: past it the oldest go, as past the number kept.
+const KEPT_BYTES: u64 = 1 << 30;
+/// The counter in [`COUNTS`] of the bytes of the events kept.
+const EVENTS_BYTES: &str = "stream_events_bytes";
+/// The most bytes of events a reader is given at once (one event at least); it goes on from
+/// the last. (Read by number alone, large ones took the memory.)
+const PAGE_BYTES: usize = 8 << 20;
+/// Events read from the store at a time.
+const ROWS: usize = 32;
+
 /// How long after a start the machines connected before it have to come back by default,
 /// seconds (`IDN_EVENTS_BACK_S`): one that hasn't by then is `offline`.
 pub const BACK_WITHIN_DEFAULT_S: u64 = 60;
@@ -66,6 +79,10 @@ pub(crate) const REFUSED_AGAIN_S: u64 = 24 * 3600;
 /// The most entries kept in memory while the store doesn't take them ([`Journal::keep`]):
 /// past it the oldest are lost (said in the log).
 const LATE_MOST: usize = 10_000;
+
+/// Those entries in the Site Manager's folder, for a program that ends before the store takes
+/// them ([`Inner::spill`]); there only while some wait.
+pub(crate) const LATE_FILE: &str = "events-late.json";
 
 /// The most of them written in one transaction.
 const LATE_BATCH: usize = 200;
@@ -83,6 +100,7 @@ const TOLD_BY_THE_SITE: &[&str] = &[
     "join_code_expired",
     "join_code_burned",
     "join_code_wrong",
+    "join_passphrase_wrong",
 ];
 
 /// The events of a machine whose fields are kept exactly as the machine gave them.
@@ -167,7 +185,7 @@ type Change = (String, Option<String>);
 
 /// One write of the journal: an event made whole ([`complete`]), and the journal's own values
 /// that change with it. Without an event: the values alone.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Entry {
     ev: Option<Value>,
     also: Vec<Change>,
@@ -179,6 +197,55 @@ struct Late {
     waiting: VecDeque<Entry>,
     /// A thread tries them again ([`Journal::retry_late`]).
     retrying: bool,
+    /// They aren't as [`LATE_FILE`] has them.
+    unsaved: bool,
+}
+
+impl Late {
+    fn push(&mut self, e: Entry) {
+        self.waiting.push_back(e);
+        self.unsaved = true;
+    }
+}
+
+/// The entries a program left in `file` as it ended ([`LATE_FILE`]), without those `store` has
+/// after all (it ended between their write and the file's): they are written in order, so all
+/// up to the last one there. A file that can't be read is said, and none.
+fn left_waiting(
+    store: &idn_store::Store,
+    file: &Path,
+    log_name: Option<&str>,
+) -> io::Result<VecDeque<Entry>> {
+    let mut left: VecDeque<Entry> = match idn_common::fsutil::load_json(file) {
+        Ok(l) => l.unwrap_or_default(),
+        Err(e) => {
+            crate::link::server::log_as(
+                log_name,
+                &format!("site manager: event journal: events kept as the store was away: {e}"),
+            );
+            return Ok(VecDeque::new());
+        }
+    };
+    if left.is_empty() {
+        return Ok(left);
+    }
+    let ids: BTreeSet<String> = store
+        .read(|r| r.range_rev(STREAM_EVENTS, .., LATE_MOST))?
+        .iter()
+        .filter_map(|(_, v)| serde_json::from_slice::<Value>(v).ok())
+        .filter_map(|v| v["id"].as_str().map(str::to_owned))
+        .collect();
+    let there = |e: &Entry| {
+        let id = e.ev.as_ref().and_then(|v| v["id"].as_str());
+        id.is_some_and(|id| ids.contains(id))
+    };
+    if let Some(last) = left.iter().rposition(there) {
+        left.drain(..=last);
+    }
+    if left.is_empty() {
+        let _ = std::fs::remove_file(file);
+    }
+    Ok(left)
 }
 
 /// A read of the events after a place ([`Journal::since`]): the events with their numbers,
@@ -209,6 +276,10 @@ struct Inner {
     late: Mutex<Late>,
     /// Held by the one who writes what is in `late`.
     late_writing: Mutex<()>,
+    /// Where `late` is kept for the next start ([`LATE_FILE`]); `None`: nowhere.
+    late_file: Option<PathBuf>,
+    /// Whether that failed the last time (said once); held by the one who writes it.
+    late_file_failed: Mutex<bool>,
     /// The store's next answers to a test, one for each write or read: whether it fails.
     #[cfg(test)]
     failing: Mutex<VecDeque<bool>>,
@@ -229,6 +300,60 @@ struct Inner {
 impl std::fmt::Debug for Journal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Journal({})", self.last())
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.spill();
+    }
+}
+
+impl Inner {
+    /// What waits for the store written to [`LATE_FILE`], when it isn't there as it is; with
+    /// nothing waiting the file goes. A request's payload isn't written there: the sender's
+    /// own words, which may be secret (its event says `payload_hidden`).
+    fn spill(&self) {
+        let Some(file) = &self.late_file else {
+            return;
+        };
+        let mut failed = self.late_file_failed.lock_ok();
+        let mut list: Vec<Entry> = {
+            let mut late = self.late.lock_ok();
+            if !std::mem::take(&mut late.unsaved) {
+                return;
+            }
+            let over = late.waiting.len().saturating_sub(LATE_MOST);
+            late.waiting.iter().skip(over).cloned().collect()
+        };
+        let r = if list.is_empty() {
+            match std::fs::remove_file(file) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                r => r,
+            }
+        } else {
+            for ev in list.iter_mut().filter_map(|e| e.ev.as_mut()) {
+                without_payload(ev);
+            }
+            serde_json::to_vec(&list)
+                .map_err(idn_common::err::other)
+                .and_then(|b| idn_common::fsutil::write_private(file, &b))
+        };
+        if let Err(e) = &r {
+            self.late.lock_ok().unsaved = true;
+            if !*failed {
+                self.say(&format!("{LATE_FILE}: {e}"));
+            }
+        }
+        *failed = r.is_err();
+    }
+
+    /// One line of the journal's in the log.
+    fn say(&self, what: &str) {
+        crate::link::server::log_as(
+            self.log_name.as_deref(),
+            &format!("site manager: event journal: {what}"),
+        );
     }
 }
 
@@ -253,25 +378,45 @@ impl Journal {
     /// The journal in `store` (its tables made if missing), its sizes from the
     /// environment (`IDN_EVENTS_KEPT`, `IDN_EVENTS_PAGE`), and how long the machines
     /// connected before have to come back (`IDN_EVENTS_BACK_S`); its log lines start with
-    /// `log_name` when there is one (the link server's `Config::log_name`).
-    pub fn open(store: &idn_store::Store, log_name: Option<String>) -> io::Result<Journal> {
-        Journal::open_with(
+    /// `log_name` when there is one (the link server's `Config::log_name`). What the store
+    /// doesn't take is kept in the Site Manager's folder `dir` too ([`LATE_FILE`]), and what
+    /// lies there from the last run is written now.
+    pub fn open(
+        store: &idn_store::Store,
+        dir: &Path,
+        log_name: Option<String>,
+    ) -> io::Result<Journal> {
+        Journal::open_at(
             store,
             count_setting("IDN_EVENTS_KEPT", KEPT_DEFAULT, 1000),
             count_setting("IDN_EVENTS_PAGE", PAGE_DEFAULT as u64, 1) as usize,
             Duration::from_secs(count_setting("IDN_EVENTS_BACK_S", BACK_WITHIN_DEFAULT_S, 1)),
             log_name,
+            Some(dir.join(LATE_FILE)),
         )
     }
 
     /// [`open`](Self::open) keeping `kept` events, giving readers `page` at once and the
-    /// machines connected before `back_within` to come back.
-    pub fn open_with(
+    /// machines connected before `back_within` to come back; what the store doesn't take is
+    /// held in memory only.
+    #[cfg(test)]
+    fn open_with(
         store: &idn_store::Store,
         kept: u64,
         page: usize,
         back_within: Duration,
         log_name: Option<String>,
+    ) -> io::Result<Journal> {
+        Journal::open_at(store, kept, page, back_within, log_name, None)
+    }
+
+    fn open_at(
+        store: &idn_store::Store,
+        kept: u64,
+        page: usize,
+        back_within: Duration,
+        log_name: Option<String>,
+        late_file: Option<PathBuf>,
     ) -> io::Result<Journal> {
         store.write(|w| {
             w.create_table(STREAM_EVENTS)?;
@@ -280,26 +425,42 @@ impl Journal {
         })?;
         let mut known = Known::default();
         let mut here = BTreeMap::new();
+        let mut own: BTreeMap<String, String> = BTreeMap::new();
         let last = store.read(|r| {
             r.scan(STREAM_META, .., false, |k, v| {
-                if let Some(k) = k.strip_prefix("outage/") {
-                    known.outages.insert(k.to_owned(), v.parse().unwrap_or(0));
-                } else if let Some(fp) = k.strip_prefix("version/") {
-                    known.versions.insert(fp.to_owned(), v);
-                } else if let Some(fp) = k.strip_prefix("here/") {
-                    let before = Connected {
-                        before: true,
-                        ..Connected::default()
-                    };
-                    here.insert(fp.to_owned(), before);
-                } else if k == COMPAT_RANGE {
-                    known.range = range_of(&v);
-                }
+                own.insert(k, v);
                 Ok(true)
             })?;
             Ok(r.get(COUNTS, EVENTS_COUNT)?.unwrap_or(0))
         })?;
-        Ok(Journal(Arc::new(Inner {
+        let waiting = match &late_file {
+            Some(file) => left_waiting(store, file, log_name.as_deref())?,
+            None => VecDeque::new(),
+        };
+        // (With what still waits, as the last run knew it.)
+        for (k, v) in waiting.iter().flat_map(|e| &e.also) {
+            match v {
+                Some(v) => own.insert(k.clone(), v.clone()),
+                None => own.remove(k),
+            };
+        }
+        for (k, v) in own {
+            if let Some(k) = k.strip_prefix("outage/") {
+                known.outages.insert(k.to_owned(), v.parse().unwrap_or(0));
+            } else if let Some(fp) = k.strip_prefix("version/") {
+                known.versions.insert(fp.to_owned(), v);
+            } else if let Some(fp) = k.strip_prefix("here/") {
+                let before = Connected {
+                    before: true,
+                    ..Connected::default()
+                };
+                here.insert(fp.to_owned(), before);
+            } else if k == COMPAT_RANGE {
+                known.range = range_of(&v);
+            }
+        }
+        let left = !waiting.is_empty();
+        let journal = Journal(Arc::new(Inner {
             store: store.clone(),
             newest: tokio::sync::watch::Sender::new(last),
             newest_now: Mutex::new(last),
@@ -307,8 +468,13 @@ impl Journal {
             broker: Mutex::new(None),
             here: Mutex::new(here),
             known: Mutex::new(known),
-            late: Mutex::default(),
+            late: Mutex::new(Late {
+                waiting,
+                ..Late::default()
+            }),
             late_writing: Mutex::new(()),
+            late_file,
+            late_file_failed: Mutex::new(false),
             #[cfg(test)]
             failing: Mutex::default(),
             #[cfg(test)]
@@ -318,7 +484,12 @@ impl Journal {
             opened: Instant::now(),
             back_within,
             log_name,
-        })))
+        }));
+        if left {
+            journal.logged(journal.write_late(None));
+            journal.retry_late();
+        }
+        Ok(journal)
     }
 
     /// The broker each event is published on (`idn/site/events`) from now on.
@@ -461,6 +632,16 @@ impl Journal {
         });
     }
 
+    /// The journal's own value `key` is `value` now, without an event: written as one is, once
+    /// the store takes it. (Written past the events that waited, and lost when it failed: what
+    /// it had been said of was said again after a restart.)
+    fn remember(&self, key: String, value: String) {
+        self.keep(Entry {
+            ev: None,
+            also: vec![(key, Some(value))],
+        });
+    }
+
     /// The trust connections of the machines `member` doesn't know (gone from the site) let
     /// go of, without an event: their `left` or `revoked` says it.
     pub(crate) fn only_members(&self, member: impl Fn(&str) -> bool) {
@@ -589,11 +770,7 @@ impl Journal {
         if known.versions.get(fp).is_some_and(|v| v == version) {
             return None;
         }
-        self.logged(
-            self.0
-                .store
-                .write(|w| w.insert(STREAM_META, format!("version/{fp}").as_str(), version)),
-        );
+        self.remember(format!("version/{fp}"), version.to_owned());
         let was = known.versions.insert(fp.to_owned(), version.to_owned());
         Some(was.unwrap_or_default())
     }
@@ -617,11 +794,7 @@ impl Journal {
         if known.range.as_ref() == Some(now) {
             return;
         }
-        self.logged(
-            self.0
-                .store
-                .write(|w| w.insert(STREAM_META, COMPAT_RANGE, range_text(now).as_str())),
-        );
+        self.remember(COMPAT_RANGE.to_owned(), range_text(now));
         known.range = Some(*now);
     }
 
@@ -681,7 +854,7 @@ impl Journal {
 
     /// [`add`](Self::add), with the journal's own values that change in the same write.
     fn add_with(&self, ev: Value, also: Vec<Change>) -> Value {
-        let ev = Some(complete(ev));
+        let ev = Some(bounded(complete(ev)));
         let ev = self.keep(Entry { ev, also }).ev.unwrap_or_default();
         if let Some(b) = self.0.broker.lock_ok().as_ref() {
             let _ = b.publish(&idn_mqtt::Msg::new(
@@ -705,7 +878,7 @@ impl Journal {
             let mut late = self.0.late.lock_ok();
             let behind = !late.waiting.is_empty();
             if behind {
-                late.waiting.push_back(e.clone());
+                late.push(e.clone());
             }
             behind
         };
@@ -714,7 +887,7 @@ impl Journal {
         } else {
             let r = self.write(std::slice::from_mut(&mut e));
             if self.logged(r).is_none() {
-                self.0.late.lock_ok().waiting.push_back(e.clone());
+                self.0.late.lock_ok().push(e.clone());
             }
         }
         self.retry_late();
@@ -729,6 +902,8 @@ impl Journal {
             self.0.store.write(|w| {
                 let before = w.get(COUNTS, EVENTS_COUNT)?.unwrap_or(0);
                 let mut n = before;
+                let held = w.get(COUNTS, EVENTS_BYTES)?.unwrap_or(0);
+                let mut bytes_held = held;
                 for e in list.iter_mut() {
                     for (k, v) in &e.also {
                         match v {
@@ -744,10 +919,13 @@ impl Journal {
                     ev["n"] = n.into();
                     let bytes = serde_json::to_vec(ev).map_err(idn_common::err::other)?;
                     w.insert(STREAM_EVENTS, &n, bytes.as_slice())?;
-                    if n % 1000 == 0 && n > kept {
-                        // Only the newest `kept` stay.
-                        w.remove_range(STREAM_EVENTS, ..=(n - kept))?;
+                    bytes_held += bytes.len() as u64;
+                    if (n % 1000 == 0 && n > kept) || bytes_held > KEPT_BYTES {
+                        bytes_held = trim(w, n, bytes_held, kept, KEPT_BYTES)?;
                     }
+                }
+                if bytes_held != held {
+                    w.insert(COUNTS, EVENTS_BYTES, &bytes_held)?;
                 }
                 if n > before {
                     w.insert(COUNTS, EVENTS_COUNT, &n)?;
@@ -810,7 +988,9 @@ impl Journal {
             } else {
                 written.push(e);
             }
-            self.0.late.lock_ok().waiting.pop_front();
+            let mut late = self.0.late.lock_ok();
+            late.waiting.pop_front();
+            late.unsaved = true;
         }
         Ok(written)
     }
@@ -826,6 +1006,7 @@ impl Journal {
                 let mut late = self.0.late.lock_ok();
                 let lost = late.waiting.len().saturating_sub(LATE_MOST);
                 late.waiting.drain(..lost);
+                late.unsaved |= lost > 0;
                 let batch: Vec<Entry> = late.waiting.iter().take(LATE_BATCH).cloned().collect();
                 (batch, lost)
             };
@@ -835,11 +1016,16 @@ impl Journal {
                 ));
             }
             if batch.is_empty() {
+                self.0.spill();
                 return Ok(());
             }
             // (Only added to meanwhile, at the end: this thread alone takes away.)
             match self.write(&mut batch) {
-                Ok(()) => drop(self.0.late.lock_ok().waiting.drain(..batch.len())),
+                Ok(()) => {
+                    let mut late = self.0.late.lock_ok();
+                    late.waiting.drain(..batch.len());
+                    late.unsaved = true;
+                }
                 Err(why) => batch = self.write_each(batch, why)?,
             }
             if !batch.is_empty() {
@@ -862,7 +1048,8 @@ impl Journal {
 
     /// A thread that tries what the store didn't take again every [`LATE_RETRY`] until it is
     /// written: a quiet site has no next event to bring it along. Nothing when there is
-    /// none, or one does so already. It doesn't keep the journal open.
+    /// none, or one does so already. It doesn't keep the journal open. Before each wait what
+    /// is left is put on the disk ([`Inner::spill`]).
     fn retry_late(&self) {
         {
             let mut late = self.0.late.lock_ok();
@@ -876,6 +1063,11 @@ impl Journal {
             .name("idn-sm-journal".into())
             .spawn(move || {
                 loop {
+                    let Some(j) = weak.upgrade() else {
+                        return;
+                    };
+                    j.0.spill();
+                    drop(j);
                     std::thread::sleep(LATE_RETRY);
                     let Some(j) = weak.upgrade() else {
                         return;
@@ -925,10 +1117,7 @@ impl Journal {
 
     /// One line of the journal's in the log.
     fn say(&self, what: &str) {
-        crate::link::server::log_as(
-            self.0.log_name.as_deref(),
-            &format!("site manager: event journal: {what}"),
-        );
+        self.0.say(what);
     }
 
     /// What a write gave; one that failed is said in the log.
@@ -955,13 +1144,11 @@ impl Journal {
         self.0.newest.subscribe()
     }
 
-    /// Events after `after`, at most `n`, oldest first: every one, for a reader that
-    /// keeps its own place (the application's stream, `GET /api/events`).
+    /// Events after `after`, at most `n` and some MiB ([`PAGE_BYTES`]), oldest first: every
+    /// one, for a reader that keeps its own place (the application's stream, `GET
+    /// /api/events`) and goes on from the last while it isn't the newest.
     pub fn after(&self, after: u64, n: usize) -> io::Result<Vec<Value>> {
-        let rows = self
-            .0
-            .store
-            .read(|r| r.range(STREAM_EVENTS, after.saturating_add(1).., n))?;
+        let rows = self.0.store.read(|r| events_page(r, after, u64::MAX, n))?;
         Ok(rows
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
@@ -970,10 +1157,28 @@ impl Journal {
 
     /// The newest `n` events, newest first (`GET /api/v1/events/recent`).
     pub fn newest(&self, n: usize) -> Vec<Value> {
-        self.0
-            .store
-            .read(|r| r.range_rev(STREAM_EVENTS, .., n))
-            .unwrap_or_default()
+        let read = self.0.store.read(|r| {
+            let (mut out, mut bytes) = (Vec::new(), 0);
+            let mut before = u64::MAX;
+            while out.len() < n && bytes < PAGE_BYTES {
+                let most = ROWS.min(n - out.len());
+                let rows = r.range_rev(STREAM_EVENTS, ..before, most)?;
+                let more = rows.len() == most;
+                for (k, v) in rows {
+                    before = k;
+                    bytes += v.len();
+                    out.push((k, v));
+                    if bytes >= PAGE_BYTES {
+                        break;
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+            Ok(out)
+        });
+        read.unwrap_or_default()
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
             .collect()
@@ -1002,7 +1207,7 @@ impl Journal {
         let rows = self
             .0
             .store
-            .read(|r| r.range(STREAM_EVENTS, from.saturating_add(1)..=last, self.0.page))?;
+            .read(|r| events_page(r, from, last, self.0.page))?;
         // The oldest kept may be past `seq + 1` (pruned): missed too.
         let gap = rows.first().is_some_and(|(n, _)| *n > from + 1) && from < last;
         let list: Vec<(u64, Value)> = rows
@@ -1112,6 +1317,87 @@ pub(crate) fn without_payload(v: &mut Value) {
     }
 }
 
+/// The events after `after` up to `last`, oldest first: at most `n`, and no further than the
+/// one that takes them past [`PAGE_BYTES`].
+fn events_page(
+    r: &idn_store::Read<'_>,
+    after: u64,
+    last: u64,
+    n: usize,
+) -> io::Result<Vec<(u64, Vec<u8>)>> {
+    let (mut out, mut from, mut bytes) = (Vec::new(), after, 0);
+    while out.len() < n && from < last {
+        let most = ROWS.min(n - out.len());
+        let rows = r.range(STREAM_EVENTS, from + 1..=last, most)?;
+        let more = rows.len() == most;
+        for (k, v) in rows {
+            from = k;
+            bytes += v.len();
+            out.push((k, v));
+            if bytes >= PAGE_BYTES {
+                return Ok(out);
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The oldest events gone, in the write `w`: those before the newest `kept`, and as many more
+/// as leave `most` bytes at most of the `held` there are (a little under, so that not every
+/// write trims). The bytes left; the newest, `newest`, always stays.
+fn trim(w: &idn_store::Write<'_>, newest: u64, held: u64, kept: u64, most: u64) -> io::Result<u64> {
+    let by_number = newest.saturating_sub(kept);
+    let aim = if held > most { most - most / 16 } else { most };
+    let (mut left, mut upto) = (held, 0);
+    'rows: loop {
+        let rows = w.range(STREAM_EVENTS, upto + 1..newest, ROWS)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (n, v) in rows {
+            if n > by_number && left <= aim {
+                break 'rows;
+            }
+            left = left.saturating_sub(v.len() as u64);
+            upto = n;
+        }
+    }
+    if upto > 0 {
+        w.remove_range(STREAM_EVENTS, ..=upto)?;
+    }
+    Ok(left)
+}
+
+/// `ev` within [`EVENT_MOST`] as it is kept: a larger one loses its largest fields, long texts
+/// cut and the rest left out, and says so (`cut: true`). (An event may carry what a machine
+/// sent.)
+fn bounded(mut ev: Value) -> Value {
+    let size = |v: &Value| v.to_string().len();
+    let mut left = size(&ev);
+    if left <= EVENT_MOST {
+        return ev;
+    }
+    if let Some(o) = ev.as_object_mut() {
+        let mut fields: Vec<(usize, String)> =
+            o.iter().map(|(k, v)| (size(v), k.clone())).collect();
+        fields.sort();
+        while left > EVENT_MOST
+            && let Some((bytes, k)) = fields.pop()
+        {
+            left = left.saturating_sub(bytes);
+            match o.get_mut(&k) {
+                Some(Value::String(s)) => *s = s.chars().take(256).collect(),
+                _ => drop(o.remove(&k)),
+            }
+        }
+        o.insert("cut".into(), true.into());
+    }
+    ev
+}
+
 /// An event made whole before it is kept: `msg: "event"`, its own `id` (one it came with
 /// moved to `ref`), `time_ms`, and the typed fields (`type: "event"`, `level`, `text`,
 /// `at`) it lacks: `info`, and a text from its name and machine. A `type` other than
@@ -1180,6 +1466,60 @@ mod tests {
             dir,
             Journal::open_with(&store, kept, page, BACK_WITHIN, None).unwrap(),
         )
+    }
+
+    /// Large events are read a few at a time, by every reader, none skipped; one too large is
+    /// kept without what made it so.
+    #[test]
+    fn large_events_are_read_a_few_at_a_time() {
+        let (_d, j) = journal(1000, 500);
+        let large = "x".repeat(200 << 10);
+        for i in 0..100 {
+            j.add(json!({"event": "note", "i": i, "value": large}));
+        }
+        let (mut after, mut reads) = (0, 0);
+        while after < j.last() {
+            let got = j.after(after, 256).unwrap();
+            assert!(!got.is_empty() && got.len() < 50, "{}", got.len());
+            assert_eq!(got[0]["n"], after + 1, "none skipped");
+            after = got.last().unwrap()["n"].as_u64().unwrap();
+            reads += 1;
+        }
+        assert!(reads > 2);
+        let (list, next, missed) = j.since(0);
+        assert!(list.len() < 50 && next == list.len() as u64 && !missed);
+        let newest = j.newest(100);
+        assert!(newest.len() < 50 && newest[0]["i"] == 99);
+        let huge = "x".repeat(1 << 20);
+        let kept = j.add(json!({"event": "note", "name": huge, "value": [huge], "i": 1}));
+        assert!(kept.to_string().len() < EVENT_MOST);
+        assert!(kept["cut"] == true && kept["i"] == 1 && kept["event"] == "note");
+        assert!(kept["value"].is_null() && kept["name"].as_str().unwrap().len() == 256);
+    }
+
+    /// The oldest events go past the bytes kept, as past the number; the newest stays.
+    #[test]
+    fn events_are_kept_by_bytes_too() {
+        let (_d, j) = journal(1000, 500);
+        for i in 0..100 {
+            j.add(json!({"event": "note", "i": i, "value": "x".repeat(1000)}));
+        }
+        let store = &j.0.store;
+        let held = || {
+            let rows = store.read(|r| r.range(STREAM_EVENTS, .., 1000)).unwrap();
+            let bytes: usize = rows.iter().map(|(_, v)| v.len()).sum();
+            (rows.len(), bytes as u64)
+        };
+        let counted = store.read(|r| r.get(COUNTS, EVENTS_BYTES)).unwrap();
+        assert_eq!(counted, Some(held().1), "counted as they are");
+        let before = held().1;
+        let left = store.write(|w| trim(w, 100, before, 1000, 32_000)).unwrap();
+        let (rows, bytes) = held();
+        assert!(left == bytes && bytes <= 32_000 && rows > 10, "{rows}");
+        let left = store.write(|w| trim(w, 100, bytes, 5, 32_000)).unwrap();
+        assert_eq!((held().0, held().1), (5, left));
+        store.write(|w| trim(w, 100, left, 5, 1)).unwrap();
+        assert_eq!(held().0, 1, "the newest");
     }
 
     /// One entry has both readers' fields: the stream's (`msg`, `n`, `id`, `time_ms`) and
@@ -1309,6 +1649,106 @@ mod tests {
         assert_eq!(j.add(json!({"event": "e"}))["n"], 5);
         assert_eq!(names(&j), ["a", "b", "c", "d", "e"]);
         assert!(j.0.late.lock_ok().waiting.is_empty());
+    }
+
+    /// A machine's version and the versions this Site Manager works with wait for the store as
+    /// an event does, in their place among the events.
+    #[test]
+    fn a_version_the_store_didnt_take_is_remembered() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-journal-late-version");
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let open =
+            || Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, BACK_WITHIN, None).unwrap();
+        let range = compat::Range {
+            min: (0, 3, 2),
+            newest_series: (0, 3),
+        };
+        let j = open();
+        // (Its own tries kept out of the way: only the next event brings them along.)
+        j.0.late.lock_ok().retrying = true;
+        fails(&j, &[true, true, true]);
+        assert_eq!(j.machine_version("ab", "0.4.1").as_deref(), Some(""));
+        j.range_seen(&range);
+        assert_eq!(j.0.late.lock_ok().waiting.len(), 2);
+        assert_eq!(open().version_of("ab"), None);
+        assert_eq!(j.add(json!({"event": "a"}))["n"], 1);
+        assert!(j.0.late.lock_ok().waiting.is_empty());
+        let j = open();
+        assert_eq!(j.machine_version("ab", "0.4.1"), None);
+        let other = compat::Range {
+            min: (0, 4, 2),
+            newest_series: (0, 4),
+        };
+        assert_eq!(j.range_before(&other), Some(range));
+    }
+
+    /// What the store didn't take is written by the next start, in order and once, when the
+    /// program ends before: what was known of the machines with it, a request's payload left
+    /// out. A file that can't be read stops nothing.
+    #[test]
+    fn what_waits_for_the_store_outlives_the_program() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-journal-late-file");
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let file = dir.join(LATE_FILE);
+        let open = || Journal::open(&store, &dir, None).unwrap();
+        let j = open();
+        // (Its own tries kept out of the way.)
+        j.0.late.lock_ok().retrying = true;
+        let set = |j: &Journal, on: bool| {
+            let what = if on { "online" } else { "offline" };
+            let ev = || machine_event(what, "ab", "Lobby", None);
+            j.connected("ab", Way::Link, on, || true, ev)
+        };
+        assert!(set(&j, true));
+        assert!(!file.exists());
+        fails(&j, &[true; 16]);
+        assert!(set(&j, false));
+        assert_eq!(j.machine_version("ab", "0.4.1").as_deref(), Some(""));
+        let late = j.add(json!({"event": "request", "payload": {"pin": "very-secret"}}));
+        drop(j);
+        let kept = std::fs::read(&file).expect("kept as it ends");
+        assert!(!String::from_utf8_lossy(&kept).contains("very-secret"));
+
+        let j = open();
+        assert_eq!(names(&j), ["online", "offline", "request"]);
+        let all = j.after(0, 10).unwrap();
+        assert_eq!((&all[2]["id"], &all[2]["n"]), (&late["id"], &json!(3)));
+        assert_eq!(all[2]["payload_hidden"], true);
+        assert!(!file.exists(), "written: gone");
+        assert!(j.0.here.lock_ok().is_empty(), "known as offline");
+        assert_eq!(j.version_of("ab").as_deref(), Some("0.4.1"));
+        assert!(set(&j, true));
+        drop(j);
+
+        // Ended between the write and the file's removal: written once all the same, and
+        // what changed since stands.
+        std::fs::write(&file, &kept).unwrap();
+        let j = open();
+        assert_eq!(names(&j), ["online", "offline", "request", "online"]);
+        assert!(!file.exists());
+        assert!(j.0.here.lock_ok().contains_key("ab"));
+        drop(j);
+
+        std::fs::write(&file, b"[{").unwrap();
+        assert_eq!(open().last(), 4);
+        assert!(!file.exists(), "set aside");
+    }
+
+    /// While the store stays away what waits is put on the disk by itself, not only as the
+    /// program ends in order; it goes from there once written.
+    #[test]
+    fn what_waits_is_put_on_the_disk_at_once() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-journal-late-disk");
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let file = dir.join(LATE_FILE);
+        let j = Journal::open(&store, &dir, None).unwrap();
+        fails(&j, &[true; 10_000]);
+        j.put(json!({"event": "a"}));
+        let within = Duration::from_secs(20);
+        assert!(idn_common::testing::wait_until(within, || file.exists()));
+        fails(&j, &[]);
+        assert!(idn_common::testing::wait_until(within, || !file.exists()));
+        assert_eq!(names(&j), ["a"]);
     }
 
     /// With no next event, what the store didn't take is written all the same.

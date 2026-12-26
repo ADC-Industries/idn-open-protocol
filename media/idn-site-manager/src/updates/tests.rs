@@ -24,7 +24,7 @@ impl UpdateWay for FakeWay {
     fn connected(&self, fp: &str) -> bool {
         self.connected.lock_ok().iter().any(|f| f == fp)
     }
-    fn send(&self, fp: &str, _: &Release, _: &str, _: &str, _: &str) -> Tried<()> {
+    fn send(&self, fp: &str, _: &Release, _: &str, _: &str, _: bool, _: &str) -> Tried<()> {
         if let Some(why) = &self.refuse {
             return Tried::Refused(why.clone());
         }
@@ -112,7 +112,7 @@ impl Updates {
         by: &str,
     ) -> Result<Offered, SiteError> {
         let to = To::from_json(&json!(scope))?;
-        self.send(product, version, &to, when, false, by)
+        self.send(product, version, &to, when, false, false, by)
             .map(|(o, _)| o)
     }
 
@@ -126,7 +126,7 @@ impl Updates {
         staged: bool,
         by: &str,
     ) -> Result<Value, SiteError> {
-        self.send(product, version, &To::These(to), when, staged, by)
+        self.send(product, version, &To::These(to), when, staged, false, by)
             .map(|(_, job)| job)
     }
 }
@@ -626,7 +626,7 @@ fn a_stop_while_the_rest_are_sent_goes_on_after_a_restart() {
         fn connected(&self, fp: &str) -> bool {
             self.way.connected(fp)
         }
-        fn send(&self, fp: &str, r: &Release, t: &str, w: &str, b: &str) -> Tried<()> {
+        fn send(&self, fp: &str, r: &Release, t: &str, w: &str, d: bool, b: &str) -> Tried<()> {
             if fp != "aa" {
                 let job = self.store.read(|x| x.get(JOB, "job")).unwrap();
                 let mut kept = self.kept.lock_ok();
@@ -634,7 +634,7 @@ fn a_stop_while_the_rest_are_sent_goes_on_after_a_restart() {
                     *kept = job;
                 }
             }
-            self.way.send(fp, r, t, w, b)
+            self.way.send(fp, r, t, w, d, b)
         }
         fn rollback(&self, fp: &str, by: &str) -> io::Result<()> {
             self.way.rollback(fp, by)
@@ -684,6 +684,71 @@ fn a_stop_while_the_rest_are_sent_goes_on_after_a_restart() {
     assert_eq!(again.job()["waiting"], json!([]));
 }
 
+/// An offer is in the store before its first machine is sent it: the program ending in the
+/// middle, the next start sends it on. One refused by the machine it was for leaves none.
+#[test]
+fn an_offer_cut_short_goes_on_at_the_next_start() {
+    /// A LAN way that notes the job in the store as a machine is sent a release.
+    struct Notes {
+        way: Arc<FakeWay>,
+        store: idn_store::Store,
+        kept: Mutex<Option<Vec<u8>>>,
+    }
+    impl UpdateWay for Notes {
+        fn name(&self) -> &'static str {
+            self.way.name()
+        }
+        fn machines(&self) -> Vec<(String, UpdateFacts)> {
+            self.way.machines()
+        }
+        fn connected(&self, fp: &str) -> bool {
+            self.way.connected(fp)
+        }
+        fn send(&self, fp: &str, r: &Release, t: &str, w: &str, d: bool, b: &str) -> Tried<()> {
+            *self.kept.lock_ok() = self.store.read(|x| x.get(JOB, "job")).unwrap();
+            self.way.send(fp, r, t, w, d, b)
+        }
+        fn rollback(&self, fp: &str, by: &str) -> io::Result<()> {
+            self.way.rollback(fp, by)
+        }
+    }
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-offer-cut");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let machines = [("aa", "Stage PC", "example-player")];
+    let lan = Arc::new(Notes {
+        way: fake("lan", &machines),
+        store: u.store.clone(),
+        kept: Mutex::default(),
+    });
+    u.set_lan(lan.clone());
+    u.start(
+        "example-player",
+        "2.0.0",
+        vec!["aa".to_owned()],
+        "now",
+        false,
+        "test",
+    )
+    .unwrap();
+    assert_eq!(u.job()["state"], "sent");
+    assert_eq!(u.job()["waiting"], json!([]));
+    let kept = lan.kept.lock_ok().take().expect("kept before it is sent");
+    let job: Job = serde_json::from_slice(&kept).unwrap();
+    assert_eq!(
+        (job.state.as_str(), job.rest.as_slice()),
+        (SENDING, &["aa".to_owned()][..])
+    );
+    u.store
+        .write(|w| w.insert(JOB, "job", kept.as_slice()))
+        .unwrap();
+    let again = Updates::new(&dir, u.authority.clone(), u.store.clone(), None);
+    let lan = fake("lan", &machines);
+    again.set_lan(lan.clone());
+    again.tick();
+    assert_eq!(*lan.sent.lock_ok(), ["aa"]);
+    assert_eq!(again.job()["state"], "sent");
+}
+
 /// A rollout stopped while its rest are sent: those whose turn hasn't come aren't sent it,
 /// it stays "stopped" and is not taken up again; meanwhile no other starts and its release
 /// can't be removed. With nothing under way there is nothing to stop.
@@ -704,7 +769,7 @@ fn a_rollout_is_stopped_while_the_rest_are_sent() {
         fn connected(&self, fp: &str) -> bool {
             self.way.connected(fp)
         }
-        fn send(&self, fp: &str, r: &Release, t: &str, w: &str, b: &str) -> Tried<()> {
+        fn send(&self, fp: &str, r: &Release, t: &str, w: &str, d: bool, b: &str) -> Tried<()> {
             let mut updates = self.updates.lock_ok();
             if fp != "first"
                 && let Some(u) = updates.take()
@@ -718,7 +783,7 @@ fn a_rollout_is_stopped_while_the_rest_are_sent() {
                 assert!(!u.stop(), "stopped already");
             }
             drop(updates);
-            self.way.send(fp, r, t, w, b)
+            self.way.send(fp, r, t, w, d, b)
         }
         fn rollback(&self, fp: &str, by: &str) -> io::Result<()> {
             self.way.rollback(fp, by)

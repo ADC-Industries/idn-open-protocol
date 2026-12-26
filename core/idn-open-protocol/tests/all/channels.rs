@@ -75,6 +75,19 @@ fn receivers_get_the_channels_they_ask_for() {
     assert_eq!(a.source_channels(), Some(vec![3, 1]));
     assert_eq!(levels(&a), vec![level(3), level(1)]);
 
+    // None: soon no sound comes at all (every channel did).
+    input.set_audio_channels(Some(Vec::new()));
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut quiet_since = Instant::now();
+    while quiet_since.elapsed() < Duration::from_millis(300) {
+        assert!(Instant::now() < end, "sound still comes");
+        if let Some(InputEvent::Audio(a)) = input.recv(Duration::from_millis(20))
+            && !a.channels.is_empty()
+        {
+            quiet_since = Instant::now();
+        }
+    }
+
     // 3. Every channel again.
     input.set_audio_channels(None);
     let a = block(&input, |a| a.source_channels().is_none());

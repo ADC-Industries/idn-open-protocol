@@ -720,3 +720,190 @@ fn a_look_that_fails_after_a_write_refuses_nothing() {
         assert!(back.get(id).is_some(), "{id}");
     }
 }
+
+/// A journal damaged part way: what comes after the damage can't be read, and the file is kept
+/// beside before the index is written without it.
+#[test]
+fn a_damaged_journal_is_kept_beside() {
+    let d = dir("journal-hurt");
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.save().unwrap();
+    ix.put(entry("00000000000000b2", "y.mp4"));
+    ix.save().unwrap();
+    ix.put(entry("00000000000000c3", "z.mp4"));
+    ix.save().unwrap();
+    let journal = journal_path(&ix);
+    let mut b = std::fs::read(&journal).unwrap();
+    b[JOURNAL_MAGIC.len() + 10] ^= 0xff;
+    std::fs::write(&journal, &b).unwrap();
+    let ix = Index::load(&d).unwrap();
+    assert!(ix.get("00000000000000a1").is_some() && ix.get("00000000000000c3").is_none());
+    let copies = || idn_common::fsutil::set_aside_copies(&journal);
+    assert!(copies().is_empty(), "reading writes nothing");
+    ix.save().unwrap();
+    assert_eq!(copies().len(), 1);
+    assert_eq!(std::fs::read(&copies()[0]).unwrap(), b);
+}
+
+/// A journal grown long is folded into the snapshot by the next change, and nothing is lost.
+#[test]
+fn a_long_journal_is_folded_while_running() {
+    let d = dir("long");
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.save().unwrap();
+    ix.put(entry("00000000000000b2", "y.mp4"));
+    ix.save().unwrap();
+    assert_eq!(records(&ix).len(), 1);
+    ix.written.borrow_mut().lines = FOLD_LINES;
+    ix.put(entry("00000000000000c3", "z.mp4"));
+    ix.save().unwrap();
+    assert!(!journal_path(&ix).exists());
+    assert_eq!(lines(&ix), 0);
+    assert_eq!(Index::load(&d).unwrap().items, ix.items);
+}
+
+/// A large library's journal is folded once it is half as long as the snapshot, not at a small
+/// one's length; what is in it is read back all the same after a stop.
+#[test]
+fn a_large_librarys_journal_grows_with_its_snapshot() {
+    let d = dir("long-large");
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.save().unwrap();
+    {
+        let mut w = ix.written.borrow_mut();
+        assert_eq!(w.snapshot, std::fs::metadata(ix.file()).unwrap().len());
+        w.snapshot = 6 * FOLD_BYTES;
+        (w.lines, w.bytes) = (FOLD_LINES + 1, FOLD_BYTES + 1);
+        assert!(!w.long());
+    }
+    ix.put(entry("00000000000000b2", "y.mp4"));
+    ix.save().unwrap();
+    assert_eq!(records(&ix).len(), 1, "added to the journal");
+    assert_eq!(Index::load(&d).unwrap().items, ix.items);
+    {
+        let mut w = ix.written.borrow_mut();
+        w.bytes = 3 * FOLD_BYTES;
+        assert!(w.long());
+        (w.lines, w.bytes) = (3 * FOLD_LINES, 0);
+    }
+    ix.put(entry("00000000000000c3", "z.mp4"));
+    ix.save().unwrap();
+    assert!(!journal_path(&ix).exists());
+    assert_eq!(Index::load(&d).unwrap().items, ix.items);
+}
+
+/// Item `n`'s id and place in a restore's list of those expected back.
+fn expected(n: usize) -> (Entry, u64, bool) {
+    let e = entry(&format!("{n:016x}"), &format!("Sunday/{n}.mp4"));
+    (e, 1_765_000_000, true)
+}
+
+/// A library that expects `n` items back, saved.
+fn expecting(d: &Path, n: usize) -> Index {
+    let mut ix = Index::load(d).unwrap();
+    ix.gone = (0..n).map(expected).collect();
+    ix.save().unwrap();
+    ix
+}
+
+/// Of a long list of items expected back, each write holds those that came in, not the list;
+/// it is read back as it was, in its order.
+#[test]
+fn items_expected_back_are_written_as_what_changed() {
+    let d = dir("expected");
+    let mut ix = expecting(&d, 2_000);
+    for n in [0, 700, 1_999] {
+        let at = ix.gone.iter().position(|g| *g == expected(n)).unwrap();
+        let (e, ..) = ix.gone.remove(at).unwrap();
+        let id = e.id.clone();
+        ix.put(e);
+        ix.save().unwrap();
+        let r = records(&ix);
+        assert_eq!(
+            r.last().unwrap()["gone_part"],
+            json!({"out": [id], "put": []})
+        );
+    }
+    let bytes = std::fs::metadata(journal_path(&ix)).unwrap().len();
+    assert!(bytes < 3 * 1_000, "{bytes} bytes for three items");
+    assert_eq!(Index::load(&d).unwrap().gone, ix.gone);
+    // One put aside, one put aside again (at the end), one more gone.
+    ix.gone
+        .push_back((entry("ffffffffffffff01", "x.mp4"), 5, false));
+    let (e, ..) = ix.gone.remove(10).unwrap();
+    ix.gone.push_back((e, 6, false));
+    ix.gone.pop_front();
+    ix.save().unwrap();
+    let last = records(&ix).pop().unwrap();
+    assert_eq!(last["gone_part"]["out"].as_array().unwrap().len(), 2);
+    assert_eq!(last["gone_part"]["put"].as_array().unwrap().len(), 2);
+    assert_eq!(Index::load(&d).unwrap().gone, ix.gone);
+    // Put in another order: the list whole.
+    ix.gone.swap(3, 4);
+    ix.save().unwrap();
+    assert!(records(&ix).pop().unwrap()["gone"].is_array());
+    assert_eq!(Index::load(&d).unwrap().gone, ix.gone);
+    // Most of it gone at once: whole too, and shorter.
+    ix.gone.truncate(5);
+    ix.save().unwrap();
+    assert!(records(&ix).pop().unwrap()["gone"].is_array());
+    assert_eq!(Index::load(&d).unwrap().gone, ix.gone);
+}
+
+/// A restore stopped at any byte of a write of its list: every item it expected is an item
+/// here or still expected, and the next writes go on from there.
+#[test]
+fn a_stop_within_a_write_of_the_expected_loses_none() {
+    let d = dir("expected-cut");
+    let mut ix = expecting(&d, 40);
+    let comes = |ix: &mut Index| {
+        let (e, ..) = ix.gone.pop_front().unwrap();
+        ix.put(e);
+        ix.save().unwrap();
+        std::fs::read(journal_path(ix)).unwrap()
+    };
+    let before = comes(&mut ix).len();
+    let whole = comes(&mut ix);
+    for end in before..=whole.len() {
+        std::fs::write(journal_path(&ix), &whole[..end]).unwrap();
+        let mut back = Index::load(&d).unwrap();
+        for n in 0..40 {
+            let (e, ..) = expected(n);
+            let waits = back.gone.iter().any(|(g, ..)| g.id == e.id);
+            assert!(waits || back.items.contains_key(&e.id), "{n} at {end}");
+        }
+        // (Once, at the end: it writes the files the cuts are made from.)
+        if end == whole.len() - 3 {
+            back.gone.retain(|(g, ..)| !back.items.contains_key(&g.id));
+            back.save().unwrap();
+            let again = Index::load(&d).unwrap();
+            assert_eq!((again.gone, again.items), (back.gone, back.items));
+            return;
+        }
+    }
+    panic!("no cut near the end");
+}
+
+/// The journal read again over a snapshot written after it (a fold cut before the journal
+/// went): the same list, in its order.
+#[test]
+fn the_expected_read_again_over_a_newer_snapshot_are_the_same() {
+    let d = dir("expected-refold");
+    let mut ix = expecting(&d, 30);
+    let (e, ..) = ix.gone.remove(4).unwrap();
+    ix.put(e);
+    ix.save().unwrap();
+    let (e, at, back) = ix.gone.remove(7).unwrap();
+    ix.gone.push_back((e, at + 1, back));
+    ix.save().unwrap();
+    ix.gone
+        .push_back((entry("ffffffffffffff01", "x.mp4"), 5, false));
+    ix.save().unwrap();
+    let j = std::fs::read(journal_path(&ix)).unwrap();
+    ix.save_whole().unwrap();
+    std::fs::write(journal_path(&ix), j).unwrap();
+    assert_eq!(Index::load(&d).unwrap().gone, ix.gone);
+}

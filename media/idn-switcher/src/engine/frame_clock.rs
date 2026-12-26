@@ -64,6 +64,8 @@ struct Clock {
     black_420: Arc<Frame>,
     /// The multiview's thread's jobs (see [`spawn_multiview_worker`]).
     mv_jobs: std::sync::mpsc::SyncSender<MultiviewJob>,
+    /// The multiview's output that has been drawn for once (its first is always drawn).
+    mv_drawn: std::sync::Weak<Output>,
     /// Draws the mixes' scenes (see [`Clock::start`]).
     scene_drawer: SceneDrawer,
     /// The GPU compositor, if there is one (pipelined: each frame comes out a frame later,
@@ -130,6 +132,18 @@ impl Clock {
                 .lock_ok()
                 .push_str(" · scenes on the GPU");
         }
+        // The preview output's pictures too, by a drawer of its thread's own, and encoded
+        // there (`IDN_SWITCHER_GPU_PREVIEW=0`: on the CPU, to compare).
+        #[allow(unused_mut)]
+        let mut preview_drawer = SceneDrawer::default();
+        #[cfg(feature = "gpu")]
+        if let Some(po) = &sh.outs.preview_out {
+            let on = idn_common::switches::on("IDN_SWITCHER_GPU_PREVIEW")
+                && !idn_common::switches::on("IDN_SWITCHER_SCENES_CPU");
+            let g = gpu.as_ref().filter(|_| on);
+            po.use_gpu(g.map(|g| g.hand_in()));
+            preview_drawer.gpu = g.map(|g| g.scene_drawer());
+        }
         spawn_scene_worker(sh, worker_drawer);
         let mv_jobs = spawn_multiview_worker(sh);
         // Inputs' table filters on the same device (§S.23; `IDN_SWITCHER_FILTERS_CPU=1`: on
@@ -147,7 +161,11 @@ impl Clock {
         ));
         #[cfg(feature = "gpu")]
         if let Some(g) = gpu.as_mut() {
-            warm_up(g, w, h);
+            let _ = g.warm_up(w, h);
+            // What the driver took to compile the compositor's shaders is given back: freed,
+            // it stayed with the process for good (the frame memory kept for reuse covers
+            // it), 550 MB more than a start from the driver's shader cache on one GPU.
+            idn_common::memory::trim();
         }
         let held_audio = None;
         #[cfg(feature = "gpu")]
@@ -157,7 +175,7 @@ impl Clock {
         let shared_planes = None;
         let chroma = (crate::frame::Sampling::S422, false);
         let mixes = Mixes::new();
-        let preview = PreviewOut::default();
+        let preview = PreviewOut::new(sh, preview_drawer);
         // The clock starts once the GPU is ready (its making counted as frames late).
         let start = Instant::now();
         let base = (start, idn_open_protocol::ptp::mono_ns());
@@ -193,6 +211,7 @@ impl Clock {
             gpu,
             scene_drawer,
             mv_jobs,
+            mv_drawn: std::sync::Weak::new(),
             black,
             black_420,
             held_audio,
@@ -270,7 +289,6 @@ impl Clock {
             mix_sound,
             lost,
         } = self.frame_sound(sh, &s, &inputs, &scene_defs, stamps, pipelined);
-        self.send_preview(sh, &s, &rs, &inputs, &scene_defs, n);
         let t_mv = Instant::now();
         self.send_multiview(sh, out.as_ref(), &s, &inputs, &scene_defs, &usage);
         let t_send = Instant::now();
@@ -294,6 +312,9 @@ impl Clock {
                     .store(((g.timing.2 + late) * 1000.0) as u64, Ordering::Relaxed);
             }
         }
+        // The preview's picture goes to its own thread: whatever it waits for there (the GPU
+        // too), no frame does. This frame's stamps, as the mixes'.
+        self.send_preview(sh, &s, &rs, &inputs, &scene_defs, n, now.0);
         // The mixes and the ISO taps are made from this frame's pictures: this frame's
         // stamps, not the held program's (a frame early on the GPU).
         self.mixes.frame(
@@ -543,6 +564,10 @@ impl Clock {
                     o.use_gpu(None);
                 }
                 self.mixes.gpu.clear();
+                if let Some(o) = &sh.outs.preview_out {
+                    o.use_gpu(None);
+                }
+                self.preview.gpu_gone();
                 sh.comp.gpu_filters.remove();
                 // Inputs on that GPU too, as at a failed start: inputs opened from now
                 // take none, and those open go on in memory (else after a lost device
@@ -634,26 +659,6 @@ fn spawn_scene_worker(sh: &Arc<Shared>, drawer: SceneDrawer) {
     {
         idn_open_protocol::log::log(&format!("switcher: no thread for scenes ({e})"));
     }
-}
-
-/// The compositor's picture regions made now for the largest picture it takes (the
-/// program's size, with alpha), by composing one: made when a full-size picture first
-/// came (a scene, a camera going from its tile to full size), about 300 MB at 2160p
-/// held that frame for 110 ms.
-#[cfg(feature = "gpu")]
-fn warm_up(g: &mut crate::gpu::Gpu, w: usize, h: usize) {
-    let mut keyed = Frame::black(w, h);
-    keyed.a = Some(vec![255; w * h]);
-    let layer = crate::gpu::Layer::fitted(Arc::new(keyed), w, h);
-    let _ = g.compose(&crate::gpu::Scene {
-        width: w,
-        height: h,
-        program: layer,
-        transition: None,
-        ftb: 0.0,
-        pattern: None,
-        stinger: None,
-    });
 }
 
 /// Each bus's picture: its input's newest, fitted to the program (`w` × `h`) in chroma

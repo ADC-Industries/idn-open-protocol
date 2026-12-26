@@ -22,6 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 /// The port of the links that play library items directly (HTTP, ranges).
 pub const LINK_PORT: u16 = idn_common::ports::MEDIA_LINK;
@@ -36,8 +37,16 @@ pub const ID_PREFIX: &str = "media:";
 pub const REPLACE_PREFIX: &str = "media-replace:";
 /// The largest file taken (a long 4K service recording).
 pub const MAX_FILE: u64 = 64 << 30;
+/// How many bytes of a file arrive between two looks at the room left on the disk.
+const ROOM_EVERY: u64 = 64 << 20;
 /// Transfers kept in the list (more only while more than that come in at once).
 const KEPT: usize = 50;
+
+/// Downloads asked for that IDN Data hasn't started: at most this many wait.
+const MAX_WAITING: usize = 100;
+
+/// A media folder whose index didn't open is tried again this long after.
+const OPEN_RETRY: Duration = Duration::from_secs(5);
 
 /// The media folder: on the system's service, a folder every user of the machine reads
 /// (Windows: Public Videos\IDN Media; Linux: /var/lib/idn-media, group `idn`); for a
@@ -228,14 +237,22 @@ pub struct Media {
     links: Mutex<BTreeMap<String, (LinkTo, u64)>>,
     /// The links' port once their server runs.
     link_port: Mutex<Option<u16>>,
-    /// Set by [`Media::stop`]: the links' server ends and its port is free (a hosted
-    /// Node stopped).
+    /// Set by [`Media::stop`]: the links' server ends and its port is free, and the library
+    /// is not opened again (a hosted Node stopped).
     link_stop: Arc<AtomicBool>,
     /// The library's index and requests (media library v2) while the library is on.
     server: Mutex<Option<Arc<lib::server::LibraryServer>>>,
+    /// The index last opened, `server` or one let go of since that a long request may still
+    /// hold (the library turned off meanwhile): stopped with the Node too.
+    opened: Mutex<Weak<lib::server::LibraryServer>>,
+    /// When the index last didn't open, and why (none: it did, or wasn't asked for).
+    open_failed: Mutex<Option<(Instant, String)>>,
     /// Checks an administrator's site token for the library's folder and settings changes
     /// (§N.26), given to each index opened.
     admins: Mutex<Option<Arc<idn_web::TokenCheck>>>,
+    /// The folders the site has none of indexed (the Node's own state folder), given to each
+    /// index opened.
+    kept_out: Mutex<Vec<PathBuf>>,
     /// Answers a request for this machine's offline desk (§N.49); `None` from it: the
     /// Node is ending.
     desk: Mutex<Option<DeskRequests>>,
@@ -266,8 +283,9 @@ pub fn index_of(dir: &Path) -> Option<Arc<lib::server::LibraryServer>> {
         .index()
 }
 
-/// What answers a request for the machine's offline desk, given its payload.
-pub type DeskRequests = Arc<dyn Fn(&[u8]) -> Option<Reply> + Send + Sync>;
+/// What answers a request for the machine's offline desk, given the machine that asks and
+/// the request's payload.
+pub type DeskRequests = Arc<dyn Fn(&Peer, &[u8]) -> Option<Reply> + Send + Sync>;
 
 /// The address a link names on a machine with no default route (a closed network: no
 /// address "towards the internet"): its first network that is up, a network card before
@@ -296,7 +314,10 @@ impl Media {
             link_port: Mutex::new(None),
             link_stop: Arc::new(AtomicBool::new(false)),
             server: Mutex::new(None),
+            opened: Mutex::new(Weak::new()),
+            open_failed: Mutex::new(None),
             admins: Mutex::new(None),
+            kept_out: Mutex::default(),
             desk: Mutex::new(None),
             transcriber: Mutex::new(None),
         });
@@ -318,25 +339,47 @@ impl Media {
     /// The media folder's index (its server, not served to the site unless the library is
     /// on), opened when first asked for: what IDN Data changes the folder through (its
     /// `library` request, §N.26), so ids, holders and the trash hold whether or not the
-    /// folder is the site's library.
+    /// folder is the site's library. One that doesn't open is tried again [`OPEN_RETRY`]
+    /// later at the earliest, and said once for each reason. (Every request tried it again
+    /// and logged a line.) `None` once the Node stops ([`Media::stop`]).
     pub fn index(&self) -> Option<Arc<lib::server::LibraryServer>> {
         let mut s = self.server.lock_ok();
         if s.is_none() {
+            if self.link_stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut failed = self.open_failed.lock_ok();
+            if failed
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < OPEN_RETRY)
+            {
+                return None;
+            }
             match lib::server::LibraryServer::open(&self.dir, &self.name.lock_ok()) {
                 Ok(x) => {
                     if let Some(c) = self.admins.lock_ok().clone() {
                         x.set_admin_check(c);
                     }
+                    x.set_kept_out(self.kept_out.lock_ok().clone());
                     if let Some(t) = self.transcriber.lock_ok().clone() {
                         x.set_transcriber(Some(t));
                     }
                     library_from_env(&x, &self.storage);
+                    *failed = None;
+                    *self.opened.lock_ok() = Arc::downgrade(&x);
                     *s = Some(x)
                 }
-                Err(e) => idn_open_protocol::log::log(&format!(
-                    "library: opening {}: {e}",
-                    self.dir.display()
-                )),
+                Err(e) => {
+                    let why = e.to_string();
+                    if failed.as_ref().is_none_or(|(_, said)| *said != why) {
+                        idn_open_protocol::log::log(&format!(
+                            "library: opening {}: {why}",
+                            self.dir.display()
+                        ));
+                    }
+                    // (From now: the try itself may have waited.)
+                    *failed = Some((Instant::now(), why));
+                }
             }
         }
         s.clone()
@@ -349,6 +392,24 @@ impl Media {
             s.set_admin_check(check.clone());
         }
         *self.admins.lock_ok() = Some(check);
+    }
+
+    /// Whether `token` is an administrator's site token for this Node (one of its site,
+    /// with `control`), as the library's folders ask for.
+    pub(crate) fn is_admin(&self, token: &str) -> bool {
+        use idn_open_protocol::trust::token::Scope;
+        let check = self.admins.lock_ok().clone();
+        check
+            .and_then(|c| c.check(token).ok())
+            .is_some_and(|c| c.scope == Scope::Control)
+    }
+
+    /// The folders an administrator of the site can't have indexed, nor any in or around them.
+    pub(crate) fn set_kept_out(&self, folders: Vec<PathBuf>) {
+        if let Some(s) = self.server.lock_ok().as_ref() {
+            s.set_kept_out(folders.clone());
+        }
+        *self.kept_out.lock_ok() = folders;
     }
 
     /// What makes the library's transcripts on request (none: none are made; those kept
@@ -371,6 +432,10 @@ impl Media {
 
     /// The library on or off, the machine's name and the address links name (§N.26).
     pub fn set_library(&self, on: bool, name: &str, host: &str) {
+        if on && !self.library.swap(on, Ordering::Relaxed) {
+            // Turned on now: opened at once, whatever happened before.
+            *self.open_failed.lock_ok() = None;
+        }
         self.library.store(on, Ordering::Relaxed);
         *self.name.lock_ok() = name.to_owned();
         *self.host.lock_ok() = host.to_owned();
@@ -382,9 +447,19 @@ impl Media {
         }
     }
 
-    /// Ends the links' server (its port free); links are not served after.
+    /// The Node stops: the links' server ends (its port free), and the library with it, for
+    /// good. A long request under way (a file taken in, a folder walked) ends at its next
+    /// step with `not_running`; the library is closed, all saved, once the last one that
+    /// holds it has ended, which isn't waited for here: the Node's threads that hold it are
+    /// waited for after this. Said again, nothing more happens. (The library was only let go
+    /// of: such a request went on after the Node had stopped, and held it.)
     pub fn stop(&self) {
         self.link_stop.store(true, Ordering::Relaxed);
+        let open = self.server.lock_ok().take();
+        let open = open.or_else(|| self.opened.lock_ok().upgrade());
+        if let Some(s) = open {
+            s.stop();
+        }
     }
 
     /// Whether the folder is the site's library.
@@ -409,19 +484,7 @@ impl Media {
             l.retain(|_, (_, until)| *until > now);
             l.insert(token.clone(), (to, expires));
         }
-        let name: String = id
-            .rsplit('/')
-            .next()
-            .unwrap_or("item")
-            .bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect();
+        let name = lib::links::url_name(id);
         Ok(json!({"url": format!("{base}/lib/{token}/{name}"), "expires": expires}))
     }
 
@@ -519,6 +582,8 @@ impl Media {
     }
 
     /// A download a program asked for (§N.26): written for IDN Data to pick up; its id.
+    /// Refused while [`MAX_WAITING`] wait to be started (IDN Data not running, or a program
+    /// asking over and over).
     fn request_download(&self, from: &Peer, payload: &[u8]) -> Result<serde_json::Value, String> {
         let v: serde_json::Value =
             serde_json::from_slice(payload).map_err(|e| format!("the request: {e}"))?;
@@ -534,6 +599,13 @@ impl Media {
         }
         let dir = self.dir().join(lib::META_DIR).join("requests");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        if waiting_downloads(&dir).map_err(|e| e.to_string())? >= MAX_WAITING {
+            return Err(crate::refused::Code::TooMany
+                .why(format!(
+                    "{MAX_WAITING} downloads wait to be started already: ask again later"
+                ))
+                .into());
+        }
         let job = idn_common::epoch::now().as_micros() as u64;
         let req = json!({
             "url": url, "choice": v["choice"].as_str().unwrap_or("1080p"),
@@ -541,8 +613,12 @@ impl Media {
             "folder": v["folder"].as_str().unwrap_or(""),
             "from": from.name, "at": idn_common::epoch::secs(),
         });
-        std::fs::write(dir.join(format!("{job}.json")), req.to_string())
-            .map_err(|e| e.to_string())?;
+        // (Private: a link may hold a sign-in. IDN Data runs as this Node does.)
+        idn_common::fsutil::write_private(
+            &dir.join(format!("{job}.json")),
+            req.to_string().as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(json!({"job": job}))
     }
 
@@ -692,8 +768,8 @@ fn drop_ended(l: &mut VecDeque<Transfer>) {
 /// (`IDN_LIBRARY_ARCHIVE_LOCATION`: the id of one of `storage`'s locations, with `_FOLDER`,
 /// `_NAME`, and the rule's and the open's `IDN_LIBRARY_ARCHIVE_…`;
 /// `IDN_LIBRARY_LISTENED`, `IDN_LIBRARY_LISTENED_KEEP_DAYS`): nothing set, none
-/// ([`lib::ArchiveSettings::from_env`]). A setting refused is said in the log, and the
-/// library runs without an archive; a location not there yet is waited for. The playing of
+/// ([`lib::ArchiveSettings::from_env`]). A setting refused is said in the log and in the
+/// archive's status (`last_error`), and the library runs without an archive; a location not there yet is waited for. The playing of
 /// recordings in browsers as `IDN_LIBRARY_PLAY_…` sets it
 /// ([`lib::PlaySettings::from_env`]); refused, its defaults.
 fn library_from_env(server: &Arc<lib::server::LibraryServer>, storage: &Arc<Storage>) {
@@ -702,7 +778,11 @@ fn library_from_env(server: &Arc<lib::server::LibraryServer>, storage: &Arc<Stor
         None => Ok(()),
     }) {
         Ok(()) => {}
-        Err(e) => idn_open_protocol::log::log(&format!("library: its archive: {e}")),
+        Err(e) => {
+            idn_open_protocol::log::log(&format!("library: its archive: {e}"));
+            // (Only in the log, the panel showed a library that never had one.)
+            server.archive_refused(&e);
+        }
     }
     // Recordings played in browsers: the segments' length, coding and keeping.
     if let Err(e) = lib::PlaySettings::from_env().and_then(|s| server.set_play_settings(s)) {
@@ -729,6 +809,21 @@ struct Counting {
     media: Weak<Media>,
     /// The file was finished (checked and in place).
     finished: bool,
+    /// The library item whose bytes it becomes, if any.
+    over: Option<Over>,
+    /// The bytes written since the room on the disk was last looked at, and its folder.
+    unlooked: u64,
+    dir: PathBuf,
+}
+
+/// A library item a pushed file replaces: the library puts the new bytes in, as for a
+/// replace asked of it.
+struct Over {
+    library: Weak<lib::server::LibraryServer>,
+    item: String,
+    /// Where the file comes in, whole.
+    file: PathBuf,
+    by: String,
 }
 
 impl Drop for Counting {
@@ -760,11 +855,32 @@ impl FileSink for Counting {
         self.inner.begin(info)
     }
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        // (Several files may come in that don't fit together: the disk is never filled up.)
+        self.unlooked += data.len() as u64;
+        if self.unlooked >= ROOM_EVERY {
+            self.unlooked = 0;
+            let free = idn_open_protocol::diag::free_space(&self.dir);
+            if free.is_some_and(|(free, _)| free < lib::server::KEEP_FREE / 2) {
+                return Err(idn_common::code::Code::NoRoom.io("no room left on the media disk"));
+            }
+        }
         self.done.fetch_add(data.len() as u64, Ordering::Relaxed);
         self.inner.write(data)
     }
     fn finish(&mut self, info: &FileInfo) -> io::Result<()> {
         self.inner.finish(info)?;
+        // (Asked again there: the item may be protected since the file began to come.)
+        if let Some(o) = &self.over {
+            let Some(library) = o.library.upgrade() else {
+                let _ = std::fs::remove_file(&o.file);
+                return Err(
+                    idn_common::code::Code::NotRunning.io(idn_common::code::LIBRARY_CLOSING)
+                );
+            };
+            library
+                .replace_pushed(&o.item, &o.file, &info.version, &o.by)
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        }
         self.finished = true;
         Ok(())
     }
@@ -776,7 +892,9 @@ impl Handler for Media {
         // The machine's offline desk (§N.49): with or without the library here.
         if kind == crate::server::offline_desk::KIND {
             let answer = self.desk.lock_ok().clone();
-            return answer.and_then(|a| a(&payload)).unwrap_or(Reply::Unknown);
+            return answer
+                .and_then(|a| a(from, &payload))
+                .unwrap_or(Reply::Unknown);
         }
         if !self.library() || !kind.starts_with("idn.library.") {
             return Reply::Unknown;
@@ -790,12 +908,6 @@ impl Handler for Media {
         }
         let dir = self.dir();
         let id = || String::from_utf8_lossy(&payload).trim().to_owned();
-        // An item by its lasting id, through the index (an indexed folder's `@NAME/…`
-        // item too).
-        let item = || -> Option<(String, PathBuf)> {
-            let id = id();
-            Some((server.rel_path(&id)?, server.path_of(&id)?))
-        };
         // (An archived item: its thumbnail and preview copy stay in the library.)
         let known = || server.rel_path(&id()).is_some();
         let r: Result<Vec<u8>, String> = match kind {
@@ -824,26 +936,33 @@ impl Handler for Media {
                 }
                 None => Err("no such item".into()),
             },
-            kinds::LINK => match item() {
-                Some((rel, p)) => {
-                    server.note_played(from, &id(), "link");
-                    self.link(&rel, p).map(|v| v.to_string().into_bytes())
-                }
-                // An archived item: played from the library's bucket, through here.
-                None if server.is_archived(&id()) => server
-                    .archived_source(&id())
-                    .and_then(|src| {
-                        server.note_played(from, &id(), "link");
-                        let size = src.size();
-                        let rel = src.path().to_owned();
-                        self.link_to(&rel, LinkTo::Archived(src)).map(|mut v| {
-                            v["size"] = json!(size);
-                            v
+            // A link to an item by its lasting id, through the index (an indexed folder's
+            // `@NAME/…` item too): asked with the id, or `{"id", "token"?}`, whose site
+            // token names the user in the listened-to log.
+            kinds::LINK => {
+                let ask: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
+                let id = ask["id"].as_str().map_or_else(id, str::to_owned);
+                match (server.rel_path(&id), server.path_of(&id)) {
+                    (Some(rel), Some(p)) => {
+                        server.note_played(from, &ask, &id, "link");
+                        self.link(&rel, p).map(|v| v.to_string().into_bytes())
+                    }
+                    // An archived item: played from the library's bucket, through here.
+                    _ if server.is_archived(&id) => server
+                        .archived_source(&id)
+                        .and_then(|src| {
+                            server.note_played(from, &ask, &id, "link");
+                            let size = src.size();
+                            let rel = src.path().to_owned();
+                            self.link_to(&rel, LinkTo::Archived(src)).map(|mut v| {
+                                v["size"] = json!(size);
+                                v
+                            })
                         })
-                    })
-                    .map(|v| v.to_string().into_bytes()),
-                None => Err("no such item".into()),
-            },
+                        .map(|v| v.to_string().into_bytes()),
+                    _ => Err("no such item".into()),
+                }
+            }
             // One file of a recording (a folder: no link of its own), by its path in it.
             kinds::RECORDING_LINK => {
                 let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
@@ -884,11 +1003,10 @@ impl Handler for Media {
                 .map(|v| v.to_string().into_bytes()),
             // A finished download's item as its lasting id (IDN Data names its path).
             kinds::JOB => self.job_state(&id()).map(|mut v| {
-                if let Some(path) = v["item"].as_str().map(str::to_owned) {
-                    server.rescan();
-                    if let Some(i) = server.id_of(&path) {
-                        v["item"] = json!(i);
-                    }
+                // (The folder looked at only while the item isn't in the index: a program
+                // that goes on asking had it walked whole each time.)
+                if let Some(i) = v["item"].as_str().and_then(|path| server.id_at(path)) {
+                    v["item"] = json!(i);
                 }
                 v.to_string().into_bytes()
             }),
@@ -901,11 +1019,11 @@ impl Handler for Media {
     }
 
     /// A library item, fetched by a machine of the site (§N.26).
-    fn file(&self, from: &Peer, id: &str) -> Result<Option<PathBuf>, String> {
+    fn file(&self, from: &Peer, id: &str, token: Option<&str>) -> Result<Option<PathBuf>, String> {
         // By its lasting id (`lib:<id>`): an archived item brought back first (answered
         // why not yet meanwhile: coming back, the bucket not answering).
         match self.server() {
-            Some(s) => s.file_for(from, id),
+            Some(s) => s.file_for(from, id, token),
             None => Ok(None),
         }
     }
@@ -929,13 +1047,26 @@ impl Handler for Media {
             ));
             return None;
         }
+        // One that would replace an item of the library is the library's to take: refused
+        // for one that is protected or in the making, and the bytes it had are kept. (The
+        // file was renamed over the item's, whatever the library said of it.)
+        let over = match self.replaced_item(replace, &dir.join(&name)) {
+            Ok(over) => over,
+            Err(e) => {
+                idn_open_protocol::log::log(&format!(
+                    "media from {}: {name} not replaced: {e}",
+                    from.name
+                ));
+                return None;
+            }
+        };
         // (Replacing: the new file comes in as NAME.part and is renamed over the old one
         // only once complete and its SHA-256 checked; a failed transfer leaves it.)
         // The name picked and noted under one hold of the transfers: not one another
         // transfer is still coming in under (two machines' files of one name wrote into
         // one .part). The same offer resumed keeps its own.
         let done = Arc::new(AtomicU64::new(0));
-        let path = {
+        let (path, over) = {
             let mut l = self.transfers.lock_ok();
             let busy = |p: &Path| {
                 let f = p.file_name().map(|f| f.to_string_lossy());
@@ -948,6 +1079,25 @@ impl Handler for Media {
             };
             let path = target_with(&dir, &name, replace, &busy);
             let file = path.file_name()?.to_string_lossy().into_owned();
+            let over = match over.filter(|_| path == dir.join(&name)) {
+                Some((library, item)) => Some(Over {
+                    file: library.pushed_place(from, offer).ok()?,
+                    library: Arc::downgrade(&library),
+                    item,
+                    by: from.name.clone(),
+                }),
+                None => None,
+            };
+            let path = over.as_ref().map_or(path, |o| o.file.clone());
+            // (What it holds already, from a push cut before, needs no more room.)
+            let mut part = path.clone().into_os_string();
+            part.push(".part");
+            let held = std::fs::symlink_metadata(&part).map_or(0, |m| m.len());
+            let free = idn_open_protocol::diag::free_space(&dir).map(|(free, _)| free);
+            if let Err(e) = lib::server::room_for(free, offer.size.saturating_sub(held)) {
+                idn_open_protocol::log::log(&format!("media from {}: {name}: {e}", from.name));
+                return None;
+            }
             l.push_back(Transfer {
                 way: "in",
                 id: offer.id.clone(),
@@ -960,13 +1110,16 @@ impl Handler for Media {
                 at: idn_common::epoch::secs(),
             });
             drop_ended(&mut l);
-            path
+            (path, over)
         };
         Some(Box::new(Counting {
             inner: PathSink::new(path),
             done,
             media: self.me.clone(),
             finished: false,
+            over,
+            unlooked: 0,
+            dir,
         }))
     }
 
@@ -995,6 +1148,46 @@ impl Handler for Media {
     }
 }
 
+impl Media {
+    /// The library and its item whose file is `at`, when a push is to replace it (`replace`)
+    /// and may: why not otherwise. `None`: no item's file, or no library here.
+    fn replaced_item(&self, replace: bool, at: &Path) -> Result<Option<ItemOver>, String> {
+        let plain = std::fs::symlink_metadata(at).is_ok_and(|m| m.file_type().is_file());
+        if !replace || !plain || !self.library() {
+            return Ok(None);
+        }
+        let library = self.server().ok_or("the library isn't open")?;
+        // (By the name the disk has for it: where capitals don't count, the one offered may
+        // be written otherwise.)
+        let real = std::fs::canonicalize(at).map_err(|e| e.to_string())?;
+        let Some(name) = real.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return Ok(None);
+        };
+        match library.pushed_over(&name) {
+            Some(r) => r.map(|item| Some((library, item))),
+            None => Ok(None),
+        }
+    }
+}
+
+/// An item a push is to replace: its library and its id.
+type ItemOver = (Arc<lib::server::LibraryServer>, String);
+
+/// The downloads in `dir` asked for and not started: `N.json` without `N.state`.
+fn waiting_downloads(dir: &Path) -> io::Result<usize> {
+    let mut asked = std::collections::HashSet::new();
+    let mut started = Vec::new();
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(job) = name.strip_suffix(".json") {
+            asked.insert(job.to_owned());
+        } else if let Some(job) = name.strip_suffix(".state") {
+            started.push(job.to_owned());
+        }
+    }
+    Ok(asked.len() - started.iter().filter(|j| asked.contains(*j)).count())
+}
+
 /// Whether `url`'s host is neither this machine (`localhost`, a loopback or unspecified
 /// address, an address held here) nor link-local. A host name is looked up and every
 /// address it gives must pass: IDN Data's yt-dlp makes its own lookup.
@@ -1003,7 +1196,7 @@ fn public_host(url: &str) -> bool {
     public_host_with(
         url,
         idn_common::net::resolve_with_default,
-        idn_web::httpc::not_this_machine,
+        idn_common::net::elsewhere,
     )
 }
 
@@ -1024,22 +1217,7 @@ fn public_host_with(
     if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err() {
         return false;
     }
-    let ok = |ip: std::net::IpAddr| {
-        let fixed = match ip {
-            std::net::IpAddr::V4(a) => {
-                !(a.is_loopback() || a.is_unspecified() || a.is_link_local())
-            }
-            std::net::IpAddr::V6(a) => {
-                !(a.is_loopback()
-                    || a.is_unspecified()
-                    || (a.segments()[0] & 0xffc0) == 0xfe80
-                    || a.to_ipv4_mapped().is_some_and(|v| {
-                        v.is_loopback() || v.is_unspecified() || v.is_link_local()
-                    }))
-            }
-        };
-        fixed && here_ok(ip)
-    };
+    let ok = |ip: std::net::IpAddr| idn_common::net::may_be_elsewhere(ip) && here_ok(ip);
     match host.parse::<std::net::IpAddr>() {
         Ok(ip) => ok(ip),
         Err(_) => {
@@ -1179,6 +1357,91 @@ mod tests {
         assert!(!inside(dir, Path::new("v.mp4")), "relative: refused");
     }
 
+    /// Downloads asked for wait up to the limit; one started makes room.
+    #[test]
+    fn downloads_waiting_are_limited() {
+        let tmp = idn_common::testing::TempDir::new("idn-media-waiting");
+        let m = Media::new(
+            tmp.path().to_path_buf(),
+            Storage::at(&tmp.path().join("state")),
+        );
+        let from = Peer {
+            fingerprint: "fp".into(),
+            name: "app".into(),
+            kind: "app".into(),
+        };
+        let ask = || m.request_download(&from, br#"{"url": "http://198.51.100.7/a.mp4"}"#);
+        ask().unwrap();
+        let dir = tmp.path().join(lib::META_DIR).join("requests");
+        for i in 1..MAX_WAITING {
+            std::fs::write(dir.join(format!("{i}.json")), "{}").unwrap();
+        }
+        assert_eq!(waiting_downloads(&dir).unwrap(), MAX_WAITING);
+        let e = ask().unwrap_err();
+        assert!(e.contains("wait to be started"), "{e}");
+        std::fs::write(dir.join("1.state"), "{}").unwrap();
+        // (A state whose request went counts for nothing.)
+        std::fs::write(dir.join("0.state"), "{}").unwrap();
+        ask().unwrap();
+        assert!(ask().is_err());
+    }
+
+    /// An index that doesn't open isn't tried again at once, until the library is turned on.
+    #[test]
+    fn an_index_that_doesnt_open_is_tried_again_later() {
+        let tmp = idn_common::testing::TempDir::new("idn-media-unopened");
+        std::fs::create_dir_all(tmp.path()).unwrap();
+        // (A file where the folder should be.)
+        let dir = tmp.path().join("media");
+        std::fs::write(&dir, b"x").unwrap();
+        let m = Media::new(dir.clone(), Storage::at(&tmp.path().join("state")));
+        assert!(m.index().is_none());
+        std::fs::remove_file(&dir).unwrap();
+        assert!(m.index().is_none(), "not tried again yet");
+        assert!(!dir.exists());
+        m.set_library(true, "Booth", "127.0.0.1");
+        assert!(m.index().is_some());
+    }
+
+    /// Stopped, the library ends a long request under way, also one that holds an index let
+    /// go of since (the library turned off); it isn't opened again, and its folder is free.
+    #[test]
+    fn a_stop_ends_the_librarys_long_requests() {
+        for turned_off in [false, true] {
+            let tmp = idn_common::testing::TempDir::new("idn-media-stop");
+            let dir = tmp.path().join("media");
+            let m = Media::new(dir.clone(), Storage::at(&tmp.path().join("state")));
+            m.set_library(true, "Booth", "127.0.0.1");
+            // (Its bytes take minutes to read, and no room on the disk.)
+            let big = tmp.path().join("Big.mp4");
+            std::fs::File::create(&big)
+                .unwrap()
+                .set_len(1 << 38)
+                .unwrap();
+            let import = std::thread::spawn({
+                let (s, big) = (m.index().unwrap(), big.clone());
+                move || s.import(&big, "", true).map(|e| e.path)
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!import.is_finished());
+            if turned_off {
+                m.set_library(false, "Booth", "127.0.0.1");
+            }
+            let from = Instant::now();
+            m.stop();
+            m.stop();
+            let e = import.join().unwrap().unwrap_err();
+            assert!(from.elapsed() < Duration::from_secs(10));
+            assert!(
+                e.to_string().contains(idn_common::code::LIBRARY_CLOSING),
+                "{e}"
+            );
+            assert!(m.index().is_none(), "not opened again");
+            let again = lib::server::LibraryServer::open(&dir, "Booth").unwrap();
+            again.close().unwrap();
+        }
+    }
+
     /// The list drops what has ended, never a file still coming in: a later one of its name
     /// goes beside it, however many transfers came between.
     #[test]
@@ -1224,6 +1487,69 @@ mod tests {
         let second = m.on_push(&peer("d"), &offer("2", "intro.mp4")).unwrap();
         assert_eq!(m.transfers()[0].file, "intro (2).mp4");
         drop((first, second));
+    }
+
+    /// A file pushed over an item of the library goes through the library: refused for a
+    /// protected item (also one protected while the file came), else the bytes it had are kept
+    /// as a version. One bigger than the room on the disk is refused.
+    #[test]
+    fn a_push_over_an_item_asks_the_library() {
+        let tmp = idn_common::testing::TempDir::new("idn-media-over");
+        let dir = tmp.path().join("media");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("v.mp4"), b"the old bytes").unwrap();
+        let m = Media::new(dir.clone(), Storage::at(&tmp.path().join("state")));
+        m.set_library(true, "Booth", "127.0.0.1");
+        let s = m.index().unwrap();
+        let id = s.id_at("v.mp4").unwrap();
+        let from = Peer {
+            fingerprint: "fp-a".into(),
+            name: "a".into(),
+            kind: "app".into(),
+        };
+        let new = b"the new bytes, more of them";
+        let offer = |id: &str| FileInfo {
+            id: format!("{REPLACE_PREFIX}{id}"),
+            name: "v.mp4".into(),
+            size: new.len() as u64,
+            version: idn_open_protocol::hash::sha256_hex(new),
+        };
+        let push = |id: &str, between: &dyn Fn()| -> io::Result<()> {
+            let info = offer(id);
+            let mut sink = m
+                .on_push(&from, &info)
+                .ok_or_else(|| io::Error::other("refused"))?;
+            sink.begin(&info)?;
+            sink.write(new)?;
+            between();
+            sink.finish(&info)
+        };
+        let has = || std::fs::read(dir.join("v.mp4")).unwrap();
+        s.protect(&id, true, "ann").unwrap();
+        assert!(push("1", &|| ()).is_err());
+        assert_eq!(has(), b"the old bytes");
+        s.protect(&id, false, "ann").unwrap();
+        let protect = || drop(s.protect(&id, true, "ann").unwrap());
+        assert!(push("2", &protect).is_err());
+        assert_eq!(has(), b"the old bytes");
+        s.protect(&id, false, "ann").unwrap();
+        push("3", &|| ()).unwrap();
+        assert_eq!(has(), new);
+        assert_eq!(s.id_at("v.mp4").as_deref(), Some(id.as_str()));
+        let kept = s.local(&json!({"op": "replaced", "of": id})).unwrap();
+        assert!(kept.to_string().contains("\"file\":true"), "{kept}");
+        let (free, _) = idn_open_protocol::diag::free_space(&dir).unwrap();
+        for prefix in [REPLACE_PREFIX, ID_PREFIX] {
+            let big = FileInfo {
+                id: format!("{prefix}4"),
+                size: free.min(MAX_FILE),
+                ..offer("4")
+            };
+            // (On a disk with more room than the biggest file, that one is taken.)
+            if free < MAX_FILE {
+                assert!(m.on_push(&from, &big).is_none());
+            }
+        }
     }
 
     /// Two machines' files of one name coming in at once go to two files; an offer

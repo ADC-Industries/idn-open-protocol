@@ -43,6 +43,7 @@ impl SiteManager {
             take_command_line_at_start(&cfg, &authority, &store);
         }
         let (saved, offers) = link_state_at_start(&cfg, &store)?;
+        let streams = streams::State::load(&store, &cfg)?;
         let tls = Arc::new(idn_link::tls::server_config(
             &authority.server_creds(),
             &authority.ca_der(),
@@ -50,6 +51,10 @@ impl SiteManager {
         let (events, _) = broadcast::channel(1024);
         let (broker, hooks, journal, broker_db) =
             broker_at_start(&cfg, parts.journal, &store, &backend)?;
+        // The machines' alerts into the event log. (The Site Manager this is part of did so.)
+        if !part_of_host {
+            journal.take_alerts(&authority);
+        }
         let topics = match parts.topics {
             Some(t) => t,
             None => crate::topics::Topics::open(&store)?,
@@ -108,6 +113,7 @@ impl SiteManager {
             updates,
             commands_let_go: tokio::sync::Notify::new(),
             answers: Mutex::new(HashMap::new()),
+            limits: Default::default(),
             rescan: tokio::sync::Notify::new(),
             store_waiting: Mutex::new(Vec::new()),
             store_committing: Mutex::new(()),
@@ -118,6 +124,7 @@ impl SiteManager {
             hold_days: std::sync::atomic::AtomicU32::new(saved.hold_days),
             voice: Mutex::new(None),
             voice_found: Mutex::new(None),
+            voice_off: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             door: Mutex::new(None),
             quic: Mutex::new(None),
@@ -131,9 +138,11 @@ impl SiteManager {
             tunnel_task: Mutex::new(None),
             gateway: Mutex::default(),
             files: files::State::new(&cfg),
-            streams: Default::default(),
+            streams,
             life: Life::new(),
             per_address: per_address::PerAddress::new(cfg.link.per_address, cfg.link.ipv6_block),
+            joins: idn_web::shares::Shares::new(enrol::JOINS, enrol::JOINS_PER_ADDRESS),
+            upgraded: machine_links::upgraded_places(cfg.link.per_address),
             sidecar: sidecar::State::new(cfg.inbox.voice_notices),
             store_kept: Mutex::new(store_kept),
         }));
@@ -203,7 +212,10 @@ impl SiteManager {
         for m in self.machines().unwrap_or_default() {
             self.publish_status(&m.fingerprint);
         }
+        // The relays' machines written by name, found now: not at their first stream.
+        self.pin_services();
         self.sidecar_start()?;
+        self.limits_at_start();
         if self.sidecar().is_some() {
             self.compat_at_start();
         }
@@ -234,7 +246,10 @@ impl SiteManager {
         let (port, site) = match &cfg.door {
             Door::None => return Ok(()),
             Door::Own(addr) => {
-                let door = Arc::new(idn_nat::door::Door::bind(*addr, transport::door_limits())?);
+                let door = Arc::new(idn_nat::door::Door::bind_soon(
+                    *addr,
+                    transport::door_limits(),
+                )?);
                 let r = self.0.reach.lock_ok().clone();
                 let port = machine_links::Port::new(
                     door,
@@ -318,6 +333,7 @@ impl SiteManager {
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = m2.prune_seen();
                     let _ = m2.prune_tokens();
+                    m2.files_let_sleep();
                     // (And dead letters past their age, should none be made meanwhile.)
                     if m2.dead_prune_due() {
                         m2.dead_prune_logged();
@@ -335,15 +351,20 @@ impl SiteManager {
         self.keep_task(tokio::spawn(async move {
             let name = me.log_name();
             let mut follow = crate::host::CommandLineFollow::new(name.clone());
+            let mut behind = crate::files::BehindTold::default();
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let m2 = me.clone();
-                follow = tokio::task::spawn_blocking(move || {
+                (follow, behind) = tokio::task::spawn_blocking(move || {
                     follow.look(&m2.0.authority, &m2.0.cfg.data_dir, &m2.0.store);
-                    follow
+                    behind.look(&m2.0.store, &m2.0.journal);
+                    (follow, behind)
                 })
                 .await
-                .unwrap_or_else(|_| crate::host::CommandLineFollow::new(name.clone()));
+                .unwrap_or_else(|_| {
+                    let follow = crate::host::CommandLineFollow::new(name.clone());
+                    (follow, Default::default())
+                });
             }
         }));
     }
@@ -373,7 +394,7 @@ impl SiteManager {
     /// TCP for MQTT clients on `addr`, served by the site's broker for the Site Manager's
     /// life.
     pub(crate) async fn serve_mqtt_tcp(&self, addr: SocketAddr) -> io::Result<()> {
-        let l = tokio::net::TcpListener::bind(addr).await?;
+        let l = crate::ports::tcp_soon(addr).await?;
         self.log(&format!("site manager: MQTT on TCP {}", l.local_addr()?));
         // A container's: every client with a login (its loopback may be the host's).
         self.keep_task(tokio::spawn(crate::mqtt_site::accept(
@@ -398,16 +419,20 @@ fn open_store(cfg: &Config, given: Option<(Store, Backend)>) -> io::Result<(Stor
     let (store, backend, opened_here) = match given {
         Some((s, b)) => (s, b, false),
         None => {
-            let mut backend = match &cfg.store.at {
-                Some(b) => b.clone(),
-                None => Backend::from_env(&cfg.data_dir.join("site.redb"))?,
-            }
-            .program("idn-site-manager")
-            .log_name(cfg.log_name.as_deref());
-            if let Some(schema) = &cfg.store.schema {
-                backend = backend.with_schema(schema)?;
+            let backend = cfg.store.backend(
+                &cfg.data_dir.join(crate::site_lists::STORE_FILE),
+                cfg.log_name.as_deref(),
+            )?;
+            crate::restores::refuse_under_way(&cfg.data_dir)?;
+            if let Some(file) = backend.redb_file() {
+                crate::restores::refuse_lost_store(
+                    file,
+                    &cfg.data_dir,
+                    &cfg.data_dir.join("authority"),
+                )?;
             }
             let store = Store::open(&backend)?;
+            crate::backups::sweep_half_made(&cfg.data_dir);
             // The folders the store's copy leaves out. (Which of Voice's recordings it has, Voice
             // says once it runs: until then every one stays, and is written back.)
             store.files_skip(cfg.voice_recordings.folders_left_out(&cfg.data_dir));
@@ -426,6 +451,7 @@ fn open_store(cfg: &Config, given: Option<(Store, Backend)>) -> io::Result<(Stor
         w.create_table(MACHINES)?;
         w.create_table(LAN_TAGS)?;
         w.create_table(SEEN)?;
+        w.create_table(SEEN_BY)?;
         w.create_table(INBOX)?;
         w.create_table(COUNTS)?;
         w.create_table(OUTBOUND)?;
@@ -437,13 +463,30 @@ fn open_store(cfg: &Config, given: Option<(Store, Backend)>) -> io::Result<(Stor
         w.create_table(INBOX_TAGS)?;
         w.create_table(INBOX_BY)
     })?;
+    // A restore from the command line cut off before its end: what follows it done now, as a
+    // full Site Manager's start does.
+    if opened_here && let Some(note) = crate::restores::pending_renewal(&cfg.data_dir)? {
+        if !store.is_postgres() {
+            crate::restores::forget_late_events(&cfg.data_dir)?;
+            sidecar::renew_after_restore_store(&store, cfg.log_name.as_deref())?;
+        }
+        let say = |line: String| log_as(cfg.log_name.as_deref(), &format!("site manager: {line}"));
+        crate::restores::finish(&cfg.data_dir, &note, true, &say);
+    }
     // The application put a backup of the database back and marked it restored: what
     // a restore of a snapshot renews is renewed here too (a new stream id, unused
-    // tokens voided; idn-store.md §ST.10.3). The mark is cleared only once
-    // that is done: a renewal that fails is done again at the next start.
+    // tokens voided, the backup's API keys and login tokens switched off; idn-store.md
+    // §ST.10.3). The mark is cleared only once that is done: what fails is done again at
+    // the next start. (A full Site Manager's own start does the last of it, and takes the
+    // mark away: still there now, something of it failed, and its next start does it.)
     if store.restored()? {
+        crate::restores::forget_late_events(&cfg.data_dir)?;
         sidecar::renew_after_restore_store(&store, cfg.log_name.as_deref())?;
-        store.clear_restored()?;
+        if opened_here {
+            let say =
+                |line: String| log_as(cfg.log_name.as_deref(), &format!("site manager: {line}"));
+            crate::restores::finish_database(&store, &cfg.data_dir, true, &say);
+        }
     }
     Ok((store, backend, opened_here))
 }
@@ -496,6 +539,8 @@ fn take_command_line_at_start(cfg: &Config, authority: &Authority, store: &Store
     // tokens: every person's withdrawn now, before anything is served (§SM.8), as
     // `host::start` does (a sidecar or tenant never did).
     crate::tokens::switch_off_logins_at_start(authority, &cfg.data_dir, &say);
+    // And its API keys, listed as revoked by now.
+    crate::tokens::stop_revoked_keys_at_start(authority, &cfg.data_dir, &say);
     // Login tokens chosen at the command line (`revoke-token`; in the folder while
     // it was stopped, or notes in a Postgres store): revoked now, before anything
     // is served (§SM.3.5).
@@ -556,7 +601,7 @@ fn broker_at_start(
     // The site's one event log, published on this broker (§SM.6.2).
     let journal = match journal {
         Some(j) => j,
-        None => crate::journal::Journal::open(store, cfg.log_name.clone())?,
+        None => crate::journal::Journal::open(store, &cfg.data_dir, cfg.log_name.clone())?,
     };
     journal.set_broker(broker.clone());
     Ok((broker, hooks, journal, probe))

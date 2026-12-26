@@ -1,29 +1,63 @@
 //! Serving: connection limits, deadlines, TLS, reading a request, WebSocket upgrades.
 
-use super::limits::{ConnSlots, Full};
+use super::limits::{ConnSlot, ConnSlots, Full};
 use super::*;
 
-/// Connections served at once; more are closed at once.
+/// Connections served at once, the long-lived ones apart; more are closed at once.
 const MAX_CONNECTIONS: usize = 32;
 /// Of those, from one address (one host could hold them all); IPv6 counted per /64 (a host
 /// picks any number of addresses in its own).
 const MAX_PER_ADDRESS: usize = 8;
+/// WebSockets and long polls held at once, in all and from one address, counted apart from
+/// the short requests: a few panels open behind one proxy's address took its 8 places, and
+/// the next request was refused. Past these, one keeps its place among the short ones.
+const MAX_LONG: usize = 96;
+const MAX_LONG_PER_ADDRESS: usize = 32;
 /// Of those, kept for this machine's own (its tray, its browser): LAN hosts together take
 /// at most the rest, so they can't lock this machine out of its own panel.
 const LOOPBACK_RESERVED: usize = 4;
 /// The longest a request may take to arrive, however slowly its bytes come.
 const REQUEST_TIME: Duration = Duration::from_secs(10);
 
-/// The caps a connection from `ip` is held to (in all, from its address): this machine's
-/// own may take every place, any number from its address (its browser's six connections,
-/// the tray and tools at once, a proxy in front); any other all but [`LOOPBACK_RESERVED`],
-/// [`MAX_PER_ADDRESS`] from its address.
-fn connection_caps(ip: IpAddr) -> (usize, usize) {
+/// The caps a connection from `ip` is held to (in all, from its address), of `total`
+/// places and `each` for one address: this machine's own may take every place, any number
+/// from its address (its browser's six connections, the tray and tools at once, a proxy in
+/// front); any other all but [`LOOPBACK_RESERVED`], `each` from its address.
+fn caps(ip: IpAddr, total: usize, each: usize) -> (usize, usize) {
     if ip.to_canonical().is_loopback() {
-        (MAX_CONNECTIONS, usize::MAX)
+        (total, usize::MAX)
     } else {
-        (MAX_CONNECTIONS - LOOPBACK_RESERVED, MAX_PER_ADDRESS)
+        (total - LOOPBACK_RESERVED, each)
     }
+}
+
+/// [`caps`] of the short requests.
+fn connection_caps(ip: IpAddr) -> (usize, usize) {
+    caps(ip, MAX_CONNECTIONS, MAX_PER_ADDRESS)
+}
+
+/// A connection's place, given back when dropped: among the short requests, until it turns
+/// out long-lived.
+struct Place {
+    peer: IpAddr,
+    _slot: ConnSlot,
+    /// The long-lived connections.
+    long: ConnSlots,
+}
+
+impl Place {
+    /// The connection is a long-lived one: counted with those, while there is room.
+    fn long_lived(&mut self) {
+        let (total, each) = caps(self.peer, MAX_LONG, MAX_LONG_PER_ADDRESS);
+        if let Ok(slot) = self.long.take_with(self.peer, total, each) {
+            self._slot = slot;
+        }
+    }
+}
+
+/// Whether `r` may wait for its answer: a long poll, the state asked for `after` a version.
+fn long_poll(r: &Request) -> bool {
+    r.method == "GET" && r.param("after").is_some()
 }
 
 /// A socket whose reads all end by one deadline (each read's timeout is the time left):
@@ -163,6 +197,7 @@ fn serve_on(
     };
     // (Each connection's own caps: `connection_caps`.)
     let slots = ConnSlots::new(MAX_CONNECTIONS, usize::MAX);
+    let long = ConnSlots::new(MAX_LONG, usize::MAX);
     std::thread::Builder::new()
         .name("idn-web".into())
         .spawn(move || {
@@ -174,7 +209,7 @@ fn serve_on(
                         // this machine's own). Over its address's cap, told so (without
                         // TLS: a TLS client can't read it).
                         let (total, each) = connection_caps(peer.ip());
-                        let leave = match slots.take_with(peer.ip(), total, each) {
+                        let slot = match slots.take_with(peer.ip(), total, each) {
                             Ok(slot) => slot,
                             Err(full) => {
                                 if full == Full::Address && tls.is_none() {
@@ -187,6 +222,11 @@ fn serve_on(
                                 continue;
                             }
                         };
+                        let mut place = Place {
+                            peer: peer.ip(),
+                            _slot: slot,
+                            long: long.clone(),
+                        };
                         let (tls, handler, gate, stop) =
                             (tls.clone(), handler.clone(), gate.clone(), stop.clone());
                         let started = std::thread::Builder::new()
@@ -194,10 +234,9 @@ fn serve_on(
                             .spawn(move || {
                                 // Counted out however it ends, a handler's panic included
                                 // (32 of those would have closed the panel for good).
-                                let _done = leave;
                                 let _ = connection(
                                     s,
-                                    peer.ip(),
+                                    &mut place,
                                     tls,
                                     &handler,
                                     large,
@@ -205,7 +244,7 @@ fn serve_on(
                                     &stop,
                                 );
                             });
-                        // (A thread that didn't start dropped its `leave` with it.)
+                        // (A thread that didn't start dropped its `place` with it.)
                         drop(started);
                     }
             }
@@ -213,7 +252,7 @@ fn serve_on(
             // `stop`) waited for.
             drop(listener);
             let end = Instant::now() + STOP_WAIT;
-            while slots.held() > 0 && Instant::now() < end {
+            while slots.held() + long.held() > 0 && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(20));
             }
         })
@@ -221,7 +260,7 @@ fn serve_on(
 
 fn connection(
     s: TcpStream,
-    peer: IpAddr,
+    place: &mut Place,
     tls: Option<Arc<rustls::ServerConfig>>,
     handler: &Handler,
     large: &'static [(&'static str, usize)],
@@ -240,10 +279,14 @@ fn connection(
         Some(cfg) => {
             let conn = rustls::ServerConnection::new(cfg).map_err(io::Error::other)?;
             let mut stream = rustls::StreamOwned::new(conn, s);
-            match read_request(&mut stream, peer, true, large, gate) {
+            match read_request(&mut stream, place.peer, true, large, gate) {
                 Ok(r) => {
+                    if long_poll(&r) {
+                        place.long_lived();
+                    }
                     let resp = handler(r);
                     if let Some((run, still)) = taken(&resp) {
+                        place.long_lived();
                         resp.write_upgrade(&mut stream)?;
                         let rustls::StreamOwned { conn, sock } = stream;
                         let plain = sock.s;
@@ -263,10 +306,14 @@ fn connection(
         }
         None => {
             let mut stream = s;
-            match read_request(&mut stream, peer, false, large, gate) {
+            match read_request(&mut stream, place.peer, false, large, gate) {
                 Ok(r) => {
+                    if long_poll(&r) {
+                        place.long_lived();
+                    }
                     let resp = handler(r);
                     if let Some((run, still)) = taken(&resp) {
+                        place.long_lived();
                         resp.write_upgrade(&mut stream)?;
                         let plain = stream.s;
                         plain.set_read_timeout(Some(events::TICK))?;
@@ -602,5 +649,170 @@ mod tests {
         assert_eq!(slots.held(), MAX_CONNECTIONS);
         drop((held, own));
         assert_eq!(slots.held(), 0);
+    }
+
+    #[test]
+    fn long_lived_connections_leave_the_short_ones_their_places() {
+        let peer: IpAddr = "192.0.2.7".parse().unwrap();
+        let slots = ConnSlots::new(MAX_CONNECTIONS, usize::MAX);
+        let long = ConnSlots::new(MAX_LONG, usize::MAX);
+        let place = || {
+            let (t, e) = connection_caps(peer);
+            let slot = slots.take_with(peer, t, e).ok()?;
+            Some(Place {
+                peer,
+                _slot: slot,
+                long: long.clone(),
+            })
+        };
+        // More panels than an address has short places: none is refused.
+        let open: Vec<_> = (0..MAX_LONG_PER_ADDRESS)
+            .map(|_| {
+                let mut p = place().expect("a short place");
+                p.long_lived();
+                p
+            })
+            .collect();
+        assert_eq!((slots.held(), long.held()), (0, MAX_LONG_PER_ADDRESS));
+        // One more keeps its short place.
+        let mut more = place().unwrap();
+        more.long_lived();
+        assert_eq!((slots.held(), long.held()), (1, MAX_LONG_PER_ADDRESS));
+        drop((open, more));
+        assert_eq!((slots.held(), long.held()), (0, 0));
+        // What is a long poll.
+        let get = |t: &str| read(format!("GET {t} HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
+        assert!(long_poll(&get("/api/v1/state?after=12")));
+        assert!(!long_poll(&get("/api/v1/state")));
+    }
+
+    /// A server on loopback with `handler`: its address, and what stops it.
+    fn on_loopback(handler: Handler) -> (std::net::SocketAddr, Arc<AtomicBool>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        serve(l, None, handler, stop.clone()).unwrap();
+        (at, stop)
+    }
+
+    /// The answer to a request of these lines (the first, then the headers) and `body`.
+    fn ask(at: std::net::SocketAddr, lines: &[&str], body: &str) -> String {
+        let mut s = TcpStream::connect(at).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let head = lines.join("\r\n");
+        write!(s, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    /// A panel on 127.0.0.1 handles nothing that names another host (a web page whose name
+    /// was made to point there), nor what names none.
+    #[test]
+    fn a_loopback_server_refuses_another_host() {
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = handled.clone();
+        let (at, stop) = on_loopback(Arc::new(move |_| {
+            n.fetch_add(1, Ordering::SeqCst);
+            Response::json("{}")
+        }));
+        let get = "GET / HTTP/1.1";
+        let evil = format!("Host: evil.example:{}", at.port());
+        let r = ask(at, &[get, &evil], "");
+        assert!(r.starts_with("HTTP/1.1 421 "), "{r}");
+        let r = ask(at, &[get], "");
+        assert!(r.starts_with("HTTP/1.1 421 "), "{r}");
+        assert_eq!(handled.load(Ordering::SeqCst), 0);
+        let r = ask(at, &[get, &format!("Host: {at}")], "");
+        assert!(r.starts_with("HTTP/1.1 200 "), "{r}");
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    /// A push channel opened with a login ends soon after its logout, by itself; one of
+    /// another login goes on.
+    #[test]
+    fn an_open_channel_ends_with_its_session() {
+        let gate =
+            crate::PasswordGate::new("open sesame", Duration::from_secs(60), "t_cookie", "X-Test")
+                .unwrap();
+        let commands = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = commands.clone();
+        let (at, stop) = on_loopback(Arc::new(move |r| {
+            crate::lan::front(Some(&gate), r, &|_| {}, |r, _| {
+                let n = n.clone();
+                Response::websocket(&r, move |ws| {
+                    events::run(
+                        ws,
+                        || Vec::<String>::new().into(),
+                        |_| {
+                            n.fetch_add(1, Ordering::SeqCst);
+                            None
+                        },
+                    )
+                })
+            })
+        }));
+        let host = format!("Host: {at}");
+        let login = || {
+            let lines = ["POST /api/v1/login HTTP/1.1", &host, "X-Test: 1"];
+            let r = ask(at, &lines, r#"{"password":"open sesame"}"#);
+            let set = r.lines().find_map(|l| l.strip_prefix("Set-Cookie: "));
+            let cookie = set.unwrap_or_else(|| panic!("{r}")).split(';').next();
+            format!("Cookie: {}", cookie.unwrap())
+        };
+        let open = |cookie: &str| {
+            let mut s = TcpStream::connect(at).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(
+                s,
+                "GET /api/v1/events HTTP/1.1\r\n{host}\r\n{cookie}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            )
+            .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut b = [0u8; 1];
+                s.read_exact(&mut b).unwrap();
+                head.push(b[0]);
+            }
+            assert!(head.starts_with(b"HTTP/1.1 101 "));
+            s
+        };
+        // A text message `{}` (masked with zeros, as a client must mask).
+        let command = |s: &mut TcpStream| {
+            let _ = s.write_all(&[0x81, 0x82, 0, 0, 0, 0, b'{', b'}']);
+        };
+        let ran = |n: usize| {
+            idn_common::testing::wait_for("the command", Duration::from_secs(5), || {
+                commands.load(Ordering::SeqCst) == n
+            });
+        };
+        let (cookie, other) = (login(), login());
+        let (mut s, mut kept) = (open(&cookie), open(&other));
+        command(&mut s);
+        ran(1);
+        let lines = ["POST /api/v1/logout HTTP/1.1", &host, "X-Test: 1", &cookie];
+        let r = ask(at, &lines, "");
+        assert!(r.starts_with("HTTP/1.1 200 "), "{r}");
+        // (Looked at about once a second; long before the channel's quiet limit.)
+        let since = Instant::now();
+        let end = s.read_to_end(&mut Vec::new());
+        let waited = matches!(&end, Err(e) if matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        assert!(
+            !waited && since.elapsed() < Duration::from_secs(8),
+            "still open after {:?}: {end:?}",
+            since.elapsed()
+        );
+        command(&mut s);
+        command(&mut kept);
+        ran(2);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(commands.load(Ordering::SeqCst), 2, "one of a login ended");
+        stop.store(true, Ordering::Relaxed);
     }
 }

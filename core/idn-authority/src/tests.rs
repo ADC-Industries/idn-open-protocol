@@ -1,6 +1,7 @@
 //! Tests of the site authority.
 
 use super::*;
+use std::io::Write as _;
 
 /// A machine's alert as its Node sends it: the event's name and fields apart from the
 /// text, control characters gone, fields that are no JSON object left out.
@@ -53,6 +54,122 @@ fn alerts_wait_for_who_takes_them() {
     let got = got.lock_ok();
     assert_eq!(got.len(), 1001);
     assert_eq!((got[0], got[999], got[1000]), (1, 1000, 5000));
+}
+
+/// An alert sent again (its Node lost the connection it went on) is told once; another
+/// machine's of the same id, and those without one, are told each time.
+#[test]
+fn an_alert_sent_again_is_told_once() {
+    let to = alerts::Alerts::default();
+    let got: Arc<Mutex<Vec<String>>> = Arc::default();
+    let taken = got.clone();
+    to.set(Arc::new(move |a: MachineAlert| {
+        taken.lock_ok().push(a.fingerprint);
+    }));
+    let m = Element::new("idn_node_alert")
+        .with_attr("id", "0a")
+        .with_text("t");
+    assert!(!to.known("abc", &m));
+    to.take("abc", &m);
+    assert!(to.known("abc", &m) && !to.known("def", &m));
+    to.take("abc", &m);
+    to.take("def", &m);
+    let plain = Element::new("idn_node_alert").with_text("t");
+    to.take("ghi", &plain);
+    to.take("ghi", &plain);
+    assert_eq!(*got.lock_ok(), ["abc", "def", "ghi", "ghi"]);
+}
+
+/// One sent again to a Site Manager that was restarted meanwhile is known too; a machine's
+/// oldest ids are let go of, in the file as in memory.
+#[test]
+fn an_alert_sent_again_over_a_restart_is_told_once() {
+    let dir = idn_common::testing::TempDir::new("auth-alert-ids");
+    let alert = |id: &str| {
+        Element::new("idn_node_alert")
+            .with_attr("id", id)
+            .with_text("t")
+    };
+    let count = |to: &alerts::Alerts| {
+        let got: Arc<Mutex<Vec<String>>> = Arc::default();
+        let taken = got.clone();
+        to.set(Arc::new(move |a: MachineAlert| {
+            taken.lock_ok().push(a.fingerprint);
+        }));
+        got
+    };
+    let to = alerts::Alerts::kept_in(&dir);
+    let got = count(&to);
+    for k in 0..450 {
+        to.take("abc", &alert(&format!("{k:04x}")));
+    }
+    to.take("def", &alert("0001"));
+    // (Held while this runs only: it can't be a line's word.)
+    to.take("def", &alert("a b"));
+    assert_eq!(got.lock_ok().len(), 452);
+    drop(to);
+    let to = alerts::Alerts::kept_in(&dir);
+    let got = count(&to);
+    assert!(to.known("abc", &alert("01c1")) && to.known("def", &alert("0001")));
+    assert!(!to.known("abc", &alert("0001")) && !to.known("def", &alert("01c1")));
+    assert!(!to.known("def", &alert("a b")));
+    to.take("abc", &alert("01c1"));
+    to.take("abc", &alert("new"));
+    assert_eq!(*got.lock_ok(), ["abc"]);
+    // Written whole at the start: the 400 newest of one, the one of the other.
+    let kept = std::fs::read_to_string(dir.join("alert-ids")).unwrap();
+    assert_eq!(kept.lines().count(), 402, "{kept}");
+}
+
+/// An alert that came over a machine's link is that machine's, whatever it says of itself,
+/// and taken once; over the machine's notice rate it isn't taken, and is once there is room;
+/// another machine has its own.
+#[test]
+fn an_alert_over_the_link_is_taken_once_at_the_machines_rate() {
+    let dir = idn_common::testing::TempDir::new("auth-alert-link");
+    let a = authority_on(&dir, Arc::default());
+    let got: Arc<Mutex<Vec<MachineAlert>>> = Arc::default();
+    let g = got.clone();
+    a.set_alerts(move |m| g.lock_ok().push(m));
+    let alert = |id: &str| {
+        Element::new("idn_node_alert")
+            .with_attr("id", id)
+            .with_attr("fingerprint", "def")
+            .with_text("t")
+    };
+    assert!(a.take_alert("abc", &alert("first")));
+    let over = (0..1000)
+        .map(|k| k.to_string())
+        .find(|id| !a.take_alert("abc", &alert(id)))
+        .expect("the rate reached");
+    let taken = got.lock_ok().len();
+    assert!(taken >= 20, "{taken}");
+    assert!(got.lock_ok().iter().all(|m| m.fingerprint == "abc"));
+    // Sent again: answered as taken, and not told again, over the rate too.
+    assert!(a.take_alert("abc", &alert("first")));
+    assert_eq!(got.lock_ok().len(), taken);
+    assert!(a.take_alert("def", &alert("first")));
+    idn_common::testing::wait_for("room again", Duration::from_secs(10), || {
+        a.take_alert("abc", &alert(&over))
+    });
+    assert_eq!(got.lock_ok().len(), taken + 2);
+}
+
+/// An application whose code panics over one alert gets the machine's next ones.
+#[test]
+fn an_alert_that_panics_is_lost_alone() {
+    let to = alerts::Alerts::default();
+    let got: Arc<Mutex<Vec<String>>> = Arc::default();
+    let taken = got.clone();
+    to.set(Arc::new(move |a: MachineAlert| {
+        assert!(a.text != "bad", "as asked");
+        taken.lock_ok().push(a.text);
+    }));
+    for text in ["bad", "good"] {
+        let m = Element::new("idn_node_alert").with_text(text);
+        to.tell(MachineAlert::read("abc", &m));
+    }
+    assert_eq!(*got.lock_ok(), ["good"]);
 }
 
 /// One machine's alert that takes long to be taken holds up nobody else: another machine's is
@@ -113,10 +230,10 @@ fn a_passphrase_proof_is_good_once_and_for_its_own_name() {
     let dir = idn_common::testing::TempDir::new("auth-proof");
     let a = Authority::open(AuthorityConfig {
         state_dir: dir.to_path_buf(),
-        passphrase: Some("St Mark".into()),
+        passphrase: Some("St Mark's AV team".into()),
     })
     .unwrap();
-    let site = idn_open_protocol::secure::SiteKey::from_passphrase("St Mark").unwrap();
+    let site = idn_open_protocol::secure::SiteKey::from_passphrase("St Mark's AV team").unwrap();
     let ca = a.0.ca.key().spki();
     let dev = KeyFile::generate().unwrap();
     let spki = dev.spki();
@@ -706,6 +823,52 @@ fn options_kept_elsewhere_are_not_held_up_by_one_device() {
     });
 }
 
+/// A store that is slow to read holds nobody up: the options are read meanwhile, and one
+/// changed meanwhile is not lost to an older document there. The devices' names are looked
+/// up with the options' lock free.
+#[test]
+fn a_store_being_read_doesnt_hold_the_options() {
+    use idn_open_protocol::trust::options::{OptionScope, OptionsStore, SiteOptions};
+    struct Slow {
+        authority: Authority,
+        doc: SiteOptions,
+        saved: Mutex<Option<SiteOptions>>,
+    }
+    impl OptionsStore for Slow {
+        fn load(&self) -> io::Result<Option<SiteOptions>> {
+            assert!(self.authority.0.options.try_lock().is_ok(), "held up");
+            assert!(self.authority.0.lists.try_lock().is_ok(), "held up");
+            // (Two changes: newer than the one kept here.)
+            for v in ["70", "75"] {
+                self.authority
+                    .set_option(&OptionScope::Site, "quality", v)?;
+            }
+            Ok(Some(self.doc.clone()))
+        }
+        fn save(&self, doc: &SiteOptions) -> io::Result<()> {
+            *self.saved.lock_ok() = Some(doc.clone());
+            Ok(())
+        }
+    }
+    let dir = idn_common::testing::TempDir::new("auth-options-slow");
+    let a = Authority::open(AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: None,
+    })
+    .unwrap();
+    let mut doc = a.options();
+    doc.set(&OptionScope::Site, "quality", "80", "").unwrap();
+    let store = Arc::new(Slow {
+        authority: a.clone(),
+        doc,
+        saved: Mutex::default(),
+    });
+    a.keep_options_in(store.clone()).unwrap();
+    let kept = a.options();
+    assert!(kept.to_xml().contains("75"), "{}", kept.to_xml());
+    assert_eq!(store.saved.lock_ok().as_ref(), Some(&kept));
+}
+
 #[test]
 fn a_crl_is_pushed_even_when_its_number_cannot_be_written() {
     let dir = idn_common::testing::TempDir::new("auth-crl-unwritable");
@@ -785,7 +948,7 @@ fn a_command_goes_to_a_nodes_newest_session() {
     {
         let mut st = a.0.sessions.lock_ok();
         for c in [7, 8] {
-            let report = Element::new(idn_open_protocol::node::report::ELEMENT);
+            let report = Arc::new(Element::new(idn_open_protocol::node::report::ELEMENT));
             st.node_reports
                 .insert(c, (fp.into(), report, Instant::now(), None));
         }
@@ -1074,7 +1237,7 @@ fn authority_on(dir: &std::path::Path, lists: Arc<FailingLists>) -> Authority {
 }
 
 /// An approved machine that can't be kept isn't on the site: not listed, and its request
-/// told as cancelled. The same by token; once the store is back it joins.
+/// told as failed, with why. The same by token; once the store is back it joins.
 #[test]
 fn a_join_that_cannot_be_kept_leaves_no_machine() {
     let dir = idn_common::testing::TempDir::new("auth-join-unkept");
@@ -1096,9 +1259,15 @@ fn a_join_that_cannot_be_kept_leaves_no_machine() {
     assert!(!a.has_active_certificate(&dev.fingerprint()));
     {
         let q = a.0.events.0.lock_ok();
-        let cancelled =
-            |e: &AuthorityEvent| matches!(e, AuthorityEvent::JoinCancelled(i) if *i == id);
-        assert!(q.iter().any(cancelled));
+        let failed = |e: &AuthorityEvent| {
+            matches!(e, AuthorityEvent::JoinFailed { id: i, fingerprint, reason, .. }
+                if *i == id && *fingerprint == dev.fingerprint() && !reason.is_empty())
+        };
+        assert!(q.iter().any(failed));
+        assert!(
+            !q.iter()
+                .any(|e| matches!(e, AuthorityEvent::JoinCancelled(_)))
+        );
         assert!(!q.iter().any(|e| matches!(e, AuthorityEvent::Approved(_))));
     }
     assert!(a.enrol_approved(&dev.spki(), "Cam", "app").is_err());
@@ -1106,6 +1275,72 @@ fn a_join_that_cannot_be_kept_leaves_no_machine() {
     fail(false);
     a.enrol_approved(&dev.spki(), "Cam", "app").unwrap();
     assert_eq!(a.devices().len(), 1);
+}
+
+/// A revocation that couldn't be written is written when it is asked again, and by itself
+/// once the store is back: opened again, the machine is still revoked.
+#[test]
+fn a_revocation_that_cannot_be_kept_is_kept_later() {
+    let dir = idn_common::testing::TempDir::new("auth-revoke-unkept");
+    let lists = Arc::new(FailingLists::default());
+    let a = authority_on(&dir, lists.clone());
+    let fail = |on| lists.fail.store(on, std::sync::atomic::Ordering::SeqCst);
+    let (one, two) = (KeyFile::generate().unwrap(), KeyFile::generate().unwrap());
+    for dev in [&one, &two] {
+        a.enrol_approved(&dev.spki(), "Cam", "app").unwrap();
+    }
+    fail(true);
+    assert!(a.revoke(&one.fingerprint()).is_err());
+    let again = a.revoke(&one.fingerprint()).unwrap_err();
+    assert_ne!(again.kind(), io::ErrorKind::NotFound, "{again}");
+    fail(false);
+    // (On a slow machine it was written by itself before this asks.)
+    if let Err(e) = a.revoke(&one.fingerprint()) {
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+    }
+    assert!(!a.0.lists.lock_ok().unsaved);
+    // The other by itself.
+    fail(true);
+    assert!(a.revoke(&two.fingerprint()).is_err());
+    fail(false);
+    let kept = || !a.0.lists.lock_ok().unsaved;
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        kept
+    ));
+    a.close();
+    drop(a);
+    let a = authority_on(&dir, lists.clone());
+    assert!(!a.has_active_certificate(&one.fingerprint()));
+    assert!(!a.has_active_certificate(&two.fingerprint()));
+}
+
+/// The authority opens though its CRL's number can't be written.
+#[test]
+fn the_authority_opens_with_a_crl_number_that_cannot_be_kept() {
+    let dir = idn_common::testing::TempDir::new("auth-crl-number");
+    let lists = Arc::new(FailingLists::default());
+    lists.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let a = authority_on(&dir, lists);
+    assert!(!a.crl_der().is_empty());
+}
+
+/// A crash report being written isn't listed.
+#[test]
+fn a_report_being_written_is_not_listed() {
+    let dir = idn_common::testing::TempDir::new("auth-reports");
+    let a = authority_on(&dir, Arc::default());
+    let mut m = Element::new("idn_node_crash").with_attr("name", "crash-1.txt");
+    m.text = "all of it".to_owned();
+    keep_report(&dir, "ab12", &m).unwrap();
+    std::fs::write(
+        dir.join("reports/ab12/crash-2.txt.1.2.0123456789abcdef.tmp"),
+        "cut",
+    )
+    .unwrap();
+    let all = a.crash_reports();
+    assert_eq!(all.len(), 1);
+    assert_eq!(a.crash_report("ab12", "crash-1.txt").unwrap(), "all of it");
 }
 
 /// A device that goes away as it is approved is on the site all the same, and told so.
@@ -1122,7 +1357,7 @@ fn an_approved_device_that_went_away_is_told_as_joined() {
     s.shutdown(std::net::Shutdown::Write).unwrap();
     let approved = "<idn_join_status state=\"approved\"/>";
     assert!(
-        a.finish_join(&mut s, &spki, "Cam", "app", approved, Some(1))
+        a.finish_join(&mut s, &spki, "Cam", "app", approved, join::How::Asked(1))
             .is_err()
     );
     drop(c);
@@ -1158,6 +1393,40 @@ fn a_missing_ca_key_beside_listed_machines_stops_the_authority() {
     let e = Authority::open(cfg()).expect_err("no new CA");
     assert!(e.to_string().contains("CA key is missing"), "{e}");
     assert!(!dir.join("ca.key").exists());
+}
+
+/// Request ids begin elsewhere at every start, and stay exact as JSON numbers: one from an
+/// event of the run before is nobody's now.
+#[test]
+fn request_ids_are_not_given_again_after_a_restart() {
+    let dir = idn_common::testing::TempDir::new("auth-request-ids");
+    let cfg = || AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: None,
+    };
+    let first = |a: &Authority| {
+        let (join, key) = (
+            a.0.joins.lock_ok().next_id,
+            a.0.keys.lock_ok().next_key_request,
+        );
+        for id in [join, key] {
+            assert!(
+                id > 0 && id < (1 << 49) && id.to_string().len() < 16,
+                "{id}"
+            );
+        }
+        (join, key)
+    };
+    let a = Authority::open(cfg()).unwrap();
+    let before = first(&a);
+    drop(a);
+    let a = Authority::open(cfg()).unwrap();
+    let after = first(&a);
+    // (Two starts within a thousand of each other: one in two trillion.)
+    assert!(before.0.abs_diff(after.0) > 1000);
+    assert!(before.1.abs_diff(after.1) > 1000);
+    let e = a.approve(before.0, None).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
 }
 
 /// Settings for a Node with no trust connection go over the link the application gave;
@@ -1233,11 +1502,587 @@ fn settings_for_a_node_on_the_link_alone_go_there() {
         9,
         (
             "on-link".into(),
-            Element::new(idn_open_protocol::node::report::ELEMENT).with_attr("name", "On the LAN"),
+            Arc::new(
+                Element::new(idn_open_protocol::node::report::ELEMENT)
+                    .with_attr("name", "On the LAN"),
+            ),
             Instant::now(),
             None,
         ),
     );
     let r = a.node_report_now("on-link", t).unwrap();
     assert_eq!(r.report.attr("name"), Some("On the LAN"));
+}
+
+const HELLO: &str = r#"<idn_trust version="2"/>"#;
+
+/// A trust connection to `a` with its hello said, and the authority's thread.
+fn greeted(a: &Authority) -> (TcpStream, std::thread::JoinHandle<()>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let (s, _) = l.accept().unwrap();
+    let a2 = a.clone();
+    let t = std::thread::spawn(move || a2.serve_hello(s, HELLO));
+    assert_eq!(heard(&mut c).name, "idn_trust_ok");
+    (c, t)
+}
+
+/// The next message.
+fn heard(c: &mut TcpStream) -> Element {
+    proto::recv_into(c, &mut Vec::new(), proto::MAX_MESSAGE)
+        .unwrap()
+        .expect("open")
+}
+
+/// The next message named `name`, the others passed over.
+fn heard_named(c: &mut TcpStream, name: &str) -> Element {
+    loop {
+        let m = heard(c);
+        if m.name == name {
+            return m;
+        }
+    }
+}
+
+/// An enrolled device's TLS connection, opened with `start`, and the authority's thread.
+fn device_tls(
+    a: &Authority,
+    key: &KeyFile,
+    cert: &[u8],
+    start: &str,
+) -> (TcpStream, std::thread::JoinHandle<()>) {
+    let (mut c, t) = greeted(a);
+    proto::send(&mut c, start).unwrap();
+    assert_eq!(heard(&mut c).name, "idn_starttls_ok");
+    let creds = Arc::new(DeviceCreds {
+        key: key.clone(),
+        cert_der: cert.to_vec(),
+        anchor: Arc::new(Anchor::new(a.ca_der()).unwrap()),
+    });
+    let config = creds
+        .client_config_for(proto::TRUST_ALPN, Some("authority"))
+        .unwrap();
+    let conn =
+        rustls::ClientConnection::new(Arc::new(config), "idn-site".try_into().unwrap()).unwrap();
+    let tls = idn_open_protocol::secure::wrap(c, rustls::Connection::Client(conn)).unwrap();
+    tls.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    (tls, t)
+}
+
+/// A device can't join as the authority itself: a certificate of that kind would let it
+/// stand in for the Site Manager before every machine of the site.
+#[test]
+fn a_device_never_gets_an_authoritys_certificate() {
+    let dir = idn_common::testing::TempDir::new("auth-kind");
+    let a = Authority::open(AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: Some("St Mark's AV team".into()),
+    })
+    .unwrap();
+    let site = SiteKey::from_passphrase("St Mark's AV team").unwrap();
+    let ca = a.0.ca.key().spki();
+    let dev = KeyFile::generate().unwrap();
+    let at = idn_common::epoch::secs();
+    let mac = site.join_mac2(&dev.spki(), &ca, "Cam", "authority", at);
+    let (mut c, t) = greeted(&a);
+    let join = Element::new("idn_join")
+        .with_attr("name", "Cam")
+        .with_attr("kind", "authority")
+        .with_attr("key", &b64(&dev.spki()))
+        .with_attr("psk_at", &at.to_string())
+        .with_attr("psk_mac2", &b64(&mac));
+    proto::send(&mut c, &join.to_xml()).unwrap();
+    assert_eq!(heard(&mut c).attr("state"), Some("approved"));
+    let by_passphrase = heard_named(&mut c, "idn_cert")
+        .attr("cert")
+        .and_then(unb64)
+        .unwrap();
+    drop(c);
+    let _ = t.join();
+    // And one approved in another way (a token's).
+    let other = KeyFile::generate().unwrap();
+    let (by_token, _) = a.enrol_approved(&other.spki(), "Two", "authority").unwrap();
+    for cert in [by_passphrase, by_token] {
+        assert_eq!(a.0.anchor.verify(&cert).unwrap().kind, "app");
+    }
+    assert_eq!(a.devices().len(), 2);
+    assert!(a.devices().iter().all(|d| d.kind == "app"));
+}
+
+/// A good code is not enough: the device proves that it holds the key it joins with.
+/// Someone with a code could otherwise join with another machine's public key.
+#[test]
+fn a_typed_code_without_the_keys_proof_is_a_wrong_try() {
+    use idn_open_protocol::trust::join_code::DeviceSide;
+    let dir = idn_common::testing::TempDir::new("auth-code-proof");
+    let a = Authority::open(AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: None,
+    })
+    .unwrap();
+    a.set_join_mode(idn_open_protocol::trust::JoinMode::CodeOrApproval)
+        .unwrap();
+    let ca = a.0.ca.key().spki();
+    let dev = KeyFile::generate().unwrap();
+    let stranger = KeyFile::generate().unwrap();
+    let code = a.issue_join_code("test").unwrap().code;
+    for (signer, want) in [
+        (None, "wrong_code"),
+        (Some(&stranger), "wrong_code"),
+        (Some(&dev), "approved"),
+    ] {
+        let side = DeviceSide::new(&code, &dev.spki(), &ca);
+        let (mut c, t) = greeted(&a);
+        let join = Element::new("idn_join")
+            .with_attr("name", "Lobby")
+            .with_attr("kind", "app")
+            .with_attr("key", &b64(&dev.spki()))
+            .with_attr("nd", &b64(&side.nd))
+            .with_attr("pake", &b64(&side.x));
+        proto::send(&mut c, &join.to_xml()).unwrap();
+        let m = heard(&mut c);
+        assert_eq!(m.name, "idn_code_challenge");
+        let na = m.attr("na").and_then(unb64).unwrap();
+        let of = |r: &Element, k: &str| r.attr(k).and_then(unb64).unwrap();
+        let runs: Vec<_> = m
+            .children_named("run")
+            .map(|r| (of(r, "y"), of(r, "confirm")))
+            .collect();
+        // The code itself is right each time.
+        let confirm = side
+            .check(&dev.spki(), &ca, "Lobby", "app", &na, &runs)
+            .unwrap();
+        let mut reply = Element::new("idn_code_confirm").with_attr("confirm", &b64(&confirm));
+        if let Some(k) = signer {
+            let proof = proto::join_proof(&dev.spki(), &ca, &na, &side.nd);
+            reply = reply.with_attr("sig", &b64(&k.sign(&proof).unwrap()));
+        }
+        proto::send(&mut c, &reply.to_xml()).unwrap();
+        assert_eq!(heard(&mut c).attr("state"), Some(want));
+        assert_eq!(a.devices().is_empty(), want != "approved");
+        drop(c);
+        let _ = t.join();
+    }
+}
+
+/// Where every machine types a code and is approved, the site's passphrase alone lets
+/// nobody in.
+#[test]
+fn a_passphrase_doesnt_skip_code_and_approval() {
+    let dir = idn_common::testing::TempDir::new("auth-both");
+    let a = Authority::open(AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: Some("St Mark's AV team".into()),
+    })
+    .unwrap();
+    let site = SiteKey::from_passphrase("St Mark's AV team").unwrap();
+    let dev = KeyFile::generate().unwrap();
+    let at = idn_common::epoch::secs();
+    let mac = site.join_mac2(&dev.spki(), &a.0.ca.key().spki(), "Cam", "app", at);
+    let join = Element::new("idn_join")
+        .with_attr("name", "Cam")
+        .with_attr("kind", "app")
+        .with_attr("key", &b64(&dev.spki()))
+        .with_attr("psk_at", &at.to_string())
+        .with_attr("psk_mac2", &b64(&mac));
+    a.set_join_mode(idn_open_protocol::trust::JoinMode::CodeAndApproval)
+        .unwrap();
+    assert_eq!(join_state(&a, &join), "code_needed");
+    assert!(a.devices().is_empty());
+    // The proof was good: the same one is taken in another mode.
+    a.set_join_mode(idn_open_protocol::trust::JoinMode::CodeOrApproval)
+        .unwrap();
+    assert_eq!(join_state(&a, &join), "approved");
+}
+
+/// An authority in `dir` with this passphrase.
+fn with_passphrase(dir: &std::path::Path, passphrase: &str) -> Authority {
+    Authority::open(AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: Some(passphrase.into()),
+    })
+    .unwrap()
+}
+
+/// The key of the passphrase `p`.
+fn site_key(p: &str) -> Arc<SiteKey> {
+    SiteKey::from_passphrase(p).unwrap()
+}
+
+/// A new device's join with a proof made with the passphrase of `site`.
+fn proved_join(a: &Authority, site: &SiteKey, name: &str) -> (KeyFile, Element) {
+    let dev = KeyFile::generate().unwrap();
+    let at = idn_common::epoch::secs();
+    let mac = site.join_mac2(&dev.spki(), &a.0.ca.key().spki(), name, "app", at);
+    let join = Element::new("idn_join")
+        .with_attr("name", name)
+        .with_attr("kind", "app")
+        .with_attr("key", &b64(&dev.spki()))
+        .with_attr("psk_at", &at.to_string())
+        .with_attr("psk_mac2", &b64(&mac));
+    (dev, join)
+}
+
+/// The authority's answer to `join` as if it came from `from` (its first message).
+fn join_from(a: &Authority, join: &Element, from: [u8; 4]) -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (mut s, _) = l.accept().unwrap();
+    let _ = a.join(&mut s, join, Some(IpAddr::from(from)));
+    drop(s);
+    proto::recv_into(&mut c, &mut Vec::new(), proto::MAX_PLAIN)
+        .unwrap()
+        .and_then(|e| e.attr("state").map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// A revoked machine that knows the passphrase doesn't come back with a new key: the
+/// passphrase alone lets nobody join, also after a restart, until it is changed.
+#[test]
+fn a_revocation_stops_joins_by_passphrase_until_it_is_changed() {
+    let dir = idn_common::testing::TempDir::new("auth-passphrase-spent");
+    let (old, new) = ("St Mark's AV team", "St Mark's new AV team");
+    let old_key = site_key(old);
+    let a = with_passphrase(&dir, old);
+    let (dev, join) = proved_join(&a, &old_key, "Cam");
+    assert_eq!(join_state(&a, &join), "approved");
+    assert_eq!(a.passphrase_joins(), PassphraseJoins::On);
+    a.revoke(&dev.fingerprint()).unwrap();
+    assert_eq!(a.passphrase_joins(), PassphraseJoins::Stopped);
+    let (_, again) = proved_join(&a, &old_key, "Cam");
+    assert_eq!(join_state(&a, &again), "closed", "a new key of its own");
+    let stopped = a.0.events.0.lock_ok().iter().any(|e| {
+        matches!(e, AuthorityEvent::PassphraseStopped { name, fingerprint }
+            if name == "Cam" && *fingerprint == dev.fingerprint())
+    });
+    assert!(stopped, "the operator is told");
+    drop(a);
+    let a = with_passphrase(&dir, old);
+    let (_, again) = proved_join(&a, &old_key, "Cam");
+    assert_eq!(join_state(&a, &again), "closed", "after a restart");
+    drop(a);
+    // Changed: joins by it work again, and the old one stays spent.
+    let a = with_passphrase(&dir, new);
+    assert_eq!(a.passphrase_joins(), PassphraseJoins::On);
+    let (_, join) = proved_join(&a, &site_key(new), "Hall");
+    assert_eq!(join_state(&a, &join), "approved");
+    drop(a);
+    let a = with_passphrase(&dir, old);
+    assert_eq!(a.passphrase_joins(), PassphraseJoins::Stopped);
+}
+
+/// A machine that left and is then denied knows the passphrase as well; a key the site
+/// never enrolled stops nothing.
+#[test]
+fn denying_a_machine_that_left_stops_joins_by_passphrase() {
+    let dir = idn_common::testing::TempDir::new("auth-passphrase-left");
+    let a = with_passphrase(&dir, "St Mark's AV team");
+    let stranger = KeyFile::generate().unwrap().fingerprint();
+    a.deny_fingerprints(&[&stranger]).unwrap();
+    assert_eq!(a.passphrase_joins(), PassphraseJoins::On);
+    let (dev, join) = proved_join(&a, &site_key("St Mark's AV team"), "Cam");
+    assert_eq!(join_state(&a, &join), "approved");
+    a.leave(&dev.fingerprint()).unwrap();
+    a.deny_fingerprints(&[&dev.fingerprint()]).unwrap();
+    assert_eq!(a.passphrase_joins(), PassphraseJoins::Stopped);
+}
+
+/// Wrong proofs are counted by address: past the limit even a right one from there isn't
+/// taken, one from elsewhere is, and it is told once.
+#[test]
+fn wrong_passphrase_proofs_from_one_address_are_limited() {
+    let dir = idn_common::testing::TempDir::new("auth-passphrase-guess");
+    let right = "St Mark's AV team";
+    let a = with_passphrase(&dir, right);
+    let guess = site_key("a wrong passphrase");
+    for k in 0..idn_open_protocol::trust::codes::ADDRESS_FAILS {
+        let (_, wrong) = proved_join(&a, &guess, &format!("Cam {k}"));
+        assert_eq!(join_from(&a, &wrong, [192, 0, 2, 1]), "closed");
+    }
+    let (_, good) = proved_join(&a, &site_key(right), "Hall");
+    assert_eq!(join_from(&a, &good, [192, 0, 2, 1]), "closed");
+    let told =
+        a.0.events
+            .0
+            .lock_ok()
+            .iter()
+            .filter(|e| matches!(e, AuthorityEvent::PassphraseWrong { .. }))
+            .count();
+    assert_eq!(told, 1);
+    assert_eq!(join_from(&a, &good, [192, 0, 2, 2]), "approved");
+}
+
+/// Guesses spread over many addresses are limited together.
+#[test]
+fn wrong_passphrase_proofs_are_limited_in_all() {
+    let mut f = join::ProofFails::default();
+    let addr = |k: usize| Some(IpAddr::from([10, 0, (k / 200) as u8, (k % 200) as u8]));
+    for k in 0..join::MAX_WRONG_PROOFS {
+        assert!(!f.limited(addr(k), 1000), "{k}");
+        f.note(addr(k), 1000);
+    }
+    let fresh = Some(IpAddr::from([192, 0, 2, 1]));
+    assert!(f.limited(fresh, 1000));
+    assert!(!f.limited(fresh, 1000 + 600), "ten minutes later");
+}
+
+/// A join by passphrase is told as such, just before the device is told as approved; one
+/// by another way isn't.
+#[test]
+fn a_join_by_passphrase_is_told_as_such() {
+    let dir = idn_common::testing::TempDir::new("auth-passphrase-told");
+    let a = with_passphrase(&dir, "St Mark's AV team");
+    let (dev, join) = proved_join(&a, &site_key("St Mark's AV team"), "Cam");
+    assert_eq!(join_state(&a, &join), "approved");
+    let other = KeyFile::generate().unwrap();
+    a.enrol_approved(&other.spki(), "Hall", "app").unwrap();
+    let q = a.0.events.0.lock_ok();
+    let used: Vec<usize> = (0..q.len())
+        .filter(|&i| matches!(q[i], AuthorityEvent::PassphraseUsed { .. }))
+        .collect();
+    let [at] = used[..] else {
+        panic!("told {} times", used.len())
+    };
+    assert!(
+        matches!(&q[at], AuthorityEvent::PassphraseUsed { fingerprint, .. }
+        if *fingerprint == dev.fingerprint())
+    );
+    assert!(matches!(&q[at + 1], AuthorityEvent::Approved(d)
+        if d.fingerprint == dev.fingerprint()));
+}
+
+/// One host repeating join requests with keys of its own fills its few places in the list,
+/// not everybody's: the oldest stay, and another address is still asked about.
+#[test]
+fn one_address_cannot_bury_the_other_join_requests() {
+    let dir = idn_common::testing::TempDir::new("auth-pending-cap");
+    let a = authority_on(&dir, Arc::default());
+    let ca = a.0.ca.key().spki();
+    let ask = |name: &str, from: [u8; 4]| {
+        let spki = KeyFile::generate().unwrap().spki();
+        a.ask_operator(
+            &join::Joiner {
+                spki: &spki,
+                ca_spki: &ca,
+                name_sent: name,
+                kind_sent: "app",
+                name,
+                kind: "app",
+                fp: name,
+                peer: Some(IpAddr::from(from)),
+            },
+            "000000".into(),
+            false,
+        )
+    };
+    let bad = [192, 0, 2, 1];
+    let first: Vec<u64> = (0..MAX_WAITING_EACH)
+        .map(|k| ask(&format!("Bad {k}"), bad).unwrap())
+        .collect();
+    assert!(ask("Bad again", bad).is_none());
+    assert!(ask("The real one", [192, 0, 2, 2]).is_some());
+    let ids: Vec<u64> = a.pending().iter().map(|r| r.id).collect();
+    assert_eq!(ids.len(), MAX_WAITING_EACH + 1);
+    assert!(first.iter().all(|id| ids.contains(id)), "the oldest stay");
+    // And in all, however many addresses ask.
+    for k in 0..100u8 {
+        ask("Bad", [198, 51, 100, k]);
+    }
+    assert_eq!(a.pending().len(), MAX_WAITING);
+}
+
+/// Connections that never say who they are hold only so many places from one address, and
+/// give them back when they end.
+#[test]
+fn unknown_connections_from_one_address_are_limited() {
+    let dir = idn_common::testing::TempDir::new("auth-joining-places");
+    let a = authority_on(&dir, Arc::default());
+    let (one, two) = (IpAddr::from([192, 0, 2, 1]), IpAddr::from([192, 0, 2, 2]));
+    let mut held: Vec<_> = (0..MAX_JOINING_EACH)
+        .map(|_| a.joining_place(one).unwrap())
+        .collect();
+    assert!(a.joining_place(one).is_none());
+    assert!(a.joining_place(two).is_some());
+    held.pop();
+    assert!(a.joining_place(one).is_some());
+}
+
+/// A machine revoked while connected is served nothing more, from the moment it is off
+/// the list, before its connection is closed: no alert taken, no endpoint listed.
+#[test]
+fn a_device_revoked_while_connected_is_served_nothing_more() {
+    let dir = idn_common::testing::TempDir::new("auth-revoked-session");
+    let a = authority_on(&dir, Arc::default());
+    let told: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let g = told.clone();
+    a.0.alerts
+        .set(Arc::new(move |m: MachineAlert| g.lock_ok().push(m.at)));
+    let dev = KeyFile::generate().unwrap();
+    let (cert, d) = a.enrol_approved(&dev.spki(), "Booth", "app").unwrap();
+    let (mut tls, t) = device_tls(&a, &dev, &cert, "<idn_starttls/>");
+    let say = |tls: &mut TcpStream, at: &str| {
+        let endpoint = Element::new("idn_endpoint").with_attr("port", "29000");
+        let alert = Element::new("idn_node_alert").with_attr("at", at);
+        // (Closed by the first, the second may find nobody there.)
+        let _ = proto::send(tls, &endpoint.to_xml());
+        let _ = proto::send(tls, &alert.with_text("x").to_xml());
+    };
+    say(&mut tls, "1");
+    idn_common::testing::wait_for("its alert", Duration::from_secs(10), || {
+        *told.lock_ok() == [1]
+    });
+    assert_eq!(a.0.sessions.lock_ok().endpoints.len(), 1);
+    // The notice held up (its connection busy): off the list, not yet closed.
+    let w = a.0.sessions.lock_ok().online[0].2.clone();
+    let held = w.lock_ok();
+    let (a2, fp) = (a.clone(), d.fingerprint.clone());
+    let ending = std::thread::spawn(move || a2.end_sessions(&fp, Some("<idn_revoked/>")));
+    idn_common::testing::wait_for("off the list", Duration::from_secs(10), || {
+        a.0.sessions.lock_ok().online.is_empty()
+    });
+    say(&mut tls, "2");
+    idn_common::testing::wait_for("the session's end", Duration::from_secs(10), || {
+        t.is_finished()
+    });
+    assert_eq!(*told.lock_ok(), [1]);
+    assert!(a.0.sessions.lock_ok().endpoints.is_empty());
+    drop(held);
+    ending.join().unwrap();
+}
+
+/// Only the machine a setting was sent to answers for it.
+#[test]
+fn a_settings_answer_from_another_machine_is_not_taken() {
+    let dir = idn_common::testing::TempDir::new("auth-set-answer");
+    let a = authority_on(&dir, Arc::default());
+    let node = |name: &str| {
+        let key = KeyFile::generate().unwrap();
+        let (cert, d) = a.enrol_approved(&key.spki(), name, "app").unwrap();
+        let (mut tls, _) = device_tls(&a, &key, &cert, "<idn_starttls/>");
+        let report = Element::new(idn_open_protocol::node::report::ELEMENT);
+        proto::send(&mut tls, &report.to_xml()).unwrap();
+        (tls, d.fingerprint)
+    };
+    let (mut one, fp) = node("One");
+    let (mut two, _) = node("Two");
+    idn_common::testing::wait_for("both reports", Duration::from_secs(10), || {
+        a.node_reports().len() == 2
+    });
+    let a2 = a.clone();
+    let asked = std::thread::spawn(move || {
+        a2.node_set(&fp, Element::new("idn_node_set"), Duration::from_secs(20))
+    });
+    let id = heard_named(&mut one, "idn_node_set")
+        .attr("id")
+        .unwrap()
+        .to_owned();
+    let answer = |by: &str| {
+        Element::new("idn_node_set_result")
+            .with_attr("id", &id)
+            .with_attr("by", by)
+            .to_xml()
+    };
+    proto::send(&mut two, &answer("two")).unwrap();
+    // (Its next message answered: that one has been looked at.)
+    proto::send(&mut two, "<idn_directory/>").unwrap();
+    heard_named(&mut two, "idn_directory_result");
+    proto::send(&mut one, &answer("one")).unwrap();
+    let got = asked.join().unwrap().unwrap();
+    assert_eq!(got.attr("by"), Some("one"));
+}
+
+/// The application's side of dedicated streams: reads each to its end.
+#[derive(Default)]
+struct Streams {
+    accepted: std::sync::atomic::AtomicU32,
+    ended: std::sync::atomic::AtomicU32,
+}
+
+impl NodeTraffic for Streams {
+    fn message(&self, _: &str, _: &str, _: &str) {}
+    fn accept_stream(&self, _: &str, _: &Element) -> Result<(), idn_common::code::Refusal> {
+        self.accepted
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn stream(&self, _: &str, _: &Element, mut s: TcpStream) {
+        while matches!(s.read(&mut [0u8; 64]), Ok(n) if n > 0) {}
+        self.ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A machine's dedicated stream (its screen) ends as the machine is revoked, at both
+/// ends, and it opens no other.
+#[test]
+fn a_revoked_machines_stream_ends_and_no_other_opens() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = idn_common::testing::TempDir::new("auth-stream-revoked");
+    let a = authority_on(&dir, Arc::default());
+    let app: Arc<Streams> = Arc::default();
+    a.set_node_traffic(app.clone());
+    let dev = KeyFile::generate().unwrap();
+    let (cert, d) = a.enrol_approved(&dev.spki(), "Booth", "app").unwrap();
+    let start = r#"<idn_starttls stream="true"/>"#;
+    let first = r#"<idn_screen session="1"/>"#;
+    let (mut s, t) = device_tls(&a, &dev, &cert, start);
+    proto::send(&mut s, first).unwrap();
+    assert_eq!(heard(&mut s).attr("ok"), Some("true"));
+    s.write_all(b"picture").unwrap();
+    assert_eq!(app.ended.load(SeqCst), 0);
+    a.revoke(&d.fingerprint).unwrap();
+    match s.read(&mut [0u8; 1]) {
+        Ok(n) => assert_eq!(n, 0),
+        Err(e) => assert!(
+            !idn_open_protocol::transport::is_poll_timeout(&e),
+            "still open: {e}"
+        ),
+    }
+    idn_common::testing::wait_for("the stream's end", Duration::from_secs(10), || {
+        t.is_finished()
+    });
+    assert_eq!(app.ended.load(SeqCst), 1);
+    // Its certificate still completes the handshake (a revoked machine is told so there).
+    let (mut s, _t) = device_tls(&a, &dev, &cert, start);
+    let _ = proto::send(&mut s, first);
+    let got = proto::recv_into(&mut s, &mut Vec::new(), proto::MAX_PLAIN);
+    assert!(
+        !matches!(&got, Ok(Some(m)) if m.attr("ok") == Some("true")),
+        "{got:?}"
+    );
+    assert_eq!(app.accepted.load(SeqCst), 1);
+}
+
+/// A crash report's name and its machine's come from the network: they never lead out of
+/// the reports' folder.
+#[test]
+fn a_reports_name_cannot_leave_its_folder() {
+    let dir = idn_common::testing::TempDir::new("auth-report-names");
+    let site = dir.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    let keep = |fp: &str, name: &str| {
+        let m = Element::new("idn_node_crash")
+            .with_attr("name", name)
+            .with_text("x");
+        keep_report(&site, fp, &m)
+    };
+    for (fp, name) in [
+        ("ab12", "../x"),
+        ("ab12", "crash-/../../../x"),
+        ("ab12", "crash-a/b"),
+        ("ab12", "crash-a\\b"),
+        ("ab12", ""),
+        ("ab12", "other.txt"),
+        ("..", "crash-1.txt"),
+        ("../..", "crash-1.txt"),
+        ("a/b", "crash-1.txt"),
+        ("", "crash-1.txt"),
+    ] {
+        let e = keep(fp, name).expect_err(name);
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{fp:?} {name:?}");
+    }
+    assert_eq!(std::fs::read_dir(&site).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
+    keep("ab12", "crash-1.txt").unwrap();
+    assert!(site.join("reports/ab12/crash-1.txt").is_file());
 }

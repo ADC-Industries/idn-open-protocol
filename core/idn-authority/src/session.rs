@@ -8,11 +8,13 @@ use idn_common::code::code_of;
 impl Authority {
     /// An enrolled device's TLS trust connection: CRL pushes, the revocation notice and
     /// its own messages (§E.10.2, §E.10.6). `peer`: where it comes from, the address a
-    /// site gateway vouched for when relayed (not the relay's loopback socket).
+    /// site gateway vouched for when relayed (not the relay's loopback socket). `place`: its
+    /// place among the connections not yet known, given back once it is online.
     pub(super) fn enrolled_session(
         &self,
         mut s: TcpStream,
         peer: Option<IpAddr>,
+        place: Option<idn_open_protocol::access::limits::ConnSlot>,
     ) -> io::Result<()> {
         proto::send(&mut s, "<idn_starttls_ok/>")?;
         let _ = s.set_read_timeout(None);
@@ -46,10 +48,14 @@ impl Authority {
             while matches!(tls.read(&mut b), Ok(n) if n > 0) {}
             return Ok(());
         };
+        drop(place);
         // The hello's address: a relayed session's own socket is the relay's loopback one,
         // and the directory sent that to everyone.
         let address = peer;
         let rates = self.device_rates(&info.fingerprint);
+        // (Also when serving it panics, in the application's own code: it stayed listed
+        // online for good.)
+        let gone = Gone(self, conn_id);
         let r = self.enrolled_messages(
             &tls,
             &crl,
@@ -67,7 +73,7 @@ impl Authority {
         // connections. Each was said again here, as an error of its own.)
         let ended_here = !self.0.sessions.lock_ok().peers.contains_key(&conn_id);
         let r = if ended_here { Ok(()) } else { r };
-        self.enrolled_gone(conn_id);
+        drop(gone);
         let _ = raw.shutdown(std::net::Shutdown::Both);
         r
     }
@@ -85,6 +91,27 @@ impl Authority {
             .entry(fingerprint.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(super::node_traffic::DeviceRates::new())))
             .clone()
+    }
+
+    /// An alert (`idn_node_alert`) of the machine `fingerprint` that came another way than
+    /// its trust connection: its link (idn-site-manager.md §SM.7.1), which says whose it is.
+    /// Taken as one from there is: an id once, at the machine's one notice rate, given to
+    /// [`set_alerts`](Self::set_alerts)' taker before this returns or after one of the
+    /// machine's being taken now. False over that rate: not taken, to be sent again later.
+    pub fn take_alert(&self, fingerprint: &str, m: &Element) -> bool {
+        // (One sent again takes nothing of the rate.)
+        if self.0.alerts.known(fingerprint, m) {
+            return true;
+        }
+        if !self
+            .device_rates(fingerprint)
+            .lock_ok()
+            .notice(Instant::now())
+        {
+            return false;
+        }
+        self.0.alerts.take(fingerprint, m);
+        true
     }
 
     /// Whether an enrolled device's certificate is revoked: marked so, on the deny list,
@@ -268,7 +295,7 @@ impl Authority {
                     e.conn_id,
                     (
                         e.info.fingerprint.clone(),
-                        m.clone(),
+                        Arc::new(m.clone()),
                         Instant::now(),
                         e.address,
                     ),
@@ -285,9 +312,12 @@ impl Authority {
                 }
             }
             // A program's alert, through its Node (idn-site-manager.md §SM.7.1).
-            "idn_node_alert" if e.gate.notice(&e.info.fingerprint) => {
-                let a = MachineAlert::read(&e.info.fingerprint, m);
-                self.0.alerts.tell(a);
+            // (One sent again after a lost connection takes nothing of the notice rate.)
+            "idn_node_alert"
+                if !self.0.alerts.known(&e.info.fingerprint, m)
+                    && e.gate.notice(&e.info.fingerprint) =>
+            {
+                self.0.alerts.take(&e.info.fingerprint, m);
             }
             // A Node's message for the application (remote support's audit,
             // idn-site-manager.md §SM.10.7): a Node's session only, rate-limited.
@@ -417,6 +447,15 @@ impl Authority {
         if let Some(g) = gone {
             self.directory_changed(vec![g], conn_id);
         }
+    }
+}
+
+/// An enrolled device's connection, taken off the lists as this goes.
+struct Gone<'a>(&'a Authority, u64);
+
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        self.0.enrolled_gone(self.1);
     }
 }
 

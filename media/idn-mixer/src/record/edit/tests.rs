@@ -1529,3 +1529,111 @@ fn an_unread_history_is_kept_beside_the_new_one() {
     let again = History::load(dir.path(), "cut", 100);
     assert_eq!(again.position(), 2);
 }
+
+/// Three markers added, a step each, the list and its history kept in `d`: the list as it
+/// was before them.
+fn three_steps(d: &std::path::Path) -> EditList {
+    let g = ground();
+    let mut e = Edit::open(d, "cut", RATE, &g, 500).expect("opens");
+    let first = e.list.clone();
+    for at in 5..8 {
+        let add = [op(json!({"op": "marker_add", "at": at}))];
+        e.apply(&add, None, None, None, &g).expect("done");
+    }
+    first
+}
+
+/// A step after a history whose last line is torn, or only without its end of line, is
+/// kept: it was joined to that line, and lost at the next start.
+#[test]
+fn a_step_after_a_torn_line_is_kept() {
+    let g = ground();
+    for torn in [true, false] {
+        let dir = idn_common::testing::TempDir::new("mixer-edit-torn");
+        let d = dir.path();
+        let first = three_steps(d);
+        let undo = d.join(NamedFiles::Edit.history("cut").unwrap());
+        let mut text = std::fs::read_to_string(&undo).unwrap();
+        if torn {
+            text.push_str(r#"{"step":{"descr"#);
+        } else {
+            assert_eq!(text.pop(), Some('\n'));
+        }
+        std::fs::write(&undo, text).unwrap();
+        let mut e = Edit::open(d, "cut", RATE, &g, 500).expect("opens");
+        assert_eq!(e.history.position(), 3, "torn: {torn}");
+        let add = [op(json!({"op": "marker_add", "at": 9}))];
+        e.apply(&add, None, None, None, &g).expect("done");
+        drop(e);
+        let mut e = Edit::open(d, "cut", RATE, &g, 500).expect("opens");
+        assert_eq!(e.history.position(), 4, "torn: {torn}");
+        e.undo(4).expect("undone");
+        assert_eq!(e.list.markers, first.markers);
+        assert_eq!(e.list.regions, first.regions);
+    }
+}
+
+/// A history with a line that can't be read before its last one misses a step: it isn't
+/// used, and is kept beside the new one.
+#[test]
+fn a_history_with_a_hole_is_set_aside() {
+    let dir = idn_common::testing::TempDir::new("mixer-edit-hole");
+    let d = dir.path();
+    let g = ground();
+    three_steps(d);
+    let undo = d.join(NamedFiles::Edit.history("cut").unwrap());
+    let text = std::fs::read_to_string(&undo).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    let n = lines.len();
+    lines[n - 2] = r#"{"step":{"descr"#;
+    let damaged = lines.join("\n") + "\n";
+    std::fs::write(&undo, &damaged).unwrap();
+    let mut e = Edit::open(d, "cut", RATE, &g, 500).expect("opens");
+    assert!(!e.history.can_undo());
+    let add = [op(json!({"op": "marker_add", "at": 9}))];
+    e.apply(&add, None, None, None, &g).expect("done");
+    let kept = std::fs::read_to_string(undo.with_extension("jsonl.bak")).unwrap();
+    assert_eq!(kept, damaged);
+}
+
+/// A power cut after a list's save and before its history's: the history is the one of the
+/// list before, and isn't used on this one (a ripple was moved back a second time).
+#[test]
+fn a_history_of_another_list_is_not_undone() {
+    let g = ground();
+    for undoing in [false, true] {
+        let dir = idn_common::testing::TempDir::new("mixer-edit-behind");
+        let d = dir.path();
+        let undo = d.join(NamedFiles::Edit.history("cut").unwrap());
+        let mut e = Edit::open(d, "cut", RATE, &g, 500).expect("opens");
+        for s in [
+            json!({"op": "split", "at": 40_000, "lanes": "all"}),
+            json!({"op": "delete", "from": 10_000, "to": 20_000, "lanes": "all", "ripple": "all"}),
+        ] {
+            e.apply(&[op(s)], None, None, None, &g).expect("done");
+        }
+        let before = std::fs::read(&undo).unwrap();
+        if undoing {
+            e.undo(1).expect("undone");
+        } else {
+            let more = [op(json!({"op": "split", "at": 70_000, "lanes": "all"}))];
+            e.apply(&more, None, None, None, &g).expect("done");
+        }
+        let list = e.list.clone();
+        drop(e);
+        std::fs::write(&undo, &before).unwrap();
+        let mut e = Edit::open(d, "cut", RATE, &g, 500).expect("opens");
+        assert_eq!(e.list, list);
+        assert!(e.undo(1).is_err(), "undoing: {undoing}");
+        assert_eq!(e.list, list, "undoing: {undoing}");
+        // The next step starts a history of its own, the other one kept.
+        let add = [op(json!({"op": "marker_add", "at": 9}))];
+        e.apply(&add, None, None, None, &g).expect("done");
+        drop(e);
+        let kept = std::fs::read(undo.with_extension("jsonl.bak")).unwrap();
+        assert_eq!(kept, before);
+        let mut e = Edit::open(d, "cut", RATE, &g, 500).expect("opens");
+        e.undo(1).expect("undone");
+        assert_eq!(e.list.regions, list.regions);
+    }
+}

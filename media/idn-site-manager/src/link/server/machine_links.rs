@@ -26,6 +26,20 @@ const MOVE_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 /// How often that wait looks for the new link.
 const MOVE_LOOK: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// WebSockets at once whose TLS inside isn't done yet, in all: no more than the HTTP port
+/// holds connections before their upgrade.
+const UPGRADED: usize = crate::link::http::HTTP_CONNECTIONS;
+
+/// The places of those WebSockets ([`idn_web::shares`]): from one address as many as it may
+/// have links (`per_address`; 0: no limit of its own).
+pub(super) fn upgraded_places(per_address: usize) -> idn_web::shares::Shares {
+    let each = match per_address {
+        0 => usize::MAX,
+        n => n,
+    };
+    idn_web::shares::Shares::new(UPGRADED, each)
+}
+
 impl SiteManager {
     /// A link, either transport: joining, or an enrolled machine.
     pub async fn link(&self, link: Link) {
@@ -68,10 +82,19 @@ impl SiteManager {
         }
     }
 
+    /// Whether there is a place now for one more WebSocket from `remote` whose TLS inside
+    /// isn't done (none: counted as refused); the HTTP side answers 503 instead of upgrading.
+    pub fn link_has_room(&self, remote: &str) -> bool {
+        let from = idn_web::shares::from_remote(remote);
+        self.0.upgraded.has_room(from)
+    }
+
     /// A WebSocket the HTTP side upgraded, from `remote`: counted for its address from
     /// here on, before the TLS inside it, and then served as a link. (Counted only once
     /// the TLS was done, any number of upgraded sockets from one address each sat for
-    /// the handshake's whole timeout.)
+    /// the handshake's whole timeout.) Until that TLS is done it holds one of the places
+    /// for sockets nobody has vouched for: its address's count alone let one holder of
+    /// many IPv6 blocks keep any number of them.
     pub async fn link_ws(&self, ws: axum::extract::ws::WebSocket, remote: String) {
         if self.stopping() {
             return;
@@ -83,7 +106,14 @@ impl SiteManager {
                 return;
             }
         };
-        match idn_link::transport::accept_ws(ws, self.tls(), remote.clone()).await {
+        // (None left: closed, counted and not logged.)
+        let from = idn_web::shares::from_remote(&remote);
+        let Some(place) = self.0.upgraded.take(from) else {
+            return;
+        };
+        let link = idn_link::transport::accept_ws(ws, self.tls(), remote.clone()).await;
+        drop(place);
+        match link {
             Ok(l) => self.link_counted(l).await,
             Err(e) => {
                 let site = self.door_site_name().unwrap_or_default();
@@ -103,8 +133,17 @@ impl SiteManager {
             return;
         }
         if link.alpn == idn_link::tls::ALPN_JOIN {
+            // Among the joins until it is over: no token was shown yet, so a few places
+            // only, its address's and in all. (None left: counted, and not logged.)
+            let from = idn_web::shares::from_remote(&link.remote);
+            let Some(_place) = self.0.joins.take(from) else {
+                link.close_busy();
+                return;
+            };
             if let Err(e) = self.join(&link).await {
-                self.log(&format!("site manager: join from {}: {e}", link.remote));
+                self.say_join(&format!("join from {}: {e}", link.remote));
+                link.close("no join");
+                return;
             }
             // The machine hangs up once it has the answer; closing first would throw the
             // answer away unsent.
@@ -117,6 +156,14 @@ impl SiteManager {
             Ok(Some(i)) => i,
             Ok(None) => {
                 link.close("no certificate");
+                return;
+            }
+            // Revoked: told so, as the trust connection does (§E.10.6), so the machine lets
+            // go of the site, and with it of the site's lock.
+            Err(_) if idn_link::tls::revoked(&anchor, link.peer_certs.as_deref()) => {
+                if let Some((mut s, _)) = read_hello(&link).await {
+                    refuse_hello(&mut s, &link, Code::CodeRevoked.why("revoked"), "revoked").await;
+                }
                 return;
             }
             Err(e) => {
@@ -201,8 +248,7 @@ impl SiteManager {
         let m = match admitted {
             Ok(m) => m,
             Err(Some(why)) => {
-                let _ = wire::write_refusal(s, wire::ST_REFUSED, why).await;
-                link.close("not admitted");
+                refuse_hello(s, link, why, "not admitted").await;
                 return None;
             }
             Err(None) => {
@@ -228,11 +274,7 @@ impl SiteManager {
     ) -> Option<Machine> {
         // The version it had, to tell whether its compatibility changed (sidecar §SC.3.5).
         let was_version = m.version.clone();
-        let version = h
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
+        let version = super::enrol::hello_version(h);
         let carrier = super::updates::carrier_of(h);
         let seen = wire::now_ms();
         // The name set on the machine is its name everywhere, as on the LAN; a token's name
@@ -243,15 +285,20 @@ impl SiteManager {
             .or_else(|| super::enrol::hello_name(h).filter(|_| m.name.is_empty()));
         // (A commit: off the runtime's workers.)
         let fp2 = fp.to_owned();
+        let renamed = own_name.as_ref().is_some_and(|n| *n != m.name);
         let updated = sidecar::blocking(self, move |sm| {
-            sm.update_machine(&fp2, |r| {
+            let updated = sm.update_machine(&fp2, |r| {
                 r.version = version;
                 r.carrier = carrier;
                 r.last_seen_ms = seen;
                 if let Some(n) = &own_name {
                     r.name = n.clone();
                 }
-            })
+            });
+            if renamed && matches!(updated, Ok(Some(_))) {
+                sm.name_told(&fp2);
+            }
+            updated
         })
         .await;
         match updated {
@@ -509,6 +556,20 @@ async fn read_hello(link: &Link) -> Option<(transport::Send, serde_json::Value)>
     Some((s, h))
 }
 
+/// A link's hello refused with `why`, and the link closed (`closing`) once the machine hung
+/// up, 5 s at most: closing first would throw the answer away unsent.
+async fn refuse_hello(
+    s: &mut transport::Send,
+    link: &Link,
+    why: idn_common::code::Refusal,
+    closing: &str,
+) {
+    if wire::write_refusal(s, wire::ST_REFUSED, why).await.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), link.closed()).await;
+    }
+    link.close(closing);
+}
+
 /// One stream of a machine's link served: a screen relayed, a live stream, a file's
 /// fetch, a request answered, or a batch stored.
 #[allow(clippy::manual_async_fn)] // the block the stream's task always ran, built here.
@@ -557,32 +618,12 @@ fn link_stream(
             return;
         }
         // A batch: the rest of the stream, stored in order, a status for each.
-        let mut bytes = item_bytes(&first);
-        let mut items = vec![first];
-        let rest = tokio::time::timeout(Duration::from_secs(120), async {
-            loop {
-                match wire::read_item(&mut r).await {
-                    Ok(it) if storable(it.op) && items.len() < MAX_BATCH_ITEMS => {
-                        bytes += item_bytes(&it);
-                        if bytes > MAX_BATCH_BYTES {
-                            return Err(BatchEnd::TooLarge);
-                        }
-                        items.push(it)
-                    }
-                    // (A batch holds items to store only.)
-                    Ok(_) => return Err(BatchEnd::Failed),
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                    Err(_) => return Err(BatchEnd::Failed),
-                }
-            }
-        })
-        .await;
-        match rest {
-            Ok(Ok(())) => {}
+        let batch = tokio::time::timeout(Duration::from_secs(120), read_batch(&mut r, first)).await;
+        let items = match batch {
+            Ok(Ok(items)) => items,
             // Answered as a whole with an error: the machine sends it again later.
-            // (The Node's own batches stay far below the cap.)
+            // (The Node's own batches stay far below the caps.)
             Ok(Err(BatchEnd::TooLarge)) => {
-                drop(items);
                 let _ = wire::write_refusal(
                     &mut s,
                     wire::ST_ERROR,
@@ -592,10 +633,35 @@ fn link_stream(
                 return;
             }
             _ => return,
-        }
+        };
         let statuses = me.handle_batch(&fp, items).await;
         drop(permit);
         let _ = wire::write_answer(&mut s, wire::ST_OK, &statuses).await;
+    }
+}
+
+/// The items to store of a batch whose first is `first`, the rest read from `r` to its end.
+async fn read_batch(
+    r: &mut (impl tokio::io::AsyncRead + Unpin),
+    first: Item,
+) -> Result<Vec<Item>, BatchEnd> {
+    let mut bytes = item_bytes(&first);
+    let mut items = vec![first];
+    loop {
+        match wire::read_item(r).await {
+            Ok(it) if storable(it.op) => {
+                bytes += item_bytes(&it);
+                // (One item too many was dropped without an answer, as what isn't stored is.)
+                if bytes > MAX_BATCH_BYTES || items.len() >= MAX_BATCH_ITEMS {
+                    return Err(BatchEnd::TooLarge);
+                }
+                items.push(it);
+            }
+            // (A batch holds items to store only.)
+            Ok(_) => return Err(BatchEnd::Failed),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(items),
+            Err(_) => return Err(BatchEnd::Failed),
+        }
     }
 }
 
@@ -615,7 +681,7 @@ fn item_bytes(it: &Item) -> usize {
 
 /// How reading a batch stopped short.
 enum BatchEnd {
-    /// Past [`MAX_BATCH_BYTES`]: answered, so the machine tries again later.
+    /// Past [`MAX_BATCH_BYTES`] or [`MAX_BATCH_ITEMS`]: answered, so the machine tries again later.
     TooLarge,
     /// The stream failed or held something else: dropped unanswered.
     Failed,
@@ -659,6 +725,173 @@ fn mentions_listed_value(payload: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WebSockets that never begin the TLS inside hold places for strangers: addresses all
+    /// over one wide IPv6 block get no more than the block's share of them, another block
+    /// still has its own, and one let go is free again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sockets_without_their_tls_are_held_to_a_share() {
+        use crate::link::http::{RouterOptions, router_opts, serve};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let d = idn_common::testing::TempDir::new("idn-sm-ws-places");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            link: LinkLimits {
+                per_address: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let opts = RouterOptions {
+            voice: false,
+            voice_routes: None,
+            // (This machine as the proxy that says who the client is.)
+            trust: idn_web::TrustedProxies {
+                loopback: true,
+                addrs: Vec::new(),
+            },
+        };
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let (stop, served) = serve(l, router_opts(sm.clone(), "key".into(), opts));
+        // A socket asked for from `ip`, nothing sent on it after: with how it was answered.
+        let ask = async |ip: &str| {
+            let mut tcp = tokio::net::TcpStream::connect(at).await.unwrap();
+            let head = format!(
+                "GET {} HTTP/1.1\r\nHost: {at}\r\nX-Forwarded-For: {ip}\r\n\
+                 Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Protocol: {}\r\n\r\n",
+                transport::WS_PATH,
+                transport::WS_PROTOCOL
+            );
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            let mut status = [0u8; 12];
+            tcp.read_exact(&mut status).await.unwrap();
+            (tcp, String::from_utf8_lossy(&status[9..]).into_owned())
+        };
+        let holding = async |n: usize| {
+            let t = tokio::time::Instant::now();
+            while sm.0.upgraded.held() != n {
+                assert!(t.elapsed() < Duration::from_secs(5), "{n} places");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let mut held = Vec::new();
+        for (n, ip) in ["2001:db8:1:1::1", "2001:db8:1:1::2"]
+            .into_iter()
+            .chain(["2001:db8:1:2::1", "2001:db8:1:2::2"])
+            .enumerate()
+        {
+            let (tcp, status) = ask(ip).await;
+            assert_eq!(status, "101", "{ip}");
+            held.push(tcp);
+            holding(n + 1).await;
+        }
+        // The same wide block, an address with no socket yet.
+        assert_eq!(ask("2001:db8:1:3::1").await.1, "503");
+        assert_eq!(sm.0.upgraded.refused(), 1);
+        let (other, status) = ask("2001:db8:2:1::1").await;
+        assert_eq!(status, "101");
+        holding(5).await;
+        drop(held.pop());
+        holding(4).await;
+        let (again, status) = ask("2001:db8:1:3::1").await;
+        assert_eq!(status, "101");
+        drop((held, other, again));
+        holding(0).await;
+        sm.shutdown().await;
+        let _ = stop.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), served).await;
+    }
+
+    /// A batch of as many items as one may hold is read whole; one more, or too many bytes,
+    /// is too large (which is answered), and something that isn't stored fails it.
+    #[tokio::test]
+    async fn a_batch_past_its_limits_is_too_large() {
+        let item = |op: u8, bytes: usize| Item::new(op, "note", vec![7; bytes]);
+        let read = async |rest: Vec<Item>| {
+            let mut b = Vec::new();
+            for it in &rest {
+                wire::write_item(&mut b, it).await.unwrap();
+            }
+            read_batch(&mut &b[..], item(wire::OP_MESSAGE, 1)).await
+        };
+        let many = |n: usize| (0..n).map(|_| item(wire::OP_MESSAGE, 1)).collect();
+        let whole = read(many(MAX_BATCH_ITEMS - 1)).await;
+        assert!(whole.is_ok_and(|items| items.len() == MAX_BATCH_ITEMS));
+        let over = read(many(MAX_BATCH_ITEMS)).await;
+        assert!(matches!(over, Err(BatchEnd::TooLarge)));
+        let large = (0..4).map(|_| item(wire::OP_MESSAGE, MAX_BATCH_BYTES / 4));
+        let over = read(large.collect()).await;
+        assert!(matches!(over, Err(BatchEnd::TooLarge)));
+        let other = read(vec![item(wire::OP_SCREEN, 1)]).await;
+        assert!(matches!(other, Err(BatchEnd::Failed)));
+    }
+
+    /// A batch sent again (its answer was lost) is answered as had before, item by item:
+    /// one of each in the inbox, in order, and an audit message in the audit once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_sent_again_is_stored_once() {
+        let d = idn_common::testing::TempDir::new("idn-sm-batch-again");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            endpoint: Some(SidecarOptions::default()),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let fp = "ab".repeat(32);
+        let items = vec![
+            Item::new(wire::OP_MESSAGE, "note", b"one".to_vec()),
+            Item::new(
+                wire::OP_MESSAGE,
+                "audit.point",
+                br#"{"user":"op","point":"plc/setpoint"}"#.to_vec(),
+            ),
+            Item::new(wire::OP_MESSAGE, "note", b"two".to_vec()),
+        ];
+        let first = sm.handle_batch(&fp, items.clone()).await;
+        assert_eq!(first, [wire::ST_OK; 3]);
+        // Again, with one more behind it: only that one is new.
+        let mut more = items.clone();
+        more.push(Item::new(wire::OP_MESSAGE, "note", b"three".to_vec()));
+        let again = sm.handle_batch(&fp, more.clone()).await;
+        let dup = wire::ST_DUPLICATE;
+        assert_eq!(again, [dup, dup, dup, wire::ST_OK]);
+        let stored: Vec<Item> = sm
+            .inbox(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|(_, from, _, it)| {
+                assert_eq!(from, fp);
+                it
+            })
+            .collect();
+        assert_eq!(stored, more);
+        let me = sm.clone();
+        let lines = tokio::task::spawn_blocking(move || me.audit_log(0, 1000))
+            .await
+            .unwrap()
+            .unwrap();
+        let points = lines
+            .iter()
+            .filter(|(_, l)| l["user"] == "machine" && l["action"] == "machine.point")
+            .count();
+        assert_eq!(points, 1, "{lines:?}");
+        assert!(lines.iter().all(|(_, l)| l["user"] != "op"), "{lines:?}");
+        sm.shutdown().await;
+    }
 
     /// A punch (or a direct link) goes only to the address the machine's link comes from,
     /// compared canonically; refused, both addresses are named, and a link over a local

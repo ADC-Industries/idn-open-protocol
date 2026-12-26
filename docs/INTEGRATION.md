@@ -15,13 +15,14 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.54-Beta89`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.55-Beta90`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
 IDN is libraries: your application links the crates from the tagged source and builds the
 few programs it carries itself. A tag's release assets are the napi binding's tarball
-(`adc-industries-idn-site-manager-VER.tgz`), the two Android libraries
+(`adc-industries-idn-site-manager-VER.tgz`), the browser Voice library's
+(`adc-industries-idn-voice-web-VER.tgz`), the two Android libraries
 (`idn-android-VER-TAG.aar`, `idn-iem-VER-TAG.aar`) and `SHA256SUMS` over them (the Site
 Manager sidecar's container image is built from
 `installer/docker/site-manager-sidecar/Dockerfile`, not shipped); the release notes say
@@ -255,9 +256,10 @@ loop {
 - **Reconnects** are automatic. Every 2 s the library resolves the name again and
   reconnects, and `State` events let the UI show "reconnecting". This covers camera
   reboots, which were verified against real senders.
-- **Back-pressure.** If you stop reading, media events beyond `cfg.queue` (default 8) are
-  dropped (oldest first) and counted in `stats().dropped`. State events are never
-  dropped. If the machine is too busy to decode every picture, a picture is skipped
+- **Back-pressure.** If you stop reading, pictures and compressed frames beyond
+  `cfg.queue` (default 8) and sound beyond `cfg.sound_queue` (by the time it plays,
+  default 500 ms) are dropped (oldest first) and counted in `stats().dropped`
+  (`video_dropped` of them pictures). State events are never dropped. If the machine is too busy to decode every picture, a picture is skipped
   whenever a newer one has already arrived (`stats().late`), so inputs stay current
   instead of falling behind. Set `skip_late: false` to decode every frame, for example
   when recording. Unread metadata, error and log events are kept up to 256 (4 MB),
@@ -269,10 +271,15 @@ loop {
   IDN sources then send it smaller, and sources that can't scale (NDI cameras) are
   decoded at half size when that still fills it (a 4K camera on a 1080p screen: about
   two thirds of the decoding time, the RGBA conversion a quarter). With a decoder (`cfg.codec`, `CodecUse::Allow`), 4K from an
-  IDN output with a GPU encoder arrives as H.264/HEVC instead (section 2).
+  IDN output with a GPU encoder arrives as H.264/HEVC instead (section 3a).
 - **Picture size limit.** Pictures larger than `cfg.max_picture` (default 4096 × 4096,
   at most DCI 4K in pixels) are rejected unread and counted in `stats().video_errors`:
-  the size is the sender's claim, and a few bytes can claim a huge one.
+  the size is the sender's claim, and a few bytes can claim a huge one. An output sends
+  pictures up to 8192 × 8192 all the same, and logs once when its pictures are larger than
+  inputs take by default: raise `max_picture` in each receiver of them.
+- **An input that can't open** (its local ports or threads can't be had) is worth another try:
+  `input::open_kept` tries until it opens, `input::Reopen` paces a loop of your own (1 s,
+  doubling to `IDN_INPUT_OPEN_RETRY_S`, 30 s by default).
 - **Interlaced** sources deliver whole frames: the input weaves the two fields (even
   lines the first, odd lines the second) and hands the frame over with the first field's
   times, colours and metadata, `header.interlaced()` true (`header.field_id` 3) for a
@@ -338,7 +345,8 @@ input.codec = Some(CodecInput::new(ff, CodecUse::Prefer));
   software decoder in `open_software` (by default `open`); a decoder that leaves the GPU
   by itself says so in `VideoDecoder::gpu_refused`. A site link and the file player follow the
   same rule: what the link can't decode is in `LinkStatus::refused`, its errors in
-  `LinkStatus::video_errors`; a file's are in `PlayerStatus::video_errors`. On an AMD APU reading 4K pictures
+  `LinkStatus::video_errors` (`messages_dropped` beside it: tally and metadata for a source that
+  were let go, more than 256 or 1 MB waiting for it); a file's are in `PlayerStatus::video_errors`. On an AMD APU reading 4K pictures
   back from the GPU can cost more than decoding them on the CPU (184 pictures/s and 5 ms
   in software, 90 and ~40 ms through the GPU): the measuring finds that. Outputs above
   1080p encode four slices so that software decoders split each picture.
@@ -423,8 +431,12 @@ Lab tool: `idn-codec send --stream URL --record FILE.mp4`, `idn-codec play FILE 
 ```rust
 let browser = Browser::start(BrowserConfig::default())?;  // or { discovery_server: Some(..) }
 for s in browser.sources() { /* initial list */ }
-while let Some(ev) = browser.recv(timeout) {
-    match ev { SourceEvent::Added(s) | SourceEvent::Changed(s) => …, SourceEvent::Removed(s) => … }
+loop {
+    match browser.recv(timeout) {
+        Some(SourceEvent::Added(s) | SourceEvent::Changed(s)) => …,
+        Some(SourceEvent::Removed(s)) => …,
+        None => {}                                        // no change in that time: go on
+    }
 }
 ```
 
@@ -463,6 +475,9 @@ let publisher = Publisher::new(PublisherConfig { secure: Some(sc.clone()), ..Def
 let input = Input::open(InputConfig { secure: Some(sc), ..InputConfig::new(name) })?;
 ```
 
+- At least 8 characters (`secure::MIN_PASSPHRASE`; a shorter one is an error). Make it long
+  and not a phrase in use elsewhere: someone listening on the network can try words against
+  it at their leisure.
 - IDN devices that share the passphrase encrypt and authenticate everything: control,
   video, audio and tally. `input.stats().encrypted` tells the UI.
 - Devices without the passphrase, and all NDI devices, still connect unencrypted. This
@@ -471,12 +486,17 @@ let input = Input::open(InputConfig { secure: Some(sc), ..InputConfig::new(name)
   output and refuses NDI receivers too; on an input it refuses sources that can't
   encrypt.
 - Once a pair of devices has encrypted, they refuse an unencrypted connection to each
-  other later, because an attacker could strip the encryption offer. Keep that memory
-  across restarts with `sc.sticky = StickyStore::with_file(path)`. A file that can't be
+  other later, because an attacker could strip the encryption offer. `Node::secure_config()`
+  keeps that memory across restarts, for each program (the name it gives
+  `Node::connect`) in the user's state folder (`trusted/NAME.txt`). Without the Node, keep it
+  with `sc.sticky = StickyStore::with_file(path)`. A file that can't be
   read is not written over; its devices count again once it can be read. One that isn't
   text is set aside beside it (`NAME.bad-…`) and a new one begun. Offer a "reset
   trusted devices" button that calls `sc.sticky.forget_all()` for when a device is
-  replaced.
+  replaced: one of the same name that doesn't encrypt is refused until then. `idn
+  trusted-devices forget [NAME]` does the same for the programs of its account (`--dir`:
+  another state folder, as the IDN Node's for its routers); running programs take it at
+  once.
 - Encrypted media travels over QUIC with standard TLS 1.3, like unencrypted media but
   with real keys. If UDP is blocked, it falls back after 2 s to the encrypted control
   connection (TCP). `input.stats().secure_fallback` tells the UI, and `idn doctor
@@ -505,12 +525,15 @@ let sc = SecureConfig::with_site(me.clone());          // use it like any Secure
 // me.recv() → TrustState::Pending { code }: show the code so the operator can compare it
 ```
 
-- With the site passphrase set on both sides, devices join with zero clicks (the bonded
-  link between your own machines). Without it, the operator opens the pairing window and
+- With the site passphrase set on both sides, devices join with zero clicks: any device that
+  knows it is let in, nobody asked. (It does not encrypt the authority's keys.) Without it, the operator opens the pairing window and
   approves after checking that both screens show the same six-digit code (`482 913`:
   show it with `trust::show_code`).
 - Revoke cuts a device off at once, everywhere, and it can't join again (even with the
-  passphrase) until cleared. Enrolled devices talk to each other only with their
+  passphrase) until cleared. It could come back with a new key, so from then on the
+  passphrase alone lets no device in until you open the authority with another one: devices
+  need a code or approval (`authority.passphrase_joins()`, the event `PassphraseStopped`).
+  A device let in by the passphrase is told as `PassphraseUsed`, then `Approved`. Enrolled devices talk to each other only with their
   certificates; they don't fall back to the passphrase with each other, so revocation is
   real. A device that is enrolled after a session started switches to site trust by
   itself within about a second.
@@ -645,8 +668,9 @@ let wall = Input::open(InputConfig {
     sync: Some(SyncConfig::new("wall", SyncDelay::Auto).with_lead(Duration::from_millis(40))),
     ..InputConfig::new("SERVER (Wall)")
 })?;
-while let Some(ev) = wall.recv(Duration::from_millis(100)) {
-    if let InputEvent::Video(v) = ev {
+loop {
+    // (`None`: nothing came in that time, as while it connects. Go on.)
+    if let Some(InputEvent::Video(v)) = wall.recv(Duration::from_millis(100)) {
         let at = v.present_at.unwrap_or_else(Instant::now);
         queue(v, at); // shown at the first vsync at or after `at` (or the nearest)
     }
@@ -673,12 +697,14 @@ local setting always stands:
 
 ```rust
 use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::secure::SecureConfig;
 
 let site = enrollment.options();                     // the latest document (version 0 = none)
 let fp = enrollment.fingerprint();
 
 let mut pcfg = PublisherConfig::default();
-pcfg.apply_site(&site.for_device(&fp));              // link.enabled, secure.require, listing.enabled
+pcfg.apply_site(&site.for_device(&fp));              // link.enabled, listing.enabled
+pcfg.secure = Some(SecureConfig::with_site(enrollment.clone()));   // follows secure.require
 // ... then your user's own publisher settings
 
 let mut ocfg = OutputConfig::new("Program");
@@ -686,6 +712,14 @@ ocfg.apply_site(&site.for_output(&fp, "Program"));   // quality, frames, regions
 if let Some(q) = settings.quality_chosen_by_user { ocfg.quality = q; }   // local wins
 let program = Output::new(&publisher, ocfg)?;
 ```
+
+**Encryption required (`secure.require`) isn't applied by `apply_site`.** A
+`SecureConfig` with the site's enrollment follows it by itself, read at each connection, so
+a change at the site holds from the next one without a restart. Give one to the publisher
+(as above) and to each input (`InputConfig { secure: Some(SecureConfig::with_site(..)), .. }`):
+one without it lets unencrypted peers in, whatever the site requires. Here the site wins: its
+`true` holds over a `SecureConfig::require` of `false`, and your own `true` holds over the
+site's `false`. `SecureConfig::requires()` says what holds now.
 
 Inputs (`InputConfig::apply_site` with `site.for_input(&fp, receiver_name)`) and the
 control channel (`ChannelConfig::apply_site`, and `Channel::apply_site` for changes while
@@ -710,19 +744,24 @@ audience as its first argument (`builder("app:mywall")`); `.pinned()`
 takes only tokens for this machine alone, refusing those for any machine of the site
 (`aud.machine` `*`, `TokenError::NotPinned`), so one box's token never works on another.
 A host serving its own API
-on the network can put `web::PasswordGate::tokens_only(check, …)` and `web::lan::front` in
-front of it, and keep an audit with `web::audit::Audit`. The engines' HTTP side is in
+on the network can put `idn_web::PasswordGate::tokens_only(check, …)` and
+`idn_web::lan::front` in front of it, and keep an audit with `idn_web::audit::Audit`. The engines' HTTP side is in
 [MEDIA-API.md](MEDIA-API.md) ("Who may do what").
 
 **Certificates for the network ports.** An enrolled device also asks the authority for a
 certificate for its HTTPS ports (extensions §E.10.11: its device key, its host name, LAN
 addresses and `localhost` as SubjectAltNames, 7 days, renewed at half):
-`Enrollment::lan_cert()`. `web::lan::server_config(dir, name, membership)` (and
-`web::lan::start`, which takes the membership of the program's IDN Node connection)
+`Enrollment::lan_cert()`. `idn_web::lan::server_config(dir, name, membership)` (and
+`idn_web::lan::start`, which takes the membership of the program's IDN Node connection)
 presents it with the site CA after it while the machine is in a site, else the program's
 self-signed certificate; it looks again on every connection. A client pins the site CA
-(`Authority::ca_der()` / `ca_pem()`, the Site Manager's `GET /api/v1/site_ca`) with an
-ordinary verifier (rustls `RootCertStore` + `WebPkiServerVerifier`).
+**and the machine** it means to reach: `Anchor::lan_client_config(fingerprint)` makes that
+TLS client (`fingerprint`: the machine's in the site's list), and
+`idn_pin::Pin::new(..).certificate(ca).machine(fingerprint)` is the check alone, for a
+client without the rest of IDN. The CA: `Authority::ca_der()` / `ca_pem()`, the Site
+Manager's `GET /api/v1/site_ca`. The site CA alone, with an ordinary verifier, is not
+enough where a token or a password is sent: the names in a certificate are the machine's own
+word, so another machine of the site can have a valid one with the same names.
 
 ## 6. Performance
 
@@ -793,7 +832,7 @@ code:
 
 So the default pool sends 4K60 and, decoding two pictures at once, receives 4K60 on this
 class of machine. Between IDN devices, a GPU encoder takes 4K off the CPU altogether:
-section 2, compressed video.
+section 3a, compressed video.
 
 Under overload (every CPU busy), outputs drop frames rather than queue them. In a test
 with three 1080p30 outputs and all 16 CPUs saturated, receivers got 13–21 fps, with a
@@ -849,7 +888,7 @@ the `idn` group, reading and writing as the owning account does:
   service's way in from outside, each with what went wrong last and a fix.
 - **The same checks in your program:** `idn_doctor::run(&Options)` (crate `idn-doctor`) (or
   `run_with(&opts, |progress| …)` to show each check as it ends) returns a `Report` that
-  serde serialises as is. Each check has a stable `id` (`doctor::ids`, e.g.
+  serde serialises as is. Each check has a stable `id` (`idn_doctor::ids`, e.g.
   `network.interface`, `clock.site`, `discovery.source`), an optional `subject` (the
   interface or source), a title, a status (`ok`, `skipped`, `warning`, `failed`), an
   explanation and a `fix`. `facts` holds the machine's interfaces, multicast route, the
@@ -870,6 +909,25 @@ the `idn` group, reading and writing as the owning account does:
   changes meaning or goes; ignore fields you don't know (the report's own types do, and
   read missing facts as their defaults).
 
+**What is open on the LAN by design.** These speak protocols other makers' equipment uses,
+which have no sign-in: whoever is on the network can do what the table says, not only watch.
+The separate network above is what keeps them out; the settings narrow a door where they can.
+An address, a clock's identity and an SAP announcement can all be forged by a determined
+machine on the same network: the lists keep out mistakes and simple attempts.
+
+| Door | Who may do what | What closes or narrows it |
+|---|---|---|
+| AES67 (RTP) and its announcements (SAP, UDP 9875) | anyone may announce a stream and send to a stream's group. An input that runs takes changes from the address that announced it only, and packets from one sender at a time, the one its `source-filter` names if it has one | take the stream from its SDP file instead of by name (`idn audio aes67 recv FILE`), with a `source-filter` in it |
+| Site clock (PTP, UDP 319 and 320) | anyone may be the leader the standard's choice finds best, and shift or stop the network's time (network audio goes silent without it) | the Node's setting `clock.leader` (`idn-node set clock-leader=ID,ID`; empty, the default: any), or for a clock your program runs `ClockConfig::leaders` (`IDN_CLOCK_LEADERS`): the identities that may be followed, as they send on this segment (a boundary clock's own, not the grandmaster's behind it); with none of them heard this clock leads. Always, the event `clock_leader_changed` names the old and the new leader |
+| The network-audio device's control (UDP 4440) | any controller may change its names, subscriptions, latency and multicast flows, as with other such devices | the Node's settings `netaudio.locked`: none may; `netaudio.controllers`: those at the addresses listed only, and this machine's own programs; or, for a device you run yourself, `idn-aoip --locked` (`IDN_AOIP_LOCKED=1`) and `--controllers ADDRESSES` (`IDN_AOIP_CONTROLLERS`; `device::Writers`). It is still read, and sends its sound to receivers that ask. (`netaudio.read_only` is something else: it stops the Site Manager's own changes to such devices, and locks nothing) |
+| OSC (the desk) | anyone on this network may move the desk | leave OSC off, or `--osc-allow` with the surfaces' addresses |
+| Sources without encryption | anyone may watch; a receiver may ask for its own size and codec, within the output's limits | encryption required (section 5) |
+| OMT | anyone may watch, set a tally and suggest a quality; 128 connections, 32 from one address | don't bridge to OMT what mustn't be seen; OMT has no encryption |
+| Stream inputs that listen (`udp://`, `tcp://…?listen`, `srt://…?mode=listener` without a passphrase) | whoever sends first is taken in | an SRT `passphrase`; for RTMP a key that is hard to guess (it is checked, but not encrypted) |
+
+The switches `IDN_…` are read by the program that runs the clock or the device, where the Node's
+settings (or that program's own options) say nothing: they are for a program your host runs itself.
+
 ## 8. Platform and dependencies
 
 - Linux x86-64 (Debian 12, Ubuntu 24.04 and 26.04) and Windows x64 are built and tested
@@ -887,10 +945,13 @@ the `idn` group, reading and writing as the owning account does:
   - joining a site with a typed code (§E.10.10): `spake2` (RustCrypto, MIT OR Apache-2.0);
   - the site clock (PTP): `statime`, IDN's own fork in `third-party/statime`;
   - sample-rate conversion: `rubato`;
-  - the APIs and their push channel: `serde_json`, `tungstenite` (WebSocket);
+  - `serde_json`; `tokio-rustls`, `yamux` and `tokio-util` (`channel/1` over TCP where UDP is
+    blocked);
   - on Windows: `windows-sys`;
   - optional: `wgpu`, `ash`, `bytemuck`, `windows` (feature `gpu`: GPU pictures between
-    programs on one machine) and, in `idn-web`, `webpki-roots` (its feature `http-client`).
+    programs on one machine);
+  - in `idn-web`, `tungstenite` (WebSocket) and, optional, `webpki-roots` (its feature
+    `http-client`).
 
   The library has no FFmpeg and no codec library. FFmpeg is used only by the `idn-ffmpeg`
   crate and what is built on it: the switcher (recording, streaming, media inputs), an
@@ -938,6 +999,8 @@ Audinate. Say so wherever you name it, and don't put "Dante" in a product or pro
 idn-node set netaudio-on=true netaudio-channels=16
 # With more than one network card, the audio network's by its address:
 idn-node set netaudio-interface=10.0.0.7
+# Changed by the controller at one address only:
+idn-node set netaudio-controllers=10.0.0.20
 ```
 
 | `netaudio.` | Values | Default |
@@ -949,7 +1012,14 @@ idn-node set netaudio-interface=10.0.0.7
 | `latency` | its receive latency, 1–40 ms | 2 |
 | `receivers_latency` | what the devices receiving from it are set to, 1–40 ms | as `latency` |
 | `desk`, `desk_name`, `desk_block`, `desk_outputs` | the desk in the device's channels (below); `desk_outputs` N: its outputs on the device's first N channels, IDN's routes on the rest | false, `Network Mixer`, 64, all |
-| `read_only` | the Site Manager only reads the network's devices (no subscriptions or renames from it) | false |
+| `read_only` | the Site Manager only reads the network's devices (no subscriptions or renames from it). It is no lock: any other controller on the network still changes them, and this device; for this device, that is `locked` and `controllers` | false |
+| `locked` | no controller may change this device (its names, subscriptions, latency, multicast flows): it refuses. It is read, and gives receivers its sound, as before. The Site Manager's routes into IDN that need a new subscription on this device are refused too | false |
+| `controllers` | the IPv4 addresses whose controllers may change this device, separated by commas; `locked` goes before it. This machine's own programs always may (from loopback or an address of its own), so the Site Manager's routes work with any list | empty: any |
+
+A `netaudio.locked`, `netaudio.controllers` or `clock.leader` written into `node.toml` by hand
+that can't be read (the last two are one text each, its entries separated by commas) allows nobody rather than anyone: the device
+is locked, no clock is followed. The Node says so in its log and in its problems
+(`settings_not_taken`) until it is set again.
 
 Its sample rate is the machine's (44.1, 48 or 96 kHz: `idn-node set audio-rate=…`, or the
 site option `audio.rate`; idn-node.md §N.40), set from IDN only: Dante Controller shows it,

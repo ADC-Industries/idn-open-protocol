@@ -4,11 +4,11 @@
 //! where the machine's own file does, both reported); actions, HTTP polling, webhooks.
 
 use crate::common;
-use common::{dir, free_tcp, free_udp, wait};
+use common::{dir, free_tcp, free_udp, link_config, wait};
 use idn_common::sync::LockOk as _;
 
 use bytes::Bytes;
-use idn_node::link::client::{LinkClient, LinkConfig};
+use idn_node::link::client::LinkClient;
 use idn_node::link::modbus::sim;
 use idn_node::link::modules::{MqttConfig, Supervisor};
 use idn_site_manager::link::server::{Config, Door, Listen, OffSite, SiteManager};
@@ -204,15 +204,7 @@ fn retained(h: &Hub, topic: &str, secs: u64) -> Publish {
 }
 
 fn node(d: &Path, h: &Hub, name: &str) -> LinkClient {
-    let n = LinkClient::start(LinkConfig {
-        state_dir: d.join("node"),
-        name: name.into(),
-        version: "test".into(),
-        sites: None,
-        settings: None,
-        carrier: None,
-    })
-    .unwrap();
+    let n = LinkClient::start(link_config(d.join("node"), name)).unwrap();
     let mut tags = std::collections::BTreeMap::new();
     tags.insert("plant".into(), "PD".into());
     n.enrol(
@@ -625,6 +617,7 @@ impl idn_site_manager::updates::UpdateWay for FakeLan {
         _: &idn_open_protocol::release::Release,
         _: &str,
         _: &str,
+        _: bool,
         _: &str,
     ) -> idn_site_manager::updates::Tried<()> {
         if let Some(why) = &self.refuse {
@@ -736,7 +729,7 @@ fn an_update_reaches_the_machine_and_is_staged() {
     let _g = h.rt.enter();
     let whom = |to: &str| idn_site_manager::updates::To::from_json(&to.into()).unwrap();
     let offer = |product: &str, version: &str, to: &str| {
-        u.send(product, version, &whom(to), "restart", false, "test")
+        u.send(product, version, &whom(to), "restart", false, false, "test")
             .map(|(offered, _)| offered)
     };
     // Another application's release: not for this machine (named, refused with why).
@@ -803,6 +796,7 @@ fn an_update_reaches_the_machine_and_is_staged() {
             "2.0.0-Test9",
             &to,
             "restart",
+            false,
             false,
             "test",
         )

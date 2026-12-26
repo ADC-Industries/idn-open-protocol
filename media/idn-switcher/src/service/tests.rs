@@ -215,10 +215,17 @@ fn waiting_layers_go_back_in_their_places() {
 }
 
 /// A small service in `dir`, with no Node.
-fn small_service(dir: &std::path::Path) -> Arc<Service> {
+pub(super) fn small_service(dir: &std::path::Path) -> Arc<Service> {
+    small_service_waiting(dir, SwitcherConfig::default().stop_wait)
+}
+
+/// As [`small_service`], its stop waiting `stop_wait` for the engine's end.
+fn small_service_waiting(dir: &std::path::Path, stop_wait: Duration) -> Arc<Service> {
     Service::start(ServiceConfig {
+        no_node: true,
         switcher: SwitcherConfig {
             name: "RetryTest".into(),
+            stop_wait,
             width: 320,
             height: 180,
             fps: (25, 1),
@@ -237,8 +244,18 @@ fn small_service(dir: &std::path::Path) -> Arc<Service> {
 }
 
 /// The saved inputs that couldn't be made tried again now, as their thread does.
+/// (Each on its own thread: waited for here, but for those at an address.)
 fn retry(svc: &Arc<Service>) {
+    let ids: Vec<u32> = {
+        let all = svc.unrestored.lock_ok();
+        let here = all.iter().filter(|u| !MediaFiles::opens_address(&u.saved));
+        here.map(|u| u.id).collect()
+    };
     Service::retry_unrestored(&Arc::downgrade(svc));
+    let trying = &svc.media.files.trying;
+    idn_common::testing::wait_until(Duration::from_secs(10), || {
+        !ids.iter().any(|id| trying.has(id))
+    });
 }
 
 /// Whether the input saved as `uid` holds its place and is still to be made, as the state
@@ -385,7 +402,7 @@ fn saves_wait_for_the_one_under_way() {
     let dir = idn_common::testing::TempDir::new("switcher-saves");
     let svc = small_service(&dir);
     type Save = (&'static str, fn(&Service));
-    let saves: [Save; 8] = [
+    let saves: [Save; 9] = [
         ("multiview", Service::save_multiview),
         ("mixes", Service::save_mixes),
         ("sources", Service::save_sources),
@@ -393,6 +410,7 @@ fn saves_wait_for_the_one_under_way() {
         ("monitor", Service::save_monitor),
         ("chroma", Service::save_chroma),
         ("clock", Service::save_clock),
+        ("recordings", Service::save_recordings),
         ("timers", Service::save_timers),
     ];
     std::thread::scope(|s| {
@@ -541,6 +559,38 @@ fn make_folder(dir: &std::path::Path, uid: &str) {
     let folder = super::files_dir_in(dir).join(uid);
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("a.png"), b"x").unwrap();
+}
+
+/// A stopped service has ended: its engine too, which the threads that save its settings
+/// keep for a moment at a time (a drop alone returned with the outputs still on the
+/// network). What was set just before is there at the next start, at once.
+#[test]
+fn a_stopped_service_has_ended() {
+    let dir = idn_common::testing::TempDir::new("switcher-stop");
+    for k in 1..=3usize {
+        let svc = small_service_waiting(&dir, Duration::from_secs(60));
+        assert_eq!(svc.sw.state()["mixes"].as_array().unwrap().len(), k - 1);
+        svc.sw.add_mix(&format!("Mix {k}"), 320, 180).unwrap();
+        let (engine, end) = (Arc::downgrade(&svc.sw), svc.sw.end());
+        let service = Arc::downgrade(&svc);
+        assert!(!end.ended());
+        assert!(svc.stop(Duration::from_secs(1)), "ended in its time");
+        assert!(end.ended());
+        assert_eq!((service.strong_count(), engine.strong_count()), (0, 0));
+    }
+}
+
+/// A stop waits no longer than it may: here the program still holds the engine, which ends
+/// once that is let go.
+#[test]
+fn a_stop_is_waited_for_a_limited_time() {
+    let dir = idn_common::testing::TempDir::new("switcher-stop-limit");
+    let svc = small_service_waiting(&dir, Duration::from_millis(50));
+    let (held, end) = (svc.sw.clone(), svc.sw.end());
+    assert!(!svc.stop(Duration::from_millis(50)), "still held");
+    assert!(!end.ended());
+    drop(held);
+    assert!(end.wait(Duration::from_secs(60)), "ended once let go");
 }
 
 /// A service dropped while a saved input is waited for goes at once, not when the wait is
@@ -1185,6 +1235,7 @@ fn who_may_run_each_command() {
         "format",
         "go_live",
         "iso_add",
+        "recordings",
         "stream_pause",
         "stream_remove",
         "setup_save",
@@ -1246,7 +1297,7 @@ fn transitions_are_read_alike() {
         }
     }
     let no = json!({"kind": "swirl", "mix": mix});
-    let e = cmd("transition", no.clone()).unwrap_err();
+    let e = cmd("transition", json!({"kind": "swirl"})).unwrap_err();
     assert!(e.contains("stinger-1…8"), "{e}");
     let e = cmd("mix_transition", no).unwrap_err();
     assert_eq!(e, "kind: cut, mix, fade, wipe-…, luma");
@@ -1265,6 +1316,7 @@ fn undo_covers_the_setups_edits() {
         "title",
         "scene_items",
         "global_layer",
+        "global_layer_remove",
         "filters",
         "show_set",
         "cue_add",
@@ -1284,7 +1336,85 @@ fn undo_covers_the_setups_edits() {
     ] {
         assert!(!names.contains(&n), "{n}");
     }
-    assert_eq!(names.len(), 12);
+    assert_eq!(names.len(), 13);
+}
+
+/// The state's version is the count the long poll compares with, the streams' changes in it
+/// (without them every poll was answered at once after the first stream or recording).
+#[test]
+fn the_states_version_is_the_long_polls() {
+    let dir = idn_common::testing::TempDir::new("switcher-version");
+    let svc = small_service(&dir);
+    *svc.streams.version.lock_ok() += 1000;
+    let before = svc.quick_version();
+    let said = svc.state()["version"].as_u64().unwrap();
+    let after = svc.quick_version();
+    assert!(before >= 1000, "{before}");
+    assert!((before..=after).contains(&said), "{before} {said} {after}");
+    svc.close(Duration::from_secs(1));
+}
+
+/// A new global layer undone, redone and undone again takes itself away, never the input
+/// whose number is the layer's; one removed comes back in the scenes it was in, in its place.
+#[test]
+fn undoing_a_global_layer_leaves_the_inputs_alone() {
+    let dir = idn_common::testing::TempDir::new("switcher-global-undo");
+    let layer = |id: u32, uid: &str| json!({"id": id, "source": {"input": uid}, "rect": [0.0, 0.0, 1.0, 1.0]});
+    std::fs::write(
+        dir.join(SOURCES_FILE),
+        json!([
+            {"uid": "red", "label": "Red", "colour": "#ff0000"},
+            {"uid": "blue", "label": "Blue", "colour": "#0000ff"},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(SCENES_FILE),
+        json!([{"uid": "scene", "label": "Scene", "items": [layer(1, "red")]}]).to_string(),
+    )
+    .unwrap();
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    let red = svc.sw.input_by_uid("red").unwrap();
+    let blue = svc.sw.input_by_uid("blue").unwrap();
+    let scene = svc.sw.input_by_uid("scene").unwrap();
+    // (The layer's id is an input's too.)
+    let made = cmd(
+        "global_layer",
+        json!({"layer": {"id": red, "name": "Logo", "source": blue}, "add_to_scenes": true}),
+    );
+    assert_eq!(made["id"], red);
+    let globals = || svc.sw.global_layers().len();
+    let copies = || -> Vec<Option<u32>> {
+        let items = svc.sw.scene(scene).unwrap();
+        items.iter().map(|i| i.global).collect()
+    };
+    assert_eq!((globals(), copies()), (1, vec![None, Some(red)]));
+    for _ in 0..2 {
+        cmd("undo", json!({}));
+        assert_eq!((globals(), copies()), (0, vec![None]));
+        assert_eq!(svc.sw.input_by_uid("red"), Some(red));
+        cmd("redo", json!({}));
+        assert_eq!((globals(), copies()), (1, vec![None, Some(red)]));
+    }
+    // Below the scene's own layer, then removed and brought back: there again.
+    let mut items: Vec<Value> = svc
+        .sw
+        .scene(scene)
+        .unwrap()
+        .iter()
+        .map(crate::scene::Item::to_json)
+        .collect();
+    items.reverse();
+    cmd("scene_items", json!({"id": scene, "items": items}));
+    assert_eq!(copies(), [Some(red), None]);
+    cmd("global_layer_remove", json!({"id": red}));
+    assert_eq!((globals(), copies()), (0, vec![None]));
+    cmd("undo", json!({}));
+    assert_eq!((globals(), copies()), (1, vec![Some(red), None]));
+    assert_eq!(svc.sw.input_by_uid("red"), Some(red));
+    svc.close(Duration::from_secs(1));
 }
 
 /// The long poll's look at the streams and media players: taken at most every
@@ -1387,6 +1517,187 @@ fn a_stream_size_an_encoder_cant_take_is_refused() {
     }
 }
 
+/// An empty media library's folder: its hidden folder tells it from an empty mount point.
+fn a_library(name: &str) -> idn_common::testing::TempDir {
+    let dir = idn_common::testing::TempDir::new(name);
+    std::fs::create_dir(dir.join(idn_library::META_DIR)).unwrap();
+    dir
+}
+
+/// While the library's disk isn't there nothing is made in its mount point: the recording
+/// goes in the switcher's own folder, and one named in the library is refused.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn nothing_is_recorded_in_an_empty_mount_point() {
+    let dir = idn_common::testing::TempDir::new("switcher-rec-away");
+    let library = a_library("switcher-rec-away-library");
+    let svc = small_service(&dir);
+    svc.use_library(Some(library.to_path_buf()));
+    std::fs::remove_dir_all(library.join(idn_library::META_DIR)).unwrap();
+    std::fs::remove_dir_all(library.join("Recordings")).unwrap();
+    let made = svc.streams.new_recording("away.mp4").unwrap();
+    assert!(!made.path().starts_with(library.canonicalize().unwrap()));
+    drop(made);
+    let inside = library.join("Recordings/away.mp4");
+    let e = svc
+        .streams
+        .new_recording(&inside.to_string_lossy())
+        .unwrap_err();
+    assert_eq!(e, idn_common::code::LIBRARY_AWAY);
+    assert_eq!(std::fs::read_dir(library.path()).unwrap().count(), 0);
+    svc.close(Duration::from_secs(1));
+}
+
+/// Recordings go in the library's `Recordings` while there is one and the setting says so,
+/// else in the switcher's own folder; the setting is kept.
+#[test]
+fn recordings_go_in_the_place_set() {
+    let dir = idn_common::testing::TempDir::new("switcher-rec-place");
+    let library = a_library("switcher-rec-library");
+    let svc = small_service(&dir);
+    let shown = |svc: &Service| {
+        let s = svc.state();
+        let of = |k: &str| s[k].as_str().unwrap_or_default().to_owned();
+        (of("recordings_place"), of("recordings_dir"))
+    };
+    // No library here: the own folder, whatever the setting.
+    let (place, own) = shown(&svc);
+    assert_eq!(place, "library");
+    let in_library = library.join("Recordings").to_string_lossy().into_owned();
+    assert_ne!(own, in_library);
+    svc.use_library(Some(library.to_path_buf()));
+    assert_eq!(shown(&svc), ("library".to_owned(), in_library.clone()));
+    assert!(library.join("Recordings").is_dir());
+    let set = |place: &str| svc.command("recordings", &json!({"recordings_place": place}));
+    let answer = json!({"recordings_place": "folder", "recordings_dir": own});
+    assert_eq!(set("folder"), Ok(answer));
+    assert_eq!(shown(&svc), ("folder".to_owned(), own.clone()));
+    let e = "recordings_place: \"library\" or \"folder\"";
+    assert_eq!(set("cloud").unwrap_err(), e);
+    assert_eq!(svc.command("recordings", &json!({})).unwrap_err(), e);
+    svc.close(Duration::from_secs(1));
+    drop(svc);
+    let svc = small_service(&dir);
+    assert_eq!(shown(&svc).0, "folder");
+    svc.command("recordings", &json!({"recordings_place": "library"}))
+        .unwrap();
+    // A library that can't be written in: the own folder, and the state says so.
+    let file = dir.join("no-folder");
+    std::fs::write(&file, b"x").unwrap();
+    svc.use_library(Some(file));
+    assert_eq!(svc.streams.learn_library(), None);
+    assert_eq!(shown(&svc), ("library".to_owned(), own.clone()));
+    // One that can be written in again is named again.
+    svc.use_library(Some(library.to_path_buf()));
+    assert_eq!(shown(&svc).1, in_library);
+    svc.use_library(None);
+    assert_eq!(shown(&svc), ("library".to_owned(), own));
+    svc.close(Duration::from_secs(1));
+}
+
+/// A recording begun in the library is marked as being written until it ends, and one that
+/// couldn't start leaves neither file nor mark.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_recording_in_the_library_is_marked_while_written() {
+    use idn_library::recording::file_growing;
+    let dir = idn_common::testing::TempDir::new("switcher-rec-mark");
+    let library = a_library("switcher-rec-mark-library");
+    let svc = small_service(&dir);
+    svc.use_library(Some(library.to_path_buf()));
+    let recordings = library.join("Recordings");
+    let made = svc.streams.new_recording("sunday/cam.mp4").unwrap();
+    let path = made.path().to_path_buf();
+    assert_eq!(
+        path,
+        recordings.canonicalize().unwrap().join("sunday/cam.mp4")
+    );
+    assert!(file_growing(&path) && file_growing(&path.with_file_name("cam-2.mp4")));
+    drop(made);
+    assert!(!path.exists());
+    let left = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+    assert_eq!(left, 0, "its mark gone too");
+    // One that runs: said in the answer and the list; let go of once it has ended.
+    let made = svc.streams.new_recording("sunday/cam.mp4").unwrap();
+    let mut reply = json!({"id": 7});
+    svc.streams.keep_recording(7, made, &mut reply);
+    assert_eq!(reply["place"], "library");
+    assert_eq!(reply["file"], json!(path.to_string_lossy()));
+    // (No stream or recording has that id: ended, for the watch too.)
+    svc.streams.keep_marks(&[]);
+    assert!(svc.streams.marks.finish(Duration::from_secs(10)));
+    assert!(!file_growing(&path) && path.is_file());
+    // Not into the folder of a desk's recording.
+    let desk = recordings.join("Desk");
+    std::fs::create_dir_all(&desk).unwrap();
+    std::fs::write(desk.join("session.json"), b"{}").unwrap();
+    let e = svc.streams.new_recording("Desk/cam.mp4").unwrap_err();
+    assert!(e.contains("sound desk's recording"), "{e}");
+    assert!(!desk.join("cam.mp4").exists());
+    svc.close(Duration::from_secs(1));
+}
+
+/// The recordings listed and found are those of both places, the library's first.
+#[test]
+fn recordings_are_found_in_both_places() {
+    let dir = idn_common::testing::TempDir::new("switcher-rec-both");
+    let library = a_library("switcher-rec-both-library");
+    let own = idn_common::testing::TempDir::new("switcher-rec-both-own");
+    let svc = Service::start(ServiceConfig {
+        no_node: true,
+        switcher: SwitcherConfig {
+            name: "BothTest".into(),
+            width: 320,
+            height: 180,
+            fps: (25, 1),
+            mdns: Some(false),
+            gpu: false,
+            ..Default::default()
+        },
+        dir: Some(dir.to_path_buf()),
+        inputs: Vec::new(),
+        node: None,
+        rate: Some(48_000),
+        machine_rate: None,
+        recordings: Some(own.to_path_buf()),
+    })
+    .unwrap();
+    svc.use_library(Some(library.to_path_buf()));
+    let recordings = library.join("Recordings");
+    std::fs::create_dir_all(recordings.join("Desk")).unwrap();
+    for (file, body) in [
+        (recordings.join("cam.mp4"), "library"),
+        (recordings.join("Desk/session.json"), "{}"),
+        (recordings.join("Desk/inside.mp4"), "no"),
+        (own.join("cam.mp4"), "own"),
+        (own.join("old.MKV"), "old"),
+        (own.join("notes.txt"), "no"),
+    ] {
+        std::fs::write(file, body).unwrap();
+    }
+    idn_library::recording::mark_file_growing(&recordings.join("cam.mp4")).unwrap();
+    let list = svc.recordings();
+    let of = |i: usize| {
+        let r = &list[i];
+        (r["place"].as_str().unwrap(), r["name"].as_str().unwrap())
+    };
+    assert_eq!(list.len(), 3, "{list:?}");
+    assert_eq!(of(0), ("library", "cam.mp4"));
+    assert_eq!(
+        (&list[0]["growing"], &list[0]["bytes"]),
+        (&json!(true), &json!(7))
+    );
+    let mut rest = [of(1), of(2)];
+    rest.sort_unstable();
+    assert_eq!(rest, [("folder", "cam.mp4"), ("folder", "old.MKV")]);
+    assert_eq!(list[1]["growing"], false);
+    let read = |name: &str| svc.recording_file(name).map(|p| std::fs::read(p).unwrap());
+    assert_eq!(read("cam.mp4").as_deref(), Some(&b"library"[..]));
+    assert_eq!(read("old.MKV").as_deref(), Some(&b"old"[..]));
+    assert_eq!(read("../secret.mp4"), None);
+    svc.close(Duration::from_secs(1));
+}
+
 /// Two services in one process: each has its own folder, for its files and what it shows of
 /// them.
 #[test]
@@ -1437,10 +1748,127 @@ fn a_save_that_fails_is_a_problem_until_one_works() {
     };
     assert_eq!(set("One"), [TIMERS_FILE]);
     assert_eq!(set("Two"), [TIMERS_FILE]);
+    // Nor is a setup saved without it.
+    let e = svc
+        .command("setup_save", &json!({"name": "Now"}))
+        .unwrap_err();
+    assert!(e.contains(TIMERS_FILE), "{e}");
     std::fs::remove_dir_all(dir.join(TIMERS_FILE)).unwrap();
+    // Written again by itself once it can be.
+    svc.save_unsaved();
+    assert_eq!(svc.store.list(TIMERS_FILE).unwrap().len(), 2);
     assert!(set("Three").is_empty());
     assert_eq!(svc.store.list(TIMERS_FILE).unwrap().len(), 3);
     svc.close(Duration::from_secs(1));
+}
+
+/// The monitor's saved sound card that isn't there now is a problem, and stays saved with
+/// the volume beside it, until a command sets the card.
+#[test]
+fn the_monitors_card_away_stays_saved() {
+    let dir = idn_common::testing::TempDir::new("switcher-monitor-card");
+    let saved = json!({"card": "No Such Card", "volume_db": -6.0, "mute": true});
+    std::fs::write(dir.join(MONITOR_FILE), saved.to_string()).unwrap();
+    let svc = small_service(&dir);
+    let away = || {
+        let st = svc.state();
+        assert_eq!(st["monitor"]["volume_db"], -6.0, "{}", st["monitor"]);
+        let mut problems = st["problems"].as_array().unwrap().iter();
+        problems.any(|p| p["problem"] == "sound_card_lost" && p["part"] == "monitor")
+    };
+    assert!(away());
+    svc.command("monitor", &json!({"mute": false})).unwrap();
+    let kept = svc.store.value(MONITOR_FILE).unwrap();
+    assert_eq!(
+        (&kept["card"], &kept["mute"]),
+        (&json!("No Such Card"), &json!(false))
+    );
+    svc.command("monitor", &json!({"card": null})).unwrap();
+    assert!(!away());
+    assert!(svc.store.value(MONITOR_FILE).unwrap()["card"].is_null());
+    svc.close(Duration::from_secs(1));
+}
+
+/// A switcher that ended while it loaded a setup says so at its next start, until a setup is
+/// saved or loaded.
+#[test]
+fn a_setup_half_loaded_is_said() {
+    let dir = idn_common::testing::TempDir::new("switcher-half-loaded");
+    std::fs::write(dir.join(SETUP_LOADING), "Sunday").unwrap();
+    let svc = small_service(&dir);
+    let said = || {
+        let st = svc.state();
+        let mut problems = st["problems"].as_array().unwrap().iter();
+        problems.any(|p| p["problem"] == "setup_half_loaded" && p["setup"] == "Sunday")
+    };
+    assert!(said());
+    let save = || {
+        svc.command("setup_save", &json!({"name": "Now"})).unwrap();
+    };
+    save();
+    assert!(!said());
+    svc.command("setup_load", &json!({"name": "Now"})).unwrap();
+    assert!(!said() && !dir.join(SETUP_LOADING).exists());
+    svc.close(Duration::from_secs(1));
+}
+
+/// Going live with a list of destinations that can't be read says that, not that there are
+/// none of those names.
+#[test]
+fn going_live_says_a_list_that_cannot_be_read() {
+    let dir = idn_common::testing::TempDir::new("switcher-live-unread");
+    // (A folder in the file's place, not empty: neither written nor read.)
+    std::fs::create_dir_all(dir.join(destinations::DESTINATIONS_FILE).join("in-the-way")).unwrap();
+    let svc = small_service(&dir);
+    assert!(svc.command("go_live", &json!({"ids": ["d1"]})).is_err());
+    std::fs::remove_dir_all(dir.join(destinations::DESTINATIONS_FILE)).unwrap();
+    svc.close(Duration::from_secs(1));
+}
+
+/// What a stream command can't do is refused, not passed over: a file beside an address,
+/// tracks for a mix's recording, and a pause or removal of what isn't there.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn stream_commands_refuse_what_they_cannot_do() {
+    let dir = idn_common::testing::TempDir::new("switcher-stream-refusals");
+    let svc = small_service(&dir);
+    for (cmd, body, why) in [
+        (
+            "stream_add",
+            json!({"url": "rtmp://h/live/key", "file": "a.mp4"}),
+            "not both",
+        ),
+        (
+            "stream_add",
+            json!({"file": "a.mp4", "tracks": [1], "mix": 1}),
+            "tracks",
+        ),
+        (
+            "stream_add",
+            json!({"file": "a.mp4", "tracks": "1"}),
+            "tracks",
+        ),
+        ("stream_pause", json!({"id": 99}), "no stream 99"),
+        ("stream_remove", json!({"id": 99}), "no stream 99"),
+    ] {
+        let e = svc.command(cmd, &body).unwrap_err();
+        assert!(e.contains(why), "{cmd} {body}: {e}");
+    }
+    svc.close(Duration::from_secs(1));
+}
+
+/// A service being closed answers a long poll at once and says its push channels end.
+#[test]
+fn a_close_ends_the_waits() {
+    use idn_web::engine::Engine as _;
+    let dir = idn_common::testing::TempDir::new("switcher-close-waits");
+    let svc = small_service(&dir);
+    assert!(!svc.closing());
+    svc.close(Duration::from_secs(1));
+    assert!(svc.closing());
+    let begun = Instant::now();
+    svc.wait_change(u64::MAX, Duration::from_secs(60));
+    assert!(begun.elapsed() < Duration::from_secs(30));
 }
 
 /// The state shows what the files have now, whichever command wrote them.
@@ -1628,4 +2056,785 @@ fn a_change_just_before_the_close_is_saved() {
         assert_eq!(delays[uid.as_str()]["sound_ms"], k * 10, "{delays}");
         assert_eq!(svc.store.list(MIXES_FILE).unwrap().len(), k as usize);
     }
+}
+
+/// Waits up to 20 s for `done`.
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A thread of the service that panics is started again, and is a problem and an event until
+/// it did its work; one that panics every time ends with the service.
+#[test]
+fn a_thread_that_panics_is_started_again_and_said() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = idn_common::testing::TempDir::new("switcher-threads");
+    let svc = small_service(&dir);
+    let works = Arc::new(AtomicBool::new(false));
+    let (w, mut first) = (works.clone(), true);
+    svc.keep_thread(
+        "test-once",
+        "once",
+        "the test's thread",
+        move |service, rounds| {
+            if std::mem::take(&mut first) {
+                panic!("a bug in the test's thread");
+            }
+            while service.strong_count() > 0 {
+                if w.load(Ordering::Relaxed) {
+                    rounds.done();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        },
+    )
+    .unwrap();
+    let said = || {
+        let st = svc.state();
+        let mut all = st["problems"].as_array().into_iter().flatten();
+        all.any(|p| p["problem"] == "thread_failed" && p["part"] == "once")
+    };
+    let events = || {
+        let all = svc.events.newest(100).into_iter();
+        all.filter(|e| e["event"] == "thread_failed" && e["part"] == "once")
+            .count()
+    };
+    wait_for("a problem", said);
+    wait_for("an event", || events() == 1);
+    works.store(true, Ordering::Relaxed);
+    wait_for("the problem over", || !said());
+    wait_for("the event of its end", || events() == 2);
+
+    let held = Arc::new(());
+    let h = held.clone();
+    svc.keep_thread(
+        "test-always",
+        "always",
+        "the test's other thread",
+        move |_, _| {
+            let _held = &h;
+            panic!("every time");
+        },
+    )
+    .unwrap();
+    wait_for("its problem", || {
+        svc.failed_threads().iter().any(|p| p["part"] == "always")
+    });
+    svc.close(Duration::from_secs(1));
+    drop(svc);
+    wait_for("the thread's end", || Arc::strong_count(&held) == 1);
+}
+
+/// A command with a field it doesn't have, or one of another kind, does nothing; a cue's
+/// input by label reaches the field the command has for it.
+#[test]
+fn a_command_with_a_wrong_field_is_refused() {
+    let dir = idn_common::testing::TempDir::new("switcher-fields");
+    let svc = small_service(&dir);
+    let cam = json!({"colour": "#808080", "label": "Cam"});
+    let id = svc.command("add_input", &cam).unwrap()["id"].clone();
+    for (cmd, body) in [
+        ("keep_active", json!({"id": id, "on": "no"})),
+        ("rename_input", json!({"id": id, "lable": "Other"})),
+        ("transition", json!({"duration": "2"})),
+    ] {
+        let e = svc.command(cmd, &body).unwrap_err();
+        assert!(e.starts_with(&format!("{cmd}: ")), "{e}");
+    }
+    assert_eq!(svc.sw.input_by_label("Cam").map(|i| json!(i)), Some(id));
+    for (cmd, body) in [
+        ("monitor_solo", json!({"input": "Cam"})),
+        ("rename_input", json!({"camera": "Cam", "label": "New"})),
+    ] {
+        assert_eq!(svc.run_switcher_action(cmd, body), Ok(()), "{cmd}");
+    }
+    assert!(svc.sw.input_by_label("New").is_some());
+    svc.close(Duration::from_secs(1));
+}
+
+/// A file among the setups that is JSON but no setup is refused and set aside, and nothing
+/// here changes. (It was loaded as a setup with nothing in it: every input, scene and mix went.)
+/// One whose `files` is empty is a setup.
+#[test]
+fn a_setup_file_that_is_no_setup_is_refused() {
+    let dir = idn_common::testing::TempDir::new("switcher-setup-none");
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    cmd("add_input", json!({"label": "Red", "colour": "#ff0000"}));
+    cmd("add_input", json!({"label": "Wide", "scene": true}));
+    cmd("add_mix", json!({"name": "Side", "format": "320x180"}));
+    // (Saved with everything as it is: the mixes' thread has nothing left to write.)
+    cmd("setup_save", json!({"name": "Now"}));
+    let setups = dir.join(SETUPS_DIR);
+    let files =
+        || [SOURCES_FILE, SCENES_FILE, MIXES_FILE].map(|f| std::fs::read(dir.join(f)).unwrap());
+    let labels = || -> Vec<String> {
+        let inputs = svc.sw.input_names().into_iter();
+        inputs.map(|i| i.label).collect()
+    };
+    let before = (files(), labels(), svc.sw.mix_names());
+    let path = setups.join("Empty.json");
+    let bad = [
+        json!({}),
+        json!([]),
+        Value::Null,
+        json!({"files": []}),
+        json!({"files": {"sources.json": {}}}),
+        json!({"files": {"sources.json": [], "mixes.json": null}}),
+    ];
+    for (k, doc) in bad.iter().enumerate() {
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let e = svc
+            .command("setup_load", &json!({"name": "Empty"}))
+            .unwrap_err();
+        assert!(e.contains("set aside"), "{doc}: {e}");
+        assert!(!path.exists(), "{doc}");
+        let aside = idn_common::fsutil::set_aside_copies(&path).len();
+        assert_eq!(
+            aside,
+            (k + 1).min(idn_common::fsutil::KEEP_SET_ASIDE),
+            "{doc}"
+        );
+        assert!(
+            (files(), labels(), svc.sw.mix_names()) == before,
+            "changed by {doc}"
+        );
+    }
+    std::fs::write(&path, json!({"files": {}}).to_string()).unwrap();
+    cmd("setup_load", json!({"name": "Empty"}));
+    assert!(!labels().iter().any(|l| l == "Red" || l == "Wide"));
+    assert!(svc.sw.mix_names().is_empty());
+    svc.close(Duration::from_secs(1));
+}
+
+/// One file of the setup that couldn't be written, though it can be read as it was: no setup
+/// is saved with that in it. A setup that was saved is answered so, even when the name of the
+/// current one couldn't be kept.
+#[test]
+fn a_setup_is_not_saved_from_a_file_that_could_not_be_written() {
+    let dir = idn_common::testing::TempDir::new("switcher-setup-unsaved");
+    let svc = small_service(&dir);
+    let save = |name: &str| svc.command("setup_save", &json!({ "name": name }));
+    let setup = |name: &str| dir.join(SETUPS_DIR).join(format!("{name}.json"));
+    let refuse = |name: &str| svc.store.refused.lock_ok().insert(name.to_owned());
+    save("Before").unwrap();
+    refuse(SOURCES_FILE);
+    svc.command("add_input", &json!({"label": "Red", "colour": "#ff0000"}))
+        .unwrap();
+    assert!(dir.join(SOURCES_FILE).is_file(), "readable as it was");
+    let e = save("Now").unwrap_err();
+    assert!(e.contains(SOURCES_FILE), "{e}");
+    assert!(!setup("Now").exists());
+    svc.store.refused.lock_ok().clear();
+    save("Now").unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(setup("Now")).unwrap()).unwrap();
+    assert_eq!(saved["files"][SOURCES_FILE][0]["label"], "Red");
+
+    // The name of the current one: a problem of its own.
+    let said = || {
+        let st = svc.state();
+        let mut problems = st["problems"].as_array().unwrap().iter();
+        problems.any(|p| p["problem"] == "state_not_saved" && p["file"] == SETUP_CURRENT)
+    };
+    refuse(SETUP_CURRENT);
+    save("Later").unwrap();
+    assert!(setup("Later").is_file() && said());
+    svc.store.refused.lock_ok().clear();
+    save("Later").unwrap();
+    assert!(!said());
+    svc.close(Duration::from_secs(1));
+}
+
+/// Signed out of Planning Center, no file of the folder has the token; while one can't be
+/// removed, that is the answer.
+#[test]
+fn a_sign_out_leaves_no_token() {
+    let dir = idn_common::testing::TempDir::new("switcher-pco-out");
+    let svc = small_service(&dir);
+    let out = || svc.command("pco_logout", &json!({}));
+    let (file, copy) = (
+        dir.join(PCO_FILE),
+        dir.join(format!("{PCO_FILE}.bad-1-2-3")),
+    );
+    let token = json!({"app_id": "me", "secret": "hush"}).to_string();
+    for f in [&file, &copy] {
+        std::fs::write(f, &token).unwrap();
+    }
+    assert_eq!(out(), Ok(json!({})));
+    assert!(!file.exists() && !copy.exists());
+    // (None there: signed out.)
+    assert_eq!(out(), Ok(json!({})));
+    // (A folder in the file's place, not empty: it can't be removed.)
+    for stays in [&file, &copy] {
+        std::fs::create_dir_all(stays.join("in-the-way")).unwrap();
+        for f in [&file, &copy].into_iter().filter(|f| *f != stays) {
+            std::fs::write(f, &token).unwrap();
+        }
+        let e = out().unwrap_err();
+        assert!(e.contains("forgetting the token"), "{e}");
+        assert!(!e.contains("hush"), "{e}");
+        // (The other one went all the same.)
+        assert_eq!(
+            (file.exists(), copy.exists()),
+            (stays == &file, stays == &copy)
+        );
+        std::fs::remove_dir_all(stays).unwrap();
+    }
+    assert_eq!(out(), Ok(json!({})));
+    svc.close(Duration::from_secs(1));
+}
+
+/// Each show read only in part is kept whole beside it: a second one doesn't go over the copy
+/// of the first, and one read again is copied once.
+#[test]
+fn each_show_left_short_is_kept() {
+    let dir = idn_common::testing::TempDir::new("switcher-show-short");
+    let path = dir.join(SHOW_FILE);
+    let show = |name: &str| {
+        json!({"name": name, "cues": [{"name": "Lights", "actions": [{"do": "nonsense"}]}]})
+            .to_string()
+    };
+    let (one, two) = (show("One"), show("Two"));
+    for text in [&one, &two, &two] {
+        std::fs::write(&path, text).unwrap();
+        let svc = small_service(&dir);
+        assert_eq!(svc.show.lock_ok().show.cues.len(), 1);
+        assert!(svc.stop(Duration::from_secs(1)));
+    }
+    let copies: Vec<String> = idn_common::fsutil::set_aside_copies(&path)
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert_eq!(copies.len(), 2);
+    assert!(copies.contains(&one) && copies.contains(&two));
+}
+
+/// Two items of a list shown alike: with the first removed, the other keeps its own password;
+/// sent back without its id, it is asked for whole.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn an_item_removed_leaves_the_others_their_own_address() {
+    let dir = idn_common::testing::TempDir::new("switcher-list-alike");
+    let svc = small_service(&dir);
+    // (Nobody answers at port 9.)
+    let whole = |k: &str| format!("http://me:{k}@127.0.0.1:9/x.mp4");
+    let list = json!({"items": [whole("hush-1"), whole("hush-2")]});
+    let id = svc
+        .command("add_input", &json!({"label": "List", "list": list}))
+        .unwrap()["id"]
+        .clone();
+    let shown = || {
+        let st = svc.state();
+        assert!(!st.to_string().contains("hush"), "{st}");
+        st["media"][id.to_string()]["list"]["items"].clone()
+    };
+    let kept = || {
+        let id = id.as_u64().unwrap() as u32;
+        svc.media.to_keep(id)["list"]["items"].clone()
+    };
+    let items = shown();
+    assert_eq!(items[0]["path"], items[1]["path"]);
+    let e = svc
+        .command(
+            "list_items",
+            &json!({"id": id, "items": [items[1]["path"]]}),
+        )
+        .unwrap_err();
+    assert!(e.contains("whole") && !e.contains("hush"), "{e}");
+    assert_eq!(kept().as_array().unwrap().len(), 2);
+    svc.command("list_items", &json!({"id": id, "items": [items[1]]}))
+        .unwrap();
+    let left = kept();
+    assert_eq!(left.as_array().unwrap().len(), 1);
+    assert_eq!(left[0]["path"], json!(whole("hush-2")));
+    svc.close(Duration::from_secs(1));
+}
+
+/// A copy of a cue read from the state has the key of the cue it is a copy of, not of another
+/// one shown alike; changed so that nothing tells which it is, its address is asked for whole.
+#[test]
+fn a_copied_cue_has_its_own_key() {
+    let dir = idn_common::testing::TempDir::new("switcher-cue-copy");
+    let svc = small_service(&dir);
+    let url = |k: &str| format!("rtmp://h.example/live/{k}");
+    let cue = |name: &str, k: &str| {
+        json!({"name": name, "actions": [
+            {"do": "switcher", "command": "stream_add", "body": {"url": url(k)}},
+        ]})
+    };
+    let show = json!({"name": "Sunday", "cues": [cue("One", "HUSH1"), cue("Two", "HUSH2")]});
+    svc.command("show_set", &json!({ "show": show })).unwrap();
+    let mut two = svc.state()["show"]["show"]["cues"][1].clone();
+    assert!(!two.to_string().contains("HUSH"), "{two}");
+    svc.command("cue_add", &json!({ "cue": two })).unwrap();
+    let kept = svc.show.lock_ok().show.to_json();
+    assert_eq!(
+        kept["cues"][2]["actions"][0]["body"]["url"],
+        json!(url("HUSH2"))
+    );
+    two["name"] = json!("Three");
+    let e = svc.command("cue_add", &json!({ "cue": two })).unwrap_err();
+    assert!(e.contains("whole") && !e.contains("HUSH"), "{e}");
+    svc.close(Duration::from_secs(1));
+}
+
+/// `cmd` over the API, from this machine: the status and the answer.
+fn post(svc: &Arc<Service>, cmd: &str, body: &Value) -> (String, Value) {
+    let r = svc.handle(idn_web::Request {
+        method: "POST".into(),
+        path: format!("/api/v1/{cmd}"),
+        query: String::new(),
+        headers: [("x-idn-switcher".to_owned(), "1".to_owned())].into(),
+        body: body.to_string().into_bytes(),
+        peer: [127, 0, 0, 1].into(),
+        tls: false,
+    });
+    (
+        r.status.to_string(),
+        serde_json::from_slice(&r.body).unwrap(),
+    )
+}
+
+/// A saved file that can't be read now is answered as busy, to be tried again; nothing such is
+/// `not_found`.
+#[test]
+fn an_unread_file_answers_busy() {
+    let dir = idn_common::testing::TempDir::new("switcher-unread-busy");
+    let file = dir.join(destinations::DESTINATIONS_FILE);
+    // (A folder in the file's place, not empty: neither written nor read.)
+    std::fs::create_dir_all(file.join("in-the-way")).unwrap();
+    let svc = small_service(&dir);
+    let save = json!({"name": "Live", "body": {"url": "rtmp://h.example/app/hush"}});
+    for (cmd, body) in [
+        ("destination_save", save.clone()),
+        ("go_live", json!({"ids": ["d1"]})),
+    ] {
+        let (status, r) = post(&svc, cmd, &body);
+        assert!(status.starts_with("503"), "{cmd}: {status} {r}");
+        assert_eq!(r["code"], "busy", "{cmd}: {r}");
+        assert!(!r.to_string().contains("hush"), "{r}");
+        assert!(file.join("in-the-way").is_dir());
+    }
+    std::fs::remove_dir_all(&file).unwrap();
+    let (status, r) = post(&svc, "destination_save", &save);
+    assert!(status.starts_with("200"), "{status} {r}");
+    for cmd in ["stream_pause", "stream_remove"] {
+        let (status, r) = post(&svc, cmd, &json!({"id": 99}));
+        assert!(status.starts_with("404"), "{cmd}: {status} {r}");
+        assert_eq!(r["code"], "not_found", "{cmd}: {r}");
+    }
+    svc.close(Duration::from_secs(1));
+}
+
+/// A saved destination changed by its id stays that one; what is refused changes nothing.
+#[test]
+fn a_destination_is_changed_in_place() {
+    let dir = idn_common::testing::TempDir::new("switcher-destination-change");
+    let svc = small_service(&dir);
+    let save = |v: Value| svc.command("destination_save", &v);
+    let kept = || svc.store.list(destinations::DESTINATIONS_FILE).unwrap();
+    let body = |k: &str| json!({"url": format!("rtmp://h.example/app/{k}"), "size": "1280x720"});
+    let id = save(json!({"name": "Live", "body": body("one")})).unwrap()["id"].clone();
+    let again = save(json!({"id": id, "name": "Sunday", "body": body("two")})).unwrap();
+    assert_eq!(again["id"], id);
+    assert_eq!(
+        kept(),
+        [json!({"id": id, "name": "Sunday", "body": body("two")})]
+    );
+    let refused = |v: Value, why: &str| {
+        let before = std::fs::read(dir.join(destinations::DESTINATIONS_FILE)).unwrap();
+        let e = save(v).unwrap_err();
+        assert!(e.contains(why), "{e}");
+        assert!(!e.contains("app/"), "{e}");
+        let after = std::fs::read(dir.join(destinations::DESTINATIONS_FILE)).unwrap();
+        assert!(before == after, "changed: {why}");
+    };
+    let with = |k: &str, v: Value| {
+        let mut b = body("three");
+        b[k] = v;
+        json!({"id": id, "name": "Sunday", "body": b})
+    };
+    refused(
+        json!({"id": "d-none", "name": "Other", "body": body("three")}),
+        "no destination",
+    );
+    refused(with("width", json!(1)), "width");
+    refused(with("size", json!("31x17")), "even number");
+    refused(
+        json!({"id": id, "name": " ", "body": body("three")}),
+        "name",
+    );
+    refused(json!({"id": id, "name": "Sunday", "body": {}}), "body");
+    for k in 1..32 {
+        save(json!({"name": format!("Live {k}"), "body": body("more")})).unwrap();
+    }
+    refused(
+        json!({"name": "Live 33", "body": body("three")}),
+        "at most 32",
+    );
+    // (A change of one there is no new one.)
+    save(json!({"id": id, "name": "Last", "body": body("four")})).unwrap();
+    assert_eq!((kept().len(), &kept()[0]["name"]), (32, &json!("Last")));
+    svc.close(Duration::from_secs(1));
+}
+
+/// Go, Back and the follow-on through the service: a header is passed over both ways, a Go
+/// for a cue that isn't the next any more fires nothing, and a cue follows on once.
+#[test]
+fn go_back_and_follow_on_fire_the_right_cue() {
+    let dir = idn_common::testing::TempDir::new("switcher-go-back");
+    let svc = small_service(&dir);
+    let timer = |n: usize| {
+        json!([{"do": "switcher", "command": "timer",
+            "body": {"name": format!("T{n}"), "action": "set", "mode": "up"}}])
+    };
+    let show = json!({"name": "Sunday", "cues": [
+        {"name": "One", "actions": timer(0)},
+        {"name": "Worship", "kind": "header"},
+        {"name": "Two", "actions": timer(2)},
+        {"name": "Three", "follow": 0.2, "actions": timer(3)},
+        {"name": "Four", "actions": timer(4)},
+        {"name": "Five", "actions": timer(5)},
+    ]});
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    cmd("show_set", json!({ "show": show }));
+    let at = || svc.show.lock_ok().current.map(|(k, _)| k);
+    // Whether cue `n` fired since the last look.
+    let fired = |n: usize| {
+        let name = format!("T{n}");
+        let there = svc.sw.timer_names().contains(&name);
+        if there {
+            cmd("timer", json!({"name": name, "action": "remove"}));
+        }
+        there
+    };
+    assert!(svc.command("cue_back", &json!({})).is_err(), "none before");
+    assert_eq!(cmd("cue_go", json!({})), json!({"errors": []}));
+    assert!(at() == Some(0) && fired(0));
+    assert_eq!(cmd("cue_go", json!({"if_next": 0})), json!({"errors": []}));
+    assert!(at() == Some(0) && !fired(0) && !fired(2));
+    cmd("cue_go", json!({"if_next": 2}));
+    assert!(at() == Some(2) && fired(2));
+    cmd("cue_back", json!({}));
+    assert!(at() == Some(0) && fired(0));
+    cmd("cue_go", json!({}));
+    assert!(at() == Some(2) && fired(2));
+    cmd("cue_go", json!({}));
+    assert!(fired(3));
+    idn_common::testing::wait_for("the cue that follows on", Duration::from_secs(10), || {
+        at() == Some(4) && fired(4)
+    });
+    // (Longer than its time and some rounds of the thread that looks.)
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(at() == Some(4) && !fired(4) && !fired(5));
+    cmd("cue_go", json!({}));
+    assert!(at() == Some(5) && fired(5));
+    assert!(svc.command("cue_go", &json!({})).is_err(), "at its end");
+    svc.close(Duration::from_secs(1));
+}
+
+/// A saved show comes back as it was saved, its addresses whole, and undo doesn't go back past
+/// it; what this build can't run of it is named and left out, the saved one as it was. Shows
+/// that can't be read now are not taken for none.
+#[test]
+fn a_saved_show_comes_back() {
+    let dir = idn_common::testing::TempDir::new("switcher-show-load");
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    let show = json!({"name": "Draft", "cues": [
+        {"name": "Welcome", "actions": [{"do": "switcher", "command": "cut"}]},
+        {"name": "Live", "actions": [{"do": "switcher", "command": "stream_add",
+            "body": {"url": "rtmp://h.example/live/HUSH"}}]},
+    ]});
+    let here = || svc.show.lock_ok().show.to_json();
+    cmd("show_set", json!({ "show": show }));
+    cmd("show_save", json!({"name": "Sunday"}));
+    let saved = here();
+    assert_eq!(saved["name"], "Sunday");
+    assert!(saved.to_string().contains("live/HUSH"));
+    cmd("show_new", json!({"name": "Other"}));
+    assert_eq!(here()["cues"], json!([]));
+    cmd("cue_add", json!({"cue": {"name": "Only"}}));
+    assert!(!svc.undo.lock_ok().back.is_empty());
+    assert_eq!(cmd("show_load", json!({"name": "Sunday"})), json!({}));
+    assert_eq!(here(), saved);
+    assert_eq!(svc.store.value(SHOW_FILE).unwrap(), saved);
+    assert!(svc.undo.lock_ok().back.is_empty());
+    assert!(!svc.state()["show"].to_string().contains("HUSH"));
+    let e = svc
+        .command("show_load", &json!({"name": "None"}))
+        .unwrap_err();
+    assert!(e.contains("no show"), "{e}");
+
+    let mut all = svc.store.value(SHOWS_FILE).unwrap();
+    let actions = all["Sunday"]["cues"][0]["actions"].as_array_mut().unwrap();
+    actions.push(json!({"do": "nonsense"}));
+    svc.store.write(SHOWS_FILE, &all).unwrap();
+    cmd("show_new", json!({"name": "Other"}));
+    let answer = cmd("show_load", json!({"name": "Sunday"}));
+    let left_out = answer["left_out"].as_array().unwrap();
+    assert_eq!(left_out.len(), 1, "{answer}");
+    let what = left_out[0].as_str().unwrap();
+    assert!(
+        what.contains("cue 1") && what.contains("nonsense"),
+        "{answer}"
+    );
+    assert_eq!(here(), saved);
+    assert_eq!(svc.store.value(SHOWS_FILE).unwrap(), all);
+
+    // (A folder in the file's place, not empty: neither written nor read.)
+    let file = dir.join(SHOWS_FILE);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(file.join("in-the-way")).unwrap();
+    let e = svc
+        .command("show_load", &json!({"name": "Sunday"}))
+        .unwrap_err();
+    assert!(!e.contains("no show"), "{e}");
+    assert_eq!(here(), saved);
+    svc.close(Duration::from_secs(1));
+}
+
+/// `stream_add`'s answer; `None` (counted as skipped) where this machine has no encoder.
+#[cfg(feature = "ffmpeg")]
+fn stream_added(svc: &Service, v: &Value) -> Option<Value> {
+    match svc.command("stream_add", v) {
+        Err(e) if e.contains("encoder on this machine") => {
+            idn_common::testing::skip("ffmpeg", e);
+            None
+        }
+        r => Some(r.unwrap()),
+    }
+}
+
+/// The streams and recordings in the state.
+#[cfg(feature = "ffmpeg")]
+fn streams_shown(svc: &Service) -> Vec<Value> {
+    svc.state()["streams"].as_array().unwrap().clone()
+}
+
+/// The format isn't changed under a stream, one still trying to connect too: nothing is kept
+/// for the next start until it is removed.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn the_format_waits_for_a_stream() {
+    let dir = idn_common::testing::TempDir::new("switcher-format-live");
+    let svc = small_service(&dir);
+    // (Nobody answers at port 9.)
+    let Some(added) = stream_added(&svc, &json!({"url": "rtmp://127.0.0.1:9/app/hush"})) else {
+        return;
+    };
+    let format = || svc.command("format", &json!({"format": "1080p60"}));
+    let e = format().unwrap_err();
+    assert!(e.contains("not while it streams or records"), "{e}");
+    assert!(!dir.join(super::format::FORMAT_FILE).exists());
+    svc.command("stream_remove", &json!({"id": added["id"]}))
+        .unwrap();
+    idn_common::testing::wait_for("the stream's end", Duration::from_secs(20), || {
+        streams_shown(&svc).is_empty()
+    });
+    assert_eq!(format().unwrap(), json!({"restart_needed": true}));
+    assert!(dir.join(super::format::FORMAT_FILE).is_file());
+    svc.close(Duration::from_secs(1));
+}
+
+/// A platform given one key twice can refuse both streams: a destination whose address a
+/// stream started by hand has already isn't started, nor a second destination with it.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn one_key_is_never_sent_twice() {
+    let dir = idn_common::testing::TempDir::new("switcher-one-key");
+    let svc = small_service(&dir);
+    let url = |k: &str| json!({"url": format!("rtmp://127.0.0.1:9/app/{k}")});
+    let save = |name: &str, k: &str| {
+        let v = json!({"name": name, "body": url(k)});
+        let id = svc.command("destination_save", &v).unwrap()["id"].clone();
+        id.as_str().unwrap().to_owned()
+    };
+    let (a, b, c) = (
+        save("A", "hush-1"),
+        save("B", "hush-2"),
+        save("C", "hush-2"),
+    );
+    if stream_added(&svc, &url("hush-1")).is_none() {
+        return;
+    }
+    let r = svc.command("go_live", &json!({"ids": [a, b, c]})).unwrap();
+    assert_eq!(r["errors"][&a], "already running", "{r}");
+    assert!(r["started"][&b].is_u64(), "{r}");
+    assert_eq!(r["errors"][&c], "already running", "{r}");
+    assert!(!r.to_string().contains("hush"), "{r}");
+    assert_eq!(streams_shown(&svc).len(), 2);
+    svc.close(Duration::from_secs(5));
+}
+
+/// A stream with a backup and its recording: three in the state, each saying whose it is; the
+/// recording is paused, the stream isn't; and with the stream removed all three end. A backup
+/// that is refused leaves no stream.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_stream_with_a_record_and_a_backup_ends_as_one() {
+    let dir = idn_common::testing::TempDir::new("switcher-stream-three");
+    let svc = small_service(&dir);
+    let file = dir.join(FILES_DIR).join("sent.mkv");
+    let url = |k: &str| format!("rtmp://127.0.0.1:9/app/{k}");
+    let e = svc
+        .command(
+            "stream_add",
+            &json!({"url": url("hush-1"), "backup": "http://h.example/hush-2"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("backup") && !e.contains("hush"), "{e}");
+    assert!(streams_shown(&svc).is_empty());
+    let Some(added) = stream_added(
+        &svc,
+        &json!({"url": url("hush-1"), "backup": url("hush-2"), "record": file.to_string_lossy()}),
+    ) else {
+        return;
+    };
+    let all = streams_shown(&svc);
+    assert_eq!(all.len(), 3, "{all:?}");
+    let of = |id: &Value| {
+        let all = streams_shown(&svc);
+        let found = all.into_iter().find(|s| s["id"] == *id);
+        found.unwrap_or_else(|| panic!("no stream {id}"))
+    };
+    let (main, backup, recording) = (&added["id"], &added["backup"], &added["recording"]);
+    assert_eq!(of(backup)["backup_of"], *main);
+    assert_eq!(of(recording)["recording_of"], *main);
+    assert_eq!(of(recording)["kind"], "recording");
+    assert!(of(main)["backup_of"].is_null() && of(main)["recording_of"].is_null());
+    let pause = |id: &Value, on: bool| {
+        svc.command("stream_pause", &json!({"id": id, "paused": on}))
+            .map(|_| ())
+    };
+    pause(recording, true).unwrap();
+    assert_eq!(of(recording)["paused"], true);
+    pause(recording, false).unwrap();
+    assert_eq!(of(recording)["paused"], false);
+    assert!(pause(main, true).unwrap_err().contains("only a recording"));
+    // (The recording has what the stream's encoder makes, connected or not.)
+    idn_common::testing::wait_for("the recording's pictures", Duration::from_secs(30), || {
+        of(recording)["bytes"].as_u64() > Some(1000)
+    });
+    svc.command("stream_remove", &json!({ "id": main }))
+        .unwrap();
+    idn_common::testing::wait_for("the end of all three", Duration::from_secs(20), || {
+        streams_shown(&svc).is_empty()
+    });
+    // (Its file is finished after it left the list.)
+    idn_common::testing::wait_for("the file, kept", Duration::from_secs(20), || {
+        std::fs::metadata(&file).is_ok_and(|m| m.len() > 0)
+    });
+    svc.close(Duration::from_secs(1));
+}
+
+/// A setup loaded makes its mixes again: a recording of one goes on with the mix now of that
+/// name. (It stopped writing for good, with nothing said.)
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_mixs_recording_goes_on_after_a_setup_load() {
+    let dir = idn_common::testing::TempDir::new("switcher-mix-goes-on");
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    let mix = cmd("add_mix", json!({"name": "Side", "format": "320x180"}))["id"].clone();
+    let file = dir.join(FILES_DIR).join("side.mkv");
+    let body = json!({"file": file.to_string_lossy(), "mix": mix});
+    let Some(added) = stream_added(&svc, &body) else {
+        return;
+    };
+    let now = || {
+        let all = streams_shown(&svc);
+        let found = all.into_iter().find(|s| s["id"] == added["id"]);
+        found.expect("the recording is there")
+    };
+    let bytes = || now()["bytes"].as_u64().unwrap();
+    let within = Duration::from_secs(30);
+    idn_common::testing::wait_for("its first pictures", within, || bytes() > 1000);
+    cmd("setup_save", json!({"name": "Now"}));
+    cmd("setup_load", json!({"name": "Now"}));
+    let mixes = svc.sw.mix_names();
+    assert_eq!(mixes.len(), 1);
+    assert_ne!(json!(mixes[0].0), mix, "made again");
+    idn_common::testing::wait_for("the mix made again taken up", within, || {
+        now()["mix"] == json!(mixes[0].0)
+    });
+    let then = bytes();
+    // (Far more than what was still on its way.)
+    idn_common::testing::wait_for("more of the recording", within, || bytes() > then + 3000);
+    svc.close(Duration::from_secs(5));
+}
+
+/// A recording begun while the switcher waits for its Node goes on as its outputs take the
+/// Node's encryption: the same recording, its file whole and without a gap.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_recording_goes_on_as_the_node_answers() {
+    use idn_open_protocol::secure::SecureConfig;
+    let dir = idn_common::testing::TempDir::new("switcher-late-node");
+    let svc = Service::start(ServiceConfig {
+        no_node: true,
+        switcher: SwitcherConfig {
+            name: "LateNodeRec".into(),
+            width: 320,
+            height: 180,
+            fps: (25, 1),
+            mdns: Some(false),
+            gpu: false,
+            secure: Some(SecureConfig::refusing()),
+            ..Default::default()
+        },
+        dir: Some(dir.to_path_buf()),
+        inputs: Vec::new(),
+        node: None,
+        rate: Some(48_000),
+        machine_rate: None,
+        recordings: None,
+    })
+    .unwrap();
+    assert_eq!(svc.state()["waiting_for_node"], true);
+    let file = dir.join(FILES_DIR).join("late.mkv");
+    let Some(added) = stream_added(&svc, &json!({"file": file.to_string_lossy()})) else {
+        return;
+    };
+    let now = || {
+        let all = streams_shown(&svc);
+        let found = all.into_iter().find(|s| s["id"] == added["id"]);
+        found.expect("the recording is there")
+    };
+    let bytes = || now()["bytes"].as_u64().unwrap();
+    let within = Duration::from_secs(30);
+    idn_common::testing::wait_for("its first pictures", within, || bytes() > 1000);
+    svc.sw
+        .secure_outputs_with(SecureConfig::new("St Mark's AV").unwrap())
+        .unwrap();
+    assert_eq!(svc.state()["waiting_for_node"], false);
+    let then = bytes();
+    // (Far more than what was still on its way.)
+    idn_common::testing::wait_for("more of the recording", within, || bytes() > then + 3000);
+    // (And long enough for a gap to show, on a busy machine too.)
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(now()["state"], "live");
+    assert_eq!(streams_shown(&svc).len(), 1);
+    svc.close(Duration::from_secs(5));
+    let probed = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(&file)
+        .output();
+    let Ok(probed) = probed else {
+        idn_common::testing::skip("ffmpeg", "no ffprobe here");
+        return;
+    };
+    assert!(probed.stderr.is_empty(), "{probed:?}");
+    let mut at: Vec<f64> = String::from_utf8_lossy(&probed.stdout)
+        .lines()
+        .filter_map(|l| l.trim_end_matches(',').parse().ok())
+        .collect();
+    at.sort_by(f64::total_cmp);
+    assert!(at.len() > 10, "{at:?}");
+    assert!(at.windows(2).all(|w| w[1] - w[0] < 1.0), "a gap: {at:?}");
 }

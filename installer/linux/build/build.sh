@@ -30,7 +30,7 @@ VK_INC="$ROOT/build-kit/vulkan-include"
 # The image named after its Dockerfile: a changed Dockerfile builds a new one.
 IMG="idn-linux-builder:bookworm-$(sha256sum "$HERE/Dockerfile" | cut -c1-12)"
 "$DOCKER" image inspect "$IMG" >/dev/null 2>&1 \
-  || "$DOCKER" build -t "$IMG" -f "$HERE/Dockerfile" "$HERE"
+  || "$DOCKER" build -t "$IMG" -f "$HERE/Dockerfile" "$HERE/../../../scripts"
 "$DOCKER" run --rm --memory 12g --user "$(id -u):$(id -g)" \
   -e IDN_BUILD="$TAG" -e IDN_BUILD_DATE="${IDN_BUILD_DATE:-$(date '+%Y-%m-%d %H:%M')}" \
   -e CARGO_HOME=/cargo-home -e CARGO_BUILD_JOBS=8 -e HOME=/tmp \

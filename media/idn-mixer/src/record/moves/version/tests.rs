@@ -24,7 +24,7 @@ fn recorded() -> Log {
 }
 
 fn fader_at(l: &Log, t: u64, ch: usize) -> f64 {
-    Player::new(base(), l).at(t)["channels"][ch]["fader"]
+    Player::new(base(), l.clone()).at(t)["channels"][ch]["fader"]
         .as_f64()
         .unwrap()
 }
@@ -151,6 +151,51 @@ fn a_held_control_stays_held() {
     assert_eq!(fader_at(&l, 400, 0), -20.0);
 }
 
+/// Recorded moves added under a version: as the version over all of them, those of a
+/// control it holds left out from where it holds it; one at or before a release, or at a
+/// line's sample, asks for the whole again.
+#[test]
+fn moves_added_under_a_version() {
+    let mut v = Version::new("a", 48_000);
+    v.add([
+        VersionLine::Set {
+            at: 120,
+            set: fader(0, 1, -30.0).set,
+        },
+        VersionLine::Release {
+            at: 220,
+            paths: vec![keys_of("channels.1.fader")],
+        },
+        VersionLine::Set {
+            at: 450,
+            set: fader(0, 0, -20.0).set,
+        },
+    ]);
+    let held = v.held();
+    let both = json!({"channels": {"0": {"fader": -7.0, "mute": true}}});
+    let more = [
+        fader(440, 0, -5.0),
+        fader(460, 0, -6.0),
+        fader(470, 1, -8.0),
+        Move { at: 480, set: both },
+    ];
+    let mut p = Player::new(base(), v.over(&base(), &recorded()));
+    p.append(held.added(more.to_vec()).unwrap());
+    let mut all = recorded();
+    all.add(more);
+    let whole = Player::new(base(), v.over(&base(), &all));
+    assert_eq!(p.moves, whole.moves);
+    assert_eq!(p.automated, whole.automated);
+    let at = |t: u64, ch: usize| p.at(t)["channels"][ch].clone();
+    assert_eq!(at(440, 0)["fader"], -5.0);
+    assert_eq!(at(500, 0), json!({"fader": -20.0, "mute": true}));
+    assert_eq!(at(500, 1)["fader"], -8.0);
+    for t in [210, 220, 450] {
+        assert_eq!(held.added(vec![fader(t, 1, -1.0)]), None, "at {t}");
+    }
+    assert_eq!(held.added(Vec::new()), Some(Vec::new()));
+}
+
 /// A release of a channel gives back every control of it the version held.
 #[test]
 fn a_release_of_a_whole_gives_its_parts_back() {
@@ -165,7 +210,7 @@ fn a_release_of_a_whole_gives_its_parts_back() {
             paths: vec![keys_of("channels.0")],
         },
     ]);
-    let p = Player::new(base(), &v.over(&base(), &recorded()));
+    let p = Player::new(base(), v.over(&base(), &recorded()));
     assert_eq!(
         p.at(205)["channels"][0],
         json!({"fader": -40.0, "mute": true})
@@ -310,8 +355,8 @@ fn a_ripple_turned_back_puts_what_it_took_back() {
         .collect();
     let mut back = v.clone();
     assert!(back.unrippled(100, 100, &taken, ch0));
-    let want = Player::new(base(), &all.over(&base(), &recorded()));
-    let got = Player::new(base(), &back.over(&base(), &recorded()));
+    let want = Player::new(base(), all.over(&base(), &recorded()));
+    let got = Player::new(base(), back.over(&base(), &recorded()));
     for t in [50, 99, 100, 149, 150, 169, 170, 199, 200, 249, 250, 400] {
         assert_eq!(got.at(t), want.at(t), "at {t}");
     }

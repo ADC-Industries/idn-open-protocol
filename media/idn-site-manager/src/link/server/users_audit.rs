@@ -207,7 +207,7 @@ impl SiteManager {
     /// line has none), and out on `idn/site/events`: handed to the audit's writer
     /// ([`AuditWriter`]); committed here only when its thread never started. `false` when
     /// it wasn't taken (the writer closed or full, the commit here failed): the caller
-    /// keeps it in the folder's file.
+    /// keeps it in the folder's file, or in memory while that takes nothing either.
     fn audit_put(&self, line: &serde_json::Value) -> bool {
         let (rec, bytes) = audit_record(line);
         let rec = match self.0.audit_writer.push(rec) {
@@ -217,7 +217,7 @@ impl SiteManager {
         };
         if let Err(e) = table_write(&self.0.store, &bytes) {
             self.log(&format!(
-                "site manager: audit: {e} (the line kept in the folder's file)"
+                "site manager: audit: {e} (the line goes to the folder's file, if that takes it)"
             ));
             return false;
         }
@@ -280,9 +280,11 @@ const AUDIT_QUEUE_MAX: usize = 10_000;
 /// The audit's writer: lines handed over by whoever audits (a
 /// request's handler on a runtime worker, a machine's batch, the LAN API) and committed
 /// in order by one thread of its own, up to [`AUDIT_BATCH`] in one commit, so no runtime
-/// worker waits on the store's disk sync or on Postgres. Lines are never lost: a commit
-/// that fails, or a line handed over once the writer is closed or full, goes to the
-/// folder's audit file, as a line the store didn't take always did. Dropped (the Site
+/// worker waits on the store's disk sync or on Postgres. A commit that fails, or a line
+/// handed over once the writer is closed or full, goes to the folder's audit file, as a
+/// line the store didn't take always did. When that can't be written either (both on a full
+/// disk), its lines are held in memory ([`idn_web::audit::Held`]) and tried again before the
+/// next ones, or by themselves after a while. Dropped (the Site
 /// Manager gone), its thread commits what it holds and ends (waited for a moment).
 pub(super) struct AuditWriter(Arc<AuditQueue>);
 
@@ -314,7 +316,7 @@ struct AuditState {
     lines: std::collections::VecDeque<serde_json::Value>,
     /// Lines ever queued.
     queued: u64,
-    /// Of those, the lines done (committed, or kept in the file).
+    /// Of those, the lines done (committed, kept in the file, or held for a later try).
     done: u64,
     /// Its thread runs (started, and not yet ended).
     running: bool,
@@ -415,20 +417,39 @@ impl Drop for AuditWriter {
 
 impl AuditQueue {
     /// The writer's thread: batches of lines, in order, each committed by `commit`; a
-    /// batch it couldn't commit (or a panic in it) kept in the folder's file. Ends once
-    /// closed and empty.
+    /// batch it couldn't commit (or a panic in it) kept in the folder's file, else held and
+    /// tried again. Ends once closed and empty, what is held tried a last time.
     fn run(&self, mut commit: impl FnMut(&[serde_json::Value]) -> io::Result<()>) {
+        let mut held = idn_web::audit::Held::default();
         loop {
             let batch: Vec<serde_json::Value> = {
                 let mut s = self.state.lock_ok();
-                while s.lines.is_empty() && !s.closed {
-                    s = match self.changed.wait(s) {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
+                while s.lines.is_empty() && !s.closed && !held.due() {
+                    s = match held.wait() {
+                        None => match self.changed.wait(s) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        },
+                        Some(left) => match self.changed.wait_timeout(s, left) {
+                            Ok((g, _)) => g,
+                            Err(p) => p.into_inner().0,
+                        },
                     };
                 }
-                if s.lines.is_empty() {
+                if s.lines.is_empty() && s.closed {
                     drop(s);
+                    if !held.is_empty() {
+                        self.keep(&mut held, &[], &mut commit);
+                    }
+                    if !held.is_empty() {
+                        log_as(
+                            self.log_name.as_deref(),
+                            &format!(
+                                "site manager: audit: the {} lines held in memory are lost",
+                                held.len()
+                            ),
+                        );
+                    }
                     // What the commit holds (the store, the broker) let go before the
                     // writer is seen to have ended: a start right after finds the
                     // database free.
@@ -440,28 +461,43 @@ impl AuditQueue {
                 let n = s.lines.len().min(AUDIT_BATCH);
                 s.lines.drain(..n).collect()
             };
-            let committed =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(&batch)))
-                    .unwrap_or_else(|_| Err(io::Error::other("the audit's commit panicked")));
-            if let Err(e) = committed {
-                log_as(
-                    self.log_name.as_deref(),
-                    &format!("site manager: audit: {e} (the line kept in the folder's file)"),
-                );
-                keep_in_file(&self.file, &batch);
-            }
+            self.keep(&mut held, &batch, &mut commit);
             self.state.lock_ok().done += batch.len() as u64;
             self.changed.notify_all();
         }
     }
-}
 
-/// Audit lines the table didn't take, appended to the folder's audit file (as
-/// `web::audit` keeps a line no sink took), trimmed when it grows past its size: one at a
-/// time with the audit's own appends and trims (this thread's trim lost lines the audit
-/// appended meanwhile).
-fn keep_in_file(file: &std::path::Path, lines: &[serde_json::Value]) {
-    idn_web::audit::append(file, lines);
+    /// The lines `held`, then `batch`, into the table by `commit`, else into the folder's
+    /// audit file (one at a time with the audit's own appends and trims); held when neither
+    /// takes them. (The log said that they were in the file, and they were lost.)
+    fn keep(
+        &self,
+        held: &mut idn_web::audit::Held,
+        batch: &[serde_json::Value],
+        commit: &mut impl FnMut(&[serde_json::Value]) -> io::Result<()>,
+    ) {
+        let log = |said: &str| {
+            log_as(
+                self.log_name.as_deref(),
+                &format!("site manager: audit: {said}"),
+            )
+        };
+        let said = held.write(batch, AUDIT_BATCH, |lines| {
+            let committed =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(lines)))
+                    .unwrap_or_else(|_| Err(io::Error::other("the audit's commit panicked")));
+            let Err(e) = committed else {
+                return Ok(());
+            };
+            idn_web::audit::append(&self.file, lines)
+                .map_err(|f| io::Error::other(format!("{e}; {}: {f}", self.file.display())))?;
+            log(&format!("{e} (the line kept in the folder's file)"));
+            Ok(())
+        });
+        if let Some(said) = said {
+            log(&said);
+        }
+    }
 }
 
 /// An audit line as the table keeps it (`time_ms` and `machine` added when it has none),
@@ -482,8 +518,20 @@ fn table_write(store: &Store, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Audit lines into the store's `audit` table in one commit, in order, numbered one after
-/// another; entries older than two years dropped.
+/// another; entries older than two years dropped. A store in a file is tried twice: after a
+/// disk error it takes nothing until it is opened again, at the use after the one that finds
+/// that out. (The first lines after a full disk had room again went to the folder's file.)
 fn table_write_all(store: &Store, lines: &[Vec<u8>]) -> io::Result<()> {
+    table_write_once(store, lines).or_else(|e| {
+        if store.is_postgres() {
+            return Err(e);
+        }
+        table_write_once(store, lines).map_err(|_| e)
+    })
+}
+
+/// [`table_write_all`], tried once.
+fn table_write_once(store: &Store, lines: &[Vec<u8>]) -> io::Result<()> {
     const TWO_YEARS_MS: i64 = 2 * 365 * 24 * 3600 * 1000;
     if lines.is_empty() {
         return Ok(());
@@ -562,7 +610,8 @@ impl idn_web::audit::Sink for TableAudit {
         table_write(&self.0, &bytes)
             .inspect_err(|e| {
                 idn_open_protocol::log::log(&format!(
-                    "site manager: audit: {e} (the line kept in the folder's file)"
+                    "site manager: audit: {e} (the line goes to the folder's file, if that takes \
+                     it)"
                 ))
             })
             .is_ok()
@@ -730,5 +779,59 @@ mod tests {
         assert!(w.push(serde_json::json!({"i": 603})).is_err());
         let (newest, _) = table_read(&db, 0, 1).unwrap();
         assert_eq!(newest[0].1["i"], 602);
+    }
+
+    /// Lines neither the table nor the folder's file takes (both on a full disk) are held,
+    /// and are in the table, in their order, once it takes lines again: with the next line,
+    /// or at the close.
+    #[test]
+    fn lines_written_nowhere_are_in_the_table_once_it_takes_them() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let dir = idn_common::testing::TempDir::new("idn-sm-audit-held");
+        let db = Store::open_redb(&dir.join("site.redb")).unwrap();
+        let file = dir.join(crate::users::AUDIT_FILE);
+        // (A folder in the file's place: no append works.)
+        std::fs::create_dir(&file).unwrap();
+        let w = AuditWriter::new(file, None);
+        let full = Arc::new(AtomicBool::new(true));
+        let (db2, full2) = (db.clone(), full.clone());
+        w.start(move |lines| {
+            if full2.load(Relaxed) {
+                return Err(io::Error::other("the disk is full"));
+            }
+            let bytes: Vec<Vec<u8>> = lines
+                .iter()
+                .map(|l| serde_json::to_vec(l).unwrap_or_default())
+                .collect();
+            table_write_all(&db2, &bytes)
+        })
+        .unwrap();
+        let push = |action: &str| {
+            w.push(serde_json::json!({ "action": action })).unwrap();
+            w.settled(Duration::from_secs(20));
+        };
+        let actions = || -> Vec<String> {
+            let (lines, _) = table_read(&db, 0, 10).unwrap();
+            lines
+                .iter()
+                .rev()
+                .filter_map(|(_, l)| l["action"].as_str().map(str::to_owned))
+                .collect()
+        };
+        push("voice.handset.revoke_failed");
+        push("second");
+        assert!(actions().is_empty());
+        full.store(false, Relaxed);
+        push("third");
+        let mut want = vec!["voice.handset.revoke_failed", "second", "third"];
+        assert_eq!(actions(), want);
+        // Held at the close: tried a last time.
+        full.store(true, Relaxed);
+        push("fourth");
+        assert_eq!(actions(), want);
+        full.store(false, Relaxed);
+        w.close(Duration::from_secs(20));
+        want.push("fourth");
+        assert_eq!(actions(), want);
     }
 }

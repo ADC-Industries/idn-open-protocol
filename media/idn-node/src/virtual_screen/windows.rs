@@ -139,7 +139,7 @@ pub fn ensure_settings() -> io::Result<()> {
         idn_common::fsutil::lock_down_dir(&settings_dir())?;
         // (Windows' own icacls by full path, at most ten seconds.)
         use idn_common::cmd::RunWithin;
-        let _ = std::process::Command::new(crate::service::system_tool("icacls.exe"))
+        let _ = std::process::Command::new(idn_common::win::system_tool("icacls.exe"))
             .arg(settings_dir())
             .args(["/grant", "*S-1-5-32-545:(OI)(CI)RX"])
             .output_within(std::time::Duration::from_secs(10));

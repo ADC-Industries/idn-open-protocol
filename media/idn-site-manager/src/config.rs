@@ -168,8 +168,8 @@ pub fn node_folder() -> PathBuf {
         .unwrap_or_else(|| idn_common::paths::program_dir("site-manager"))
 }
 
-/// The site keys' passphrase from the environment (`IDN_PASSPHRASE`; empty: none): the
-/// one place every start path reads it.
+/// The site's passphrase, with which machines join by themselves, from the environment
+/// (`IDN_PASSPHRASE`; empty: none): the one place every start path reads it.
 pub fn passphrase() -> Option<String> {
     switches::value("IDN_PASSPHRASE").filter(|p| !p.is_empty())
 }
@@ -349,6 +349,7 @@ impl SmConfig {
             host: None,
             node: None,
             voice: self.voice.value,
+            voice_https: None,
             messaging: self.messaging.value,
             programs_dir: None,
             log_name: None,

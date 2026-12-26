@@ -11,6 +11,8 @@
 use crate::model::Settings;
 use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
+use idn_voice_audio::data::{Joined, Joiner, cut};
+use idn_voice_audio::hello::DATA_MAX_BYTES;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fmt;
@@ -154,8 +156,7 @@ impl Limits {
 
 /// A topic's form: 1 to 64 of `A-Z a-z 0-9 . _ / -`.
 pub(crate) fn topic_ok(t: &str) -> Result<(), Refusal> {
-    let fits = |b: u8| b.is_ascii_alphanumeric() || b"._/-".contains(&b);
-    if (1..=64).contains(&t.len()) && t.bytes().all(fits) {
+    if idn_voice_audio::data::topic_ok(t) {
         return Ok(());
     }
     Err(Code::BadRequest.why("topic: 1 to 64 of A-Z a-z 0-9 . _ / -"))
@@ -175,7 +176,7 @@ const ANSWERS_WAITING: usize = 4 << 20;
 /// The longest `data` message taken, as it is encoded: the largest payload a site may
 /// allow, every character of it escaped, and room for the rest. One within it but over
 /// the site's own limit is answered `too_large` with its id.
-pub(crate) const MAX_ENCODED: usize = 6 * 32_768 + 4096;
+pub(crate) const MAX_ENCODED: usize = 6 * DATA_MAX_BYTES.max as usize + 4096;
 
 /// One message for a connection, encoded.
 #[derive(Clone)]
@@ -298,17 +299,7 @@ pub(crate) fn pieces(text: &str, n: u32, max: usize) -> VecDeque<String> {
     if text.len() <= max {
         return [text.to_owned()].into();
     }
-    let mut cut = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let mut end = rest.len().min(max.max(4));
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (a, b) = rest.split_at(end);
-        cut.push(a);
-        rest = b;
-    }
+    let cut = cut(text, max);
     let of = cut.len();
     cut.iter()
         .enumerate()
@@ -316,51 +307,24 @@ pub(crate) fn pieces(text: &str, n: u32, max: usize) -> VecDeque<String> {
         .collect()
 }
 
-/// A client's pieces joined again: one message at a time.
-#[derive(Default)]
-pub(crate) struct Joiner {
-    n: u64,
-    of: u64,
-    next: u64,
-    text: String,
-}
-
-impl Joiner {
-    /// Takes one `data_part`: the whole message with its last piece. A piece out of order
-    /// or of another message drops the unfinished one; the first of a message starts it.
-    pub fn add(&mut self, v: &Value) -> Option<Result<Value, Refusal>> {
-        let number = |k: &str| v[k].as_u64();
-        let (Some(n), Some(i), Some(of), Some(s)) =
-            (number("n"), number("i"), number("of"), v["s"].as_str())
-        else {
-            *self = Joiner::default();
-            return Some(Err(Code::BadRequest.why("a piece: n, i, of and s")));
-        };
-        if i == 0 {
-            *self = Joiner {
-                n,
-                of,
-                ..Joiner::default()
-            };
-        }
-        if i >= of || (n, i, of) != (self.n, self.next, self.of) {
-            *self = Joiner::default();
-            return None;
-        }
-        if self.text.len() + s.len() > MAX_ENCODED {
-            *self = Joiner::default();
-            return Some(Err(Code::TooLarge.why("a message in pieces: too long")));
-        }
-        self.text.push_str(s);
-        self.next += 1;
-        if self.next < of {
-            return None;
-        }
-        let whole = std::mem::take(self).text;
-        Some(match serde_json::from_str::<Value>(&whole) {
+/// Takes one `data_part` of a client's: the whole message with its last piece. A piece out
+/// of order or of another message drops the unfinished one; the first of a message starts
+/// it.
+pub(crate) fn join(joiner: &mut Joiner, v: &Value) -> Option<Result<Value, Refusal>> {
+    let number = |k: &str| v[k].as_u64();
+    let (Some(n), Some(i), Some(of), Some(s)) =
+        (number("n"), number("i"), number("of"), v["s"].as_str())
+    else {
+        *joiner = Joiner::default();
+        return Some(Err(Code::BadRequest.why("a piece: n, i, of and s")));
+    };
+    match joiner.add(n, i, of, s, MAX_ENCODED) {
+        Joined::More | Joined::Dropped => None,
+        Joined::TooLong => Some(Err(Code::TooLarge.why("a message in pieces: too long"))),
+        Joined::Whole(whole) => Some(match serde_json::from_str::<Value>(&whole) {
             Ok(v) if v["t"] == "data" => Ok(v),
             _ => Err(Code::BadRequest.why("pieces make a data message, nothing else")),
-        })
+        }),
     }
 }
 
@@ -427,7 +391,7 @@ mod tests {
             let v: Value = serde_json::from_str(p).unwrap();
             assert!(v["s"].as_str().unwrap().len() <= 1024);
             assert_eq!((&v["n"], &v["i"]), (&json!(7), &json!(i)));
-            match j.add(&v) {
+            match join(&mut j, &v) {
                 Some(r) => assert_eq!((i, r.unwrap()), (last, m.clone())),
                 None => assert!(i < last),
             }
@@ -442,22 +406,26 @@ mod tests {
         let part = |n: u32, i: u32, of: u32, s: &str| json!({"n": n, "i": i, "of": of, "s": s});
         let (a, b) = (r#"{"t":"data","#, r#""id":1}"#);
         let mut j = Joiner::default();
-        assert!(j.add(&part(1, 0, 3, a)).is_none());
-        assert!(j.add(&part(1, 2, 3, b)).is_none(), "one left out");
-        assert!(j.add(&part(1, 1, 3, b)).is_none(), "nothing to go on with");
-        assert!(j.add(&part(2, 0, 2, "junk")).is_none());
-        assert!(j.add(&part(3, 0, 2, a)).is_none(), "in place of the last");
-        assert_eq!(j.add(&part(3, 1, 2, b)).unwrap().unwrap()["id"], 1);
-        let e = j
-            .add(&part(4, 0, 1, r#"{"t":"sos"}"#))
+        assert!(join(&mut j, &part(1, 0, 3, a)).is_none());
+        assert!(join(&mut j, &part(1, 2, 3, b)).is_none(), "one left out");
+        assert!(
+            join(&mut j, &part(1, 1, 3, b)).is_none(),
+            "nothing to go on with"
+        );
+        assert!(join(&mut j, &part(2, 0, 2, "junk")).is_none());
+        assert!(
+            join(&mut j, &part(3, 0, 2, a)).is_none(),
+            "in place of the last"
+        );
+        assert_eq!(join(&mut j, &part(3, 1, 2, b)).unwrap().unwrap()["id"], 1);
+        let e = join(&mut j, &part(4, 0, 1, r#"{"t":"sos"}"#))
             .unwrap()
             .unwrap_err();
         assert_eq!(e.code, Code::BadRequest);
         // Endless: refused at the bound, and nothing of it kept.
         let long = "x".repeat(16_384);
-        let refused = (0..100).find_map(|i| j.add(&part(5, i, 100, &long)));
+        let refused = (0..100).find_map(|i| join(&mut j, &part(5, i, 100, &long)));
         assert_eq!(refused.unwrap().unwrap_err().code, Code::TooLarge);
-        assert!(j.text.is_empty());
     }
 
     /// Past 32 pushes the oldest goes, never an answer; the stream has what waits while it

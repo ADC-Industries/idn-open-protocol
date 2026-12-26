@@ -170,7 +170,7 @@ pub fn make_with(
     let t = crate::localtime::now();
     let head = serde_json::json!({
         "kind": kind,
-        "created": format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute),
+        "created": format!("{} {:02}:{:02}", t.date(), t.hour, t.minute),
         "build": crate::build_line(),
         "files": sizes,
     });
@@ -748,5 +748,74 @@ mod tests {
                 .iter()
                 .all(|(rel, _)| !rel.starts_with(STAGED))
         );
+    }
+
+    /// A backup put together here from the format's description (§SM.8), not by [`make`]:
+    /// the archive `head` and `body`, its key's parameters written out.
+    fn sealed(head: &str, body: &[u8], passphrase: &str) -> Vec<u8> {
+        let (salt, nonce) = ([3u8; 16], [5u8; 12]);
+        let params = argon2::Params::new(19 * 1024, 2, 1, Some(32)).unwrap();
+        let mut k = [0u8; 32];
+        argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+            .hash_password_into(passphrase.as_bytes(), &salt, &mut k)
+            .unwrap();
+        let mut archive = format!("{head}\n").into_bytes();
+        archive.extend_from_slice(body);
+        LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &k).unwrap())
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(b"IDNBACKUP/1\n"),
+                &mut archive,
+            )
+            .unwrap();
+        let mut out = b"IDNBACKUP/1\n".to_vec();
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&archive);
+        out
+    }
+
+    /// A backup is opened years after it was made, by another build: a change of the key's
+    /// parameters (the library's defaults), of the layout or of the index would leave every
+    /// site's backups unreadable.
+    #[test]
+    fn a_backup_of_the_described_format_opens() {
+        let head = r#"{"kind":"site-manager","created":"2026-11-18 09:30","build":"b","files":[["ca.key",3],["sub/devices.tsv",4]]}"#;
+        let b = sealed(head, b"keya\tb\n", "volunteers!");
+        let (m, files) = open(&b, "volunteers!").unwrap();
+        assert_eq!(
+            (m.kind.as_str(), m.created.as_str(), m.build.as_str()),
+            ("site-manager", "2026-11-18 09:30", "b")
+        );
+        assert_eq!(
+            files,
+            [
+                ("ca.key".to_owned(), b"key".to_vec()),
+                ("sub/devices.tsv".to_owned(), b"a\tb\n".to_vec()),
+            ]
+        );
+    }
+
+    /// A made backup that names a file outside its folder is refused whole, and the files of
+    /// one given to `restore` never leave the folder.
+    #[test]
+    fn a_backup_cannot_write_outside_its_folder() {
+        let dir = idn_common::testing::TempDir::new("backup-outside");
+        let to = dir.join("site");
+        std::fs::create_dir_all(&to).unwrap();
+        for rel in ["../x", "a/../../x", "/tmp/idn-backup-outside-x"] {
+            let head = serde_json::json!({
+                "kind": "site-manager", "created": "", "build": "",
+                "files": [["ca.key", 1], [rel, 1]],
+            });
+            let b = sealed(&head.to_string(), b"ab", "volunteers!");
+            let e = open(&b, "volunteers!").unwrap_err();
+            assert!(e.to_string().contains("may not write"), "{rel}: {e}");
+            let files = [(rel.to_owned(), b"b".to_vec())];
+            assert!(restore(&files, &to, true).is_err(), "{rel}");
+        }
+        assert!(!dir.join("x").exists());
+        assert!(!Path::new("/tmp/idn-backup-outside-x").exists());
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0);
     }
 }

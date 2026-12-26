@@ -10,7 +10,7 @@ use super::events::{self, Sequencer};
 use super::{Code, Request, Response, WebSocket, Who, audit};
 use idn_common::code;
 use idn_common::sync::LockOk as _;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,22 @@ impl Refusal {
         }
     }
 
+    /// What a command answered as an HTTP response, as [`Engine::run_for`] gives it: the
+    /// object it said without its `ok`; else its refusal, with the status and the code it has
+    /// (a status not in a list kept by hand was answered 400).
+    pub fn answer_of(resp: &Response) -> Result<Value, Refusal> {
+        if !resp.status.starts_with('2') {
+            return Err(Refusal::coded(resp.status, super::refusal_of(resp)));
+        }
+        Ok(match serde_json::from_slice(&resp.body) {
+            Ok(Value::Object(mut m)) => {
+                m.remove("ok");
+                Value::Object(m)
+            }
+            _ => Value::Null,
+        })
+    }
+
     /// Said to the caller's push channel as `denied`.
     fn denies(&self) -> bool {
         self.status.starts_with("403") || self.status.starts_with("423")
@@ -51,6 +67,132 @@ impl From<String> for Refusal {
     /// A command that failed (bad values, nothing such): 400.
     fn from(why: String) -> Refusal {
         Refusal::new("400 Bad Request", why)
+    }
+}
+
+/// A state as the push channels send it: made into text once, however many clients it goes
+/// to (a copy shares it).
+#[derive(Debug, Clone)]
+pub struct StateText {
+    /// Its values kept apart from the text: the `version`, and what an engine says anew
+    /// each time it hands out the same state.
+    head: Map<String, Value>,
+    body: Arc<Body>,
+}
+
+/// A state without what its head holds.
+#[derive(Debug)]
+struct Body {
+    value: Value,
+    text: String,
+}
+
+impl StateText {
+    /// `state` as text, its `version` and the values named in `apart` kept apart.
+    pub fn of(mut state: Value, apart: &[&str]) -> StateText {
+        let mut head = Map::new();
+        if let Some(o) = state.as_object_mut() {
+            for k in ["version"].iter().chain(apart) {
+                if let Some(v) = o.remove(*k) {
+                    head.insert((*k).to_owned(), v);
+                }
+            }
+        }
+        let text = state.to_string();
+        StateText {
+            head,
+            body: Arc::new(Body { value: state, text }),
+        }
+    }
+
+    /// The same state with `value` for `key`, one of those kept apart.
+    pub fn with(mut self, key: &str, value: Value) -> StateText {
+        self.head.insert(key.to_owned(), value);
+        self
+    }
+
+    fn version(&self) -> &Value {
+        self.head.get("version").unwrap_or(&Value::Null)
+    }
+
+    /// Whether it says the same as `other`, but for its version (which may grow with
+    /// changes this caller doesn't see).
+    fn same_as(&self, other: &StateText) -> bool {
+        let rest = |s: &StateText| {
+            let mut h = s.head.clone();
+            h.remove("version");
+            h
+        };
+        (Arc::ptr_eq(&self.body, &other.body) || self.body.text == other.body.text)
+            && rest(self) == rest(other)
+    }
+
+    /// The message with the whole of it: `{"type": "state", "version", "state"}`.
+    fn whole(&self) -> String {
+        let head = Value::Object(self.head.clone()).to_string();
+        let text = &self.body.text;
+        let mut m = String::with_capacity(text.len() + head.len() + 64);
+        m.push_str("{\"type\":\"state\",\"version\":");
+        m.push_str(&self.version().to_string());
+        m.push_str(",\"state\":");
+        // The head's values and the text's, in one object.
+        match (head.strip_suffix('}'), text.strip_prefix('{')) {
+            (Some(h), Some(t)) if !self.head.is_empty() => {
+                m.push_str(h);
+                if t != "}" {
+                    m.push(',');
+                }
+                m.push_str(t);
+            }
+            _ => m.push_str(text),
+        }
+        m.push('}');
+        m
+    }
+
+    /// The message with what changed since `before`: `{"type": "state_patch", "from",
+    /// "version", "patch"}`, the patch as RFC 6902 has it. `None` when the whole is no
+    /// longer than that.
+    fn patch_from(&self, before: &StateText) -> Option<String> {
+        let mut patch = Vec::new();
+        let head = |s: &StateText| Value::Object(s.head.clone());
+        changes("", &head(before), &head(self), &mut patch);
+        if !Arc::ptr_eq(&self.body, &before.body) {
+            changes("", &before.body.value, &self.body.value, &mut patch);
+        }
+        let m = json!({"type": "state_patch", "from": before.version(), "version": self.version(),
+            "patch": patch})
+        .to_string();
+        (m.len() < self.body.text.len()).then_some(m)
+    }
+}
+
+/// What makes `now` of `was`, both at the path `at`, onto the end of `out`: `add`, `remove`
+/// and `replace` (RFC 6902). A list that became longer or shorter is replaced whole.
+fn changes(at: &str, was: &Value, now: &Value, out: &mut Vec<Value>) {
+    let key = |k: &str| format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
+    match (was, now) {
+        (Value::Object(a), Value::Object(b)) => {
+            for k in a.keys().filter(|k| !b.contains_key(*k)) {
+                out.push(json!({"op": "remove", "path": key(k)}));
+            }
+            for (k, v) in b {
+                match a.get(k) {
+                    Some(w) if w == v => {}
+                    Some(w) => changes(&key(k), w, v, out),
+                    None => out.push(json!({"op": "add", "path": key(k), "value": v})),
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (i, (w, v)) in a.iter().zip(b).enumerate() {
+                if w != v {
+                    changes(&format!("{at}/{i}"), w, v, out);
+                }
+            }
+        }
+        _ if was != now => out.push(json!({"op": "replace", "path": at, "value": now})),
+        _ => {}
     }
 }
 
@@ -69,8 +211,26 @@ pub trait Engine: Send + Sync + 'static {
     /// The long poll: waits up to `timeout` for the version to pass `after` (or for a
     /// change the version doesn't count).
     fn wait_change(&self, after: u64, timeout: Duration);
+    /// Whether the engine is being closed: every push channel then ends, so that none keeps
+    /// it from ending.
+    fn closing(&self) -> bool {
+        false
+    }
     /// What `who` sees of the state (a scoped token: its part).
     fn state_for(&self, who: &Who) -> Value;
+    /// [`state_for`](Self::state_for) `who` as the push channel sends it: an engine whose
+    /// callers see the same state may make it once for all of them. It holds every change
+    /// up to the version when it is asked for.
+    fn state_text(&self, who: &Who) -> StateText {
+        StateText::of(self.state_for(who), &[])
+    }
+    /// What `who` sees of the state besides what its version counts, as a key: while the
+    /// version and this stay the same, so does [`state_for`](Self::state_for), and a push
+    /// channel doesn't make it to look. `None`: not known, looked at each second.
+    fn seen_as(&self, who: &Who) -> Option<String> {
+        let _ = who;
+        None
+    }
     /// The commands' JSON schema.
     fn schema(&self) -> Value;
     /// The state's JSON schema (`GET /api/v1/state_schema`), when the engine has one.
@@ -225,9 +385,73 @@ fn merged(extra: Value) -> Value {
     out
 }
 
+/// The state as a push channel last sent it.
+#[derive(Default)]
+struct StateSent {
+    /// Its version, and what the client has of it.
+    sent: Option<(u64, StateText)>,
+    /// What the caller saw it as ([`Engine::seen_as`]).
+    seen_as: Option<String>,
+    sent_at: Option<Instant>,
+    looked_at: Option<Instant>,
+    /// Only what changed is sent (`state_patch`).
+    patches: bool,
+    /// The whole state is sent once first (asked for with `state_patch`).
+    whole_first: bool,
+}
+
+impl StateSent {
+    /// The state's message for `who`, when it is to be sent `now`: the version moved, the
+    /// whole state was asked for, or the look each second found that `who` sees something
+    /// else.
+    fn next<E: Engine>(&mut self, e: &E, who: &Who, now: Instant) -> Option<String> {
+        // (The channel's 50 ms tick, less its jitter: a tick a little early isn't skipped.)
+        const EVERY: Duration = Duration::from_millis(40);
+        const RECHECK: Duration = Duration::from_secs(1);
+        let passed = |t: Option<Instant>, d: Duration| {
+            t.is_none_or(|t| now.saturating_duration_since(t) >= d)
+        };
+        let v = e.version();
+        let moved = self.sent.as_ref().is_none_or(|(sv, _)| *sv != v);
+        if !passed(self.sent_at, EVERY)
+            || !(moved || self.whole_first || passed(self.looked_at, RECHECK))
+        {
+            return None;
+        }
+        self.looked_at = Some(now);
+        // (Asked before the state is made: a role changed in between is seen at the next
+        // look.)
+        let seen_as = e.seen_as(who);
+        if !moved && !self.whole_first && seen_as.is_some() && seen_as == self.seen_as {
+            return None;
+        }
+        self.seen_as = seen_as;
+        let st = e.state_text(who);
+        let whole = std::mem::take(&mut self.whole_first) || !self.patches;
+        let asked = whole && self.patches;
+        // (What was sent is kept while nothing changed: a patch is made from what the
+        // client has.)
+        let (has, out) = match self.sent.take() {
+            Some((_, before)) if !asked && before.same_as(&st) => (before, None),
+            before => {
+                let patch = before
+                    .filter(|_| !whole)
+                    .and_then(|(_, b)| st.patch_from(&b));
+                self.sent_at = Some(now);
+                let out = patch.unwrap_or_else(|| st.whole());
+                (st, Some(out))
+            }
+        };
+        self.sent = Some((v, has));
+        out
+    }
+}
+
 /// One client's push channel: the state when what `who` sees changes (`{"type":
 /// "state", "version", "state"}`; at most every 40 ms, and looked at again each second
-/// for changes the version doesn't count), the typed events after it opened, a `denied`
+/// for changes the version doesn't count; to a client that subscribes to `state_patch`, once
+/// whole and then only what changed, `{"type": "state_patch", "from", "version", "patch"}`), the
+/// typed events after it opened, a `denied`
 /// event when its command is refused for its rights or a lock, the topics it subscribes
 /// to (`{"subscribe": ["stats" | "meters" | "audit" | "iem_meters", …]}`), and its
 /// commands (`{"id", "cmd", "body"}`) answered in order. Opened on the network without a token, it sends
@@ -238,18 +462,12 @@ fn merged(extra: Value) -> Value {
 /// `"refused": [names]`, `"error"` (the first one's why) and its `"code"`. A token given later that may
 /// not have the audit ends its subscription, said the same way.
 pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
-    // (The channel's 50 ms tick, less its jitter: a tick a little early isn't skipped.)
-    const EVERY: Duration = Duration::from_millis(40);
-    const RECHECK: Duration = Duration::from_secs(1);
     let caller = super::auth::Channel::new(who);
     let audit_seen = std::cell::Cell::new(None::<u64>);
     // Subscribed topics, each with its period and schedule.
     let topics: std::cell::RefCell<Vec<(String, Duration, events::Cadence)>> =
         std::cell::RefCell::default();
-    // The state last sent (its version and text without the version), when, and when last
-    // looked at.
-    let mut sent: Option<(u64, String)> = None;
-    let (mut sent_at, mut looked_at) = (None::<Instant>, Instant::now());
+    let state = std::cell::RefCell::new(StateSent::default());
     let mut seq = Sequencer::default();
     let mut ev_seen = e.event_seq();
     let denied: std::cell::RefCell<Vec<String>> = std::cell::RefCell::default();
@@ -257,7 +475,7 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
         ws,
         || {
             let mut out = Vec::new();
-            if caller.ended() {
+            if caller.ended() || e.closing() {
                 return events::Next {
                     send: out,
                     end: true,
@@ -267,28 +485,7 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
                 return out.into();
             }
             let who = caller.who();
-            let v = e.version();
-            let fresh = sent.as_ref().is_none_or(|(sv, _)| *sv != v);
-            if sent_at.is_none_or(|t| t.elapsed() >= EVERY)
-                && (fresh || looked_at.elapsed() >= RECHECK)
-            {
-                looked_at = Instant::now();
-                let mut st = e.state_for(&who);
-                // Compared without its version (which may grow with changes this caller
-                // doesn't see).
-                let version = st.as_object_mut().and_then(|o| o.remove("version"));
-                let seen = st.to_string();
-                if sent.as_ref().is_none_or(|(_, t)| *t != seen) {
-                    if let (Some(o), Some(ver)) = (st.as_object_mut(), version) {
-                        o.insert("version".into(), ver);
-                    }
-                    out.push(
-                        json!({"type": "state", "version": st["version"], "state": st}).to_string(),
-                    );
-                    sent_at = Some(Instant::now());
-                }
-                sent = Some((v, seen));
-            }
+            out.extend(state.borrow_mut().next(&**e, &who, Instant::now()));
             let now = Instant::now();
             for (name, every, cadence) in topics.borrow_mut().iter_mut() {
                 // (Asked again each look: a topic's rate may be a setting that changes.)
@@ -348,6 +545,10 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
                                 continue;
                             }
                             audit_seen.set(on.then(|| e.audit().seq()));
+                        } else if name == "state_patch" {
+                            let mut st = state.borrow_mut();
+                            st.patches = on;
+                            st.whole_first = on;
                         } else if let Some(every) = e.topic_every(name) {
                             let mut t = topics.borrow_mut();
                             t.retain(|(n, _, _)| n != name);
@@ -401,6 +602,125 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A command answered as an HTTP response keeps its own status and code, whichever
+    /// they are; a done one its object without `ok`.
+    #[test]
+    fn an_answer_keeps_its_status_and_code() {
+        for status in [
+            "409 Conflict",
+            "413 Payload Too Large",
+            "418 I'm a teapot",
+            "504 Gateway Timeout",
+            "507 Insufficient Storage",
+        ] {
+            let no = Response::json_refused(status, Code::MachineOffline, "why not");
+            let r = Refusal::answer_of(&no).unwrap_err();
+            assert_eq!((r.status, r.code), (status, Code::MachineOffline));
+            assert_eq!(r.why, "why not");
+        }
+        let done = |body: &str| Refusal::answer_of(&Response::json(body)).ok();
+        assert_eq!(done(r#"{"ok":true,"id":3}"#), Some(json!({"id": 3})));
+        assert_eq!(done("[1]"), Some(Value::Null));
+    }
+
+    /// `state` with `patch` done to it, as a client does.
+    fn patched(mut state: Value, patch: &Value) -> Value {
+        for op in patch.as_array().unwrap() {
+            let path = op["path"].as_str().unwrap();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            let key = key.replace("~1", "/").replace("~0", "~");
+            let at = state.pointer_mut(parent).unwrap();
+            match (op["op"].as_str().unwrap(), at) {
+                ("remove", Value::Object(o)) => {
+                    o.remove(&key).unwrap();
+                }
+                ("add", Value::Object(o)) => {
+                    assert!(o.insert(key, op["value"].clone()).is_none());
+                }
+                ("replace", Value::Object(o)) => {
+                    o.insert(key, op["value"].clone()).unwrap();
+                }
+                ("replace", Value::Array(a)) => {
+                    a[key.parse::<usize>().unwrap()] = op["value"].clone();
+                }
+                (op, at) => panic!("{op} at {at}"),
+            }
+        }
+        state
+    }
+
+    /// The whole message is the state as it is, whatever is kept apart; a state is the same
+    /// but for its version.
+    #[test]
+    fn a_state_as_text_is_the_state() {
+        let read = |t: &StateText| serde_json::from_str::<Value>(&t.whole()).unwrap();
+        let none: &[&str] = &[];
+        for state in [
+            json!({"version": 7, "ran": 5, "name": "a \"b\" {c}", "list": [1, {"x": null}]}),
+            json!({"version": 7, "ran": 5}),
+            json!({"name": "no version"}),
+            json!({}),
+            Value::Null,
+        ] {
+            for apart in [none, &["ran", "not there"]] {
+                let t = StateText::of(state.clone(), apart);
+                assert_eq!(
+                    read(&t),
+                    json!({"type": "state", "version": state["version"], "state": state})
+                );
+            }
+        }
+        let of = |version: u64, ran: u64| {
+            StateText::of(json!({"version": version, "ran": ran, "a": 1}), &["ran"])
+        };
+        assert!(of(1, 5).same_as(&of(2, 5)));
+        assert!(!of(1, 5).same_as(&of(1, 6)));
+        assert!(!of(1, 5).same_as(&StateText::of(
+            json!({"version": 1, "ran": 5, "a": 2}),
+            &["ran"]
+        )));
+        let shared = of(1, 5);
+        let later = shared.clone().with("ran", json!(6));
+        assert!(Arc::ptr_eq(&shared.body, &later.body));
+        assert_eq!(
+            read(&later)["state"],
+            json!({"version": 1, "ran": 6, "a": 1})
+        );
+    }
+
+    /// A patch done to the state before it gives the state it is made for, and holds only
+    /// what changed; one longer than the state isn't made.
+    #[test]
+    fn a_patch_gives_the_state_after_it() {
+        let long = "x".repeat(2000);
+        let was = json!({"version": 3, "ran": 1, "text": long, "gone": 1, "null": null,
+            "ch": [{"fader": -3.0, "eq": [1, 2, 3]}, {"fader": 0.0, "eq": [1, 2, 3]}],
+            "odd/key~": {"a": 1}, "sends": [1, 2]});
+        let now = json!({"version": 4, "ran": 2, "text": long, "new": {"b": [1]}, "null": 5,
+            "ch": [{"fader": -4.5, "eq": [1, 9, 3]}, {"fader": 0.0, "eq": [1, 2, 3]}],
+            "odd/key~": {"a": null}, "sends": [1, 2, 3]});
+        let text = |v: &Value| StateText::of(v.clone(), &["ran"]);
+        let m = text(&now).patch_from(&text(&was)).unwrap();
+        let m: Value = serde_json::from_str(&m).unwrap();
+        assert_eq!(
+            (&m["type"], &m["from"], &m["version"]),
+            (&json!("state_patch"), &json!(3), &json!(4))
+        );
+        assert_eq!(patched(was.clone(), &m["patch"]), now);
+        let paths: Vec<&str> = m["patch"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op["path"].as_str().unwrap())
+            .collect();
+        assert!(paths.contains(&"/ch/0/fader") && paths.contains(&"/odd~1key~0/a"));
+        assert!(!paths.iter().any(|p| p.starts_with("/ch/1")), "{paths:?}");
+        // Everything another: the whole is sent.
+        let other = json!({"version": 5, "a": 1});
+        assert!(text(&other).patch_from(&text(&was)).is_none());
+    }
 
     #[test]
     fn answers_merge_into_ok_and_refusals_keep_their_status() {
@@ -418,5 +738,81 @@ mod tests {
         );
         let r = Refusal::coded("400 Bad Request", Code::NotFound.why("no preset"));
         assert_eq!((r.status, r.code), ("400 Bad Request", Code::NotFound));
+    }
+
+    /// An engine whose state is made anew each time it is asked for, and counted.
+    struct Counted {
+        audit: Arc<audit::Audit>,
+        seq: Mutex<Sequencer>,
+        version: AtomicU64,
+        made: AtomicU64,
+        role: Mutex<Option<String>>,
+    }
+
+    impl Engine for Counted {
+        fn change_header(&self) -> &'static str {
+            crate::guard::OBS.header
+        }
+        fn audit(&self) -> &audit::Audit {
+            &self.audit
+        }
+        fn http_sequencer(&self) -> &Mutex<Sequencer> {
+            &self.seq
+        }
+        fn version(&self) -> u64 {
+            self.version.load(Ordering::Relaxed)
+        }
+        fn wait_change(&self, _after: u64, _timeout: Duration) {}
+        fn state_for(&self, _who: &Who) -> Value {
+            self.made.fetch_add(1, Ordering::Relaxed);
+            json!({"version": self.version(), "role": *self.role.lock_ok(),
+                "thing": self.version()})
+        }
+        fn seen_as(&self, _who: &Who) -> Option<String> {
+            self.role.lock_ok().clone()
+        }
+        fn schema(&self) -> Value {
+            Value::Null
+        }
+        fn run_for(&self, _who: &Who, _cmd: &str, _body: &Value) -> Result<Value, Refusal> {
+            Ok(Value::Null)
+        }
+    }
+
+    /// A push channel's looks over a quiet minute make no state for an engine that says what
+    /// its caller sees; a moved version is sent at the next look, a changed role within a
+    /// second. An engine that doesn't say is looked at each second.
+    #[test]
+    fn a_quiet_channel_makes_no_state() {
+        let e = Counted {
+            audit: audit::Audit::new(None),
+            seq: Mutex::default(),
+            version: 1.into(),
+            made: 0.into(),
+            role: Mutex::new(Some("admin".into())),
+        };
+        let who = Who::host("");
+        let mut sent = StateSent::default();
+        let mut now = Instant::now();
+        let mut look = |ms: u64| {
+            now += Duration::from_millis(ms);
+            sent.next(&e, &who, now)
+        };
+        let made = || e.made.swap(0, Ordering::Relaxed);
+        assert!(look(0).unwrap().contains("admin"));
+        assert_eq!(made(), 1);
+        assert!((0..1200).all(|_| look(50).is_none()));
+        assert_eq!(made(), 0);
+        e.version.store(2, Ordering::Relaxed);
+        assert!(look(50).unwrap().contains("\"thing\":2"));
+        *e.role.lock_ok() = Some("viewer".into());
+        let n = (1..=20).find(|_| look(50).is_some());
+        assert!(n.is_some(), "a changed role within a second");
+        made();
+        *e.role.lock_ok() = None;
+        assert!((0..20).any(|_| look(50).is_some()));
+        made();
+        assert!((0..1200).all(|_| look(50).is_none()));
+        assert!((59..=61).contains(&made()));
     }
 }

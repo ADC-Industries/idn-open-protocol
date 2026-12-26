@@ -345,6 +345,21 @@ pub(super) fn title_value(sh: &Shared, now: &crate::clock::LocalTime, key: &str)
     })
 }
 
+/// What a placeholder of `title` shows: its data row's (`row`, from [`data_row`]), else its
+/// field, else the clock's, the date's or a timer's. A row's columns come before the
+/// title's fields of the same name (§S.20).
+fn title_text(
+    sh: &Shared,
+    title: &crate::title::Title,
+    row: &Option<(crate::data::Row, usize, usize)>,
+    now: &crate::clock::LocalTime,
+    key: &str,
+) -> Option<String> {
+    row_value(row, key)
+        .or_else(|| title.fields.get(key).cloned())
+        .or_else(|| title_value(sh, now, key))
+}
+
 /// Draws a title on its input ([`render_title`]) and shows it, unless by then it is no
 /// longer the input's title: one replaced while it was drawn is left to the new one's
 /// drawing, not drawn over it.
@@ -518,14 +533,10 @@ pub(super) fn render_title(
     read_title_pictures(sh, title, &TitlePictures::new())?;
     let now = crate::clock::local_now();
     let row = data_row(sh, slot.id);
-    let value = |k: &str| row_value(&row, k).or_else(|| title_value(sh, &now, k));
+    let value = |k: &str| title_text(sh, title, &row, &now, k);
     let pictures = sh.titling.title_pictures.lock_ok().clone();
     let picture = |p: &str| pictures.get(p).map(|p| p.picture.clone());
-    let texts = title.texts(&|k| {
-        row_value(&row, k)
-            .or_else(|| title.fields.get(k).cloned())
-            .or_else(|| title_value(sh, &now, k))
-    });
+    let texts = title.texts(&value);
     let frame = {
         let mut fonts = sh.titling.fonts.lock_ok();
         let fonts = fonts.get_or_insert_with(crate::title::Fonts::new);
@@ -609,11 +620,7 @@ pub(super) fn titles_tick(sh: &Arc<Shared>) {
                 continue;
             }
             let row = data_row(sh, id);
-            let texts = title.texts(&|k| {
-                row_value(&row, k)
-                    .or_else(|| title.fields.get(k).cloned())
-                    .or_else(|| title_value(sh, &now, k))
-            });
+            let texts = title.texts(&|k| title_text(sh, &title, &row, &now, k));
             if sh.titling.title_texts.lock_ok().get(&id) == Some(&texts) {
                 continue;
             }
@@ -729,6 +736,8 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
     let mut browser = None;
     let mut open_at = Instant::now();
     let mut wait = idn_common::backoff::Backoff::new(BROWSER_RETRY.0, BROWSER_RETRY.1);
+    // The desks that couldn't be opened.
+    let mut again: BTreeMap<String, idn_open_protocol::input::Reopen> = BTreeMap::new();
     // What each desk last said, by desk.
     let mut said: BTreeMap<String, BTreeMap<String, [u16; 2]>> = BTreeMap::new();
     let mut due = FeedsDue::default();
@@ -797,8 +806,9 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                 .collect();
             let mut desks = sh.routing.desks.lock_ok();
             desks.retain(|n, _| here.contains(n));
+            again.retain(|n, _| here.contains(n));
             for name in here {
-                if desks.contains_key(&name) {
+                if desks.contains_key(&name) || again.get(&name).is_some_and(|a| !a.due()) {
                     continue;
                 }
                 let cfg = InputConfig {
@@ -812,9 +822,18 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                 };
                 match Input::open(cfg) {
                     Ok(i) => {
+                        if again.remove(&name).is_some() {
+                            idn_open_protocol::log::log(&format!("switcher: desk {name}: opened"));
+                        }
                         desks.insert(name, (Arc::new(i), None));
                     }
-                    Err(e) => idn_open_protocol::log::log(&format!("switcher: desk {name}: {e}")),
+                    Err(e) => {
+                        if again.entry(name.clone()).or_default().failed(&e) {
+                            idn_open_protocol::log::log(&format!(
+                                "switcher: desk {name}: {e} (trying again)"
+                            ));
+                        }
+                    }
                 }
             }
         }

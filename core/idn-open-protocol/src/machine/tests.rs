@@ -412,3 +412,198 @@ fn sound_goes_round_its_ring_and_the_bell_wakes_a_watcher() {
         None
     ));
 }
+
+/// The bytes of slot `slot` of `ring`, `n` of them.
+fn slot_bytes_of(ring: &Ring, slot: usize, n: usize) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    assert!(ring.region.read(slot * ring.slot_bytes(), &mut b));
+    b
+}
+
+/// §E.26, §E.27: a picture's slot, byte by byte. The two programs may be of different
+/// releases: a field moved, or another number of slots, would show wrong pictures or none.
+#[test]
+fn a_pictures_slot_has_the_spec_s_layout() {
+    assert_eq!(PIC_SLOTS, 4);
+    let mut p = picture(7);
+    p.frame_rate = (30000, 1001);
+    p.timecode = 0x0102_0304_0506_0708;
+    p.timestamp = 0x1112_1314_1516_1718;
+    p.high_precision = true;
+    p.gpu = Some((2, 0x2122_2324_2526_2728));
+    let need = picture_bytes(&p.planes, Some("<x/>"));
+    let ring = Ring::create("idn-test-l", need, 4).unwrap();
+    // The fifth of four slots: the second again.
+    assert!(put_picture(&ring, 5, &p.parts()));
+    #[rustfmt::skip]
+    let mut want = vec![
+        10, 0, 0, 0, 0, 0, 0, 0, // the stamp: twice the picture's number
+        0x74, 0x12, 0, 0, 0, 0, 0, 0, // the bytes used: 112 + 64x36 + 2 of 32x36 + 4
+        b'S', b'H', b'Q', b'2',
+        64, 0, 0, 0, 36, 0, 0, 0, // 4: size
+        0x30, 0x75, 0, 0, 0xe9, 0x03, 0, 0, // 12: frame rate
+        3, 0, 0, 0, // 20: planes
+        4, 0, 0, 0, // 24: metadata's length
+        8, 7, 6, 5, 4, 3, 2, 1, // 28: timecode
+        0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // 36: timestamp
+        64, 0, 0, 0, 36, 0, 0, 0, // 44: each plane's size
+        32, 0, 0, 0, 36, 0, 0, 0,
+        32, 0, 0, 0, 36, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, // 76: the GPU slot plus one
+        0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21, // 80: its number there
+        2, 0, 0, 0, // 88: flags: more than 8 bits a sample
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // to 112
+    ];
+    assert_eq!(want.len(), 16 + 112);
+    want.extend_from_slice(&[7; 64 * 36]);
+    want.extend_from_slice(&[128; 32 * 36]);
+    want.extend_from_slice(&[129; 32 * 36]);
+    want.extend_from_slice(b"<x/>");
+    assert_eq!(slot_bytes_of(&ring, 1, want.len()), want);
+    // Those bytes, written by another program, are that picture.
+    let other = Ring::create("idn-test-l", need, 4).unwrap();
+    assert!(other.write(5, &[&want[16..]]));
+    assert_eq!(get_picture(&other, 5, false), Some(p.clone()));
+    // The flags: 1, on the GPU only (no samples: the metadata follows the header).
+    p.gpu_only = true;
+    assert!(put_picture(&ring, 6, &p.parts()));
+    let b = slot_bytes_of(&ring, 2, 16 + 112 + 4);
+    assert_eq!(b[8..16], [116, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(b[16 + 88..16 + 92], [3, 0, 0, 0]);
+    assert_eq!(&b[16 + 112..], b"<x/>");
+    // 4: the 16-bit planes after the metadata.
+    p.gpu = None;
+    p.gpu_only = false;
+    let sixteen = |p: &Plane, v: u16| Plane16 {
+        width: p.width,
+        height: p.height,
+        data: vec![v; p.data.len()],
+    };
+    p.precise = Some(vec![
+        sixteen(&p.planes[0], 0x0102),
+        sixteen(&p.planes[1], 0x0304),
+        sixteen(&p.planes[2], 0x0506),
+    ]);
+    let ring = Ring::create("idn-test-l", 3 * need, 4).unwrap();
+    assert!(put_picture(&ring, 4, &p.parts()));
+    let samples = 64 * 36 + 2 * 32 * 36;
+    let b = slot_bytes_of(&ring, 0, 16 + 112 + samples + 4 + 2 * samples);
+    assert_eq!(b[16 + 76..16 + 80], [0; 4], "in no GPU ring");
+    assert_eq!(b[16 + 88..16 + 92], [6, 0, 0, 0]);
+    let after = &b[16 + 112 + samples + 4..];
+    assert_eq!(after[..2], 0x0102u16.to_ne_bytes());
+    assert_eq!(after[2 * 64 * 36..][..2], 0x0304u16.to_ne_bytes());
+    assert_eq!(after[2 * samples - 2..], 0x0506u16.to_ne_bytes());
+}
+
+/// §E.27: the GPU slots' stamps in the control page, from byte 64, 8 bytes each.
+#[test]
+fn the_gpu_stamps_are_from_byte_64_of_the_control_page() {
+    let c = Control::create().unwrap();
+    for slot in 0..3u64 {
+        c.gpu_stamp(slot as usize)
+            .unwrap()
+            .store(0x40 + slot, Ordering::Release);
+    }
+    let mut b = [0u8; 24];
+    assert!(c.region.read(64, &mut b));
+    let mut want = [0u8; 24];
+    (want[0], want[8], want[16]) = (0x40, 0x41, 0x42);
+    assert_eq!(b, want);
+}
+
+/// §E.26: a block of sound's slot, byte by byte.
+#[test]
+fn a_sounds_slot_has_the_spec_s_layout() {
+    assert_eq!(AUDIO_SLOTS, 64);
+    let ring = Ring::create("idn-test-m", 1024, 64).unwrap();
+    let sound = Sound {
+        sample_rate: 48000,
+        timecode: 0x0102_0304_0506_0708,
+        timestamp: 0x1112_1314_1516_1718,
+        channels: vec![vec![1.0, -2.0], vec![0.5, 0.0]],
+        metadata: Some("<s/>".into()),
+    };
+    let put = |ring: &Ring, seq| {
+        put_sound(
+            ring,
+            seq,
+            sound.sample_rate,
+            sound.timecode,
+            sound.timestamp,
+            &sound.channels,
+            sound.metadata.as_deref(),
+        )
+    };
+    assert!(put(&ring, 65));
+    #[rustfmt::skip]
+    let mut want = vec![
+        130, 0, 0, 0, 0, 0, 0, 0, // the stamp: twice the block's number
+        52, 0, 0, 0, 0, 0, 0, 0, // the bytes used: 32 + 4 floats + 4
+        0x80, 0xbb, 0, 0, // 0: sample rate
+        2, 0, 0, 0, // 4: channels
+        2, 0, 0, 0, // 8: samples a channel
+        4, 0, 0, 0, // 12: metadata's length
+        8, 7, 6, 5, 4, 3, 2, 1, // 16: timecode
+        0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // 24: timestamp
+    ];
+    // One channel after another, floats in the machine's own order.
+    for x in [1.0f32, -2.0, 0.5, 0.0] {
+        want.extend_from_slice(&x.to_ne_bytes());
+    }
+    want.extend_from_slice(b"<s/>");
+    assert_eq!(slot_bytes_of(&ring, 1, want.len()), want);
+    let other = Ring::create("idn-test-m", 1024, 64).unwrap();
+    assert!(other.write(65, &[&want[16..]]));
+    assert_eq!(get_sound(&other, 65), Some(sound));
+}
+
+/// An item written over while it is copied out is dropped: the copy may be a mix of two.
+#[test]
+fn an_item_written_over_while_it_is_copied_is_dropped() {
+    let ring = Ring::create("idn-test-o", 1024, 4).unwrap();
+    assert!(ring.write(3, &[b"old"]));
+    let undisturbed = ring.read(3, |_, _, used| Some(used));
+    assert_eq!(undisturbed, Some(3));
+    let copied = ring.read(3, |_, _, _| {
+        assert!(ring.write(7, &[b"new"]));
+        Some(())
+    });
+    assert_eq!(copied, None, "written over whole");
+    // Still being written as the copy ends.
+    let copied = ring.read(7, |_, _, _| {
+        assert!(!ring.write_with(11, 3, |_| false));
+        Some(())
+    });
+    assert_eq!(copied, None, "being written over");
+}
+
+/// A ring is another program's memory: a block whose header says what can't be is refused,
+/// not read past its slot, nor handed on.
+#[test]
+fn a_block_of_sound_with_a_false_header_is_refused() {
+    let ring = Ring::create("idn-test-h", 1024, 4).unwrap();
+    // (Sample rate, channels, samples, metadata's length), before 16 bytes.
+    let got = |fields: [u32; 4]| {
+        let mut b: Vec<u8> = fields.iter().flat_map(|v| v.to_le_bytes()).collect();
+        b.extend_from_slice(&[0; 16 + 16]);
+        assert!(ring.write(1, &[&b]));
+        get_sound(&ring, 1)
+    };
+    let good = got([48000, 2, 1, 8]).expect("a good one");
+    assert_eq!((good.channels.len(), good.channels[0].len()), (2, 1));
+    for fields in [
+        [48000, 0, 1, 0],
+        [48000, 257, 0, 0],
+        [48000, 2, 3, 0],
+        [48000, 256, u32::MAX, 0],
+        [48000, 2, 1, 9],
+        [48000, 2, 1, u32::MAX],
+        [1, 2, 1, 8],
+        [0, 2, 1, 8],
+        [384_001, 2, 1, 8],
+    ] {
+        assert_eq!(got(fields), None, "{fields:?}");
+    }
+}

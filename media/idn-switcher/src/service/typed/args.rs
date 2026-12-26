@@ -80,6 +80,9 @@ pub struct ListSpec {
     /// Whether the items play in a random order (default false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shuffle: Option<bool>,
+    /// Whether the list starts paused (default false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
 }
 
 /// A slideshow input: pictures, each for a while.

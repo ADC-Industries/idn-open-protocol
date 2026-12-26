@@ -4,6 +4,7 @@ use super::*;
 
 /// How machines on the WebSocket can reach the QUIC port (idn-link.md §L.4.4), as `GET /api/reach` gives it.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[non_exhaustive]
 pub struct Reach {
     /// QUIC is on here at all.
     pub quic: bool,

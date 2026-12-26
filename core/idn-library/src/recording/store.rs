@@ -7,7 +7,7 @@
 //! the desk's.
 
 use super::{EDIT_PREFIX, EDIT_SUFFIX, EDIT_UNDO_SUFFIX, MIX_NAME_MAX, desk_file};
-use idn_common::fsutil::{read_capped, write_atomic};
+use idn_common::fsutil::{keep_as, read_capped, write_atomic};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
@@ -193,11 +193,7 @@ impl NamedFiles {
     pub fn save(self, dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         let file = self.needed(name)?;
         let path = dir.join(&file);
-        match std::fs::read(&path) {
-            Ok(old) => write_atomic(&dir.join(bak(&file)), &old)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        keep_as(&path, &dir.join(bak(&file)))?;
         write_atomic(&path, bytes)
     }
 
@@ -205,7 +201,11 @@ impl NamedFiles {
     /// kept beside it given its name again, which takes no room on the disk.
     pub fn unsave(self, dir: &Path, name: &str) -> io::Result<()> {
         let file = self.needed(name)?;
-        std::fs::rename(dir.join(bak(&file)), dir.join(&file))
+        let kept = dir.join(bak(&file));
+        std::fs::rename(&kept, dir.join(&file))?;
+        // (Two names of one file, when the save changed nothing: the rename leaves both.)
+        let _ = std::fs::remove_file(&kept);
+        Ok(())
     }
 
     /// `from` in folder `dir` named `to`, its history with it, its file holding `bytes`

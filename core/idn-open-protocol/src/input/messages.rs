@@ -161,9 +161,11 @@ impl Worker {
     }
 
     /// `x_idn_machine_from`: where the source's pictures or sound left the connection for
-    /// the rings.
-    fn on_machine_from(&mut self, e: &control::Element) {
+    /// the rings. Its sound waits for the last block the source sent over the connection
+    /// (`sound_after`, its timecode), where that isn't in yet.
+    pub(super) fn on_machine_from(&mut self, e: &control::Element) {
         let num = |k: &str| e.attr(k).and_then(|v| v.parse::<u64>().ok());
+        let last = self.session.source.last_audio.as_ref().map(|a| a.timecode);
         let Some(m) = self.session.machine.as_mut() else {
             return;
         };
@@ -176,6 +178,15 @@ impl Worker {
         }
         if let (Some(a), None) = (num("sound"), m.from.1) {
             m.from.1 = Some(a);
+            m.held = e
+                .attr("sound_after")
+                .and_then(|t| t.parse::<i64>().ok())
+                .filter(|&t| last != Some(t))
+                .map(|after| HeldSound {
+                    after,
+                    until: Instant::now() + RING_SOUND_WAIT,
+                    blocks: Vec::new(),
+                });
             let oldest = seen
                 .1
                 .saturating_sub(crate::machine::AUDIO_SLOTS as u64 - 1);
@@ -250,10 +261,19 @@ impl Worker {
                 let epoch = self.machine_epoch;
                 let name = control.name().to_owned();
                 let seen = control.heads();
+                // (For sound alone: real-time as the input's own thread.)
+                let sound_only = !self.cfg.receive_video;
                 let _ = std::thread::Builder::new()
                     .name("idn-machine-watch".into())
-                    .spawn(move || watch_machine(control, inbox, stop2, epoch, seen));
-                // (The rings before these, if any, and their watcher go.)
+                    .spawn(move || {
+                        if sound_only {
+                            idn_common::rt::audio_this_thread_quick();
+                        }
+                        watch_machine(control, inbox, stop2, epoch, seen)
+                    });
+                // (The rings before these, if any, and their watcher go; what is held of
+                // their sound is handed over first.)
+                self.release_ring_sound(true);
                 self.session.machine = Some(MachineIn {
                     control: name,
                     generation: generation.clone(),
@@ -264,6 +284,7 @@ impl Worker {
                     sound,
                     from: (None, None),
                     seen,
+                    held: None,
                     stop,
                     #[cfg(feature = "gpu")]
                     gpu,
@@ -353,12 +374,7 @@ impl Worker {
         }
         // The channel list (§E.21.1).
         if self.cfg.audio_channels != self.session.channels_requested {
-            let list = self
-                .cfg
-                .audio_channels
-                .as_deref()
-                .map(crate::ext::channel_list)
-                .unwrap_or_default();
+            let list = crate::ext::channels_wanted(self.cfg.audio_channels.as_deref());
             self.ask_again(&format!(r#"<x_idn_channels list="{list}"/>"#));
             self.session.channels_requested = self.cfg.audio_channels.clone();
         }

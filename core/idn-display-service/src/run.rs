@@ -6,7 +6,16 @@ use idn_display_proto::proto::Fallback;
 
 impl Service {
     /// Runs a typed command for `by`.
-    pub fn run_by(&self, c: Command, by: &str) -> Result<Value, String> {
+    pub fn run_by(&self, c: Command, by: &str) -> Result<Value, Refusal> {
+        if matches!(
+            c,
+            Command::Feed { .. }
+                | Command::Settings { .. }
+                | Command::Forget { .. }
+                | Command::Label { .. }
+        ) {
+            self.screens_known()?;
+        }
         // (The TV answers in up to a second: asked outside the lock.)
         if let Command::Tv {
             screen,
@@ -17,7 +26,8 @@ impl Service {
             mute,
         } = &c
         {
-            return self.tv_command(screen, *power, *input, *volume, *steps, *mute);
+            let done = self.tv_command(screen, *power, *input, *volume, *steps, *mute);
+            return done.map_err(Refusal::from);
         }
         // A fallback's files looked for outside the lock too (a media folder on a share that
         // stopped answering held up every other command and the state).
@@ -115,7 +125,8 @@ impl Service {
                         return Err(format!(
                             "mode: {name} offers no {}×{} (see its modes)",
                             m.width, m.height
-                        ));
+                        )
+                        .into());
                     }
                     s.mode = m;
                 }
@@ -246,6 +257,7 @@ impl Service {
                 Ok(json!({"screen": name, "was_running": was}))
             }
             Command::Lan { on } => {
+                self.own_known(&mut g)?;
                 if g.lan_off == !on {
                     return Ok(json!({"on": on}));
                 }
@@ -256,9 +268,10 @@ impl Service {
                 if let Err(e) = idn_common::fsutil::write(self.dir.join(SERVICE_FILE), body) {
                     let e = format!("{}: {e}", self.dir.join(SERVICE_FILE).display());
                     eprintln!("idn-display: {e}");
-                    return Err(e);
+                    return Err(e.into());
                 }
                 g.lan_off = !on;
+                g.own_lost = None;
                 self.bump(&mut g);
                 Ok(json!({"on": on}))
             }
@@ -272,7 +285,7 @@ impl Service {
     fn fallback_there(&self, f: &Fallback) -> Result<(), String> {
         f.check()?;
         if !f.logo.trim().is_empty() {
-            let p = self.allowed(&f.logo)?;
+            let p = self.files.allowed(&f.logo)?;
             if !p.is_file() || !crate::is_picture(&p) {
                 return Err(format!(
                     "fallback: logo {}: a PNG or JPEG file",
@@ -281,7 +294,7 @@ impl Service {
             }
         }
         if f.show == Show::Slideshow || !f.slideshow.trim().is_empty() {
-            let p = self.allowed(&f.slideshow)?;
+            let p = self.files.allowed(&f.slideshow)?;
             if !p.is_dir() {
                 return Err(format!("fallback: slideshow {}: a folder", p.display()));
             }

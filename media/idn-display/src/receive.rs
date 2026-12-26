@@ -81,16 +81,19 @@ struct ToneOnGpu {
     /// Why it is off from the start, said at the first HDR picture.
     off_why: Option<&'static str>,
     too_large_said: bool,
+    /// The device's errors not returned by the call they came of.
+    errors: idn_open_protocol::gpu::ErrorSlot,
 }
 
 impl ToneOnGpu {
     /// For a display whose GPU is a software one (`software`) or a real one.
-    fn new(software: bool) -> ToneOnGpu {
+    fn new(software: bool, errors: idn_open_protocol::gpu::ErrorSlot) -> ToneOnGpu {
         ToneOnGpu {
             map: None,
             off: software,
             off_why: software.then_some("a software GPU: the CPU's tables are quicker"),
             too_large_said: false,
+            errors,
         }
     }
 
@@ -150,7 +153,11 @@ impl ToneOnGpu {
                 }
             }
         }
-        match run(self.map.as_mut()?) {
+        let run = run(self.map.as_mut()?).and_then(|p| match self.errors.lock_ok().take() {
+            None => Ok(p),
+            Some(e) => Err(std::io::Error::other(format!("GPU: {e}"))),
+        });
+        match run {
             Ok(p) => Some(p),
             Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
                 if !self.too_large_said {
@@ -347,6 +354,8 @@ pub struct Config {
     pub gpu: Option<idn_open_protocol::gpu::GpuHandIn>,
     /// That GPU is a software one (llvmpipe, WARP): HDR pictures tone-mapped on the CPU.
     pub gpu_software: bool,
+    /// What that GPU's device reports as failed: its work here goes to the CPU then.
+    pub gpu_errors: idn_open_protocol::gpu::ErrorSlot,
     /// For games (R.25 stage 2): this thread at real-time priority, the fewest pictures
     /// waiting.
     pub game: bool,
@@ -403,15 +412,20 @@ fn receive(
     let mut sound_said: Option<std::time::Instant> = None;
     let mut sound_last: Option<std::time::Instant> = None;
     let mut picked = Picked::default();
+    // (An error from before this receiver isn't its work's.)
+    cfg.gpu_errors.lock_ok().take();
     // A picture too large for the GPU's buffers on the CPU alone; every one once the
     // GPU fails (one 8K picture kept a display on the CPU for good: A2).
     let mut pics = Pictures {
         on_gpu_said: false,
         unshown_said: false,
-        tone: ToneOnGpu::new(cfg.gpu_software),
+        tone: ToneOnGpu::new(cfg.gpu_software, cfg.gpu_errors.clone()),
         down: Default::default(),
         recon: match &cfg.gpu {
-            Some(h) => idn_shq_gpu::OrCpu::adopt(h),
+            Some(h) => idn_shq_gpu::OrCpu::new(Some(idn_shq_gpu::Reconstructor::new(Arc::new(
+                idn_shq_gpu::Gpu::adopt(h.device.clone(), h.queue.clone())
+                    .with_errors(cfg.gpu_errors.clone()),
+            )))),
             None => idn_shq_gpu::OrCpu::new(None),
         },
     };
@@ -502,56 +516,26 @@ pub fn identify(from: &str, i: idn_open_protocol::ext::Identify) {
     }
 }
 
-/// The input `make` gives for `source`, opened: tried again while it fails, 1 s after
-/// the first try and twice as long each time up to `IDN_INPUT_OPEN_RETRY_S` (default
-/// 30 s), until it opens or `stop`. It fails only when its local ports can't be opened,
-/// which can pass (an interface not up yet at boot, a fixed port a closing program still
-/// holds). Why is said once; `failed` hears every failure. `None` once stopped.
+/// The input `make` gives for `source`, opened: tried again while it fails, until it opens
+/// or `stop` ([`idn_open_protocol::input::Reopen`]). Why is said once; `failed` hears every
+/// failure. `None` once stopped.
 pub(crate) fn open_kept(
     source: &str,
     make: impl Fn() -> InputConfig,
     stop: &AtomicBool,
     mut failed: impl FnMut(&std::io::Error),
 ) -> Option<Input> {
-    // (Made at the first failure: the switch is read only then.)
-    let mut wait: Option<idn_common::backoff::Backoff> = None;
-    let mut said = false;
-    loop {
-        match Input::open(make()) {
-            Ok(i) => {
-                if said {
-                    eprintln!("idn-display: {source}: opened");
-                }
-                return Some(i);
-            }
-            Err(e) => {
-                if !said {
-                    eprintln!("idn-display: {source}: {e} (trying again)");
-                    said = true;
-                }
-                failed(&e);
-                let backoff = wait.get_or_insert_with(|| {
-                    idn_common::backoff::Backoff::new(Duration::from_secs(1), retry_max())
-                });
-                let until = std::time::Instant::now() + backoff.next();
-                while std::time::Instant::now() < until {
-                    if stop.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
+    let stopped = || stop.load(Ordering::Relaxed);
+    let (input, said) = idn_open_protocol::input::open_kept(make, stopped, |e, say| {
+        if say {
+            eprintln!("idn-display: {source}: {e} (trying again)");
         }
+        failed(e);
+    })?;
+    if said {
+        eprintln!("idn-display: {source}: opened");
     }
-}
-
-/// The longest wait between tries to open an input (`IDN_INPUT_OPEN_RETRY_S`, seconds,
-/// at least 1; default 30).
-fn retry_max() -> Duration {
-    let s = idn_common::switches::value("IDN_INPUT_OPEN_RETRY_S")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(30);
-    Duration::from_secs(s.max(1))
+    Some(input)
 }
 
 /// The source's channels to receive (`channels/1`, §E.21): none without a sound card,

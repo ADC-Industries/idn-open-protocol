@@ -1,4 +1,4 @@
-//! The timing settings a Voice server sends in `hello`'s `link` (idn-voice.md §V.13,
+//! The timings and limits a Voice server sends in `hello`'s `link` (idn-voice.md §V.13,
 //! §V.14): each one's name, default and range, in one place for the server (which checks
 //! its site settings against them) and the handset library (which uses the defaults until
 //! the first `hello` and keeps what a server sends within the ranges).
@@ -69,3 +69,31 @@ pub const PING_S: Setting = Setting {
     min: 2,
     max: 300,
 };
+/// An app-data payload at most, bytes.
+pub const DATA_MAX_BYTES: Setting = Setting {
+    name: "data_max_bytes",
+    default: 16_384,
+    min: 1_024,
+    max: 32_768,
+};
+/// The longest app-data message that goes whole on a WebSocket, bytes; a longer one goes in
+/// pieces of this length.
+pub const DATA_PIECE_BYTES: Setting = Setting {
+    name: "data_piece_bytes",
+    default: 4_096,
+    min: 1_024,
+    max: 16_384,
+};
+
+/// All of them.
+pub const ALL: [Setting; 9] = [
+    PING_S,
+    IDLE_TIMEOUT_S,
+    LINK_CONNECT_MS,
+    LINK_RETRY_S,
+    LINK_KEEPALIVE_MS,
+    JITTER_START_MS,
+    JITTER_MAX_MS,
+    DATA_MAX_BYTES,
+    DATA_PIECE_BYTES,
+];

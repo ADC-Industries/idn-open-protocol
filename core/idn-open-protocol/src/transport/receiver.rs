@@ -6,6 +6,7 @@ use super::udp::{UdpReassembler, is_probe, probe_reply};
 use crate::control::parse_element;
 use crate::frame::{Frame, FrameError, Limits};
 use crate::quic::server::MediaKind;
+use idn_common::pause::Pause;
 use idn_common::sync::LockOk as _;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io::{self, Write};
@@ -89,7 +90,13 @@ fn udp_loop(
     // Where messages lost are counted. (Not those of encrypted multicast: they are asked for
     // again, and counted when that fails, §E.17.6.)
     lost: Arc<MediaLost>,
+    // The sound of an input for sound alone: this thread asks for real-time priority.
+    urgent: bool,
 ) {
+    if urgent {
+        idn_common::rt::audio_this_thread_quick();
+    }
+    let mut pause = Pause::new();
     let mut id = id;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
     let fresh = |id: u32| {
@@ -113,6 +120,10 @@ fn udp_loop(
     // Of this stream's lost messages, those counted.
     let mut told = 0;
     while !stop.load(Ordering::Relaxed) {
+        // (Datagrams can come without a break.)
+        if urgent {
+            pause.turn();
+        }
         let (n, from) = match sock.recv_from(&mut buf) {
             Ok(got) => got,
             Err(e) => {
@@ -184,7 +195,8 @@ impl UdpUnicast {
     /// the generation is counted on). Datagrams are taken from any address (`allowed` is
     /// not checked: a sender with several addresses sends from another than its control
     /// connection's); the session's random identifiers are the check. Messages lost on the
-    /// way are counted in `lost`.
+    /// way are counted in `lost`. `sound_only`: for an input of sound alone, whose sound
+    /// is read by a real-time thread where the system allows it.
     pub fn start(
         video_port: u16,
         audio_port: u16,
@@ -192,6 +204,7 @@ impl UdpUnicast {
         allowed: Allowed,
         sink: Sink,
         lost: Arc<MediaLost>,
+        sound_only: bool,
     ) -> io::Result<Self> {
         // The endpoint first: a failure half-way stops the threads already started.
         let mut endpoint = Endpoint::new();
@@ -217,23 +230,28 @@ impl UdpUnicast {
             let (sink, stop, session) = (sink.clone(), stop.clone(), generation.clone());
             let (live, allowed) = ((ids.clone(), which), allowed.clone());
             let lost = lost.clone();
-            endpoint.threads.push(std::thread::spawn(move || {
-                udp_loop(
-                    sock,
-                    kind,
-                    id,
-                    "udp",
-                    true,
-                    limits,
-                    sink,
-                    stop,
-                    None,
-                    Some(session),
-                    Some(live),
-                    Some(allowed),
-                    lost,
-                )
-            }));
+            endpoint.threads.push(
+                std::thread::Builder::new()
+                    .name("idn-udp-in".into())
+                    .spawn(move || {
+                        udp_loop(
+                            sock,
+                            kind,
+                            id,
+                            "udp",
+                            true,
+                            limits,
+                            sink,
+                            stop,
+                            None,
+                            Some(session),
+                            Some(live),
+                            Some(allowed),
+                            lost,
+                            sound_only && kind == MediaKind::Audio,
+                        )
+                    })?,
+            );
         }
         Ok(UdpUnicast {
             video: adv[0],
@@ -280,6 +298,8 @@ pub fn parse_multicast_announcement(xml: &str) -> Vec<MulticastStream> {
 /// Multicast (§6.4): joins the announced groups for the wanted streams. With `keys`,
 /// the streams are encrypted (§E.17) and only datagrams that open are taken. Messages lost
 /// on the way are counted in `lost`, those of encrypted streams left to who orders them.
+/// `sound_only`: as [`UdpUnicast::start`].
+#[allow(clippy::too_many_arguments)] // one call site; a struct would add nothing
 pub fn start_multicast(
     streams: &[MulticastStream],
     low: bool,
@@ -288,6 +308,7 @@ pub fn start_multicast(
     sink: Sink,
     keys: Option<Arc<crate::mcast::Keyring>>,
     lost: Arc<MediaLost>,
+    sound_only: bool,
 ) -> io::Result<Endpoint> {
     let want_video = if low { "vmclq" } else { "vmchq" };
     let ifaces: Vec<Ipv4Addr> = match iface {
@@ -344,23 +365,28 @@ pub fn start_multicast(
         let (sink, stop, id) = (sink.clone(), stop.clone(), s.id);
         let lost = lost.clone();
         let sealed = keys.clone().zip(crate::mcast::stream_of(&s.kind));
-        endpoint.threads.push(std::thread::spawn(move || {
-            udp_loop(
-                sock,
-                kind,
-                id,
-                "multicast",
-                false,
-                limits,
-                sink,
-                stop,
-                sealed,
-                None,
-                None,
-                None,
-                lost,
-            )
-        }));
+        endpoint.threads.push(
+            std::thread::Builder::new()
+                .name("idn-multicast-in".into())
+                .spawn(move || {
+                    udp_loop(
+                        sock,
+                        kind,
+                        id,
+                        "multicast",
+                        false,
+                        limits,
+                        sink,
+                        stop,
+                        sealed,
+                        None,
+                        None,
+                        None,
+                        lost,
+                        sound_only && kind == MediaKind::Audio,
+                    )
+                })?,
+        );
     }
     Ok(endpoint)
 }
@@ -402,12 +428,14 @@ pub struct MultiTcp {
 }
 
 impl MultiTcp {
+    /// `sound_only`: as [`UdpUnicast::start`].
     pub fn start(
         video_port: u16,
         audio_port: u16,
         limits: Limits,
         allowed: Allowed,
         sink: Sink,
+        sound_only: bool,
     ) -> io::Result<Self> {
         let mut endpoint = Endpoint::new();
         let stop = endpoint.stop.clone();
@@ -425,36 +453,53 @@ impl MultiTcp {
             ports.push(l.local_addr()?.port());
             let (sink, stop, allowed) = (sink.clone(), stop.clone(), allowed.clone());
             let serving = Arc::new(AtomicUsize::new(0));
-            endpoint.threads.push(std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let Some((a, peer)) = idn_common::net::accept_or_wait(&l) else {
-                        continue;
-                    };
-                    let from_sender = is_allowed(&allowed, peer.ip());
-                    if !from_sender || serving.load(Ordering::Relaxed) >= MAX_PAIRS {
-                        continue; // dropped: closes the connection
-                    }
-                    let _ = a.set_nonblocking(false);
-                    let session = (allowed.clone(), allowed_session(&allowed));
-                    let (sink, stop, serving) = (sink.clone(), stop.clone(), serving.clone());
-                    serving.fetch_add(1, Ordering::Relaxed);
-                    let spawned = std::thread::Builder::new().spawn({
-                        let serving = serving.clone();
-                        move || {
-                            if let Err(e) =
-                                serve_pair(a, peer, kind, limits, sink.clone(), stop, session)
-                            {
-                                sink(kind, "tcp", Err(FrameError::BadText));
-                                crate::log::log(&format!("multi-TCP {kind:?} from {peer}: {e}"));
+            let urgent = sound_only && kind == MediaKind::Audio;
+            endpoint.threads.push(
+                std::thread::Builder::new()
+                    .name("idn-tcp-accept".into())
+                    .spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            let Some((a, peer)) = idn_common::net::accept_or_wait(&l) else {
+                                continue;
+                            };
+                            let from_sender = is_allowed(&allowed, peer.ip());
+                            if !from_sender || serving.load(Ordering::Relaxed) >= MAX_PAIRS {
+                                continue; // dropped: closes the connection
                             }
-                            serving.fetch_sub(1, Ordering::Relaxed);
+                            let _ = a.set_nonblocking(false);
+                            let session = (allowed.clone(), allowed_session(&allowed));
+                            let (sink, stop, serving) =
+                                (sink.clone(), stop.clone(), serving.clone());
+                            serving.fetch_add(1, Ordering::Relaxed);
+                            let spawned = std::thread::Builder::new()
+                                .name("idn-tcp-pair".into())
+                                .spawn({
+                                    let serving = serving.clone();
+                                    move || {
+                                        if let Err(e) = serve_pair(
+                                            a,
+                                            peer,
+                                            kind,
+                                            limits,
+                                            sink.clone(),
+                                            stop,
+                                            session,
+                                            urgent,
+                                        ) {
+                                            sink(kind, "tcp", Err(FrameError::BadText));
+                                            crate::log::log(&format!(
+                                                "multi-TCP {kind:?} from {peer}: {e}"
+                                            ));
+                                        }
+                                        serving.fetch_sub(1, Ordering::Relaxed);
+                                    }
+                                });
+                            if spawned.is_err() {
+                                serving.fetch_sub(1, Ordering::Relaxed);
+                            }
                         }
-                    });
-                    if spawned.is_err() {
-                        serving.fetch_sub(1, Ordering::Relaxed);
-                    }
-                }
-            }));
+                    })?,
+            );
         }
         Ok(MultiTcp {
             video_port: ports[0],
@@ -464,6 +509,7 @@ impl MultiTcp {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // one call site; a struct would add nothing
 fn serve_pair(
     mut a: TcpStream,
     peer: SocketAddr,
@@ -472,6 +518,8 @@ fn serve_pair(
     sink: Sink,
     stop: Arc<AtomicBool>,
     (allowed, session): (Allowed, Option<u64>),
+    // As [`udp_loop`]'s, for the two connections' readers.
+    urgent: bool,
 ) -> io::Result<()> {
     // One tick on the sender's connection only; nothing on our own (§6.5).
     let b = TcpStream::connect_timeout(&peer, Duration::from_secs(3))?;
@@ -479,6 +527,7 @@ fn serve_pair(
     let asm = Arc::new(Mutex::new(TcpReassembler::new(limits)));
     let mut readers = Vec::new();
     let done = Arc::new(AtomicBool::new(false));
+    let over = done.clone();
     for conn in [a, b] {
         let (asm, sink, stop) = (asm.clone(), sink.clone(), stop.clone());
         let (allowed, done) = (allowed.clone(), done.clone());
@@ -486,42 +535,59 @@ fn serve_pair(
         // A sender that lost power or its cable is noticed; one that is just
         // quiet (paused) is not.
         crate::transport::keepalive(&conn, Duration::from_secs(3));
-        readers.push(std::thread::spawn(move || -> io::Result<()> {
-            let mut r = ChunkReader::new(io::BufReader::with_capacity(1 << 18, conn));
-            let mut out = Vec::new();
-            // (Either side ending ends both: the second reader was left running when the
-            // first returned an error, and pairs over the limit ran.)
-            let end = |r: io::Result<()>| {
-                done.store(true, Ordering::Relaxed);
-                r
-            };
-            while !stop.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
-                // The session ended (or another began): its pair is closed.
-                if allowed_session(&allowed) != session {
-                    return end(Ok(()));
+        let reader = std::thread::Builder::new().name("idn-tcp-in".into()).spawn(
+            move || -> io::Result<()> {
+                if urgent {
+                    idn_common::rt::audio_this_thread_quick();
                 }
-                let c = match r.read_chunk() {
-                    Ok(Some(c)) => c,
-                    Ok(None) => return end(Ok(())),
-                    Err(e) if crate::transport::is_poll_timeout(&e) => {
-                        continue;
-                    }
-                    Err(e) => return end(Err(e)),
+                let mut pause = Pause::new();
+                let mut r = ChunkReader::new(io::BufReader::with_capacity(1 << 18, conn));
+                let mut out = Vec::new();
+                // (Either side ending ends both: the second reader was left running when the
+                // first returned an error, and pairs over the limit ran.)
+                let end = |r: io::Result<()>| {
+                    done.store(true, Ordering::Relaxed);
+                    r
                 };
-                // Handed on under the lock: a message the other connection finished just
-                // after could otherwise go first (an HX frame before its reference, sound
-                // blocks swapped). The sink only queues.
-                let mut g = asm.lock_ok();
-                if let Err(e) = g.push(c, &mut out) {
-                    return end(Err(e));
+                while !stop.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
+                    if urgent {
+                        pause.turn();
+                    }
+                    // The session ended (or another began): its pair is closed.
+                    if allowed_session(&allowed) != session {
+                        return end(Ok(()));
+                    }
+                    let c = match r.read_chunk() {
+                        Ok(Some(c)) => c,
+                        Ok(None) => return end(Ok(())),
+                        Err(e) if crate::transport::is_poll_timeout(&e) => {
+                            continue;
+                        }
+                        Err(e) => return end(Err(e)),
+                    };
+                    // Handed on under the lock: a message the other connection finished just
+                    // after could otherwise go first (an HX frame before its reference, sound
+                    // blocks swapped). The sink only queues.
+                    let mut g = asm.lock_ok();
+                    if let Err(e) = g.push(c, &mut out) {
+                        return end(Err(e));
+                    }
+                    for f in out.drain(..) {
+                        sink(kind, "tcp", f);
+                    }
+                    drop(g);
                 }
-                for f in out.drain(..) {
-                    sink(kind, "tcp", f);
-                }
-                drop(g);
+                Ok(())
+            },
+        );
+        match reader {
+            Ok(r) => readers.push(r),
+            Err(e) => {
+                // (The first one doesn't go on alone.)
+                over.store(true, Ordering::Relaxed);
+                return Err(e);
             }
-            Ok(())
-        }));
+        }
     }
     // Both joined before the pair counts as served no more.
     let mut first = Ok(());
@@ -589,6 +655,7 @@ mod tests {
                     Some(live),
                     None,
                     Arc::default(),
+                    false,
                 )
             })
         };
@@ -623,6 +690,7 @@ mod tests {
             Allowed::default(),
             Arc::new(|_, _, _| {}),
             lost.clone(),
+            true,
         )
         .unwrap();
         let me = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -661,7 +729,7 @@ mod tests {
             })
         };
         let allowed = Allowed::default();
-        let t = MultiTcp::start(0, 0, Limits::default(), allowed.clone(), sink).unwrap();
+        let t = MultiTcp::start(0, 0, Limits::default(), allowed.clone(), sink, false).unwrap();
         let port = t.video_port;
         // No session yet, then a session with another host: both refused (closed at
         // once, nothing reaches the input).

@@ -5,9 +5,9 @@
 //! offered address or by hole punching, and back when QUIC is blocked or lost (idn-link.md §L.4.4).
 
 use crate::common;
-use common::{dir, free_tcp, free_udp, wait};
+use common::{dir, free_tcp, free_udp, link_config, serve_http, wait};
 
-use idn_node::link::client::{LinkClient, LinkConfig};
+use idn_node::link::client::LinkClient;
 use idn_site_manager::link::server::{Config, Door, Listen, OffSite, SiteManager};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -82,20 +82,7 @@ impl Hub {
                 Err(e) => panic!("the Site Manager didn't start: {e}"),
             }
         };
-        let router = sm.router("test-key".into());
-        // Bound before anything may connect: a listener bound inside the task can come
-        // after the first caller.
-        let l = rt
-            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", http)))
-            .unwrap();
-        rt.spawn(async move {
-            axum::serve(
-                l,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
+        serve_http(&rt, &sm, http);
         Hub { rt, sm, udp }
     }
 
@@ -124,15 +111,7 @@ impl Hub {
 }
 
 fn node(d: &Path) -> LinkClient {
-    LinkClient::start(LinkConfig {
-        state_dir: d.join("node"),
-        name: "BATCH-PC".into(),
-        version: "test".into(),
-        sites: None,
-        settings: None,
-        carrier: None,
-    })
-    .unwrap()
+    LinkClient::start(link_config(d.join("node"), "BATCH-PC")).unwrap()
 }
 
 /// A machine of the site that joins again with a second token keeps its tags and gets the
@@ -396,6 +375,12 @@ fn commands_reach_the_program_and_revocation_cuts_the_machine_off() {
     wait("disconnected", 10, || !n.status().connected);
     std::thread::sleep(Duration::from_secs(3));
     assert!(!n.status().connected, "a revoked machine stays out");
+    // Told why as it asks again (it saw only a connection that failed), it lets go of the
+    // site.
+    wait("told it is revoked", 20, || {
+        let st = n.status();
+        st.revoked && !st.enrolled
+    });
     assert!(hub.sm.machines().unwrap()[0].revoked);
     n.stop();
     hub.stop();

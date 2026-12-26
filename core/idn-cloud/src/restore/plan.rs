@@ -3,9 +3,11 @@
 //! the place what sizes and times don't tell; nothing is changed anywhere.
 
 use super::FETCHING;
+use super::known::Known;
 use super::work::{FETCH_TRIES, pause};
 use crate::backup::READABLE_INDEX;
 use crate::own::Filter;
+use idn_common::code::Code;
 use idn_rclone::path::{self, join, under};
 use idn_rclone::place::{
     Entry, Place, Trouble, folder_on_its_way, on_its_way, replaced_by, stopped as cut, trouble,
@@ -38,8 +40,7 @@ fn local_ahead() -> i64 {
     let world = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let day = format!("{:04}-{:02}-{:02}", t.year, t.month, t.day);
-    let Some(days) = crate::backup::days_since_1970(&day) else {
+    let Some(days) = crate::backup::days_since_1970(&t.date()) else {
         return 0;
     };
     let here = days as i64 * 86_400
@@ -206,6 +207,17 @@ pub(super) struct Here {
 fn here(dir: &Path, filter: &Filter) -> io::Result<BTreeMap<String, Here>> {
     let mut out = BTreeMap::new();
     let walked = walk(dir, &|d| !filter.excludes_folder(d), &mut |f| {
+        // (It is here: a restore that took it for missing would bring the copy's in.)
+        if let Found::Unread(path, why) = &f
+            && !filter.excludes(path)
+            && !filter.excludes_folder(path)
+        {
+            let at = under(dir, path);
+            return Err(io::Error::other(format!(
+                "{}: can't be read ({why})",
+                at.display()
+            )));
+        }
         if let Found::File(e) = f
             && !e.path.ends_with(FETCHING)
             && !filter.excludes(&e.path)
@@ -258,13 +270,15 @@ pub(super) struct Compared<'a> {
     pub(super) base: &'a str,
     /// The end of the day asked for ([`changed_since`]).
     pub(super) day_end: Option<u64>,
+    /// How the files here are told by their content.
+    pub(super) known: &'a Known,
     pub(super) stopped: &'a dyn Fn() -> bool,
 }
 
 impl Compared<'_> {
     /// Whether the file `h` at `at` here is the copy's `v`. Where the place keeps no file's
     /// own time, two files of one size are told apart by the SHA-256 noted with the copy's
-    /// ([`Place::kept_sha256`]), the file here read for it; without one, as far as [`same`]
+    /// ([`Place::kept_sha256`]) and that of the file here ([`Known::sha256`]); without one, as far as [`same`]
     /// and [`changed_since`] tell. An error: the place didn't answer, or stopped.
     pub(super) fn same(&self, at: &Path, h: &Here, v: &Version) -> io::Result<bool> {
         if h.size != v.size {
@@ -290,7 +304,7 @@ impl Compared<'_> {
         noted: Option<String>,
     ) -> io::Result<bool> {
         if let Some(noted) = noted {
-            match sha256_here(at, self.stopped) {
+            match self.known.sha256(at, h, self.stopped) {
                 Ok(sum) => return Ok(sum == noted),
                 Err(e) if trouble(&e) == Trouble::Stopped => return Err(e),
                 // (It can't be read now: as without one.)
@@ -368,9 +382,9 @@ pub(super) fn several<T: Send>(
     let halt = &AtomicBool::new(false);
     std::thread::scope(|threads| {
         let (say, heard) = mpsc::channel();
-        for _ in 0..most.min(count) {
+        for n in 0..most.min(count) {
             let say = say.clone();
-            threads.spawn(move || {
+            let work = move || {
                 let halted = || halt.load(Ordering::Relaxed);
                 while !halted() {
                     let n = next.fetch_add(1, Ordering::Relaxed);
@@ -378,7 +392,13 @@ pub(super) fn several<T: Send>(
                         break;
                     }
                 }
-            });
+            };
+            // (No thread to be had: as many at once as there are.)
+            match std::thread::Builder::new().spawn_scoped(threads, work) {
+                Ok(_) => {}
+                Err(e) if n == 0 => return Err(e),
+                Err(_) => break,
+            }
         }
         drop(say);
         let mut ended = Ok(());
@@ -400,7 +420,7 @@ pub(super) fn several<T: Send>(
 
 /// The SHA-256 (hex) of the file at `at` here, read a piece at a time; `stopped` ends it
 /// ([`cut`]).
-pub(super) fn sha256_here(at: &Path, stopped: &dyn Fn() -> bool) -> io::Result<String> {
+pub(crate) fn sha256_here(at: &Path, stopped: &dyn Fn() -> bool) -> io::Result<String> {
     struct Until<'a>(std::fs::File, &'a dyn Fn() -> bool);
     impl io::Read for Until<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -510,7 +530,12 @@ pub(crate) fn days(place: &dyn Place, base: &str) -> io::Result<Vec<String>> {
     Ok(d)
 }
 
-/// The files under `dir` of `place`, those half sent left out; `stopped` ends it.
+/// The most files one listing of a copy takes in, for the memory they need. (A store is held
+/// to as many by its client.)
+const LISTED_MOST: usize = 2_000_000;
+
+/// The files under `dir` of `place`, those half sent left out; `stopped` ends it. More than
+/// [`LISTED_MOST`]: an error.
 pub(crate) fn list_files(
     place: &dyn Place,
     dir: &str,
@@ -520,6 +545,11 @@ pub(crate) fn list_files(
     place.files(dir, &mut |e| {
         if stopped() {
             return Err(cut());
+        }
+        if out.len() >= LISTED_MOST {
+            return Err(io::Error::other(format!(
+                "{dir}: more than {LISTED_MOST} files: too many to look through"
+            )));
         }
         if !on_its_way(&e.path) {
             out.push(e);
@@ -554,10 +584,7 @@ pub(crate) fn copy_as_of(
         },
     )?;
     if current.is_empty() && removed.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("no copy at {base}"),
-        ));
+        return Err(Code::NotFound.io(format_args!("no copy at {base}")));
     }
     Ok(state_at(
         current,
@@ -575,6 +602,7 @@ pub(super) fn todo(
     target: &Path,
     filter: &Filter,
     as_of: Option<&str>,
+    known: &Known,
     stopped: &dyn Fn() -> bool,
 ) -> io::Result<Todo> {
     if let Some(day) = as_of
@@ -608,6 +636,7 @@ pub(super) fn todo(
                 day_end: as_of
                     .and_then(crate::backup::days_since_1970)
                     .map(|d| ((d as i64 + 1) * 86_400 - local_ahead()).max(0) as u64),
+                known,
                 stopped,
             };
             let pairs = of_one_size(&copy, &local, place.ignores_case());
@@ -738,30 +767,59 @@ pub(crate) fn look_through(
     target: &Path,
     filter: &Filter,
     as_of: Option<&str>,
+    known: &Known,
     stopped: &dyn Fn() -> bool,
 ) -> io::Result<Preview> {
-    let mut t = todo(place, base, target, filter, as_of, stopped)?;
+    let mut t = todo(place, base, target, filter, as_of, known, stopped)?;
     if let Some(v) = &t.index {
-        let index = read_json(place, &join(base, &v.at))?;
+        let index = read_json(place, &join(base, &v.at), stopped)?;
         t.preview.items = index.as_ref().map(items_of);
         t.preview.archived = index.as_ref().map_or(0, archived_of);
     }
     Ok(t.preview)
 }
 
-/// The JSON file at `at` of `place`; `None`: not there.
-pub(crate) fn read_json(place: &dyn Place, at: &str) -> io::Result<Option<Value>> {
+/// The largest index of a copy that is read: far more than any library's own. (It is held in
+/// memory, and whoever may write to the place says how large it is.)
+pub(crate) const INDEX_MOST: usize = 256 << 20;
+
+/// The file at `at` of `place`, a copy's index, whole; `None`: not there. `paced` is told the
+/// bytes of each piece, an error from it ends the read. One larger than `most` is an error,
+/// and no more of it is held.
+pub(crate) fn read_index(
+    place: &dyn Place,
+    at: &str,
+    most: usize,
+    paced: &mut dyn FnMut(usize) -> io::Result<()>,
+) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     let got = place.read(at, &mut |b| {
+        if bytes.len() + b.len() > most {
+            return Err(idn_common::err::invalid_data(format!(
+                "{at}: larger than an index may be ({} MiB)",
+                most >> 20
+            )));
+        }
         bytes.extend_from_slice(b);
-        Ok(())
+        paced(b.len())
     })?;
-    match got {
-        None => Ok(None),
-        Some(_) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|e| idn_common::err::invalid_data(format!("{at}: not read ({e})"))),
-    }
+    Ok(got.map(|_| bytes))
+}
+
+/// The JSON file at `at` of `place` ([`read_index`]); `None`: not there.
+pub(super) fn read_json(
+    place: &dyn Place,
+    at: &str,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<Option<Value>> {
+    let got = read_index(place, at, INDEX_MOST, &mut |_| {
+        if stopped() { Err(cut()) } else { Ok(()) }
+    })?;
+    got.map(|bytes| {
+        serde_json::from_slice(&bytes)
+            .map_err(|e| idn_common::err::invalid_data(format!("{at}: not read ({e})")))
+    })
+    .transpose()
 }
 
 /// How many items of a library's readable index have their files in its copy: not those of

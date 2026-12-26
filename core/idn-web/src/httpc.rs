@@ -138,33 +138,7 @@ impl Policy {
     }
 }
 
-/// An address that isn't this machine: not loopback (`127.0.0.0/8`, `::1`), not
-/// unspecified (`0.0.0.0`, `::`, which reach this machine), not IPv6 link-local
-/// (`fe80::/10`: which interface it is on isn't in an `IpAddr`, so the machine's own can't
-/// be told from a neighbour's), and not an address one of its interfaces holds (a name
-/// for the machine's own LAN address; told by binding to it, so an address the system
-/// won't say, e.g. a bind refused for another reason, counts as this machine's). IPv4
-/// written in IPv6 (`::ffff:127.0.0.1`) is judged as the IPv4 address. Not covered: an
-/// address that comes back to this machine through a router (a site's own public
-/// address forwarded to it), or local routes without an interface's address; a local
-/// API should still check that its caller is loopback, not just "local".
-pub fn not_this_machine(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    if ip.is_loopback() || ip.is_unspecified() {
-        return false;
-    }
-    if let IpAddr::V6(v) = ip
-        && (v.segments()[0] & 0xffc0) == 0xfe80
-    {
-        return false;
-    }
-    // Held by an interface here: a socket can be bound to it. Only "not available"
-    // means it isn't (out of file handles, a sandbox: not proven, refused).
-    match std::net::UdpSocket::bind(std::net::SocketAddr::new(ip, 0)) {
-        Ok(_) => false,
-        Err(e) => e.kind() == io::ErrorKind::AddrNotAvailable,
-    }
-}
+pub use idn_common::net::not_this_machine;
 
 /// [`not_this_machine`], and only an address on the internet: not private (`10/8`,
 /// `172.16/12`, `192.168/16`, `fc00::/7`), shared (`100.64/10`), link-local

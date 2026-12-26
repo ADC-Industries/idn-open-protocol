@@ -2,27 +2,18 @@
 //! in band on keyframes (for receivers that read no extradata: browsers, remote support).
 
 use idn_open_protocol::codec::Encoded;
+use idn_open_protocol::hx;
 
 /// H.264/HEVC parameter sets with start codes (what goes in band); not AV1's `av1C`.
 pub(crate) fn annex_b(x: &[u8]) -> bool {
     x.starts_with(&[0, 0, 0, 1]) || x.starts_with(&[0, 0, 1])
 }
 
-/// Whether an H.264 access unit already starts with its parameter sets (an SPS NAL, type
-/// 7, among its first bytes).
-pub(crate) fn has_sps(au: &[u8]) -> bool {
-    au.windows(4)
-        .take(64)
-        .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 7)
-}
-
 /// An H.264 access unit with its parameter sets in band on a keyframe (where the encoder
-/// gave them only as extradata).
+/// gave them only as extradata), after its access unit delimiter if it has one.
 pub(crate) fn with_params(e: Encoded) -> Vec<u8> {
-    if e.keyframe && !e.extra.is_empty() && !has_sps(&e.data) {
-        let mut d = e.extra;
-        d.extend_from_slice(&e.data);
-        d
+    if e.keyframe && !e.extra.is_empty() && !hx::has_parameter_sets(&e.data, false) {
+        hx::with_parameter_sets(&e.data, &e.extra, false)
     } else {
         e.data
     }
@@ -47,6 +38,16 @@ mod tests {
         assert_eq!(with_params(e(true, &idr)), both);
         assert_eq!(with_params(e(true, &both)), both, "already there");
         assert_eq!(with_params(e(false, &idr)), idr, "not on other pictures");
+        // After the delimiter; and seen behind a long NAL unit (they went in ahead of the
+        // delimiter, a second time).
+        let aud = [0, 0, 0, 1, 9, 0x10];
+        let sei = [&[0, 0, 0, 1, 6][..], &[5; 100]].concat();
+        assert_eq!(
+            with_params(e(true, &[&aud[..], &idr].concat())),
+            [&aud[..], &both].concat()
+        );
+        let whole = [&aud[..], &sei, &both].concat();
+        assert_eq!(with_params(e(true, &whole)), whole);
         assert!(annex_b(&sps) && !annex_b(&[1, 2, 3]));
     }
 }

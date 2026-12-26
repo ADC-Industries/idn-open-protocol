@@ -45,11 +45,17 @@ pub(in crate::server) fn auto_switch_pick(
 /// back: the membership takes the new one within 15 s.
 const JOINED_AGAIN: Duration = Duration::from_secs(60);
 
+/// How often the active site's address is looked up again.
+const ADDRESS_LOOK_EVERY: Duration = Duration::from_secs(60);
+
 impl NodeCore {
     /// Each round of the site loop: the active site's record kept up to date (its id once
     /// it approved, its name, this machine's role, where it was reached, when it was last
     /// active), an older slot of the same site dropped, a revocation noted.
     pub(in crate::server) fn settle_site(&self) {
+        // (Looked up before the settings are held: a name server that doesn't answer held
+        // every change of them up with it.)
+        let address = self.active_address();
         // Not while the settings change: they and the membership are put in place one
         // after the other, and a round between them paired one site's enrollment with
         // another's slot. A busy round is skipped.
@@ -71,8 +77,14 @@ impl NodeCore {
             }
         }
         let s = self.settings();
+        let enrolled = self.enrollment();
+        let up = enrolled
+            .as_ref()
+            .is_some_and(|e| matches!(e.state(), TrustState::Enrolled { connected: true }));
+        // (A site whose connection ended, or that was switched away from.)
+        self.save_last_active(s.site.as_deref().filter(|_| up));
         let Some(slot) = s.site.clone() else { return };
-        let Some(e) = self.enrollment() else { return };
+        let Some(e) = enrolled else { return };
         // (As kept: an id not noted yet is noted here, with the older slots of that site.)
         let mut r = self.stored_record(&slot);
         let before = r.clone();
@@ -89,6 +101,8 @@ impl NodeCore {
         if matches!(state, TrustState::Revoked)
             || (matches!(state, TrustState::Denied) && !r.id.is_empty())
         {
+            // (Said once, also when its record can't be saved: it was said again every
+            // two seconds.)
             if !r.revoked && !joined_again {
                 r.revoked = true;
                 if r.id.is_empty() {
@@ -97,12 +111,7 @@ impl NodeCore {
                 if let Some(server) = &s.server {
                     r.server = server.clone();
                 }
-                self.say_revoked(&r, false);
-                // Its cloud backup's plan, with the site's sign-in, goes now. (On a thread
-                // of its own: a restore under way ends first.)
-                let cloud = self.cloud().clone();
-                std::thread::spawn(move || cloud.forget_plan());
-                self.storage().forget_site();
+                self.revoked_now(&slot, &r);
             }
         } else if let Some(id) = e.ca_id() {
             r.id = id.clone();
@@ -113,6 +122,9 @@ impl NodeCore {
             // (Not while either slot's record can't be read: what it holds isn't known, and
             // the older slot may be the one with the values. An older one that couldn't be
             // read was dropped, the settings in it with it.)
+            // (The values carried over are saved before the older slot goes: a save that
+            // failed lost them.)
+            let mut kept = true;
             for other in self.slots() {
                 if r.unread || other == slot {
                     continue;
@@ -121,10 +133,13 @@ impl NodeCore {
                 if o.unread || o.id != id {
                     continue;
                 }
-                if r.pushed.is_empty() {
+                if r.pushed.is_empty() && !o.pushed.is_empty() {
                     r.pushed = o.pushed;
+                    kept = self.keep_record(&slot, &r).is_ok();
                 }
-                self.drop_slot(&other);
+                if kept {
+                    self.drop_slot(&other);
+                }
             }
             if let Some(f) = self
                 .sites_found()
@@ -135,17 +150,20 @@ impl NodeCore {
                 r.name = f.name;
             }
             if matches!(state, TrustState::Enrolled { connected: true }) {
-                if std::mem::take(&mut r.revoked) {
+                let said = self.revoked_said.lock_ok().remove(&slot);
+                if std::mem::take(&mut r.revoked) || said {
                     self.say_revoked(&r, true);
                 }
                 // (Its address is noted below, its settings come with the connection.)
                 r.damaged = false;
                 let now = idn_common::epoch::secs();
-                if now.saturating_sub(r.last_active) >= 60 {
-                    r.last_active = now;
+                if let Some(at) = self.records.active(&slot, r.last_active, now) {
+                    r.last_active = at;
                 }
-                if let Ok(a) = idn_open_protocol::discovery::ds::server_addr(&r.server) {
-                    r.last_address = Some(a.ip().to_string());
+                if let Some((server, a)) = address
+                    && r.server == server
+                {
+                    r.last_address = Some(a);
                 }
             }
         }
@@ -169,6 +187,44 @@ impl NodeCore {
         }
         if r != before {
             self.save_record(&slot, &r);
+        }
+    }
+
+    /// The active site's server and its address, while its Site Manager is connected: looked
+    /// up when the server changed, and once a minute.
+    fn active_address(&self) -> Option<(String, String)> {
+        let server = self.settings().server?;
+        let up = self
+            .enrollment()
+            .is_some_and(|e| matches!(e.state(), TrustState::Enrolled { connected: true }));
+        if !up {
+            return None;
+        }
+        let held = self.address_looked.lock_ok().clone();
+        let found = match held {
+            Some((s, at, found)) if s == server && at.elapsed() < ADDRESS_LOOK_EVERY => found,
+            _ => {
+                let found = idn_open_protocol::discovery::ds::server_addr(&server)
+                    .ok()
+                    .map(|a| a.ip().to_string());
+                *self.address_looked.lock_ok() =
+                    Some((server.clone(), Instant::now(), found.clone()));
+                found
+            }
+        };
+        found.map(|a| (server, a))
+    }
+
+    /// The site of `slot` revoked this machine, noted in its record `r` just now: said
+    /// once, and what the site gave this machine to use goes.
+    pub(in crate::server) fn revoked_now(&self, slot: &str, r: &SiteRecord) {
+        if self.revoked_said.lock_ok().insert(slot.to_owned()) {
+            self.say_revoked(r, false);
+            // Its cloud backup's plan, with the site's sign-in, goes now. (On a
+            // thread of its own: a restore under way ends first.)
+            let cloud = self.cloud().clone();
+            std::thread::spawn(move || cloud.forget_plan());
+            self.storage().forget_site();
         }
     }
 
@@ -356,6 +412,23 @@ impl NodeCore {
                 "sites: {app} disconnected: its hold on the auto-switch ends"
             ));
         }
+    }
+
+    /// Whether a site found on the network is asked to join: the host's choice while it runs
+    /// ([`Self::set_auto_site_override`]), else the setting `auto_site`.
+    pub(in crate::server) fn auto_site_on(&self, s: &Settings) -> bool {
+        match self.auto_site_override.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => s.auto_site,
+        }
+    }
+
+    /// The host's choice of the site search (`host::Config::auto_site`): it wins over the
+    /// setting while it runs.
+    pub fn set_auto_site_override(&self, v: Option<bool>) {
+        self.auto_site_override
+            .store(v.map_or(0, |on| 1 + u8::from(on)), Ordering::Relaxed);
     }
 
     /// The host's choice of the auto-switch (`host::Config::auto_switch`): it wins over

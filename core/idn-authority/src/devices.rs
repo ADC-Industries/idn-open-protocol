@@ -131,9 +131,16 @@ impl Authority {
     }
 
     /// Revokes a device by fingerprint: every device refuses it from now on (live sessions
-    /// are closed), and its joins are refused until cleared.
+    /// are closed), and its joins are refused until cleared. When that couldn't be written
+    /// (the error), it holds all the same and is written as soon as it can be; asked
+    /// again, it is written now, and the answer says whether it was.
+    ///
+    /// The machine may know the site's passphrase, and could come back with a new key: the
+    /// passphrase alone lets nobody join from now on, until it is changed
+    /// ([`passphrase_joins`](Self::passphrase_joins),
+    /// [`AuthorityEvent::PassphraseStopped`]).
     pub fn revoke(&self, fingerprint: &str) -> io::Result<()> {
-        let dev = {
+        let (dev, stopped) = {
             let mut st = self.0.lists.lock_ok();
             // Every active certificate of the device: it may hold more than one (it joined
             // again after losing its certificate), and the CRL must list the one in use.
@@ -147,6 +154,15 @@ impl Authority {
                 newest = Some(r.clone());
             }
             let Some(r) = newest else {
+                let revoked = st
+                    .devices
+                    .iter()
+                    .any(|r| r.info.fingerprint == fingerprint && !r.withdrawn);
+                if revoked && st.unsaved {
+                    drop(st);
+                    self.save()?;
+                    return self.reissue_crl();
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "no such enrolled device",
@@ -156,15 +172,18 @@ impl Authority {
             st.unrelay(fingerprint, &mut self.0.keys.lock_ok());
             // Revoked devices may not simply join again (with the passphrase) (§E.10.6).
             st.denied.insert(fingerprint.to_owned());
-            r
+            (r, self.spend_passphrase(&mut st))
         };
         // Marked revoked in memory already: the CRL and its sessions follow even when the
-        // files can't be written (a retry would find nothing active to revoke), and the
-        // error is returned after. The next save writes what this one couldn't.
+        // files can't be written, and the error is returned after. What this save couldn't
+        // write is tried again (`save_again`).
         let saved = self.save();
         let crl = self.reissue_crl();
         self.tell_revoked(fingerprint);
         self.event(AuthorityEvent::Revoked(self.enrolled(&dev)));
+        if stopped {
+            self.passphrase_stopped(dev.info.name, dev.info.fingerprint);
+        }
         // The site's device count, to those watching the directory.
         self.directory_changed(Vec::new(), 0);
         saved.and(crl)
@@ -176,10 +195,20 @@ impl Authority {
     /// withdrawn, so [`revoke`](Self::revoke) finds none) and is then revoked may not
     /// simply join again (§E.10.6). A relay no more either. Saved once for the whole
     /// list, when anything changed (or an earlier save failed). Returns how many were
-    /// newly denied.
+    /// newly denied. One the site had enrolled stops the joins by passphrase, as
+    /// [`revoke`](Self::revoke) does.
     pub fn deny_fingerprints<S: AsRef<str>>(&self, fingerprints: &[S]) -> io::Result<usize> {
-        let (added, changed) = {
+        let (added, changed, stopped) = {
             let mut st = self.0.lists.lock_ok();
+            let known: BTreeMap<String, String> = match self.0.site {
+                Some(_) => st
+                    .devices
+                    .iter()
+                    .map(|r| (r.info.fingerprint.clone(), r.info.name.clone()))
+                    .collect(),
+                None => BTreeMap::new(),
+            };
+            let mut stopped = None;
             let mut added = 0;
             let mut changed = st.unsaved;
             for f in fingerprints {
@@ -188,17 +217,54 @@ impl Authority {
                     st.denied.insert(f.to_owned());
                     added += 1;
                     changed = true;
+                    if let Some(name) = known.get(f)
+                        && self.spend_passphrase(&mut st)
+                    {
+                        stopped = Some((name.clone(), f.to_owned()));
+                    }
                 }
                 if st.unrelay(f, &mut self.0.keys.lock_ok()) {
                     changed = true;
                 }
             }
-            (added, changed)
+            (added, changed, stopped)
         };
+        if let Some((name, fingerprint)) = stopped {
+            self.passphrase_stopped(name, fingerprint);
+        }
         if changed {
             self.save()?;
         }
         Ok(added)
+    }
+
+    /// Whether a device may join by the site's passphrase alone now. Stopped by a
+    /// revocation until the authority is opened with another passphrase; the machines of
+    /// the site don't need it (each has its certificate).
+    pub fn passphrase_joins(&self) -> PassphraseJoins {
+        match &self.0.site {
+            None => PassphraseJoins::None,
+            Some(k) if self.0.lists.lock_ok().spent.contains(&k.key_id) => PassphraseJoins::Stopped,
+            Some(_) => PassphraseJoins::On,
+        }
+    }
+
+    /// The passphrase in use is no longer enough to join; true when that is new (`st` is to
+    /// be saved).
+    fn spend_passphrase(&self, st: &mut Lists) -> bool {
+        self.0
+            .site
+            .as_ref()
+            .is_some_and(|k| st.spent.insert(k.key_id.clone()))
+    }
+
+    /// Says that the revocation of this machine stopped the joins by passphrase.
+    fn passphrase_stopped(&self, name: String, fingerprint: String) {
+        idn_open_protocol::log::log(&format!(
+            "trust: {name:?} ({fingerprint}) was revoked and may know the site's passphrase: \
+             machines need a code or approval to join until the passphrase is changed"
+        ));
+        self.event(AuthorityEvent::PassphraseStopped { name, fingerprint });
     }
 
     /// Whether `fingerprint` holds a certificate of the site not revoked (nor withdrawn).

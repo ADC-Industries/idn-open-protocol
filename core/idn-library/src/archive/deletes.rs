@@ -3,7 +3,7 @@
 use super::location::LocationBucket;
 use super::moves::objects_of;
 use super::{Archive, ArchiveSettings, Bucket, said, unreachable};
-use crate::index::{ObjectPlace, Unneeded};
+use crate::index::{ObjectPlace, Unneeded, is_object_of};
 use crate::server::LibraryServer;
 use idn_common::sync::LockOk as _;
 use idn_rclone::place::{Trouble, sign_in_refused, trouble};
@@ -152,8 +152,10 @@ impl LibraryServer {
     }
 
     /// `objects`, all in `bucket`, deleted, unless an item has one by now; each no longer
-    /// noted once it is gone, or given up on after `tries` refusals. The error: the bucket
-    /// didn't answer (the rest still noted).
+    /// noted once it is gone, or given up on after `tries` refusals. One being sent now, or
+    /// whose item's file isn't to be seen now, is left noted; one sent for an item not known
+    /// here is left in the bucket: it may be the only copy. The error: the bucket didn't
+    /// answer (the rest still noted).
     fn delete_objects(
         &self,
         bucket: &dyn Bucket,
@@ -161,8 +163,23 @@ impl LibraryServer {
         tries: u32,
     ) -> io::Result<()> {
         for u in objects {
-            let held = self.index.lock_ok().holds_object(&u.key, "");
-            if !held {
+            let sending = {
+                let j = self.archive.jobs.lock_ok();
+                j.sending.values().any(|k| is_object_of(&u.key, k))
+            };
+            if sending {
+                continue;
+            }
+            let keep = {
+                let ix = self.index.lock_ok();
+                match u.item.as_ref().map(|id| ix.has_its_bytes(id)) {
+                    _ if ix.holds_object(&u.key, "") => true,
+                    Some(None) => continue,
+                    Some(Some(has)) => !has,
+                    None => false,
+                }
+            };
+            if !keep {
                 match bucket.remove(&u.key) {
                     Ok(()) => self.archive.reader.forget(&u.key),
                     Err(e) if unreachable(&e) || trouble(&e) == Trouble::Stopped => return Err(e),

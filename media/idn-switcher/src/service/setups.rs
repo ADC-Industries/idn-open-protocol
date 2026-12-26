@@ -21,6 +21,24 @@ const GIVEN_WITHIN: Duration = Duration::from_millis(500);
 /// How often those are looked at meanwhile.
 const LOOK_AGAIN: Duration = Duration::from_millis(10);
 
+/// Whether `doc` is a setup: its `files` by name (one missing is none), those that hold a list
+/// a list. (Any other JSON was taken for a setup with nothing in it, and emptied the
+/// switcher.)
+fn is_setup(doc: &Value) -> bool {
+    const LISTS: [&str; 5] = [
+        SOURCES_FILE,
+        GLOBALS_FILE,
+        SCENES_FILE,
+        MIXES_FILE,
+        TIMERS_FILE,
+    ];
+    doc["files"].as_object().is_some_and(|files| {
+        LISTS
+            .iter()
+            .all(|f| files.get(*f).is_none_or(Value::is_array))
+    })
+}
+
 /// What of a setup isn't here as it was saved ([`Service::setup_load`]'s answer): each
 /// `{part, name, error, waiting}`.
 #[derive(Debug, Default)]
@@ -132,7 +150,10 @@ impl Service {
     pub(super) fn setup_load(&self, name: &str) -> Result<Vec<Value>, String> {
         let mut missing = Missing::default();
         // (A damaged one is set aside, and the answer says so.)
-        let read = idn_common::fsutil::load_json(&self.store.path(&Self::setup_file(name)?));
+        let read =
+            idn_common::fsutil::load_saved(&self.store.path(&Self::setup_file(name)?), |b| {
+                serde_json::from_slice::<Value>(b).ok().filter(is_setup)
+            });
         if !matches!(read, Ok(Some(_))) {
             // (Set aside, or removed by hand: no longer among the setups.)
             self.store.forget(SETUPS_DIR);
@@ -140,7 +161,12 @@ impl Service {
         let doc: Value = read
             .map_err(|e| format!("setup {name:?}: {e}"))?
             .ok_or(format!("no setup {name:?}"))?;
+        self.store.make_way()?;
         let files = &doc["files"];
+        let settings = |file: &str, offsets: &serde_json::Map<String, Value>| match file {
+            AUDIO_OFFSETS_FILE => offsets.clone(),
+            _ => files[file].as_object().cloned().unwrap_or_default(),
+        };
         let list = |file: &str| files[file].as_array().cloned().unwrap_or_default();
         let target = list(SOURCES_FILE);
         // (One setup at a time, and no saved input tried again meanwhile.)
@@ -166,6 +192,8 @@ impl Service {
             // (One save, up to the count: a setting's thread writes none of these over with
             // what it had of the last setup.)
             let saving = self.store.saving();
+            // (Ended before all of them are written: the next start says so.)
+            saving.keep_bytes(SETUP_LOADING, name.trim().as_bytes());
             // Its files, then what is made from them.
             for f in SETUP_FILES {
                 let v = match files.get(*f) {
@@ -193,8 +221,12 @@ impl Service {
             // the shots' thread puts back what it took only if it hasn't.)
             let mut shots = self.pending_shots.lock_ok();
             shots.clear();
-            self.setup_gen
+            let of = SETTING_FILES.iter().map(|f| (*f, settings(f, &offsets)));
+            let mut loaded = self.loaded_settings.lock_ok();
+            let before = self
+                .setup_gen
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *loaded = (before + 1, of.collect());
         }
         for n in self.sw.timer_names() {
             let _ = self.sw.timer(&n, TimerAction::Remove);
@@ -252,9 +284,35 @@ impl Service {
         self.store
             .saving()
             .keep_bytes(SETUP_CURRENT, name.trim().as_bytes());
+        self.loaded_whole();
         self.wait_settings_given();
         self.still_missing(&shots, &mut missing);
         Ok(missing.0)
+    }
+
+    /// The files here are of one setup again: the mark of one being loaded goes, and what was
+    /// said of one half loaded.
+    fn loaded_whole(&self) {
+        if let Err(e) = self.store.remove(SETUP_LOADING)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            idn_open_protocol::log::log(&format!("switcher: {SETUP_LOADING}: {e}"));
+        }
+        *self.half_loaded.lock_ok() = None;
+    }
+
+    /// Whether the switcher ended in the middle of loading a setup: said, and a problem
+    /// until a setup is loaded or saved. (The mark goes at once: this start says it.)
+    pub(super) fn find_half_loaded(&self) -> bool {
+        let Ok(name) = std::fs::read_to_string(self.store.path(SETUP_LOADING)) else {
+            return false;
+        };
+        self.loaded_whole();
+        idn_open_protocol::log::log(&format!(
+            "switcher: it ended while setup {name:?} was loaded: what is here is part of that one and part of the one before"
+        ));
+        *self.half_loaded.lock_ok() = Some(name);
+        true
     }
 
     /// What of the setup just loaded waits still, or never came: its inputs in their places,
@@ -403,7 +461,7 @@ impl Service {
             return Ok(r["id"].as_u64().map(|i| i as u32));
         }
         if let Some(url) = x["stream"].as_str() {
-            let (addr, ingest) = self.media.open_stream(url, label)?;
+            let (addr, ingest) = self.media.open_stream(url, label, &x["channels"])?;
             let id = self
                 .sw
                 .add_input_as(label, Source::Network(addr), &uid)
@@ -434,7 +492,7 @@ impl Service {
         field: &'static str,
         pick: fn(&Value) -> Value,
         apply: Apply,
-    ) -> Arc<KeptSetting> {
+    ) -> std::io::Result<Arc<KeptSetting>> {
         let kept = Arc::new(KeptSetting {
             file,
             field,
@@ -447,24 +505,38 @@ impl Service {
                 ..Default::default()
             }),
         });
-        let (weak, k) = (Arc::downgrade(self), kept.clone());
-        std::thread::Builder::new()
-            .name(format!("{field}-save"))
-            .spawn(move || {
-                let mut version = 0;
-                while let Some(api) = weak.upgrade() {
+        let k = kept.clone();
+        let what = format!("the saving of inputs' {}", setting_name(field));
+        let mut version = 0;
+        self.keep_thread(
+            &format!("{field}-save"),
+            field,
+            &what,
+            move |service, rounds| {
+                while let Some(api) = service.upgrade() {
                     api.settle(&k, &mut k.now.lock_ok(), true);
+                    rounds.done();
                     // (Waited without the service held: dropped by its host, it goes then,
                     // not up to 5 s later on this thread.)
                     drop(api);
-                    let Some(v) = wait_change_weak(&weak, version, Duration::from_secs(5)) else {
+                    let Some(v) = wait_change_weak(service, version, Duration::from_secs(5)) else {
                         return;
                     };
                     version = v;
                 }
-            })
-            .expect("a thread");
-        kept
+            },
+        )?;
+        Ok(kept)
+    }
+
+    /// The setting kept in `file` as the setup loaded last (the one counted `loaded`) has it:
+    /// from the setup itself the first time, else from the file.
+    fn setting_loaded(&self, file: &str, loaded: u64) -> serde_json::Map<String, Value> {
+        let of_setup = {
+            let mut all = self.loaded_settings.lock_ok();
+            (all.0 == loaded).then(|| all.1.remove(file)).flatten()
+        };
+        of_setup.unwrap_or_else(|| self.store.load(file).unwrap_or_default())
     }
 
     /// Brings `k`'s file and the inputs together: what an input has is kept, and one new here
@@ -488,8 +560,9 @@ impl Service {
                 return;
             }
             now.loaded = gen_now;
-            now.saved = self.store.load(file).unwrap_or_default();
-            now.unsaved = false;
+            now.saved = self.setting_loaded(file, gen_now);
+            // (Its file couldn't be written: it is, once it can be.)
+            now.unsaved = self.store.why_unsaved(file).is_some();
             now.seen.clear();
             self.unapplied.lock_ok().retain(|(f, _), _| *f != field);
             for i in kept_inputs(&self.sw.state_to_keep()) {
@@ -555,8 +628,10 @@ impl Service {
     }
 
     /// What the inputs' settings are now is in their files, not a moment later. (One whose
-    /// thread is busy for long, a file at an address being opened, is left to it.)
-    pub(super) fn flush_settings(&self) {
+    /// thread is busy for long, a file at an address being opened, is left to it: those
+    /// settings are answered, in words.)
+    pub(super) fn flush_settings(&self) -> Vec<&'static str> {
+        let mut left = Vec::new();
         let until = Instant::now() + FLUSH_WITHIN;
         for k in self.kept_settings.get().into_iter().flatten() {
             loop {
@@ -569,11 +644,13 @@ impl Service {
                         "switcher: the inputs' {}: saved as they last were, not as they are now",
                         setting_name(k.field)
                     ));
+                    left.push(setting_name(k.field));
                     break;
                 }
                 std::thread::sleep(LOOK_AGAIN);
             }
         }
+        left
     }
 
     /// Waits until every input here was given its settings of the setup just loaded,
@@ -714,10 +791,23 @@ impl Service {
                     .iter()
                     .find(|g| g["id"].as_u64() == Some(want))?
                     .clone();
+                // Every scene's copy of it, with its place there: they go with it.
+                let mut copies = Vec::new();
+                for i in st["inputs"].as_array().into_iter().flatten() {
+                    let items = i["source"]["scene"]["items"].as_array();
+                    for (at, item) in items.into_iter().flatten().enumerate() {
+                        if item["global"].as_u64() == Some(want) {
+                            copies.push(json!({"scene": i["id"], "at": at, "item": item}));
+                        }
+                    }
+                }
                 step(
-                    format!("the global layer {}", old["name"].as_str().unwrap_or("")),
-                    "global_layer",
-                    json!({"layer": old}),
+                    format!(
+                        "removing the global layer {}",
+                        old["name"].as_str().unwrap_or("")
+                    ),
+                    "restore_global_layer",
+                    json!({"layer": old, "copies": copies}),
                 )
             }
             "filters" => {
@@ -901,6 +991,8 @@ impl Service {
     /// emptied that part.)
     pub(super) fn setup_save(&self, name: &str) -> Result<(), String> {
         let file = Self::setup_file(name)?;
+        // (Nor what is here of files that couldn't be read: it isn't the setup.)
+        SETUP_FILES.iter().try_for_each(|f| self.store.known(f))?;
         // (Not of a setup half loaded.)
         let _restoring = self.restoring.lock_ok();
         self.save_sources();
@@ -914,7 +1006,21 @@ impl Service {
             self.store.write(SHOW_FILE, &r.show.to_json())?;
         }
         // (Their threads write them a moment after a change.)
-        self.flush_settings();
+        let left = self.flush_settings();
+        if !left.is_empty() {
+            return Err(format!(
+                "the inputs' settings are being changed ({}): save the setup again in a moment",
+                left.join(", ")
+            ));
+        }
+        // (One not saved is as it was before: the setup would have that, and be answered as
+        // saved.)
+        self.save_unsaved();
+        for f in SETUP_FILES {
+            if let Some(e) = self.store.why_unsaved(f) {
+                return Err(format!("saving the setup: {f} couldn't be saved: {e}"));
+            }
+        }
         let mut files = serde_json::Map::new();
         for f in SETUP_FILES {
             let read = match std::fs::read(self.store.path(f)) {
@@ -938,8 +1044,13 @@ impl Service {
         let saving = self.store.saving();
         saving
             .write_bytes(&file, doc.to_string().as_bytes())
-            .and_then(|()| saving.write_bytes(SETUP_CURRENT, name.trim().as_bytes()))
-            .map_err(|e| format!("saving the setup: {e}"))
+            .map_err(|e| format!("saving the setup: {e}"))?;
+        // (The setup is saved: its name not kept as the current one is a problem of its own,
+        // as at a load, not the answer.)
+        saving.keep_bytes(SETUP_CURRENT, name.trim().as_bytes());
+        // (What is here is a setup now, however it came to be.)
+        *self.half_loaded.lock_ok() = None;
+        Ok(())
     }
 
     /// The inputs' delays by uid (`audio-offsets.json`) as they are now: the file's
@@ -1068,7 +1179,7 @@ impl Service {
         // Its input as it is now (made again by an undo since), and so the inputs its
         // layers show.
         let mut body = step.body.clone();
-        remap_step(&mut body, &self.undo.lock_ok().ids);
+        remap_step(&step.cmd, &mut body, &self.undo.lock_ok().ids);
         let counter = if step.cmd.starts_with("restore_") {
             None
         } else {
@@ -1079,9 +1190,12 @@ impl Service {
         match r {
             Ok(out) => {
                 let counter = counter.or_else(|| {
+                    // Made by this step: removed again. (A global layer's id is no
+                    // input's: the input with its number was removed.)
+                    let cmd = made_away(&step.cmd);
                     out["id"].as_u64().map(|id| Step {
                         what: step.what.clone(),
-                        cmd: "remove_input".into(),
+                        cmd: cmd.into(),
                         body: json!({"id": id}),
                     })
                 });
@@ -1186,21 +1300,61 @@ impl Service {
                 let _ = self.sw.input_delays(id, picture, sound);
                 Ok(json!({"id": id}))
             }
+            // A global layer removed, back with its copies where they were in the scenes.
+            "restore_global_layer" => {
+                let out =
+                    self.run_command("global_layer", &json!({"layer": body["layer"]}), false)?;
+                let layer = out["id"].as_u64();
+                for c in body["copies"].as_array().into_iter().flatten() {
+                    let scene = c["scene"].as_u64().and_then(|i| u32::try_from(i).ok());
+                    // (A scene removed since, or one with a copy again: nothing to put back.)
+                    let Some((id, mut items)) = scene.and_then(|id| Some((id, self.sw.scene(id)?)))
+                    else {
+                        continue;
+                    };
+                    if items.iter().any(|i| i.global.map(u64::from) == layer) {
+                        continue;
+                    }
+                    let at = c["at"].as_u64().map_or(items.len(), |a| a as usize);
+                    let put = crate::scene::Item::from_json(&c["item"]).and_then(|item| {
+                        items.insert(at.min(items.len()), item);
+                        self.sw.scene_items_back(id, items)
+                    });
+                    if let Err(e) = put {
+                        idn_open_protocol::log::log(&format!(
+                            "switcher: a global layer is back, not in scene {id}: {e}"
+                        ));
+                    }
+                }
+                self.save_scenes();
+                Ok(out)
+            }
             _ => self.run_command(cmd, body, false),
         }
     }
 }
 
+/// The command that takes away again what the undo step `cmd` made, by the id it answers.
+fn made_away(cmd: &str) -> &'static str {
+    match cmd {
+        "global_layer" | "restore_global_layer" => "global_layer_remove",
+        _ => "remove_input",
+    }
+}
+
 /// Points an undo step's body at the inputs made again since (`ids`: old id → new): its
-/// `id`, its layers' sources (`scene_items`, a scene made again) and a global layer's.
-fn remap_step(body: &mut Value, ids: &std::collections::BTreeMap<u64, u64>) {
+/// `id` (not a global layer's), its layers' sources (`scene_items`, a scene made again), a
+/// global layer's and those of its copies, and the scenes they are in.
+fn remap_step(cmd: &str, body: &mut Value, ids: &std::collections::BTreeMap<u64, u64>) {
     let now = |mut id: u64| {
         while let Some(&n) = ids.get(&id) {
             id = n;
         }
         id
     };
-    if let Some(id) = body["id"].as_u64() {
+    if let Some(id) = body["id"].as_u64()
+        && cmd != "global_layer_remove"
+    {
         body["id"] = json!(now(id));
     }
     let fix = |it: &mut Value| {
@@ -1215,6 +1369,19 @@ fn remap_step(body: &mut Value, ids: &std::collections::BTreeMap<u64, u64>) {
     }
     if let Some(layer) = body.get_mut("layer").filter(|l| l.is_object()) {
         fix(layer);
+    }
+    for c in body
+        .get_mut("copies")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(scene) = c["scene"].as_u64() {
+            c["scene"] = json!(now(scene));
+        }
+        if let Some(item) = c.get_mut("item").filter(|i| i.is_object()) {
+            fix(item);
+        }
     }
 }
 
@@ -1303,5 +1470,28 @@ pub(super) fn saved_delay(v: &Value) -> Value {
     match delays_from(v) {
         (0, 0) => Value::Null,
         (picture_ms, sound_ms) => json!({"picture_ms": picture_ms, "sound_ms": sound_ms}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A setup is not saved while a setting's thread holds the inputs' settings: they would be
+    /// in it as they last were.
+    #[test]
+    fn a_setup_is_not_saved_with_settings_as_they_were() {
+        let dir = idn_common::testing::TempDir::new("switcher-setup-busy");
+        let svc = crate::service::tests::small_service(&dir);
+        let save = || svc.command("setup_save", &json!({"name": "Now"}));
+        let kept = svc.kept_settings.get().unwrap()[0].clone();
+        {
+            let _busy = kept.now.lock_ok();
+            let e = save().unwrap_err();
+            assert!(e.contains(setting_name(kept.field)), "{e}");
+            assert!(!dir.join(SETUPS_DIR).join("Now.json").exists());
+        }
+        save().unwrap();
+        svc.close(Duration::from_secs(1));
     }
 }

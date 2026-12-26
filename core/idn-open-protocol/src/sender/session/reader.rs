@@ -400,6 +400,7 @@ impl Reader {
         if let (Some(group), Some(delay)) = (e.attr("group"), num("delay_ms")) {
             crate::sync::report(
                 self.sync.0,
+                self.creds.is_some(),
                 group,
                 num("need_ms"),
                 delay,

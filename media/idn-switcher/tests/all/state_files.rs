@@ -12,6 +12,7 @@ use std::time::Duration;
 
 fn start(dir: &Path) -> Arc<Service> {
     Service::start(ServiceConfig {
+        no_node: true,
         switcher: SwitcherConfig {
             name: "StateFiles".into(),
             width: 320,
@@ -328,8 +329,7 @@ fn each_file_is_as_it_always_was() {
         let mode = std::fs::metadata(dir.join(f)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{f}");
     }
-    svc.close(Duration::from_secs(1));
-    drop(svc);
+    assert!(svc.stop(Duration::from_secs(1)), "it ended");
     assert_kept(&dir, &want, "stopped");
 
     // The same folder at the next start, everything saved again.
@@ -347,7 +347,6 @@ fn each_file_is_as_it_always_was() {
     assert_kept(&dir, &want, "its setup loaded");
     assert_eq!(file(&dir, "setups/Kept.json"), setup);
     assert_eq!(current(), "Kept");
-    svc.close(Duration::from_secs(1));
-    drop(svc);
+    assert!(svc.stop(Duration::from_secs(1)), "it ended");
     assert_kept(&dir, &want, "stopped again");
 }

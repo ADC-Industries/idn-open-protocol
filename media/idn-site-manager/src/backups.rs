@@ -18,8 +18,10 @@
 
 use super::*;
 use crate::saved::{Kept, read_kept, unread};
+use idn_cloud::site_names::{PREFIX, SUFFIX, own_made, stamp_secs};
 use idn_common::code::said_as;
 use std::sync::Weak;
+use std::time::Instant;
 
 /// The schedule's file.
 pub(super) const SCHEDULE_FILE: &str = "backup-schedule.json";
@@ -27,9 +29,6 @@ pub(super) const SCHEDULE_FILE: &str = "backup-schedule.json";
 pub(super) const PASSPHRASE_FILE: &str = "backup-passphrase.sealed";
 /// The backups' folder (in the Site Manager's folder; left out of the backups themselves).
 pub(super) const DEFAULT_FOLDER: &str = "backups";
-/// A backup file's name starts and ends so (only those are pruned).
-const PREFIX: &str = "site-backup-";
-const SUFFIX: &str = ".idnsite";
 
 /// How far ahead of now a backup's time may be for the next to be named after it
 /// ([`far_ahead`]), in seconds: the clocks changed, or another time zone (the furthest two
@@ -458,6 +457,44 @@ fn store(dir: &Path, s: &Schedule) -> io::Result<()> {
     Ok(())
 }
 
+/// What the runs so far left in the schedule `run` (made, failed, sent), laid over `s`, as
+/// read from its file: what a person sets stays as `s` has it.
+fn lay_run(s: &mut Schedule, run: &Schedule) {
+    s.last_ok = run.last_ok;
+    s.tries = run.tries;
+    s.last_at = run.last_at;
+    s.last_file.clone_from(&run.last_file);
+    s.last_error.clone_from(&run.last_error);
+    s.unsent = run.unsent;
+    s.sent_at = run.sent_at;
+    s.send_tried_at = run.send_tried_at;
+    s.send_tries = run.send_tries;
+}
+
+/// Removes the copies of the stores and the backups that a stop or a crash left half made in
+/// the Site Manager's folder `dir` (a store's copy there isn't sealed). At the start, with
+/// the store open: none is being made then, by a command line either, as that needs the
+/// store too.
+pub(crate) fn sweep_half_made(dir: &Path) {
+    let places = [
+        (dir.to_path_buf(), PREFIX, ".redb.part"),
+        (dir.join("voice"), "voice-backup-", ".redb.part"),
+        (dir.join(DEFAULT_FOLDER), PREFIX, ".idnsite.part"),
+    ];
+    for (folder, start, end) in places {
+        for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(start)
+                && name.ends_with(end)
+                && e.file_type().is_ok_and(|t| t.is_file())
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 /// The backup files in `folder`, oldest first: (name, size, modified seconds).
 fn files_in(folder: &Path) -> Vec<(String, u64, u64)> {
     let mut l: Vec<(String, u64, u64)> = std::fs::read_dir(folder)
@@ -489,49 +526,9 @@ fn own_prefix(host: &str, site: &str) -> String {
     format!("{PREFIX}{host}-{site}-")
 }
 
-/// When `name` was made, as it says itself (`YYYYMMDD-HHMMSS`: the order of files in a place
-/// that doesn't keep a file's own time), and its place among those of the same second, when
-/// it is a backup of the site `site` by its whole name: a host's name, whichever, the site's
-/// id ([`own_prefix`]), the time, then nothing (1) or a counter (`-2`, `-3`, …:
-/// [`new_name`]). A name with another site's id there, or with none, is not one.
-fn own_made<'a>(name: &'a str, site: &str) -> Option<(&'a str, u32)> {
-    let stem = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
-    // (The last one: a host may be named anything.)
-    let (host, date) = stem.rsplit_once(&format!("-{site}-"))?;
-    if host.is_empty() || site.is_empty() {
-        return None;
-    }
-    let b = date.as_bytes();
-    let digits = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
-    if !(b.len() >= 15 && b[8] == b'-' && digits(&b[..8]) && digits(&b[9..15])) {
-        return None;
-    }
-    let n = match &b[15..] {
-        [] => 1,
-        [b'-', n @ ..] if digits(n) => date[16..].parse().ok()?,
-        _ => return None,
-    };
-    Some((&date[..15], n))
-}
-
 /// Now, as a backup's name has it: `YYYYMMDD-HHMMSS`, local time.
 fn stamp_now() -> String {
-    let t = idn_open_protocol::localtime::now();
-    format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        t.year, t.month, t.day, t.hour, t.minute, t.second
-    )
-}
-
-/// The seconds from 1970 to `stamp` (`YYYYMMDD-HHMMSS`), taken as it stands: for the
-/// distance between two of them.
-fn stamp_secs(stamp: &str) -> i64 {
-    let n = |at: std::ops::Range<usize>| {
-        let part = stamp.get(at).and_then(|s| s.parse::<i64>().ok());
-        part.unwrap_or(0)
-    };
-    let days = idn_common::epoch::days_from_civil(n(0..4), n(4..6), n(6..8));
-    days * 86_400 + n(9..11) * 3600 + n(11..13) * 60 + n(13..15)
+    idn_open_protocol::localtime::now().file_stamp()
 }
 
 /// Whether a backup that says it was made at `made` is further ahead of `now` than local
@@ -725,17 +722,52 @@ pub(super) struct Backups {
     /// The Site Manager stops: what is being sent ends, and nothing more is.
     stop: AtomicBool,
     /// The round of sending under way (one at a time), ended by this.
-    sending: Mutex<Option<Arc<AtomicBool>>>,
+    sending: Mutex<Option<Sending>>,
     /// The next try, as the location's health has it from here.
     told: Mutex<Option<Told>>,
     /// The schedule as read last, for the status while its file can't be read.
     last: Mutex<Last>,
+    /// The log has it that the location keeps what is to be removed there.
+    said_kept: AtomicBool,
+}
+
+/// How long a round of sending may get no further before its location is said to fail (a
+/// place that never answers holds it for as long as that lasts).
+const STUCK_AFTER: Duration = Duration::from_secs(600);
+
+/// A round of sending under way.
+struct Sending {
+    /// Ends it.
+    stop: Arc<AtomicBool>,
+    /// When it last got further.
+    moved: Arc<Mutex<Instant>>,
+    /// Its location was said to fail, as it got no further.
+    said: bool,
+}
+
+impl Sending {
+    /// What is to be said of it at `now`: `Some(true)` it is stuck, `Some(false)` it goes on
+    /// again. While transfers are paused (`held`) it isn't expected to get further.
+    fn look(&mut self, now: Instant, held: bool) -> Option<bool> {
+        let mut moved = self.moved.lock_ok();
+        if held && !self.said {
+            *moved = now;
+        }
+        let stuck = now.saturating_duration_since(*moved) >= STUCK_AFTER;
+        if stuck == self.said || self.stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.said = stuck;
+        Some(stuck)
+    }
 }
 
 /// What is known of the schedule's file from the last look at it ([`State::schedule`]).
 #[derive(Default)]
 struct Last {
     schedule: Schedule,
+    /// What the last runs left, while the file can't be written ([`lay_run`]).
+    run: Option<Schedule>,
     /// Why it can't be read now.
     unread: Option<String>,
     /// It was damaged, and that is still to be said ([`State::backups_say_damaged`]).
@@ -806,7 +838,7 @@ impl Backups {
     /// The round of sending under way ends.
     fn let_go(&self) {
         if let Some(s) = &*self.sending.lock_ok() {
-            s.store(true, Ordering::SeqCst);
+            s.stop.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -838,6 +870,8 @@ pub(super) fn begin_every(
         if looked.elapsed() < look {
             return;
         }
+        // (Here: a round that is stuck holds the thread that sends.)
+        s.backups_look_at_sending();
         s.backup_tick();
         looked = std::time::Instant::now();
     })?;
@@ -900,20 +934,48 @@ struct Round {
     /// The site's id.
     site: String,
     stop: Arc<AtomicBool>,
+    /// When it last got further ([`Sending`]).
+    moved: Arc<Mutex<Instant>>,
+    /// The location was set anew before the round failed.
+    changed: AtomicBool,
+}
+
+/// What a round of sending did.
+struct Sent {
+    /// The backups sent.
+    n: usize,
+    /// Why the oldest there beyond `keep` stay: the location won't have them removed.
+    kept: Option<String>,
 }
 
 impl Round {
-    /// The location brought up to date with the backups here: how many were sent; `None`:
-    /// a pause began before it was done, the rest goes there after it.
-    fn run(&self) -> io::Result<Option<usize>> {
+    /// The location brought up to date with the backups here; `None`: a pause began before it
+    /// was done, the rest goes there after it.
+    fn run(&self) -> io::Result<Option<Sent>> {
         let s = &self.schedule;
         // (Opened for each round: always as the location is now.)
         let place = self
             .storage
             .open(&s.location, &s.folder, self.stop.clone())?;
+        self.bring_up(&place).map_err(|e| {
+            // (Set anew meanwhile: that says nothing of the location as it is now, which the
+            // next round finds.)
+            self.changed.store(place.changed(), Ordering::SeqCst);
+            let text = place.location().remote.hide(&e.to_string());
+            idn_rclone::place::reworded(e, text)
+        })
+    }
+
+    /// [`Round::run`], with the location open.
+    fn bring_up(&self, place: &idn_storage::Opened) -> io::Result<Option<Sent>> {
+        let s = &self.schedule;
+        let further = || {
+            *self.moved.lock_ok() = Instant::now();
+        };
         place.reach("")?;
         let mut there = Vec::new();
         place.files("", &mut |e| {
+            further();
             if own_made(&e.path, &self.site).is_some() {
                 there.push(e.path);
             }
@@ -934,7 +996,16 @@ impl Round {
                 modified: at,
                 ..Default::default()
             };
-            match place.send(name, &from, with, &mut |_, _| true) {
+            further();
+            let mut before = 0;
+            let mut told = |done: u64, _: u64| {
+                if done != before {
+                    before = done;
+                    further();
+                }
+                true
+            };
+            match place.send(name, &from, with, &|| true, &mut told) {
                 Ok(()) => sent += 1,
                 // (Pruned here meanwhile, a newer one made.)
                 Err(_) if !from.exists() => {}
@@ -942,26 +1013,46 @@ impl Round {
             }
         }
         for name in &gone {
-            place.remove(name)?;
+            further();
+            match place.remove(name) {
+                // (An object lock, or a key that may write and not delete: the backups are
+                // there all the same, and an old one stays. It failed every round from the
+                // first backup past `keep` on, said not to be sent, for ever.)
+                Err(e) if idn_storage::kept::removal_only(&e) => {
+                    return Ok(Some(Sent {
+                        n: sent,
+                        kept: Some(e.to_string()),
+                    }));
+                }
+                r => r?,
+            }
         }
-        Ok(Some(sent))
+        Ok(Some(Sent {
+            n: sent,
+            kept: None,
+        }))
     }
 }
 
 /// Whether `v`, a `backup_schedule`'s body, has none of the fields it sets: it only asks how
 /// the schedule is ([`State::backups_state`]).
 pub(super) fn sets_nothing(v: &serde_json::Value) -> bool {
-    [
-        "on",
-        "every_hours",
-        "keep",
-        "location",
-        "folder",
-        "passphrase",
-    ]
-    .iter()
-    .all(|k| v[*k].is_null())
+    // (A field it doesn't have is no question: refused as a change.)
+    v.as_object().is_none_or(|o| {
+        o.iter()
+            .all(|(k, v)| v.is_null() && SCHEDULE_FIELDS.contains(&k.as_str()))
+    })
 }
+
+/// The fields of a `backup_schedule`'s body.
+const SCHEDULE_FIELDS: &[&str] = &[
+    "on",
+    "every_hours",
+    "keep",
+    "location",
+    "folder",
+    "passphrase",
+];
 
 /// Whether the transfers of `storage`'s program are paused now.
 fn paused(storage: &idn_storage::Storage) -> bool {
@@ -977,7 +1068,7 @@ impl State {
     fn schedule(&self) -> Result<Schedule, SiteError> {
         let say = |why: &str| self.log_named(&format!("backups: {why}"));
         let last = || self.backups.last.lock_ok();
-        let s = match load(&self.dir) {
+        let mut s = match load(&self.dir) {
             Kept::Read(s) => s.unwrap_or_default(),
             Kept::Damaged(why) => {
                 last().damaged = true;
@@ -994,6 +1085,9 @@ impl State {
         };
         let was_unread = {
             let mut last = last();
+            if let Some(run) = &last.run {
+                lay_run(&mut s, run);
+            }
             last.schedule = s.clone();
             last.unread.take().is_some()
         };
@@ -1002,6 +1096,24 @@ impl State {
             self.backups_use(&s);
         }
         Ok(s)
+    }
+
+    /// `s` kept after a run. While its file can't be written (a full disk), what the runs left
+    /// is kept in memory, until a write works: a failed backup then counts as one, is said
+    /// once and shown, and its wait grows. (With the file alone, each look found the run
+    /// before it undone: a backup tried and its failure said again every minute.)
+    fn schedule_keep(&self, s: &Schedule) {
+        let kept = store(&self.dir, s);
+        let had = {
+            let mut last = self.backups.last.lock_ok();
+            let run = kept.is_err().then(|| s.clone());
+            std::mem::replace(&mut last.run, run).is_some()
+        };
+        if let Err(e) = kept
+            && !had
+        {
+            self.log(&format!("backups: {SCHEDULE_FILE}: {e}"));
+        }
     }
 
     /// Says that the schedule's file was damaged, once: a scheduled backup that failed
@@ -1021,9 +1133,7 @@ impl State {
             s.tries = 0;
             let said = ended(&mut s, Err(DAMAGED), idn_common::epoch::secs());
             // (For the status, and for the end of it to be said.)
-            if let Err(e) = store(&self.dir, &s) {
-                self.log(&format!("backups: {SCHEDULE_FILE}: {e}"));
-            }
+            self.schedule_keep(&s);
             said
         };
         if let Some((level, text, fields)) = said {
@@ -1053,6 +1163,8 @@ impl State {
                     .map_err(|e| said_as(&e, format_args!("{PASSPHRASE_FILE}: {e}")))?;
             }
             store(&self.dir, &s)?;
+            // (With what the runs left, read into it above.)
+            self.backups.last.lock_ok().run = None;
             self.backups_use(&s);
             (s, moved)
         };
@@ -1073,19 +1185,27 @@ impl State {
         Ok(())
     }
 
-    /// The fields of `v` changed in `s`, checked ([`State::backup_schedule`]).
+    /// The fields of `v` changed in `s`, checked ([`State::backup_schedule`]): a field it
+    /// doesn't have, or a value of another kind, is refused. (Both were passed over, and the
+    /// answer was that it was done.)
     fn schedule_change(&self, s: &mut Schedule, v: &serde_json::Value) -> Result<(), SiteError> {
-        if let Some(h) = v["every_hours"].as_u64() {
-            if !(1..=168).contains(&h) {
-                return Err("every_hours: 1 to 168".into());
+        crate::commands::only_fields(v, SCHEDULE_FIELDS)?;
+        for k in ["location", "folder", "passphrase"] {
+            if !v[k].is_null() && !v[k].is_string() {
+                return Err(format!("{k}: a text").into());
             }
-            s.every_hours = h as u32;
         }
-        if let Some(k) = v["keep"].as_u64() {
-            if !(1..=100).contains(&k) {
-                return Err("keep: 1 to 100".into());
-            }
-            s.keep = k as u32;
+        let on = match &v["on"] {
+            serde_json::Value::Null => None,
+            _ => Some(crate::flag_in(v, "on").ok_or("on: true or false")?),
+        };
+        if !v["every_hours"].is_null() {
+            let h = v["every_hours"].as_u64().filter(|h| (1..=168).contains(h));
+            s.every_hours = h.ok_or("every_hours: 1 to 168")? as u32;
+        }
+        if !v["keep"].is_null() {
+            let k = v["keep"].as_u64().filter(|k| (1..=100).contains(k));
+            s.keep = k.ok_or("keep: 1 to 100")? as u32;
         }
         if let Some(id) = v["location"].as_str().map(str::trim) {
             if !id.is_empty() {
@@ -1124,7 +1244,7 @@ impl State {
             }
             s.passphrase = Passphrase(p.into());
         }
-        if let Some(on) = field_bool(v.to_string().as_bytes(), "on") {
+        if let Some(on) = on {
             if on {
                 only_on_redb(&self.dir, "scheduled backups")?;
             }
@@ -1191,9 +1311,7 @@ impl State {
                     idn_common::epoch::secs(),
                 );
                 s.unsent |= made.is_ok() && !s.location.is_empty();
-                if let Err(e) = store(&self.dir, &s) {
-                    self.log(&format!("backups: {SCHEDULE_FILE}: {e}"));
-                }
+                self.schedule_keep(&s);
                 said
             })
         };
@@ -1225,12 +1343,17 @@ impl State {
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let moved = Arc::new(Mutex::new(Instant::now()));
         {
             let mut sending = self.backups.sending.lock_ok();
             if sending.is_some() {
                 return None;
             }
-            *sending = Some(stop.clone());
+            *sending = Some(Sending {
+                stop: stop.clone(),
+                moved: moved.clone(),
+                said: false,
+            });
         }
         self.backups.say_next(&storage, &s.location, None);
         // (Told to stop just before: whoever comes later finds this round.)
@@ -1243,11 +1366,40 @@ impl State {
             folder: self.backups_folder(),
             site: self.authority.site_id(),
             stop,
+            moved,
+            changed: AtomicBool::new(false),
         })
     }
 
+    /// Once a minute ([`begin`]): the location of a round of sending that gets no further is
+    /// said to fail, and to work once the round goes on. (A share that never answers held the
+    /// backups here with nothing said.)
+    fn backups_look_at_sending(&self) {
+        let storage = &self.storage.here;
+        let held = paused(storage);
+        let stuck = match &mut *self.backups.sending.lock_ok() {
+            Some(s) => s.look(Instant::now(), held),
+            None => None,
+        };
+        let (Some(stuck), Ok(s)) = (stuck, self.schedule()) else {
+            return;
+        };
+        if stuck {
+            let why = format!(
+                "the place hasn't answered for {} minutes",
+                STUCK_AFTER.as_secs() / 60
+            );
+            self.log(&format!(
+                "backups: not sent to the storage location yet: {why}"
+            ));
+            storage.report_failed(&s.location, &io::Error::new(io::ErrorKind::TimedOut, why));
+        } else {
+            storage.report_ok(&s.location);
+        }
+    }
+
     /// The round `r` ended with `sent`: noted. A failure is the location's to tell of.
-    fn backups_sent(&self, r: &Round, sent: io::Result<Option<usize>>) {
+    fn backups_sent(&self, r: &Round, sent: io::Result<Option<Sent>>) {
         *self.backups.sending.lock_ok() = None;
         let s = &r.schedule;
         // (Ended by us, or by a pause: what is owed stays owed.)
@@ -1258,6 +1410,7 @@ impl State {
         let storage = &self.storage.here;
         match &sent {
             Ok(_) => storage.report_ok(&s.location),
+            Err(_) if r.changed.load(Ordering::SeqCst) => None,
             Err(e) => storage.report_failed(&s.location, e),
         };
         let _one = self.backups.schedule.lock_ok();
@@ -1270,12 +1423,23 @@ impl State {
         n.send_tried_at = idn_common::epoch::secs();
         match sent {
             Ok(sent) => {
-                let sent = sent.unwrap_or(0);
+                let (sent, kept) = sent.map_or((0, None), |s| (s.n, s.kept));
                 (n.send_tries, n.sent_at) = (0, n.send_tried_at);
                 // (One made meanwhile is still to be sent.)
                 n.unsent = n.last_file != s.last_file;
                 if sent > 0 {
                     self.log(&format!("backups: {sent} sent to the storage location"));
+                }
+                // (Once, not at each backup.)
+                let said = self
+                    .backups
+                    .said_kept
+                    .swap(kept.is_some(), Ordering::Relaxed);
+                if let Some(why) = kept.filter(|_| !said) {
+                    self.log(&format!(
+                        "backups: the oldest in the storage location stay there, more than are \
+                         to be kept: it doesn't let them be removed ({why})"
+                    ));
                 }
             }
             Err(e) => {
@@ -1285,9 +1449,7 @@ impl State {
                 self.log(&format!("backups: not sent to the storage location: {e}"));
             }
         }
-        if let Err(e) = store(&self.dir, &n) {
-            self.log(&format!("backups: {SCHEDULE_FILE}: {e}"));
-        }
+        self.schedule_keep(&n);
     }
 
     /// The folder the scheduled backups are made in.
@@ -1313,11 +1475,7 @@ impl State {
             let Some(said) = without_passphrase(&mut s, idn_common::epoch::secs()) else {
                 return;
             };
-            // (Not kept, it would be said at every look.)
-            if let Err(e) = store(&self.dir, &s) {
-                self.log(&format!("backups: {SCHEDULE_FILE}: {e}"));
-                return;
-            }
+            self.schedule_keep(&s);
             said
         };
         let (level, text, fields) = said;
@@ -1383,16 +1541,12 @@ mod tests {
         }
     }
 
-    /// A schedule's body with none of its fields, or only nulls, asks; any field given sets.
+    /// A schedule's body with nothing in it, or only nulls, asks; any field given sets (one it
+    /// doesn't have too: refused then).
     #[test]
     fn a_body_without_a_field_sets_nothing() {
         use serde_json::json;
-        for v in [
-            json!({}),
-            json!(null),
-            json!({"on": null, "folder": null}),
-            json!({"other": 1}),
-        ] {
+        for v in [json!({}), json!(null), json!({"on": null, "folder": null})] {
             assert!(sets_nothing(&v), "{v}");
         }
         for v in [
@@ -1402,9 +1556,61 @@ mod tests {
             json!({"location": ""}),
             json!({"folder": ""}),
             json!({"passphrase": ""}),
+            json!({"other": 1}),
+            json!({"on": null, "every_hour": null}),
         ] {
             assert!(!sets_nothing(&v), "{v}");
         }
+    }
+
+    /// A round that gets no further is said once to be stuck, and once to go on; one held by
+    /// a pause, or told to end, isn't.
+    #[test]
+    fn a_round_that_is_stuck_is_said_once() {
+        let began = Instant::now();
+        let moved = Arc::new(Mutex::new(began));
+        let mut s = Sending {
+            stop: Arc::new(AtomicBool::new(false)),
+            moved: moved.clone(),
+            said: false,
+        };
+        let later = began + STUCK_AFTER;
+        assert_eq!(s.look(later - Duration::from_secs(1), false), None);
+        assert_eq!(s.look(later, false), Some(true));
+        assert_eq!(s.look(later + STUCK_AFTER, false), None);
+        *moved.lock_ok() = later + STUCK_AFTER;
+        assert_eq!(s.look(later + STUCK_AFTER, false), Some(false));
+        let paused = later + STUCK_AFTER * 3;
+        assert_eq!(s.look(paused, true), None);
+        assert_eq!(s.look(paused, false), None);
+        s.stop.store(true, Ordering::SeqCst);
+        assert_eq!(s.look(paused + STUCK_AFTER, false), None);
+    }
+
+    /// Only the names of half-made copies and backups go at the start.
+    #[test]
+    fn half_made_backups_are_swept() {
+        let d = idn_common::testing::TempDir::new("idn-sm-half-made");
+        let gone = [
+            "site-backup-0123abcd.redb.part",
+            "voice/voice-backup-0123abcd.redb.part",
+            "backups/site-backup-host-ab-20260101-000000.idnsite.part",
+        ];
+        let stay = [
+            "site.redb",
+            "site-backup-0123abcd.redb",
+            "voice/voice.redb",
+            "voice/r1.part",
+            "backups/site-backup-host-ab-20260101-000000.idnsite",
+        ];
+        for n in gone.iter().chain(&stay) {
+            let p = d.join(n);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        sweep_half_made(d.path());
+        assert!(gone.iter().all(|n| !d.join(n).exists()));
+        assert!(stay.iter().all(|n| d.join(n).exists()));
     }
 
     /// The status no longer asks for a passphrase that was given, and shows any other error.
@@ -1517,6 +1723,91 @@ mod tests {
             to_place(&[n(3)], &[old(1), old(2)], site, 2, now),
             (vec![n(3)], vec![old(1)])
         );
+    }
+
+    /// A store that holds the backups `there` under `folder` and takes no removal: its address.
+    fn keeping(folder: &str, there: &[String]) -> String {
+        use std::io::{BufRead as _, Write as _};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", l.local_addr().unwrap());
+        let items: String = there
+            .iter()
+            .map(|n| format!("<Contents><Key>{folder}/{n}</Key><Size>1</Size></Contents>"))
+            .collect();
+        let list = format!("<ListBucketResult>{items}</ListBucketResult>");
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut r = io::BufReader::new(s.unwrap());
+                let mut first = String::new();
+                r.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    match r.read_line(&mut line) {
+                        Ok(n) if n > 0 && line != "\r\n" => {}
+                        _ => break,
+                    }
+                }
+                let denied = "<Error><Code>AccessDenied</Code></Error>";
+                let (status, body) = match first.split(' ').next().unwrap() {
+                    "GET" => ("200 OK", list.as_str()),
+                    "HEAD" => ("200 OK", ""),
+                    _ => ("403 Forbidden", denied),
+                };
+                let _ = write!(
+                    r.get_mut(),
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        address
+    }
+
+    /// Backups that are all there count as sent, though the location won't have the oldest
+    /// removed.
+    #[test]
+    fn a_location_that_keeps_the_oldest_has_the_backups_all_the_same() {
+        let d = idn_common::testing::TempDir::new("sm-backups-kept-there");
+        let site = "0123456789abcdef";
+        let n = |day: u32| format!("{}2026110{day}-000000{SUFFIX}", own_prefix("a", site));
+        let folder = d.join("backups");
+        std::fs::create_dir_all(&folder).unwrap();
+        for day in [2, 3] {
+            std::fs::write(folder.join(n(day)), b"b").unwrap();
+        }
+        let storage = idn_storage::Storage::at(&d.join("state"));
+        let remote = idn_rclone::Remote::S3 {
+            provider: String::new(),
+            endpoint: keeping("site", &[n(1), n(2), n(3)]),
+            region: "garage".into(),
+            access_key: "AKIAEXAMPLE".into(),
+            secret_key: "a-secret-key".into(),
+            bucket: "copies".into(),
+            path: String::new(),
+            path_style: None,
+            ca: None,
+        };
+        let scope = idn_storage::Scope::Machine(idn_storage::SITE_MANAGER.into());
+        let l = idn_storage::Location::new("Store", remote, scope, "").unwrap();
+        storage.locations().put(l.clone()).unwrap();
+        let round = Round {
+            schedule: Schedule {
+                location: l.id,
+                folder: "site".into(),
+                keep: 2,
+                ..Default::default()
+            },
+            storage,
+            folder,
+            site: site.into(),
+            stop: Arc::default(),
+            moved: Arc::new(Mutex::new(Instant::now())),
+            changed: AtomicBool::new(false),
+        };
+        let sent = round.run().unwrap().unwrap();
+        assert_eq!(sent.n, 0);
+        assert!(sent.kept.is_some_and(|why| why.contains("AccessDenied")));
+        assert!(!round.changed.load(Ordering::SeqCst));
     }
 
     /// The next try is one still to come of backups that wait to be sent.

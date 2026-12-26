@@ -49,7 +49,27 @@ struct Pending {
     item: String,
     time_ms: i64,
     offer: Offer,
+    /// No room is kept for it: its machine has been away for long ([`PROMISE_KEPT`]). It is
+    /// fetched once the machine is back and there is room.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    asleep: bool,
 }
+
+impl Pending {
+    /// The bytes of the store kept for it, what its fetch holds included.
+    fn promised(&self) -> u64 {
+        match self.asleep {
+            true => 0,
+            false => self.offer.size,
+        }
+    }
+}
+
+/// How long the room of an offer is kept for a machine that is away, from the last byte of
+/// it: a machine that never came back kept its share of the store for good.
+const PROMISE_KEPT: Duration = Duration::from_secs(7 * 86_400);
+/// How long the count of what each machine's files hold is used ([`State::held`]).
+const HELD_FOR: Duration = Duration::from_secs(60);
 
 /// How often a machine's offers still to fetch are tried again while it is online.
 const RETRY: Duration = Duration::from_secs(30);
@@ -59,6 +79,11 @@ pub(super) struct State {
     folder: Folder,
     max: u64,
     cap: u64,
+    /// The most of `cap` one machine's files and offers take.
+    share: u64,
+    /// The bytes of the files kept from each machine, and when they were counted; counted
+    /// again when one comes or goes.
+    held: Mutex<Option<(Instant, HashMap<String, u64>)>>,
     rate: Option<u64>,
     per_link: usize,
     /// What the folder holds and promises, kept in memory.
@@ -88,7 +113,7 @@ fn pending_in(folder: &Folder, id: &str) -> Option<Pending> {
 }
 
 /// Every offer waiting in `folder` to be fetched, by a walk of the folder: the answer
-/// [`FolderIndex::pending`] gives from memory (in no set order either way). Walked only when
+/// [`FolderIndex::pending_from`] gives from memory (in no set order either way). Walked only when
 /// the folder has more names than the index holds (and by the tests, to check the index).
 fn all_pending_in(folder: &Folder) -> Vec<Pending> {
     let Ok(rd) = std::fs::read_dir(folder.dir()) else {
@@ -109,7 +134,7 @@ fn all_pending_in(folder: &Folder) -> Vec<Pending> {
 fn committed_in(folder: &Folder) -> u64 {
     let promised: u64 = all_pending_in(folder)
         .iter()
-        .map(|p| p.offer.size.saturating_sub(part_len(folder, &p.offer.id)))
+        .map(|p| p.promised().saturating_sub(part_len(folder, &p.offer.id)))
         .sum();
     folder.bytes() + promised
 }
@@ -201,6 +226,8 @@ impl State {
             folder,
             max: cfg.files.max_gb.max(1) << 30,
             cap,
+            share: cap.saturating_mul(u64::from(cfg.files.machine_share.clamp(1, 100))) / 100,
+            held: Mutex::new(None),
             rate,
             per_link: cfg.files.fetches.max(1),
             uploads: Mutex::new(HashMap::new()),
@@ -261,9 +288,108 @@ impl State {
         pending_in(&self.folder, id)
     }
 
-    /// Every offer waiting to be fetched (from the index).
-    fn all_pending(&self) -> Vec<Pending> {
-        self.index.pending()
+    /// Machine `fp`'s offers waiting to be fetched (from the index).
+    fn pending_from(&self, fp: &str) -> Vec<Pending> {
+        self.index.pending_from(fp)
+    }
+
+    /// The bytes of the files kept from machine `fp`.
+    fn held_from(&self, fp: &str) -> u64 {
+        let mut held = self.held.lock_ok();
+        if held.as_ref().is_none_or(|(at, _)| at.elapsed() >= HELD_FOR) {
+            let mut each: HashMap<String, u64> = HashMap::new();
+            for f in self.folder.list() {
+                if let Some(from) = f.from {
+                    *each.entry(from).or_default() += f.size;
+                }
+            }
+            *held = Some((Instant::now(), each));
+        }
+        let each = held.as_ref().map(|(_, each)| each);
+        each.and_then(|e| e.get(fp).copied()).unwrap_or(0)
+    }
+
+    /// A file came or went: what each machine's hold is counted again at the next ask.
+    fn held_changed(&self) {
+        *self.held.lock_ok() = None;
+    }
+
+    /// Whether `size` bytes more are over machine `fp`'s share of the store, with the files
+    /// kept from it and those promised to it (`all`: every offer waiting).
+    fn over_share(&self, fp: &str, size: u64, all: &[Pending]) -> bool {
+        let its = all.iter().filter(|p| p.fp == fp);
+        let promised = its.fold(0u64, |n, p| n.saturating_add(p.promised()));
+        let taken = promised.saturating_add(self.held_from(fp));
+        size > 0 && taken.saturating_add(size) > self.share
+    }
+
+    /// Offer `p` written, in the place of the one there.
+    fn keep_pending(&self, p: &Pending) -> io::Result<()> {
+        let kept = std::fs::create_dir_all(self.folder.dir()).and_then(|_| {
+            idn_common::fsutil::write_atomic(
+                &self.offer_path(&p.offer.id),
+                &serde_json::to_vec(p).unwrap_or_default(),
+            )
+        });
+        self.index.touched(&p.offer.id);
+        kept
+    }
+
+    /// The room of the offers waiting whose machine is away (not `online`), with nothing of
+    /// them come since [`PROMISE_KEPT`] before `now`, let go; how many. (The offers stay: the
+    /// machine has the files, and was told that they will be fetched.)
+    pub(super) fn let_sleep(&self, now: SystemTime, online: impl Fn(&str) -> bool) -> usize {
+        let mut asleep = 0;
+        for p in self.pending_all() {
+            if p.asleep || online(&p.fp) {
+                continue;
+            }
+            // (As they are now: offers are kept and woken under this lock.)
+            let _ups = self.uploads.lock_ok();
+            let Some(mut p) = self.pending(&p.offer.id).filter(|p| !p.asleep) else {
+                continue;
+            };
+            let changed = [
+                Some(self.offer_path(&p.offer.id)),
+                self.folder.part(&p.offer.id),
+            ];
+            let last = changed
+                .into_iter()
+                .flatten()
+                .filter_map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
+                .max();
+            if last.is_none_or(|t| now.duration_since(t).is_ok_and(|d| d >= PROMISE_KEPT)) {
+                p.asleep = true;
+                asleep += usize::from(self.keep_pending(&p).is_ok());
+            }
+        }
+        asleep
+    }
+
+    /// Room for the offer `id` again, if it was asleep; whether it may be fetched now.
+    fn wake(&self, id: &str) -> io::Result<bool> {
+        let _ups = self.uploads.lock_ok();
+        let Some(mut p) = self.pending(id) else {
+            return Ok(false);
+        };
+        if !p.asleep {
+            return Ok(true);
+        }
+        if self.over_share(&p.fp, p.offer.size, &self.pending_all()) {
+            return Ok(false);
+        }
+        let more = p.offer.size.saturating_sub(part_len(&self.folder, id));
+        // (Held until the offer counts as promised.)
+        let Some(_hold) = self.budget.hold(more) else {
+            return Ok(false);
+        };
+        p.asleep = false;
+        self.keep_pending(&p).map(|()| true)
+    }
+
+    /// Every machine's offers waiting to be fetched (from the index).
+    fn pending_all(&self) -> Vec<Pending> {
+        self.index.pending_all()
     }
 
     /// Bytes a new file may still take (less what transfers under way have reserved).
@@ -301,8 +427,8 @@ impl State {
 
 impl FileLimits {
     /// These limits from the environment: large files' (idn-link.md §L.9.2):
-    /// `IDN_FILE_MAX_GB`, `IDN_FILES_MAX_GB`, `IDN_FILE_RATE` (bytes per second; `off`:
-    /// none) and `IDN_FILE_FETCHES`; the file store's index: `IDN_FILE_INDEX_STILL_MS`
+    /// `IDN_FILE_MAX_GB`, `IDN_FILES_MAX_GB`, `IDN_FILES_MACHINE_SHARE` (percent, 1 to
+    /// 100), `IDN_FILE_RATE` (bytes per second; `off`: none) and `IDN_FILE_FETCHES`; the file store's index: `IDN_FILE_INDEX_STILL_MS`
     /// (100 to 60000), `IDN_FILE_INDEX_REWALK_S` (5 to 86400), `IDN_FILE_INDEX_NAMES` (100
     /// to 5000000), `IDN_FILE_INDEX_CHANGED` (16 to 1000000) and `IDN_FILE_INDEX_WATCH`
     /// (`auto`, `on`, `off`).
@@ -323,6 +449,14 @@ impl FileLimits {
         }
         if let Some(n) = number("IDN_FILES_MAX_GB", 1)? {
             self.store_max_gb = n;
+        }
+        if let Some(v) = idn_common::switches::value("IDN_FILES_MACHINE_SHARE") {
+            self.machine_share = env_number::<u8>(
+                "IDN_FILES_MACHINE_SHARE",
+                &v,
+                |n| (1..=100).contains(n),
+                "percent, 1 to 100",
+            )?;
         }
         if let Some(v) = idn_common::switches::value("IDN_FILE_RATE") {
             self.rate = if idn_common::switches::says_off(&v) {

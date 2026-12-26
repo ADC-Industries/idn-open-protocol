@@ -159,14 +159,21 @@ impl NodeCore {
             .unwrap_or(0);
         let exe = peer.exe.clone().unwrap_or_default();
         // Its account: its uid (Unix), or its SIDs asked of the pipe now that it has
-        // written (Windows).
+        // written (Windows), and whether it is an administrator's with them (read from its
+        // process id, a program that ended and whose id an elevated one got counted as one).
         #[cfg(windows)]
-        let owner = peer
-            .pipe
-            .and_then(crate::ipc::pipe_client_sids)
-            .map(idn_open_protocol::diag::Owner::Sids);
+        let (owner, admin) = match peer.pipe.and_then(crate::ipc::pipe_client) {
+            Some(c) => (
+                Some(idn_open_protocol::diag::Owner::Sids(c.sids)),
+                c.elevated,
+            ),
+            None => (None, peer.admin),
+        };
         #[cfg(not(windows))]
-        let owner = peer.uid.map(idn_open_protocol::diag::Owner::Uid);
+        let (owner, admin) = (
+            peer.uid.map(idn_open_protocol::diag::Owner::Uid),
+            peer.admin,
+        );
         let approval = self.approval(&exe);
         if approval == Approval::Blocked {
             self.log(&format!(
@@ -204,7 +211,7 @@ impl NodeCore {
                 app: app.clone(),
                 pid,
                 user: peer.user.clone(),
-                admin: peer.admin,
+                admin,
                 uid: peer.uid,
                 owner,
                 exe,

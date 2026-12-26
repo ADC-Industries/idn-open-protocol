@@ -3,14 +3,15 @@
 //! are sealed with this machine's key ([`crate::Sealed`]), so the file is of no use on
 //! another machine (a recovery file is, [`crate::recovery`]).
 
-use crate::location::{Location, is_guest, overlaid, remote_changed, set_scope};
+use crate::location::{Location, is_guest, overlaid, remote_changed, set_scope, text};
 use crate::{Scope, Sealed};
 use idn_common::code::Code;
 use idn_common::fsutil::{Saved, read_saved};
 use idn_common::sync::LockOk as _;
-use idn_rclone::Allowed;
 use idn_rclone::place::{Trouble, told};
+use idn_rclone::{Allowed, Remote};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -40,12 +41,109 @@ impl Listed {
     /// The settings of its place ([`idn_rclone::Remote::to_json`]), sign-in too, once `change`
     /// is made to it ([`Location::changed`]). Of one whose sign-in can't be opened here, only
     /// what is known of it and what `change` gives is there.
-    pub fn remote_after(&self, change: &Value) -> Result<Value, String> {
+    fn remote_after(&self, change: &Value) -> Result<Value, String> {
         match &self.location {
             Ok(old) => Ok(old.changed(change)?.remote.to_json()),
             Err(_) => remote_changed(&known(self), &self.public["remote"], &change["remote"]),
         }
     }
+
+    /// Whether `change` makes it another place, with other files in it: not a new sign-in, nor
+    /// another way to the same place.
+    pub fn moves(&self, change: &Value) -> Result<bool, String> {
+        if change["remote"].is_null() {
+            return Ok(false);
+        }
+        let new = self.remote_after(change)?;
+        let old = match &self.location {
+            Ok(old) => old.remote.to_json(),
+            Err(_) => self.public["remote"].clone(),
+        };
+        if self.location.is_err() && old["kind"] == "rclone" && new["kind"] == "rclone" {
+            // (All that is known of the old one is where its text begins.)
+            let begins = |r: &Value| text(r, "fs").split(',').next().map(str::to_owned);
+            return Ok(begins(&old) != begins(&new));
+        }
+        Ok(place_of(&old) != place_of(&new))
+    }
+}
+
+/// Where a place's files are, of its settings `r`: what is left out is how it is signed in to
+/// and reached.
+fn place_of(r: &Value) -> Value {
+    let path = |k: &str| text(r, k).trim_matches('/').to_owned();
+    let name = |k: &str| text(r, k).to_lowercase();
+    match text(r, "kind") {
+        "folder" => json!(["folder", text(r, "path").trim_end_matches(['/', '\\'])]),
+        "smb" => {
+            let port = r["port"].as_u64().filter(|p| *p != 0).unwrap_or(445);
+            json!(["smb", name("host"), port, name("share"), path("path")])
+        }
+        "s3" => {
+            let endpoint = name("endpoint");
+            let host = endpoint.split_once("://").map_or(&*endpoint, |(_, h)| h);
+            // (Without an address, the provider's own.)
+            let store = match host.trim_end_matches('/') {
+                "" => match &*name("provider") {
+                    "" | "aws" => "aws".to_owned(),
+                    p => p.to_owned(),
+                },
+                h => h.to_owned(),
+            };
+            json!(["s3", store, text(r, "bucket"), path("path")])
+        }
+        "drive" => {
+            let folder = Some(path("folder")).filter(|f| !f.is_empty());
+            let folder = folder.unwrap_or_else(|| "IDN".to_owned());
+            json!(["drive", folder, text(r, "shared_drive")])
+        }
+        "rclone" => rclone_place(text(r, "fs")),
+        other => json!([other]),
+    }
+}
+
+/// [`place_of`] an rclone remote, as rclone writes it (`:sftp,host=nas,user=a,pass=…:path`):
+/// its options without those of the sign-in, and its path.
+fn rclone_place(fs: &str) -> Value {
+    const SIGN_IN: &[&str] = &["user", "username", "domain", "client_id", "key_file"];
+    let (lead, rest) = match fs.strip_prefix(':') {
+        Some(rest) => (":", rest),
+        None => ("", fs),
+    };
+    let (mut options, mut path) = (Vec::new(), None);
+    let (mut from, mut quote) = (0, None);
+    for (i, c) in rest.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, ',') => {
+                options.push(&rest[from..i]);
+                from = i + 1;
+            }
+            (None, ':') => {
+                options.push(&rest[from..i]);
+                path = Some(&rest[i + 1..]);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if path.is_none() {
+        options.push(&rest[from..]);
+    }
+    let first = format!("{lead}{}", options.remove(0));
+    options.retain(|o| {
+        let of_sign_in = o.split_once('=').is_some_and(|(k, _)| SIGN_IN.contains(&k));
+        !of_sign_in && idn_rclone::rc::secrets_in(o).is_empty()
+    });
+    options.sort_unstable();
+    json!([
+        "rclone",
+        first,
+        options,
+        path.map(|p| p.trim_end_matches('/'))
+    ])
 }
 
 /// What became of the locations a site gave ([`Locations::take_site`]).
@@ -58,6 +156,13 @@ pub struct Taken {
 }
 
 type Changed = Arc<dyn Fn() + Send + Sync>;
+
+/// Who uses what: the location's id by the feature's name, and which one of that name.
+pub(crate) type UsedBy = BTreeMap<(String, String), String>;
+pub(crate) type Uses = Mutex<UsedBy>;
+
+/// How often a change is looked at anew because another came between ([`Locations::change_kept`]).
+const CHANGE_TRIES: usize = 5;
 
 /// The list, kept in its file at every change.
 pub struct Locations {
@@ -78,7 +183,9 @@ struct State {
 const READ_AGAIN: Duration = Duration::from_secs(5);
 
 /// The list in the state folder `dir`; a damaged file is set aside, and none known. The
-/// error: the file can't be read now, and stays as it is.
+/// error: the file, or the key its sign-ins are sealed with, can't be read now, and stays as it
+/// is. (With the key unread for a moment at the start, every sign-in was lost until the program
+/// was started again.)
 fn read_list(dir: &Path) -> Result<Vec<Listed>, String> {
     let path = dir.join(FILE);
     let saved = match read_saved(&path, |b| serde_json::from_slice::<Value>(b).ok()) {
@@ -93,7 +200,10 @@ fn read_list(dir: &Path) -> Result<Vec<Listed>, String> {
     // (The key is made by the first sealing, not by a look at an empty list.)
     let key = match entries.is_empty() {
         true => Err(String::new()),
-        false => Sealed::new(dir).map_err(|e| e.to_string()),
+        false => match Sealed::new(dir) {
+            Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e.to_string()),
+            key => key.map_err(|e| e.to_string()),
+        },
     };
     Ok(entries.iter().filter_map(|v| read_entry(v, &key)).collect())
 }
@@ -180,6 +290,19 @@ impl Locations {
         self.look().list.iter().find(|l| l.id == id).cloned()
     }
 
+    /// [`Locations::listed`] for one that is about to be changed or removed: a file that
+    /// couldn't be read is tried again now, and not being known ([`Code::Busy`]) is told from
+    /// not being there ([`io::ErrorKind::NotFound`]). ([`Locations::listed`] says of both that
+    /// there is none, and what is asked before a change was skipped by that.)
+    pub fn known(&self, id: &str) -> io::Result<Listed> {
+        let mut found = None;
+        self.edit(|list| {
+            found = list.iter().find(|l| l.id == id).cloned();
+            Ok(false)
+        })?;
+        found.ok_or_else(|| none(id))
+    }
+
     /// The location `id` with its sign-in. The error: there is none
     /// ([`io::ErrorKind::NotFound`]), or its sign-in can't be opened
     /// ([`Trouble::Refused`]).
@@ -238,48 +361,82 @@ impl Locations {
     }
 
     /// The location `id` changed as [`Location::changed`] does. One whose sign-in can't be
-    /// opened here needs it given again. The location as it is now.
+    /// opened here needs it given again. The location as it is now. (Who uses it isn't asked:
+    /// [`crate::Storage::change`] does.)
     pub fn change(&self, id: &str, change: &Value) -> io::Result<Location> {
-        self.change_allowed(id, change, &Allowed::ANY)
+        self.change_kept(id, change, &Allowed::ANY, &Uses::default(), |_, _| Ok(()))
     }
 
     /// [`Locations::change`] for a caller that may name only the places `by` allows: a change
-    /// of where the location is to another place is refused.
-    pub fn change_allowed(
+    /// of where the location is to another place is refused; and refused where `may` says so
+    /// of the location as it is and of who uses what, both of which stay so until the change
+    /// is made.
+    pub(crate) fn change_kept(
         &self,
         id: &str,
         change: &Value,
         by: &Allowed<'_>,
+        uses: &Uses,
+        may: impl Fn(&Listed, &UsedBy) -> io::Result<()>,
     ) -> io::Result<Location> {
-        let mut now = None;
-        self.edit(|list| {
-            let l = list.iter().find(|l| l.id == id).ok_or_else(|| none(id))?;
-            let new = match &l.location {
-                Ok(old) => old.changed(change),
-                Err(_) => without_sign_in(l, change),
-            }
-            .map_err(idn_common::err::invalid_input)?;
-            if !l.location.as_ref().is_ok_and(|o| o.remote == new.remote) {
-                new.remote.allowed(by)?;
-            }
-            free_name(list, &new.name, id)?;
-            now = Some(new.clone());
-            for l in list.iter_mut().filter(|l| l.id == id) {
-                *l = whole(new.clone(), l.site.clone());
-            }
-            Ok(true)
-        })?;
-        now.ok_or_else(|| none(id))
+        let mut allowed: Option<Remote> = None;
+        for _ in 0..CHANGE_TRIES {
+            let (mut now, mut ask) = (None, None);
+            self.edit_with(uses, |list, used| {
+                let l = list.iter().find(|l| l.id == id).ok_or_else(|| none(id))?;
+                let new = match &l.location {
+                    Ok(old) => old.changed(change),
+                    Err(_) => without_sign_in(l, change),
+                }
+                .map_err(idn_common::err::invalid_input)?;
+                // (What it is stays as it is, whoever set it.)
+                let same = l.location.as_ref().is_ok_and(|o| o.remote == new.remote);
+                if !same && allowed.as_ref() != Some(&new.remote) {
+                    ask = Some(new.remote);
+                    return Ok(false);
+                }
+                may(l, used)?;
+                free_name(list, &new.name, id)?;
+                now = Some(new.clone());
+                for l in list.iter_mut().filter(|l| l.id == id) {
+                    *l = whole(new.clone(), l.site.clone());
+                }
+                Ok(true)
+            })?;
+            let Some(place) = ask else {
+                return now.ok_or_else(|| none(id));
+            };
+            // (With nothing held: a look at a folder may hang, and everything that uses a
+            // location would wait with it. The change is looked at anew after it.)
+            place.allowed(by)?;
+            allowed = Some(place);
+        }
+        Err(Code::Conflict.io_as(
+            io::ErrorKind::InvalidInput,
+            format_args!("the storage location {id:?} is being changed by others too: try again"),
+        ))
     }
 
     /// The location `id` removed from the list (nothing in the place it names is touched),
     /// refused while `used_by` names anybody: the error says who.
     pub fn remove(&self, id: &str, used_by: &[String]) -> io::Result<()> {
-        self.edit(|list| {
+        self.remove_kept(id, &Uses::default(), |_| used_by.to_vec())
+    }
+
+    /// [`Locations::remove`] with `keep` saying who keeps it from being removed, of who uses
+    /// what: that stays so until it is removed.
+    pub(crate) fn remove_kept(
+        &self,
+        id: &str,
+        uses: &Uses,
+        keep: impl FnOnce(&UsedBy) -> Vec<String>,
+    ) -> io::Result<()> {
+        self.edit_with(uses, |list, used| {
             let at = list
                 .iter()
                 .position(|l| l.id == id)
                 .ok_or_else(|| none(id))?;
+            let used_by = keep(used);
             if !used_by.is_empty() {
                 return Err(taken(format!(
                     "{} is in use by: {}",
@@ -338,6 +495,17 @@ impl Locations {
     /// The list changed by `f` (`false` from it: not after all), saved, then told of. On an
     /// error it is as it was.
     fn edit(&self, f: impl FnOnce(&mut Vec<Listed>) -> io::Result<bool>) -> io::Result<()> {
+        self.edit_with(&Uses::default(), |list, _| f(list))
+    }
+
+    /// [`Locations::edit`] with `uses` held from before `f` until the list is as `f` made it
+    /// (not while it is told of): nobody begins to use a location in between. The order is
+    /// the list, then `uses`: never the list asked for with `uses` held.
+    fn edit_with(
+        &self,
+        uses: &Uses,
+        f: impl FnOnce(&mut Vec<Listed>, &UsedBy) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let (taken_up, edited) = {
             let mut st = self.state.lock_ok();
             let unread = st.unread.is_some();
@@ -346,7 +514,8 @@ impl Locations {
                     "the storage locations can't be read now, so nothing is changed: {e}"
                 ))
             })?;
-            (unread, self.edit_in(&mut st, f))
+            let used = uses.lock_ok();
+            (unread, self.edit_in(&mut st, |list| f(list, &used)))
         };
         // (Known again is a change too, whatever became of this one.)
         if taken_up || matches!(edited, Ok(true)) {
@@ -382,7 +551,7 @@ impl Locations {
                 .map_err(|e| idn_common::err::invalid_data(format!("{}: {e}", path.display())))?,
             false => Value::Null,
         };
-        let key = Sealed::new(&self.dir)?;
+        let key = Sealed::new_or_replaced(&self.dir)?;
         let entries: Vec<Value> = list
             .iter()
             .map(|l| {
@@ -628,6 +797,72 @@ mod tests {
         }
     }
 
+    /// Another place is told from a new sign-in to the same one.
+    #[test]
+    fn a_new_sign_in_is_no_other_place() {
+        let d = TempDir::new("site-storage-places");
+        let all = Locations::load(d.path());
+        let mut n = 0;
+        let mut moved = |remote: Value, change: Value| {
+            n += 1;
+            let v = json!({"name": format!("L{n}"), "remote": remote});
+            let l = Location::from_call(&v, crate::SITE_MANAGER).unwrap();
+            let id = l.id.clone();
+            all.add(l).unwrap();
+            all.listed(&id)
+                .unwrap()
+                .moves(&json!({ "remote": change }))
+                .unwrap()
+        };
+        let s3 = json!({"kind": "s3", "endpoint": "http://nas:9000", "bucket": "a",
+        "access_key": "AKIDEXAMPLE1234", "secret_key": "s", "path": "idn"});
+        let smb = json!({"kind": "smb", "host": "nas", "user": "a", "pass": "p", "share": "media"});
+        let drive = json!({"kind": "drive", "token": "{}"});
+        let folder = json!({"kind": "folder", "path": "/srv/a"});
+        let sftp = json!({"kind": "rclone", "fs": ":sftp,host=nas,user=a,pass='x:,y':media/idn"});
+        for (r, same) in [
+            (
+                &s3,
+                json!({"access_key": "AKIDEXAMPLE5678", "secret_key": "t"}),
+            ),
+            (
+                &s3,
+                json!({"endpoint": "http://NAS:9000/", "path": "/idn/"}),
+            ),
+            (&s3, json!({"ca": "/etc/ca.pem", "region": "garage"})),
+            (&smb, json!({"user": "b", "pass": "q", "port": 445})),
+            (&drive, json!({"token": "{\"a\":1}"})),
+            (&folder, json!({"path": "/srv/a/", "create": true})),
+            (
+                &sftp,
+                json!({"fs": ":sftp,user=b,host=nas,pass=z:media/idn"}),
+            ),
+        ] {
+            assert!(!moved(r.clone(), same.clone()), "{same}");
+        }
+        for (r, other) in [
+            (&s3, json!({"bucket": "b"})),
+            (&s3, json!({"path": ""})),
+            (
+                &s3,
+                json!({"endpoint": "http://nas2:9000", "access_key": "AKIDEXAMPLE1234", "secret_key": "s"}),
+            ),
+            (&s3, smb.clone()),
+            (&smb, json!({"host": "nas2", "pass": "p"})),
+            (&smb, json!({"share": "other"})),
+            (&drive, json!({"folder": "Copies"})),
+            (&drive, json!({"shared_drive": "0AB"})),
+            (&folder, json!({"path": "/srv/b"})),
+            (
+                &sftp,
+                json!({"fs": ":sftp,host=nas2,user=a,pass=z:media/idn"}),
+            ),
+            (&sftp, json!({"fs": ":sftp,host=nas,user=a,pass=z:media"})),
+        ] {
+            assert!(moved(r.clone(), other.clone()), "{other}");
+        }
+    }
+
     #[test]
     fn on_another_machine_it_is_listed_and_signed_in_to_again() {
         let d = TempDir::new("locations-moved");
@@ -654,6 +889,39 @@ mod tests {
         assert!(again.get(&a.id).is_ok() && again.get(&b.id).is_err());
         let text = std::fs::read_to_string(d.join(FILE)).unwrap();
         assert!(!text.contains("\"sealed\": null"), "{text}");
+    }
+
+    /// The key can't be read when the program starts: tried again, and the sign-ins are there.
+    #[test]
+    fn a_key_that_cant_be_read_is_read_again() {
+        let d = TempDir::new("locations-key-unread");
+        let a = store("Store");
+        Locations::load(&d).add(a.clone()).unwrap();
+        let (key, away) = (d.join(crate::sealed::KEY_FILE), d.join("away"));
+        std::fs::rename(&key, &away).unwrap();
+        std::fs::create_dir(&key).unwrap();
+        let l = Locations::load(&d);
+        let e = l.add(store("Other")).unwrap_err();
+        assert_eq!(crate::code_of(&e), Code::Busy, "{e}");
+        std::fs::remove_dir(&key).unwrap();
+        std::fs::rename(&away, &key).unwrap();
+        l.add(store("Other")).unwrap();
+        assert_eq!(l.get(&a.id).unwrap(), a);
+    }
+
+    /// A damaged key: what was sealed with it is lost, and a change is taken all the same.
+    #[test]
+    fn a_damaged_key_refuses_no_change() {
+        let d = TempDir::new("locations-key-damaged");
+        let (a, b) = (store("Store"), store("Other"));
+        Locations::load(&d).add(a.clone()).unwrap();
+        std::fs::write(d.join(crate::sealed::KEY_FILE), b"").unwrap();
+        let l = Locations::load(&d);
+        assert!(l.get(&a.id).is_err());
+        l.add(b.clone()).unwrap();
+        let again = Locations::load(&d);
+        assert_eq!(again.get(&b.id).unwrap(), b);
+        assert!(again.listed(&a.id).is_some() && again.get(&a.id).is_err());
     }
 
     /// Its password can't be opened: a guest needs none, any other user gives one.
@@ -760,13 +1028,45 @@ mod tests {
         let a = store("Store");
         l.add(a.clone()).unwrap();
         let raw = json!({"remote": {"kind": "rclone", "fs": ":sftp,host=h,user=u:x"}});
-        let e = l.change_allowed(&a.id, &raw, &Allowed::NO_RAW).unwrap_err();
+        let no_raw =
+            |v: &Value| l.change_kept(&a.id, v, &Allowed::NO_RAW, &Uses::default(), |_, _| Ok(()));
+        let e = no_raw(&raw).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(l.get(&a.id).unwrap(), a);
         l.change(&a.id, &raw).unwrap();
         // (What it is stays as it is: only its name.)
-        l.change_allowed(&a.id, &json!({"name": "New"}), &Allowed::NO_RAW)
-            .unwrap();
+        no_raw(&json!({"name": "New"})).unwrap();
+        // Told of once for each change made.
+        assert_eq!(l.generation(), 3);
+    }
+
+    /// Who uses what can't change from the look at it until the list is changed; whoever is
+    /// told of the change may ask.
+    #[test]
+    fn nobody_begins_to_use_a_location_while_it_changes() {
+        let d = TempDir::new("locations-uses-held");
+        let l = Locations::load(&d);
+        let a = store("Store");
+        l.add(a.clone()).unwrap();
+        let uses = Arc::new(Uses::default());
+        let (seen, told) = (uses.clone(), Arc::new(AtomicUsize::new(0)));
+        let n = told.clone();
+        l.on_change(move || {
+            assert!(seen.try_lock().is_ok());
+            n.fetch_add(1, Ordering::SeqCst);
+        });
+        let other = json!({"remote": {"bucket": "other"}});
+        l.change_kept(&a.id, &other, &Allowed::NO_RAW, &uses, |l, _| {
+            assert!(uses.try_lock().is_err() && l.name == "Store");
+            Ok(())
+        })
+        .unwrap();
+        l.remove_kept(&a.id, &uses, |_| {
+            assert!(uses.try_lock().is_err());
+            Vec::new()
+        })
+        .unwrap();
+        assert_eq!(told.load(Ordering::SeqCst), 2);
     }
 
     #[test]

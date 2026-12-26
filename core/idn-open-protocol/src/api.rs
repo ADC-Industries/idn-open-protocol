@@ -29,7 +29,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -113,6 +113,42 @@ struct Shared {
     format: Mutex<LiveFormat>,
     /// Closed captions for the next picture ([`Output::caption_next`]).
     captions: Mutex<Option<Vec<u8>>>,
+    /// The planes last handed over ready made ([`Output::send_planes`]), known again when
+    /// they come again.
+    sent_planes: Mutex<Option<SentPlanes>>,
+    /// Pictures larger than inputs take by default were said ([`Output::send`]).
+    said_large: AtomicBool,
+    /// New pictures not made while nothing took them.
+    rested: AtomicU64,
+}
+
+/// Ready planes as last sent, and their content id: the same ones sent again (a still
+/// picture) keep it, so they aren't encoded again. Held weakly: whoever owns them takes
+/// their memory back as before, and planes gone are never taken for new ones.
+struct SentPlanes {
+    planes: Weak<Vec<Plane>>,
+    /// The 16-bit planes sent beside them, if any.
+    precise: Option<Weak<Vec<crate::shq::Plane16>>>,
+    layout: Fourcc,
+    size: (usize, usize),
+    id: u64,
+}
+
+impl SentPlanes {
+    /// Whether `f`, with `precise` beside it, is the picture sent then.
+    fn is(&self, f: &PlanarFrame, precise: Option<&Arc<Vec<crate::shq::Plane16>>>) -> bool {
+        fn same<T>(a: &Weak<T>, b: &Arc<T>) -> bool {
+            a.upgrade().is_some_and(|a| Arc::ptr_eq(&a, b))
+        }
+        let same_precise = match (&self.precise, precise) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same(a, b),
+            _ => false,
+        };
+        (self.layout, self.size) == (f.layout, (f.width, f.height))
+            && same_precise
+            && same(&self.planes, &f.planes)
+    }
 }
 
 /// The settings of an output that can change without receivers reconnecting.
@@ -146,30 +182,51 @@ impl LiveFormat {
 /// told, and it disappears from source lists at once. Use [`close`](Output::close) to
 /// say why, e.g. for a restart.
 pub struct Output {
-    full_name: String,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     sender: Arc<Sender>,
-    publisher: Publisher,
-    /// What discovery announces for it, and whether it is announced now (with its
-    /// Discovery Server registration while it is).
-    published: Published,
-    listed: Mutex<Option<Option<crate::discovery::ds::SourceRegistration>>>,
-    /// Live status on the Discovery Server's monitoring channel, and its updater.
-    advertiser: Option<crate::discovery::ds::Advertiser>,
-    status: Option<JoinHandle<()>>,
-    /// Listed in the IDN Node's panel while it lives, when encryption comes from the Node.
-    _node: Option<crate::node::Registration>,
-    /// Its levels for the Node's routing matrix, while one watches (node/meters.rs).
-    meter: Option<std::sync::Arc<crate::node::meters::Meter>>,
+    /// Its settings, as started.
+    cfg: OutputConfig,
+    /// A routing source ([`Router`]).
+    routing: bool,
+    /// Who it is as started, and since [`Output::take_site`].
+    first: Identity,
+    later: std::sync::OnceLock<Identity>,
+    /// How it is announced (`None` only while it starts), and what is held while that
+    /// changes: the announcement's own lock is only held for a moment, as programs ask for
+    /// it with their state.
+    presence: Mutex<Option<Presence>>,
+    changing: Mutex<()>,
     /// The sound channels told to the Node (0: none yet), and the labels to tell with them
     /// (the routing matrix, idn-routing.md §A.3).
     node_channels: std::sync::atomic::AtomicU32,
-    audio_labels: Vec<String>,
+    audio_labels: Mutex<Vec<String>>,
     /// Its pictures' colour, as configured ([`OutputConfig::color_info`]) or changed since
     /// ([`Output::set_color`]): what a recorder of its tap tags its files with (an HDR
     /// program's BT.2100).
     color: Mutex<crate::ext::ColorInfo>,
+}
+
+/// Who an output is: its full name, and its place in the IDN Node's panel.
+struct Identity {
+    full_name: String,
+    /// Listed in the IDN Node's panel while it lives, when encryption comes from the Node.
+    node: Option<crate::node::Registration>,
+    /// Its levels for the Node's routing matrix, while one watches (node/meters.rs).
+    meter: Option<Arc<crate::node::meters::Meter>>,
+}
+
+/// How an output is announced, on its publisher.
+struct Presence {
+    publisher: Publisher,
+    /// What discovery announces for it, and whether it is announced now (with its
+    /// Discovery Server registration while it is).
+    published: Published,
+    listed: Option<Option<crate::discovery::ds::SourceRegistration>>,
+    /// Live status on the Discovery Server's monitoring channel, and its updater (those
+    /// from before [`Output::take_site`] too: they end with the output).
+    advertiser: Option<crate::discovery::ds::Advertiser>,
+    status: Vec<JoinHandle<()>>,
 }
 
 /// The longest full name (`HOST (name)`) an output can have, in bytes: one DNS label
@@ -189,6 +246,16 @@ struct LastFrame {
     planes: Arc<Vec<Plane>>,
 }
 
+/// The previous 16-bit frame and its planes, as [`LastFrame`].
+struct Last16 {
+    data: Arc<[u16]>,
+    width: usize,
+    height: usize,
+    layout: Fourcc,
+    planes: Arc<Vec<Plane>>,
+    precise: Arc<Vec<crate::shq::Plane16>>,
+}
+
 /// The timeline of audio sent on its own: `base` plus `samples` at `rate`.
 #[derive(Debug, Clone, Copy)]
 struct AudioClock {
@@ -203,7 +270,11 @@ struct WorkerState {
     /// The next timecode if frames keep coming at the frame rate (see `clock_tc`).
     expected: Option<i64>,
     content_id: u64,
+    /// The last frame sent, in the one or the other as its pixels were.
     last: Option<LastFrame>,
+    last16: Option<Last16>,
+    /// The size and layout of the last picture made planar.
+    made: Option<(usize, usize, Fourcc)>,
 }
 
 /// Marks the output stopped if the worker thread ends by a panic, so that `send` reports

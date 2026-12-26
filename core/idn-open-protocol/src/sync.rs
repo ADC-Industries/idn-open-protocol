@@ -217,6 +217,22 @@ pub fn max_need_ms() -> f64 {
     v
 }
 
+/// The default of [`max_open_need_ms`], in milliseconds.
+const DEFAULT_MAX_OPEN_NEED_MS: f64 = 500.0;
+
+/// The largest need a receiver without credentials counts for (`IDN_SYNC_MAX_OPEN_NEED_MS`,
+/// default 500 ms; [`max_need_ms`] holds it too), in a group where none has them: anyone on
+/// the network can report one.
+pub fn max_open_need_ms() -> f64 {
+    static SET: OnceLock<f64> = OnceLock::new();
+    *SET.get_or_init(|| {
+        idn_common::switches::value("IDN_SYNC_MAX_OPEN_NEED_MS")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(DEFAULT_MAX_OPEN_NEED_MS, |v| v.clamp(0.0, MAX_DELAY_MS))
+    })
+}
+
 /// Sets the per-receiver need cap (§E.14.4), in milliseconds, held to the [`MAX_DELAY_MS`]
 /// ceiling. A Node or panel can call this to override `IDN_SYNC_MAX_NEED_MS`.
 pub fn set_max_need_ms(ms: f64) {
@@ -737,6 +753,8 @@ fn stamp(event: &mut InputEvent, at: Instant, wall: i64) {
 
 struct Member {
     group: String,
+    /// Its session was made with credentials.
+    proven: bool,
     need_ms: Option<f64>,
     delay_ms: f64,
     frame_ms: f64,
@@ -832,9 +850,12 @@ const DECREASE_AFTER: Duration = Duration::from_secs(30);
 /// Reports older than this are ignored (the receiver stopped reporting).
 const STALE: Duration = Duration::from_secs(15);
 
-/// A receiver's `x_idn_sync` report. Starts the announcing thread on first use.
+/// A receiver's `x_idn_sync` report (`proven`: over a session with credentials; without
+/// them its need counts for less, [`max_open_need_ms`]). Starts the announcing thread on
+/// first use.
 pub(crate) fn report(
     id: u64,
+    proven: bool,
     group: &str,
     need_ms: Option<f64>,
     delay_ms: f64,
@@ -858,7 +879,14 @@ pub(crate) fn report(
     // then failed).
     let ms = |v: f64| v.is_finite().then(|| v.clamp(0.0, MAX_DELAY_MS));
     let (need_ms, delay_ms) = (
-        need_ms.and_then(ms).map(|n| n.min(max_need_ms())),
+        need_ms.and_then(ms).map(|n| {
+            let most = max_need_ms();
+            n.min(if proven {
+                most
+            } else {
+                most.min(max_open_need_ms())
+            })
+        }),
         ms(delay_ms).unwrap_or(0.0),
     );
     let mut held = REGISTRY.lock_ok();
@@ -870,6 +898,7 @@ pub(crate) fn report(
         id,
         Member {
             group: group.clone(),
+            proven,
             need_ms,
             delay_ms,
             frame_ms: if frame_ms.is_finite() && frame_ms > 0.0 {
@@ -941,19 +970,20 @@ fn tick() {
                 .filter(|(_, m)| m.group == name && now.duration_since(m.seen) < STALE)
                 .map(|(id, m)| (*id, m))
                 .collect();
-            let Some((top, need)) = live
-                .iter()
+            // Where receivers with credentials say what they need, theirs is the group's: one
+            // anybody can start held every display of it back.
+            let by_proven = live.iter().any(|(_, m)| m.proven && m.need_ms.is_some());
+            let setting = || live.iter().filter(move |(_, m)| m.proven || !by_proven);
+            let Some((top, need)) = setting()
                 .filter_map(|(id, m)| m.need_ms.map(|n| (*id, n)))
                 .max_by(|a, b| a.1.total_cmp(&b.1))
             else {
                 continue; // nobody in auto mode
             };
-            let step = live.iter().map(|(_, m)| m.frame_ms).fold(0.0, f64::max);
+            let step = setting().map(|(_, m)| m.frame_ms).fold(0.0, f64::max);
             let g = reg.groups.entry(name.clone()).or_default();
             // The member whose need set the delay is gone: no reason to wait for it.
-            let setter_gone = g
-                .setter
-                .is_some_and(|s| !live.iter().any(|(id, _)| *id == s));
+            let setter_gone = g.setter.is_some_and(|s| !setting().any(|(id, _)| *id == s));
             g.setter = Some(top);
             let new = match g.delay_ms {
                 None => need,

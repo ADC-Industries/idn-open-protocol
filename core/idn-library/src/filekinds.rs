@@ -12,6 +12,7 @@ use crate::index::{self, FontNames, Index};
 use crate::kinds;
 use crate::merge::Rev;
 use crate::server::{Caller, LibraryServer, entry_item};
+use idn_common::code::LIBRARY_VIEWER;
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::io;
@@ -221,9 +222,12 @@ pub(crate) fn request(
         return None;
     }
     if who.role == "viewer" {
-        return Some(Err("a viewer can't change items".into()));
+        return Some(Err(LIBRARY_VIEWER.into()));
     }
     let s = |k: &str| v[k].as_str().unwrap_or("");
+    if let Err(e) = lib.items_there(&[s("id"), s("to")]) {
+        return Some(Err(e));
+    }
     let by = who.label();
     Some(match kind {
         kinds::KIND => {

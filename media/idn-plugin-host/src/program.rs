@@ -18,7 +18,7 @@ mod window;
 
 use crate::protocol::{
     ChainAudio, Msg, SHM_BUSY_CHAINS, SHM_BYTES, SHM_ITEM_BYTES, SHM_SLOT_BYTES, SHM_SLOTS,
-    busy_mark, parse_chains, put_chains, read_msg, shm_busy, shm_get, shm_inputs, shm_put,
+    busy_mark, parse_chains_into, put_chains, read_msg, shm_busy, shm_get, shm_inputs, shm_put,
     shm_results, write_msg,
 };
 use runloop::{Fired, RunLoop};
@@ -55,7 +55,9 @@ pub trait Plugin {
     fn params(&mut self) -> Vec<Param>;
     /// Takes effect at the next block.
     fn set_param(&mut self, id: u32, value: f64);
-    fn save(&mut self) -> Vec<u8>;
+    /// Its state (empty: it keeps none). One it couldn't save is an error, never an empty
+    /// one: that took the place of the good one before.
+    fn save(&mut self) -> Result<Vec<u8>, String>;
     fn load(&mut self, state: &[u8]) -> Result<(), String>;
     /// Its audio side, taken once, for the chain's audio thread.
     fn processor(&mut self) -> Box<dyn Processor>;
@@ -431,9 +433,11 @@ fn main_worker(
     std::thread::Builder::new()
         .name(format!("chain {id}"))
         .spawn(move || {
-            // Plugins' windows draw here: below the audio threads, so a busy interface
-            // never keeps them waiting for a CPU.
-            priority::lower_this_thread();
+            // Below the audio threads. (On any CPU until its first window: a thread a plugin
+            // starts as it is made has this one's CPUs, and a plugin's own sound threads were
+            // all kept on one, the one its window draws on.)
+            priority::background_this_thread();
+            let mut drew = false;
             let cell = note.as_ref().and_then(Note::cell);
             let rl = Rc::new(RunLoop::default());
             let mut chain: Option<Chain> = None;
@@ -459,6 +463,12 @@ fn main_worker(
                 };
                 if let Some((v, request)) = job {
                     let plugin = v["index"].as_u64().map(|i| i as usize);
+                    // Plugins' windows draw here: on one CPU from the first one on, so a busy
+                    // interface never keeps the audio threads waiting for theirs.
+                    if !drew && v["cmd"].as_str() == Some("editor") {
+                        drew = true;
+                        priority::lower_this_thread();
+                    }
                     mark_busy(cell, busy_mark(id, plugin, true));
                     let mut r = match command(
                         &v,
@@ -636,6 +646,8 @@ fn restarts(
 /// plugin hung in its processing doesn't hold up every block (a
 /// 1 s limit made every block take 1 s and every insert on the desk play dry).
 const BLOCK_LIMIT: Duration = Duration::from_millis(50);
+/// The most a `patient` desk may have a block's plugins waited for.
+const PATIENT_MOST: Duration = Duration::from_secs(600);
 
 /// The pipe to the desk, taken off standard output before any plugin loads: plugins print
 /// (version banners, debug lines), and their bytes in the stream made the desk see a
@@ -720,6 +732,11 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
     // Chains that missed a block's limit, with that block: sent nothing until it's back.
     let mut stuck: BTreeMap<u32, u64> = BTreeMap::new();
     let mut shm_buf: Vec<u8> = Vec::new();
+    // The last block's results once written, their buffers filled again by the next.
+    let mut spare: Vec<ChainAudio> = Vec::new();
+    // How long a block's plugins are waited for while the desk has no clock to keep
+    // (`patient`).
+    let mut patient: Option<Duration> = None;
     while let Ok(m) = read_msg(&mut input) {
         let reply = match m {
             Msg::Json(v) => {
@@ -790,6 +807,13 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
                                 Err(e) => json!({"error": format!("shared memory: {e}")}),
                             }
                         }
+                        // (In the pipe's order: from the next block on.)
+                        "patient" => {
+                            let ms = v["wait_ms"].as_u64().unwrap_or(0);
+                            let wait = Duration::from_millis(ms).min(PATIENT_MOST);
+                            patient = (!wait.is_zero()).then_some(wait);
+                            json!({"ok": true})
+                        }
                         other => json!({"error": format!("no command {other:?}")}),
                     },
                 };
@@ -801,42 +825,53 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
                 chains: blocks,
             } => Msg::Audio {
                 seq,
-                chains: run_block(seq, blocks, &workers, &done_rx, &mut stuck, &out_tx),
+                chains: run_block(
+                    seq, blocks, &workers, &done_rx, &mut stuck, &out_tx, patient, None,
+                ),
             },
             // In the shared memory: read, run, the results written back to the slot (on
             // the pipe if they don't fit). A slot whose stamp isn't this block's (the desk
             // came round to it again while this one waited) is answered with nothing: the
             // desk plays those chains dry.
-            Msg::AudioShm { seq, slot, len } => {
+            Msg::AudioShm {
+                seq,
+                slot,
+                len,
+                within_us,
+            } => {
+                let within = (within_us > 0).then(|| Duration::from_micros(within_us.into()));
                 let slot = slot as usize;
                 // (At most a slot, before anything is allocated; the buffer kept between
                 // blocks.)
                 let b = &mut shm_buf;
                 b.clear();
                 b.resize((len as usize).min(SHM_ITEM_BYTES + 1), 0);
-                let blocks = match &shm {
-                    Some(r)
-                        if slot < SHM_SLOTS
-                            && b.len() <= SHM_ITEM_BYTES
-                            && shm_get(r, shm_inputs(slot), seq, b) =>
-                    {
-                        parse_chains(b)
-                            .ok()
-                            .filter(|(s, _)| *s == seq)
-                            .map(|(_, c)| c)
-                            .unwrap_or_default()
-                    }
-                    _ => Vec::new(),
-                };
-                let done = run_block(seq, blocks, &workers, &done_rx, &mut stuck, &out_tx);
+                let mut blocks = std::mem::take(&mut spare);
+                let whole = shm.as_ref().is_some_and(|r| {
+                    slot < SHM_SLOTS
+                        && b.len() <= SHM_ITEM_BYTES
+                        && shm_get(r, shm_inputs(slot), seq, b)
+                        && parse_chains_into(b, &mut blocks).is_ok_and(|s| s == seq)
+                });
+                if !whole {
+                    // (An earlier block's sound, or half of this one.)
+                    blocks.clear();
+                }
+                let done = run_block(
+                    seq, blocks, &workers, &done_rx, &mut stuck, &out_tx, patient, within,
+                );
                 b.clear();
                 put_chains(b, seq, &done);
                 match &shm {
-                    Some(r) if shm_put(r, shm_results(slot), seq, b) => Msg::AudioShm {
-                        seq,
-                        slot: slot as u32,
-                        len: b.len() as u32,
-                    },
+                    Some(r) if shm_put(r, shm_results(slot), seq, b) => {
+                        spare = done;
+                        Msg::AudioShm {
+                            seq,
+                            slot: slot as u32,
+                            len: b.len() as u32,
+                            within_us: 0,
+                        }
+                    }
                     _ => Msg::Audio { seq, chains: done },
                 }
             }
@@ -875,7 +910,10 @@ fn forget_told(chain: u32) {
 /// Every chain's block to its audio thread at once, then the results gathered (within
 /// [`BLOCK_LIMIT`]; a chain late past it is left out, and plays dry). Chains in `stuck`
 /// get nothing until their late result arrives; both changes are told to the desk
-/// (`{"event": "stuck"|"running", "chain"}`).
+/// (`{"event": "stuck"|"running", "chain"}`). `patient`: no clock is kept, and every chain
+/// is waited for up to that long, one still at an earlier block first. `within`: how long
+/// the desk said it waits for this block.
+#[allow(clippy::too_many_arguments)]
 fn run_block(
     seq: u64,
     blocks: Vec<ChainAudio>,
@@ -883,6 +921,8 @@ fn run_block(
     done_rx: &std::sync::mpsc::Receiver<(u64, ChainAudio)>,
     stuck: &mut BTreeMap<u32, u64>,
     events: &Sender<Msg>,
+    patient: Option<Duration>,
+    within: Option<Duration>,
 ) -> Vec<ChainAudio> {
     let tell_stuck = |chain: u32| {
         TOLD.with(|t| {
@@ -906,15 +946,28 @@ fn run_block(
     while let Ok((_, c)) = done_rx.try_recv() {
         back(c.chain, stuck);
     }
-    // The answer goes when the desk needs it (a block's time, and a little more): a chain
+    // The answer goes while the desk still waits for it (as it said; else a block's time, and
+    // a little more): a chain
     // not done by then is left out of this block alone (dry on its own strip), not every
     // chain held up to the 50 ms limit and the whole desk dry.
     let frames = blocks.iter().map(|b| b.frames).max().unwrap_or(0);
     // In the desk's own rate (in 48 kHz frames, at 96 kHz it waited past the
     // desk's own wait and the whole desk played dry).
     let rate = f64::from(RATE.load(std::sync::atomic::Ordering::Relaxed).max(8_000));
-    let deadline = BLOCK_LIMIT
-        .min(Duration::from_secs_f64(f64::from(frames) / rate) + Duration::from_micros(500));
+    let mut deadline = BLOCK_LIMIT.min(within.unwrap_or_else(|| {
+        Duration::from_secs_f64(f64::from(frames) / rate) + Duration::from_micros(500)
+    }));
+    if let Some(wait) = patient {
+        let end = Instant::now() + wait;
+        while blocks.iter().any(|b| stuck.contains_key(&b.chain)) {
+            let left = end.saturating_duration_since(Instant::now());
+            match done_rx.recv_timeout(left) {
+                Ok((_, c)) => back(c.chain, stuck),
+                Err(_) => break,
+            }
+        }
+        deadline = end.saturating_duration_since(Instant::now());
+    }
     let mut waiting = Vec::new();
     for b in blocks {
         let chain = b.chain;
@@ -1123,7 +1176,7 @@ fn command(
         }
         "state" => {
             let p = &mut slot(chain, index()?)?.plugin;
-            Ok(json!({"state": idn_common::text::base64(p.save())}))
+            Ok(json!({"state": idn_common::text::base64(p.save()?)}))
         }
         // Its own interface: in a window of the application's (`parent`) or its own.
         "editor" => {
@@ -1277,8 +1330,8 @@ mod tests {
             Vec::new()
         }
         fn set_param(&mut self, _: u32, _: f64) {}
-        fn save(&mut self) -> Vec<u8> {
-            Vec::new()
+        fn save(&mut self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
         }
         fn load(&mut self, _: &[u8]) -> Result<(), String> {
             Ok(())
@@ -1506,20 +1559,61 @@ mod tests {
                 .collect()
         };
         let mut stuck = BTreeMap::new();
-        run_block(1, block(), &workers, &done_rx, &mut stuck, &events);
+        let run_block = |seq: u64, stuck: &mut BTreeMap<u32, u64>| {
+            run_block(seq, block(), &workers, &done_rx, stuck, &events, None, None)
+        };
+        run_block(1, &mut stuck);
         assert_eq!(told(), ["stuck"]);
         // Its late result comes: it runs again, and misses the next block, within the
         // second (told then only if the second was up already).
         done_tx.send((1, block().remove(0))).unwrap();
-        run_block(2, block(), &workers, &done_rx, &mut stuck, &events);
+        run_block(2, &mut stuck);
         std::thread::sleep(Duration::from_millis(1100));
         // Left out of every block since: told once the second is up.
-        run_block(3, block(), &workers, &done_rx, &mut stuck, &events);
+        run_block(3, &mut stuck);
         assert_eq!(told(), ["running", "stuck"]);
         // Removed while stuck, made again under its number, and it hangs: told.
         stuck.remove(&3);
         forget_told(3);
-        run_block(4, block(), &workers, &done_rx, &mut stuck, &events);
+        run_block(4, &mut stuck);
         assert_eq!(told(), ["stuck"]);
+    }
+
+    /// While the desk has no clock to keep, a chain slower than a live block is waited for,
+    /// block after block, and one still at the block before first; live, it is left out.
+    #[test]
+    fn a_patient_desk_gets_every_block_of_a_slow_chain() {
+        let (done_tx, done_rx) = channel::<(u64, ChainAudio)>();
+        let (events, _heard) = channel::<Msg>();
+        let (main, _jobs) = channel::<Job>();
+        let (audio, blocks) = channel::<AudioJob>();
+        let workers = BTreeMap::from([(4u32, (main, audio))]);
+        let slow = std::thread::spawn(move || {
+            while let Ok(AudioJob::Block(seq, b)) = blocks.recv() {
+                std::thread::sleep(BLOCK_LIMIT * 3);
+                if done_tx.send((seq, b)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut stuck = BTreeMap::new();
+        let mut run = |seq: u64, patient: Option<Duration>| {
+            let block = vec![ChainAudio {
+                chain: 4,
+                channels: 1,
+                frames: 32,
+                data: vec![seq as f32; 32],
+            }];
+            let done = run_block(
+                seq, block, &workers, &done_rx, &mut stuck, &events, patient, None,
+            );
+            done.iter().map(|c| c.data[0]).collect::<Vec<_>>()
+        };
+        assert!(run(1, None).is_empty(), "left out of a live block");
+        let wait = Some(Duration::from_secs(20));
+        assert_eq!(run(2, wait), [2.0]);
+        assert_eq!(run(3, wait), [3.0]);
+        drop(workers);
+        slow.join().unwrap();
     }
 }

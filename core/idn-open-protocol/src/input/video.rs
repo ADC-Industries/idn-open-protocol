@@ -27,11 +27,7 @@ impl Worker {
         if let Some(codec) = Codec::from_fourcc(vh.fourcc) {
             // The size limit as for SpeedHQ (compressed pictures had
             // none; the decoder's own limit is set too, as the stream's own size counts).
-            let l = self.cfg.max_picture;
-            if vh.width > l.max_width
-                || vh.height > l.max_height
-                || u64::from(vh.width) * u64::from(vh.height) > l.max_pixels
-            {
+            if !self.cfg.max_picture.takes(vh.width, vh.height) {
                 self.stat(|s| s.video_errors += 1);
                 return self.emit(InputEvent::Error(format!(
                     "video {}: {}x{} is larger than this input takes",

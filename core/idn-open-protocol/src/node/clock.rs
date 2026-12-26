@@ -33,6 +33,13 @@ pub struct ClockInfo {
     pub mapping: Option<Mapping>,
 }
 
+/// Whether a clock in `state` (a `<clock>` element's, empty when it says none) runs without the
+/// lock it should have: PTP follows another clock, or looks for one. Not one that is off or
+/// couldn't start, nor the machine's own or a master, which have nothing to lock to.
+pub fn runs_unlocked(state: &str, locked: bool) -> bool {
+    !locked && !matches!(state, "" | "off" | "error" | "machine" | "master")
+}
+
 impl ClockInfo {
     /// Master, a locked slave, or this machine's own clock (no PTP: programs here share
     /// it), with a mapping: site time can be trusted.
@@ -289,6 +296,17 @@ pub fn ptp_grandmaster() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_clock_that_has_one_to_follow_is_unlocked() {
+        for state in ["slave", "listening", "faulty"] {
+            assert!(runs_unlocked(state, false), "{state}");
+            assert!(!runs_unlocked(state, true), "{state}");
+        }
+        for state in ["", "off", "error", "machine", "master"] {
+            assert!(!runs_unlocked(state, false), "{state:?}");
+        }
+    }
 
     #[test]
     fn the_element_round_trips() {

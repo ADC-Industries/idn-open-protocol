@@ -109,9 +109,11 @@ impl Follow<'_> {
             if !now.is_of(self.stop) {
                 return Ok(());
             }
+            let by = now.by().map(str::to_owned);
             *now = State::Starting(Start {
                 recording: name.to_owned(),
                 asked: self.asked.to_owned(),
+                by,
                 stop: self.stop.clone(),
             });
         }

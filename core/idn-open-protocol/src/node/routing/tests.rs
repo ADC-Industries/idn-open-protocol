@@ -240,3 +240,26 @@ fn metadata_over_the_rate_comes_once_there_is_room() {
     assert!(l.pass(t3, nobody));
     assert_eq!(l.due(t3), None);
 }
+
+/// A table whose file can't be read (a folder where it is) isn't changed or saved; once it
+/// can be read, it is taken up.
+#[test]
+fn a_table_that_cant_be_read_is_not_saved_over() {
+    use idn_common::code::{Code, code_of};
+    let dir = idn_common::testing::TempDir::new("routes-unread");
+    let p = dir.join("routes.xml");
+    let mut kept = RouteTable::default();
+    kept.set_latency("Lobby", Some(20));
+    std::fs::create_dir(&p).unwrap();
+    let mut t = RouteTable::load(&p);
+    assert_eq!(t.read_again(&p).unwrap_err().code, Code::Busy);
+    t.set_latency("Stage", Some(3));
+    assert_eq!(code_of(&t.save(&p).unwrap_err()), Code::Busy);
+    assert!(p.is_dir());
+    std::fs::remove_dir(&p).unwrap();
+    kept.save(&p).unwrap();
+    assert_eq!(t.read_again(&p), Ok(true));
+    assert_eq!(t, kept);
+    assert_eq!(t.read_again(&p), Ok(false));
+    t.save(&p).unwrap();
+}

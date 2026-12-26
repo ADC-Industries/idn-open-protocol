@@ -552,7 +552,7 @@ impl State {
             library,
             kept_plan,
         };
-        runner.restore(a, from).map_err(busy)?;
+        runner.restore(a, from)?;
         self.log(&format!(
             "cloud backup: a restore {} of {of} began{}",
             a.act.name(),

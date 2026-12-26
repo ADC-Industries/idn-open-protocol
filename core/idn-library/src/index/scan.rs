@@ -1,6 +1,8 @@
 //! Looking at the folders and taking in what was found; items' hashes, info, moves and marks.
 
 use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// At most this many items kept aside past [`GONE_KEPT_S`] and [`GONE_KEPT_MAX`] for files
 /// still to be read (the oldest let go first).
@@ -16,10 +18,15 @@ impl Index {
         if !self.folder_is_same() {
             return false;
         }
-        let Some(mut l) = look(&self.dir, &self.roots) else {
+        // (A library's server asked them before, with its index let go.)
+        if !self.shares_apart {
+            self.ask_roots();
+        }
+        let (dir, roots) = self.look_at();
+        let Some(mut l) = look_until(&dir, &roots, &self.outs(), &self.stop) else {
             return false;
         };
-        l.read_ends(self.ends_to_read(&l));
+        l.read_ends(self.ends_to_read(&l), &roots);
         self.apply(l, false)
     }
 
@@ -35,6 +42,8 @@ impl Index {
             unreachable,
             mut ends,
             others,
+            growing,
+            mounts,
         } = look;
         self.folders = folders;
         // (A folder indexed in place no longer: its files not taken in.)
@@ -45,6 +54,12 @@ impl Index {
                     .is_some_and(|(n, _)| self.roots.contains_key(n))
         });
         let mut changed = self.make_way(&found, &others);
+        for (name, m) in mounts {
+            if let Some(r) = self.roots.get_mut(&name).filter(|r| r.mount.is_none()) {
+                r.mount = Some(m);
+                changed = true;
+            }
+        }
         // An indexed folder (or any folder, or file) out of reach now: its items kept as
         // they were, not removed for a share that is down a moment.
         for e in self.items.values() {
@@ -172,6 +187,19 @@ impl Index {
             changed = true;
         }
         self.trim_gone();
+        // A recording in one file begun, or written whole: what is worked out of its file
+        // waits for that, and so do those who show it.
+        if growing != self.growing {
+            let ids: Vec<String> = growing
+                .symmetric_difference(&self.growing)
+                .filter_map(|p| self.paths.get(p)?.first().cloned())
+                .collect();
+            for id in ids {
+                self.note("changed", &id);
+                changed = true;
+            }
+            self.growing = growing;
+        }
         changed
     }
 
@@ -617,6 +645,7 @@ impl Index {
         self.items
             .values()
             .filter(|e| e.sha256.is_none() && e.ends.is_none() && e.archived.is_none())
+            .filter(|e| !self.growing.contains(&e.path))
             .filter_map(|e| {
                 let of = EndsOf {
                     path: e.path.clone(),
@@ -1021,33 +1050,10 @@ impl Index {
         folder: &str,
         confirm: Option<&str>,
     ) -> Result<Entry, String> {
-        let (into, folder) = self.folder_place(folder)?;
         let id = &self.resolve(id).to_owned();
-        let e = self.items.get(id).cloned().ok_or("no such item")?;
-        if !self.may_write(&e.path) {
-            return Err(READ_ONLY_SHARE.to_owned() + ": move it there");
-        }
-        if e.kind == crate::recording::KIND {
-            self.not_growing(&e)?;
-            if folder != crate::recording::FOLDER {
-                return Err(format!(
-                    "a recording stays in {}/ (elsewhere it would be a folder of files)",
-                    crate::recording::FOLDER
-                ));
-            }
-        }
-        let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
-        let holders = self.holders(id);
-        let typed = confirm.unwrap_or("").trim();
-        if !holders.is_empty() && (typed.is_empty() || (typed != name && typed != id)) {
-            return Err(format!(
-                "in use by {} (moving it anyway needs its name ({name}) or id typed back)",
-                holders.join(", ")
-            ));
-        }
-        if e.path.rsplit_once('/').map_or("", |(f, _)| f) == folder {
-            return Ok(e);
-        }
+        let Some((e, into, folder, name)) = self.may_move(id, folder, confirm)? else {
+            return self.items.get(id).cloned().ok_or("no such item".into());
+        };
         // An archived item: its place in the library changes, its object stays where it
         // is in the bucket (its key kept with it). An archived recording's folder (its
         // small files) moves as any recording's, below.
@@ -1063,10 +1069,10 @@ impl Index {
             self.note("changed", id);
             return Ok(e);
         }
-        std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
+        self.make_folder(&into).map_err(|x| x.to_string())?;
         let to = free_place(&into, &name);
         let from = self.full(&e.path).ok_or("no such folder")?;
-        crate::merge::move_file(&from, &to).map_err(|x| x.to_string())?;
+        self.move_file(&from, &to).map_err(|x| x.to_string())?;
         let path = in_folder(&folder, &to);
         let Some(mut e) = self.take(id) else {
             return Err("no such item".into());
@@ -1075,6 +1081,44 @@ impl Index {
         self.put(e.clone());
         self.note("changed", id);
         Ok(e)
+    }
+
+    /// Whether item `id` may be moved into `folder` now ([`move_to`](Self::move_to)): the
+    /// item, the folder on disk and in the library, and its file's name. `None`: it is there
+    /// already.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn may_move(
+        &self,
+        id: &str,
+        folder: &str,
+        confirm: Option<&str>,
+    ) -> Result<Option<(Entry, PathBuf, String, String)>, String> {
+        let (into, folder) = self.folder_place(folder)?;
+        let id = self.resolve(id);
+        let e = self.items.get(id).cloned().ok_or("no such item")?;
+        if !self.may_write(&e.path) {
+            return Err(READ_ONLY_SHARE.to_owned() + ": move it there");
+        }
+        self.not_growing(&e)?;
+        if e.kind == crate::recording::KIND && folder != crate::recording::FOLDER {
+            return Err(format!(
+                "a recording stays in {}/ (elsewhere it would be a folder of files)",
+                crate::recording::FOLDER
+            ));
+        }
+        let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
+        let holders = self.holders(id);
+        let typed = confirm.unwrap_or("").trim();
+        if !holders.is_empty() && (typed.is_empty() || (typed != name && typed != id)) {
+            return Err(format!(
+                "in use by {} (moving it anyway needs its name ({name}) or id typed back)",
+                holders.join(", ")
+            ));
+        }
+        if e.path.rsplit_once('/').map_or("", |(f, _)| f) == folder {
+            return Ok(None);
+        }
+        Ok(Some((e, into, folder, name)))
     }
 
     /// A library path in folder `folder` (its place on disk `into`) for a file named
@@ -1139,6 +1183,7 @@ impl Index {
             "set" | "add" | "remove" => {}
             _ => return Err("how: set, add or remove".into()),
         }
+        let had = self.marks.get(holder).cloned().unwrap_or_default();
         let set = self.marks.entry(holder.to_owned()).or_default();
         match how {
             "set" => *set = known.into_iter().collect(),
@@ -1153,8 +1198,12 @@ impl Index {
             }
         }
         let n = set.len();
+        let new: Vec<String> = set.difference(&had).cloned().collect();
         if n == 0 {
             self.marks.remove(holder);
+        }
+        for id in new {
+            self.owe(&id);
         }
         Ok(n)
     }
@@ -1350,6 +1399,11 @@ pub struct Look {
     /// The files at an archived item's place read to have other bytes than the item's, each
     /// with its size and time then ([`Look::another_at`]).
     pub(super) others: HashMap<String, (u64, u64)>,
+    /// The files among `found` still being written by their recorder
+    /// ([`crate::recording::path_growing`]).
+    pub(super) growing: BTreeSet<String>,
+    /// The mounts of the indexed folders whose own wasn't known yet ([`Root::mount`]).
+    pub(super) mounts: BTreeMap<String, PathBuf>,
 }
 
 /// Whether the item at `path` is in `u`, a part of the library out of reach ([`Look`]):
@@ -1370,12 +1424,33 @@ impl Look {
         self.others.insert(path, at);
     }
 
-    /// The ends of `files` read ([`Index::ends_to_read`]), for the look to be taken in with.
-    pub(crate) fn read_ends(&mut self, files: Vec<EndsOf>) {
+    /// The ends of `files` read ([`Index::ends_to_read`]), for the look to be taken in with:
+    /// those in one of the indexed folders `roots` for as long as it answers.
+    pub(crate) fn read_ends(&mut self, files: Vec<EndsOf>, roots: &BTreeMap<String, Root>) {
+        let mut on_shares: BTreeMap<String, Vec<EndsOf>> = BTreeMap::new();
         for f in files {
-            if let Some(ends) = f.read() {
+            let share = f.path.strip_prefix('@').and_then(|p| p.split_once('/'));
+            if let Some((n, _)) = share {
+                on_shares.entry(n.to_owned()).or_default().push(f);
+            } else if let Some(ends) = f.read() {
                 self.ends.insert(f.path, ends);
             }
+        }
+        for (name, files) in on_shares {
+            let Some(root) = roots.get(&name) else {
+                continue;
+            };
+            let read = reach::within(&root.path, move |steps| {
+                files
+                    .into_iter()
+                    .take_while(|_| steps.one())
+                    .filter_map(|f| {
+                        let ends = f.read()?;
+                        Some((f.path, ends))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            self.ends.extend(read.into_iter().flatten());
         }
     }
 }
@@ -1385,44 +1460,117 @@ impl Look {
 /// of reach (a drive not mounted yet): nothing changed then, not every item gone (their
 /// ids and marks would be lost).
 pub fn look(dir: &Path, roots: &BTreeMap<String, Root>) -> Option<Look> {
+    look_until(dir, roots, &BTreeSet::new(), &Arc::default())
+}
+
+/// [`look`], given up (`None`) once `stop` is set: half a look says nothing. The indexed
+/// folders `out` are taken as out of reach, not looked at ([`Index::outs`]); so is one that
+/// stops answering while it is looked at ([`reach::within`]).
+pub(crate) fn look_until(
+    dir: &Path,
+    roots: &BTreeMap<String, Root>,
+    out: &BTreeSet<String>,
+    stop: &Arc<AtomicBool>,
+) -> Option<Look> {
     if !dir.is_dir() {
         return None;
     }
     let mut l = Look::default();
+    let own = Walk {
+        root: dir,
+        prefix: "",
+        all_files: crate::filekinds::OWN_FOLDER_ALL_FILES,
+        stop,
+        steps: &reach::Steps::default(),
+    };
     walk(
-        dir,
+        &own,
         dir,
         &mut l.found,
         Some((&mut l.folders, &mut l.recordings)),
-        "",
         &mut l.unreachable,
-        crate::filekinds::OWN_FOLDER_ALL_FILES,
     );
+    l.growing = crate::recording::growing_files(dir, l.found.keys());
     for (name, root) in roots {
-        let all = root.all_files;
-        let root = &root.path;
-        // (One with nothing in it at all is taken for a share not mounted, an empty mount
-        // point, rather than for every file deleted: its items are kept as they were.)
-        if !root.is_dir() || empty_dir(root) {
+        let looked = if out.contains(name) {
+            None
+        } else {
+            let (prefix, share, stop) = (format!("@{name}/"), root.clone(), stop.clone());
+            reach::within(&root.path, move |steps| {
+                look_share(&prefix, &share, &stop, steps)
+            })
+        };
+        let Some(looked) = looked.flatten() else {
             l.unreachable.push(format!("@{name}/"));
             continue;
+        };
+        if let Some(m) = looked.mount {
+            l.mounts.insert(name.clone(), m);
         }
-        let mut here = BTreeMap::new();
-        let prefix = format!("@{name}/");
-        walk(
-            root,
-            root,
-            &mut here,
-            None,
-            &prefix,
-            &mut l.unreachable,
-            all,
-        );
-        l.found
-            .extend(here.into_iter().map(|(p, v)| (format!("@{name}/{p}"), v)));
+        l.unreachable.extend(looked.unreachable);
+        l.found.extend(looked.found);
+    }
+    if stop.load(Ordering::Relaxed) {
+        return None;
     }
     l.folders.sort();
     Some(l)
+}
+
+/// What a look at one indexed folder found ([`look_share`]), as [`Look`] has it.
+struct ShareLook {
+    found: BTreeMap<String, (u64, u64)>,
+    unreachable: Vec<String>,
+    /// Its mount, when it wasn't known yet.
+    mount: Option<PathBuf>,
+}
+
+/// Looks at the indexed folder `share`, its paths told after `prefix`. `None`: it isn't there.
+/// (One with nothing in it at all is taken for a share not mounted, an empty mount point,
+/// rather than for every file deleted: its items are kept as they were. So is one that is no
+/// longer on its mount, whatever is in the folder under it.)
+fn look_share(
+    prefix: &str,
+    share: &Root,
+    stop: &AtomicBool,
+    steps: &reach::Steps,
+) -> Option<ShareLook> {
+    if !share.there() {
+        return None;
+    }
+    let mount = match share.mount {
+        None => reach::mount_of(&share.path),
+        Some(_) => None,
+    };
+    let (mut here, mut unreachable) = (BTreeMap::new(), Vec::new());
+    let of = Walk {
+        root: &share.path,
+        prefix,
+        all_files: share.all_files,
+        stop,
+        steps,
+    };
+    walk(&of, &share.path, &mut here, None, &mut unreachable);
+    // (Unmounted while it was walked: what was found says nothing.)
+    if !share.there() {
+        return None;
+    }
+    let found = here.into_iter().map(|(p, v)| (format!("{prefix}{p}"), v));
+    Some(ShareLook {
+        found: found.collect(),
+        unreachable,
+        mount,
+    })
+}
+
+/// What [`walk`] goes through: the folder `root` (its paths told after `prefix`), whether
+/// every file is taken, what gives the walk up part way, and the entries it read.
+struct Walk<'a> {
+    root: &'a Path,
+    prefix: &'a str,
+    all_files: bool,
+    stop: &'a AtomicBool,
+    steps: &'a reach::Steps,
 }
 
 /// The library's files under `at` (shown names only; not the metadata folder; media only
@@ -1433,15 +1581,14 @@ pub fn look(dir: &Path, roots: &BTreeMap<String, Root>) -> Option<Look> {
 /// What can't be read now goes into `unreachable`, each path after `prefix` ([`Look`]):
 /// a folder that failed to list was taken as empty, and every item in it removed with
 /// its id, for a share's error of a moment.
-pub(super) fn walk(
-    root: &Path,
+fn walk(
+    of: &Walk<'_>,
     at: &Path,
     out: &mut BTreeMap<String, (u64, u64)>,
     mut own: Option<(&mut Vec<String>, &mut BTreeSet<String>)>,
-    prefix: &str,
     unreachable: &mut Vec<String>,
-    all_files: bool,
 ) {
+    let (root, prefix, all_files) = (of.root, of.prefix, of.all_files);
     let this = match rel(root, at) {
         Some(p) => format!("{prefix}{p}/"),
         None => prefix.to_owned(),
@@ -1451,12 +1598,18 @@ pub(super) fn walk(
         return;
     };
     for e in rd {
+        if !of.steps.one() || of.stop.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(e) = e else {
             // (Which entry is unknown: the whole folder kept.)
             unreachable.push(this.clone());
             continue;
         };
         let name = e.file_name().to_string_lossy().into_owned();
+        if crate::merge::left_copy(&name) {
+            let _ = std::fs::remove_file(e.path()).or_else(|_| std::fs::remove_dir_all(e.path()));
+        }
         if !crate::filekinds::shown_name(&name) {
             continue;
         }
@@ -1484,15 +1637,8 @@ pub(super) fn walk(
                 }
                 f.push(p);
             }
-            walk(
-                root,
-                &e.path(),
-                out,
-                own.as_mut().map(|(f, r)| (&mut **f, &mut **r)),
-                prefix,
-                unreachable,
-                all_files,
-            );
+            let own = own.as_mut().map(|(f, r)| (&mut **f, &mut **r));
+            walk(of, &e.path(), out, own, unreachable);
         } else if m.is_file()
             && crate::filekinds::taken(&name, all_files)
             && let Some(p) = rel(root, &e.path())
@@ -1535,7 +1681,7 @@ pub fn sha256_of_until(
 }
 
 /// [`sha256_of`], given up (`Interrupted`) once `stopped` says so.
-pub(crate) fn sha256_paced(
+pub fn sha256_paced(
     path: &Path,
     bytes_per_s: u64,
     stopped: &dyn Fn() -> bool,

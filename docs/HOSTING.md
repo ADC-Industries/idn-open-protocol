@@ -1,13 +1,15 @@
 # Hosting IDN in your own program
 
 This page is for a program that runs parts of IDN inside its own process: the Site
-Manager, the mixing desk, or the IDN Node (and, on its own, a TV over HDMI-CEC). It covers how each starts and stops, what its
-handle offers, backups, remote access, and which calls block.
+Manager, the mixing desk, the video switcher, or the IDN Node (and, on its own, a TV over
+HDMI-CEC). It covers how each starts and stops, what its handle offers, backups, remote
+access, and which calls block.
 
 | Part | Crate | Entry point |
 |---|---|---|
 | Site Manager | `idn-site-manager` | `idn_site_manager::host::start(Config, say) -> io::Result<Handle>` |
 | Mixing desk | `idn-mixer` | `idn_mixer::Console::start(ConsoleConfig) -> io::Result<Console>` |
+| Video switcher | `idn-switcher` | `idn_switcher::service::Service::start(ServiceConfig) -> Result<Arc<Service>, String>` |
 | IDN Node | `idn-node` | `idn_node::host::start(Config) -> io::Result<Handle>` |
 | A TV over HDMI-CEC | `idn-cec` | `idn_cec::Tv::open(Which) -> Result<Tv, String>` |
 
@@ -31,14 +33,20 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
 `say` gets the lines the program would print: what it did, and the authority's events
 (join requests, approvals, refusals).
 
+**Cargo features.** The crate builds with the store in a file. `postgres` adds the Postgres
+store (without it an `IDN_STORE` that names a database, or a `store.at` that does, is refused).
+`transcripts` adds Voice's transcripts in this process (it needs a C++ compiler and CMake).
+
 ### `Config`
 
-`Config` has no `Default`: give every field.
+`Config` has no `Default`: `Config::new(dir)` is one with nothing more asked for (no API, no
+link component, no Voice), and `Config { api_port: Some(29202), ..Config::new(dir) }` gives the
+rest. A field added in a later version then needs no change in your program.
 
 | Field | Type | What it does |
 |---|---|---|
 | `dir` | `PathBuf` | The Site Manager's folder: the site's keys, users, templates, audit, saved routes. |
-| `passphrase` | `Option<String>` | The keys' passphrase, when they are kept encrypted. |
+| `passphrase` | `Option<String>` | The site's passphrase: any machine that knows it joins by itself, with no window, code or person asked. `None`: machines need a code, a token or approval. It does not encrypt the site's keys: those are protected by the folder's permissions alone, with or without it. At least 8 characters (a shorter one fails the start), because someone listening on the network can try words against it at their leisure. After a machine is removed from the site it lets nobody in until it is changed (`status.site.passphrase_join`). |
 | `discovery_port` | `u16` | The discovery server's port (`idn_open_protocol::discovery::ds::DEFAULT_PORT`, 5959). `Handle::discovery_port()` says the port bound. |
 | `api_port` | `Option<u16>` | The HTTPS API (`idn_site_manager::PANEL_PORT`, 29202). `None`: no API. `Some(0)`: a free port. No other port is ever tried. |
 | `announce` | `bool` | Announce the site on mDNS. |
@@ -47,17 +55,19 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
 | `restored` | `bool` | A backup was put in the folder just before. This machine's certificate is made from the restored keys for its Node. |
 | `host` | `Option<(String, String)>` | This machine for that certificate: its device key's SPKI (hex) and its name. `None`: read from `IDN_SITE_HOST_SPKI` / `IDN_SITE_HOST_NAME`. |
 | `node` | `Option<String>` | The endpoint of this machine's Node, when it isn't where programs look by themselves (a Node in the same program): the `IDN_NODE` of the programs the Site Manager runs. `None`: as the environment says. |
-| `voice` | `bool` | IDN Voice (§SM.12): its HTTPS on `IDN_VOICE_HTTPS` (default port 29203; `off`: none), and at `/voice` on the link's HTTP port when the link runs. |
+| `voice` | `bool` | IDN Voice (§SM.12): its HTTPS on `IDN_VOICE_HTTPS` (default: the API's port + 1, so 29203 beside the default 29202, and 29203 without the API; `off`: none), and at `/voice` on the link's HTTP port when the link runs. |
+| `voice_https` | `Option<Option<SocketAddr>>` | Voice's HTTPS address in place of `IDN_VOICE_HTTPS`: `Some(None)` none, `Some(Some(addr))` that one, `None` as `voice` says. |
 | `messaging` | `Option<bool>` | Text messages in IDN Voice. `None`: as `voice`. `Some(true)` with `voice` off: Voice runs with messages alone ("Voice and messaging" below). |
-| `programs_dir` | `Option<PathBuf>` | IDN's programs folder (`idn-codec`, `rclone`) when it isn't your program's own; one a process, set before Voice looks. The same as a hosted Node's. Another than is set already fails the start. |
+| `programs_dir` | `Option<PathBuf>` | IDN's programs folder (`idn-codec`, `rclone`) when it isn't your program's own; one a process, set before Voice looks. The same as a hosted Node's. Another than is set already, or one that isn't there, fails the start (one that wasn't there isn't kept: start again with the right one). |
 | `log_name` | `Option<String>` | The name its log lines start with (`[name] …`), with or without the link component. `None`: the link component's `log_name`, when it has one. |
 | `link` | `Option<LinkComponent>` | The link component (§SM.2.5): machines from outside, and the `/api/…` API on HTTP. `None`: none. |
 
-`LinkComponent` has three fields:
+`LinkComponent` has three fields (`LinkComponent::new(http, api_key)`: `server` by default):
 
 - `http: SocketAddr`: the HTTP address (`/healthz`, `/idn/link`, `/api/…`, `/mqtt`,
   `/voice`). This is what a tunnel points at. The program's default is `0.0.0.0:8080`.
-- `api_key: String`: the application's key for `/api/…` (`Authorization: Bearer …`).
+- `api_key: String`: the application's key for `/api/…` (`Authorization: Bearer …`). A
+  blank one is refused: the link doesn't run, and `link_error()` says so.
   `idn_site_manager::link::api_key(dir, log_name)` gives `IDN_API_KEY`, or else the key
   kept in `<dir>/api.key` (made the first time; that line in the log after `log_name`,
   the link server's `Config::log_name`, when there is one).
@@ -76,26 +86,34 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     `test_time`, `test_busy_kbps`, `services`, `stream_max`, `stream_idle`;
   - `inbox: InboxLimits`: `max_items`, `max_mb`, `dead_max_per_machine`,
     `dead_max_age`, `downlink_retry`, `downlink_tries`, `tokens_kept`, `voice_notices`
-    (Voice's live notices held for the event stream's reader);
-  - `files: FileLimits`: `max_gb`, `store_max_gb`, `rate`, `fetches`, and the file
+    (Voice's live notices held for the event stream's reader), `requests_max`,
+    `values_max` and `seen_max` (one machine's requests waiting for an answer, its retained
+    values, and the ids of its items kept for a day to tell a repeat by);
+  - `files: FileLimits`: `max_gb`, `store_max_gb`, `machine_share` (percent of the store
+    one machine's files and offers may hold), `rate`, `fetches`, and the file
     index's `index_still`, `index_rewalk`, `index_names`, `index_changed`,
     `index_watch`;
-  - `store: StoreAt`: `at` and `schema`, where the store is kept when the program names
-    it;
+  - `store: StoreAt`: `at` (an `idn_store::Backend`: `Backend::from_env(file)`, or with the
+    `postgres` feature `Backend::Postgres(PgConfig::new(url, schema)?)`) and `schema`, where the site's store is kept when the program
+    names it (else as `IDN_STORE` says). It is the store of the whole Site Manager, not of
+    the link alone. In a file it is the folder's `site.redb`: another file is refused;
   - `voice_recordings: VoiceRecordings`: where Voice's recordings are kept (below);
   - `storage_folders: Vec<PathBuf>` and `storage_raw_rclone: bool`: what a storage location
     made over an endpoint's HTTP API may be (below, "Storage locations of an embedded Site
     Manager");
-  - `data_dir`, `log_name`, `endpoint` (an application's own endpoint) and
+  - `data_dir`, `log_name`, `node`, `endpoint` (an application's own endpoint) and
     `snapshot_dirs`.
 
   Its `data_dir` is always the Site Manager's, whatever you put there, and the site's
-  store, authority and users are shared with it. `Default` gives no listeners and the
+  store, authority and users are shared with it. `node` counts only where `Config::node`
+  says nothing, and `listen.discovery` is always this Site Manager's own discovery server.
+  `endpoint` is for `link::server::SiteManager::start`: `host::start` refuses one. `Default` gives no listeners and the
   default timings. `link_from_env()` fills it from `IDN_QUIC_PUBLIC` (public
   `host:port` addresses, comma separated), `IDN_STUN`, `IDN_PORTMAP`, the tunnel's
-  `IDN_TUNNEL…` and the rest (its doc comment lists them). Every range is checked each
+  `IDN_TUNNEL…` and the rest (its doc comment lists them); not from `IDN_PUBLIC_URLS` nor `IDN_QUIC`: give
+  `listen.public_urls` and `door` yourself. Every range is checked each
   time the Site Manager starts, whoever set the value (the environment, a host, a tenants
-  file); a value out of range is refused with a text naming the field
+  file); with one out of range the link doesn't run, and `link_error()` names the field
   (`inbox.max_items: 0: items, 1 to …`).
 
 **Voice and messaging.** IDN Voice runs when `voice` or `messaging` is on, in `host::Config`,
@@ -157,11 +175,21 @@ requests come to a reader of its link component (`Handle::link()`, `event_pump`)
 
 **The store in the health.** `GET /api/health` is answered within about half a second
 whatever the database does, so a check with a limit of a few seconds tells a program that is
-dead from one whose database is away. `store.failing_since_ms` says since when the store's
-database gives no answer (ms; null while it does, and always on redb). Figures read from it
+dead from one whose database is away. `store.failing_since_ms` says since when the store, or the
+MQTT broker's, doesn't work (ms; null while it does): its database gives no answer, or its reads
+or writes fail, on redb too (a full disk). With the state in Postgres,
+`store.files_behind_since_ms` says since when the database's copy of the state folder isn't up to
+date (null while it is) and `store.files_behind` how many files it is known to lack; the event
+`store_files_behind` tells of it after two minutes, and the log names the files. A new container
+started then would come up without them. Figures read from the store
 that aren't there in time are the last ones read; those that can't be read are null
 (`inbox_waiting`, `inbox_oldest_age_ms`), and `machines` keeps counting those last known.
 `ok` is about the program alone: it stays true while only the database is away.
+
+What happens meanwhile (a machine going offline, say) is written to the event journal, in
+order, once the database is back. Until then up to 10,000 events are held in memory and in
+`events-late.json` in the state folder, so a restart loses none; a request's payload is left
+out of the file. Only a host whose state folder doesn't last loses them with it.
 
 A database that is gone without a word (its packets lost, its server frozen) is noticed in
 about 8 to 11 s: a call that has waited `IDN_STORE_ANSWER_TIMEOUT` (5 s) has the server asked, over
@@ -172,15 +200,39 @@ answer is only slow, and its statement is waited for (up to `IDN_STORE_STATEMENT
 writer's). The connections themselves have TCP keepalives (idle 5 s, every 2 s, 3 tries) and a
 TCP user timeout of 10 s where the URL sets none.
 
-**Voice in the health.** `GET /api/health` has `voice` (null while Voice isn't running),
+**Connections to Postgres.** Each store (the Site Manager's, its Voice's, each tenant's) has one
+connection that writes, open for good: it holds the lock on the store's schema. Reads go over
+connections that the stores of one process share when they connect to the same database with the
+same settings (address, database, user and password, TLS, options, application name, and the
+switches here): `IDN_STORE_POOL` at the most, 8 by default. One of them stays open, the others are
+opened as reads need them at once and closed after `IDN_STORE_READER_IDLE` unused. So budget
+**the number of stores + 8** for a process: 16 tenants, each with Voice, are 32 stores, 33
+connections at rest and 40 at the most. A read made inside another read or a write while all are
+busy has a connection of its own, closed as it ends: leave a few spare. One store never has the
+last connection of the pool, so a long read of one tenant's doesn't stop the others. A read that
+finds none free waits, in turn, as long as a statement may run (`IDN_STORE_STATEMENT_TIMEOUT`; 60 s
+when that is 0), then fails: raise `IDN_STORE_POOL` if the log or the health shows that. A pooler
+in between must pool by session. With `IDN_STORE_POOL=0` each store has its own readers: two
+connections at rest and six at the most for each store.
+
+**Voice in the health.** `GET /api/health` has `voice_error`: `not_started` when the Voice asked
+for couldn't start, `https_off` when it runs without the HTTPS port asked for, `link_off` when it
+runs without IDN's link on the site's door, else null (the log says why). The last two are tried
+again, 2 s to a minute apart, until they are there. A Voice that couldn't start is tried again too,
+5 s to 5 minutes apart: `voice_retry_at_ms` says when next (ms since 1970; null while a try is under
+way). It stays null when trying again can't help: a setting is wrong, or Voice's database is damaged;
+put that right and start the Site Manager again. Meanwhile `/voice` and the calls that need Voice
+answer `not_running`. It has `voice` (null while Voice isn't running),
 whatever the recordings' store: `features` (`voice`, `messaging`, `data`: what is on for the site), `store` (`waiting`: messages, recordings' entries and SOS
-records not written yet; `failing_since_ms`: since when writing fails, null while it works;
+records not written yet; `failing_since_ms`: since when writing fails, or the recordings' disk
+doesn't answer, null while both work;
 `lost`: entries and SOS records lost since the start), `settings_unread` (true while the
 site's Voice settings can't be read: Voice runs on the defaults and removes no recording by
 itself), `set_aside` (`files`, `bytes`: recordings' files that can't be listed, kept in
 `voice/rec/unlisted/`; `moved`: those moved there at this start), `recordings_cut_short`
 (recordings whose sound ends before their talk did, since the start: files the disk didn't
-take whole, and those a killed program left, listed at this start) and `problems`, what is wrong now
+take whole or in time, those that reached 16 MB, and those a killed program left, listed at
+this start) and `problems`, what is wrong now
 (empty: nothing), each `{problem, level, text}`:
 
 | `problem` | `level` | When |
@@ -189,6 +241,7 @@ take whole, and those a killed program left, listed at this start) and `problems
 | `voice_entries_lost` | `error` | `store.lost` isn't 0 |
 | `voice_settings_unread` | `warning` | `settings_unread` |
 | `voice_files_set_aside` | `warning` | `set_aside.files` isn't 0 |
+| `voice_guests_unrecorded` | `warning` | guests' talk isn't recorded any more today where a limit on it is reached (`text` names the settings: `guest_record_all_min`, `guest_record_channel_min`, `guest_record_session_min`); gone when the day they are counted over is up |
 | `disk_low` | `warning`, `error` | the disk of `voice/rec/` is almost full: a warning under 5 GB or 5%, an error under 1 GB, until over 10 GB and 10% are free. Looked at from Voice's start, the disk asked about once a minute, while voice is on for the site; also with a storage location, as each recording is written there first. Has `path` (the folder), `free_gb` and `free_bytes` too |
 
 No error's text is in it (a store's may name its database): Voice's `GET /api/status` and
@@ -266,7 +319,8 @@ removed all the same, unless a transfer to or from it is under way) and `POST
 In a change's `remote`, a setting left out stays and `null` clears it (a folder's `mount`, a
 share's `domain`); another user or another server needs its sign-in given with it
 (docs/MEDIA-API.md, "Storage locations"). A `remote` that is another place (another folder, bucket, share or host) is refused while
-something uses the location, unless `moved` is `true`; a new sign-in is always taken.
+something uses the location, unless `moved` is `true` (it must be `true` or `false`); a new sign-in is
+always taken.
 
 An admin of an endpoint may be a tenant's, who must not reach your machine's files. Over this
 API, whoever calls (your API key too), a location is held to two settings of the host's:
@@ -277,7 +331,9 @@ API, whoever calls (your API key too), a location is held to two settings of the
 | `storage_raw_rclone` | `storageRawRclone` | `IDN_STORAGE_RAW_RCLONE`; `storage_raw_rclone` | off: none of kind `rclone` |
 
 A folder must end inside one of `storage_folders` once every link and `..` in its path is
-followed, and so must a `ca` file an S3 location names; what isn't allowed is answered 403. Give
+followed, and so must a `ca` file an S3 location names; what isn't allowed is answered 403, and so is
+a network path (`\\server\share`) and a folder the Site Manager can't look into. A folder of
+`storage_folders` may be one still to be made. Give
 full paths, each tenant's its own, that only the Site Manager writes to, and never one its state
 folder is in. A location you made elsewhere stays usable, and an admin may rename it. Your
 program's own calls are held to neither: `addStorageLocation` and `changeStorageLocation` in the
@@ -321,15 +377,20 @@ For a host that moved over from the flat settings, the fields are named as follo
 
 ```rust
 use idn_site_manager::host::{self, Config, LinkComponent};
-use idn_site_manager::link::server::{Listen, OffSite};
+use idn_site_manager::link::server::{Door, Listen, OffSite};
 
 let http: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
 let link = LinkComponent {
     http,
     api_key: idn_site_manager::link::api_key(&dir, None)?,
     server: idn_site_manager::link::server::Config {
+        // The machines' UDP port. Without it they link over the WebSocket alone.
+        door: Door::Own("0.0.0.0:29206".parse().unwrap()),
         listen: Listen {
             http: Some(http), // a quick tunnel reaches this address
+            // Where machines find the site: what a token tells them. With none, and no
+            // tunnel whose address is known, making a token is refused (`conflict`).
+            public_urls: vec!["wss://site.example.org/idn/link".into()],
             ..Default::default()
         },
         off_site: OffSite {
@@ -342,32 +403,42 @@ let link = LinkComponent {
 };
 let site = host::start(
     Config {
-        dir: dir.clone(),
-        passphrase: None,
-        discovery_port: idn_open_protocol::discovery::ds::DEFAULT_PORT,
         api_port: Some(idn_site_manager::PANEL_PORT),
-        announce: true,
-        open_new_site: None,
-        password: None,
-        restored: false,
-        host: None,
-        node: None,
         voice: true,
-        messaging: None,
-        programs_dir: None,
-        log_name: None,
         link: Some(link),
+        ..Config::new(&dir)
     },
-    |line| eprintln!("site manager: {line}"),
+    // (Not `eprintln!`, which panics when standard error can't be written.)
+    |line| idn_open_protocol::log::to_stderr(&format!("site manager: {line}")),
 )?;
+let api_error = site.api_error().map(str::to_owned);
+let link_error = site.link_error().map(str::to_owned);
+for why in [api_error, link_error, site.voice_error()].into_iter().flatten() {
+    // The site runs without that part: show `why`.
+}
 ```
 
 **What fails the start, and what doesn't.** `start` returns `Err` when the folder or its
-store can't be opened, when the discovery port can't be bound, or when
-`IDN_TOKENS_PER_USER` is out of range. When the API's port is taken, `start` still
+store can't be opened (`in_use`: another Site Manager has it), when the discovery port can't
+be bound, when `IDN_TOKENS_PER_USER` is out of range, when `programs_dir` isn't there or
+another is set in the process, when the link component's `endpoint` is set or its `store.at`
+is another file, or when Voice's recordings are to go to a storage location and
+`IDN_VOICE_REC_LOCATION` names none (without the link component). When the API's port is taken, `start` still
 succeeds: the site runs without its API, `Handle::api()` is `None` and
-`Handle::api_error()` says why. When the link component can't start or can't bind its
-HTTP port, `Handle::link_error()` says why.
+`Handle::api_error()` says why. When the link component can't start (a setting out of range, a blank API key) or can't bind its
+HTTP port, `start` is `Ok`, the link doesn't run and `Handle::link_error()` says why. When the Voice asked for doesn't start, or runs
+without its HTTPS port or IDN's link, `Handle::voice_error()` says why, and the event `voice_failed`;
+each is tried again until it is there (`Handle::voice_retry_at_ms()`: when a Voice that didn't start
+is), but for a Voice with a wrong setting or a damaged database, which waits for the next start of the
+Site Manager. The Site Manager's TCP ports are tried
+for 2 s, so one just let go of by a program that stopped is taken; the site's MQTT port is tried
+again for as long as MQTT is on (`error` in its settings says why meanwhile).
+
+**A site that was set up before** is started with `host::start_existing(Config, say)`, the same
+but for one thing: with no site in the folder nor in the database it makes none, and refuses. A
+folder whose disk isn't mounted yet looks like a new one, and `host::start` makes a new site
+there, with keys none of your machines know. `Handle::new_site()` says whether this start made
+the site; the log says it too.
 
 ### `Handle`
 
@@ -375,9 +446,11 @@ HTTP port, `Handle::link_error()` says why.
 |---|---|
 | `authority()` | The site authority: machines, approvals, options, keys (`idn_authority::Authority`). |
 | `settings()` | The site's one settings store (§SM.5.4): options, module files, templates. |
+| `new_site()`, `voice_error()`, `voice_retry_at_ms()` | Whether this start made the site; why Voice doesn't run, or has no HTTPS port or link now (`Option<String>`); when a Voice that couldn't start is tried again (Unix ms). |
 | `discovery_port()`, `api()`, `api_error()` | The ports bound. `api()` is `Some((port, certificate SHA-256))`. |
 | `link()`, `link_http()`, `link_error()` | The link component's Site Manager side (machines, tokens, inbox, broker) and its HTTP address. |
-| `events(since)`, `events_wait(since, timeout)` | The site's typed events after place `since` (0: all still kept), as `SiteEvents { events, next, missed }`. `events_wait` waits up to `timeout` when there is none yet. |
+| `events(since)`, `events_wait(since, timeout)` | The site's typed events after place `since`, as `SiteEvents { events, next, missed }`: at most the newest 500 (`IDN_EVENTS_PAGE`), `missed` when there were more. `events_wait` waits up to `timeout` when there is none yet, and `stop` can't be called meanwhile. 100,000 are kept (`IDN_EVENTS_KEPT`): older ones by pages with `GET /api/v1/events/recent?after=&limit=`, or `link()`'s `journal_after(after, n)`. |
+| `events_reader()` | An `EventsReader` for a thread of your own: its `wait(since, timeout)` is `events_wait`, and gives `None` once the Site Manager stops. |
 | `device_health()` | `Vec<DeviceHealth>`: each machine, online and how (`trust`, `link`), last report, build, services, update, health values, `relay`, `attention`. A machine on the link alone: its build from its hello, `last_seen` when the link last heard from it, its services as its Node sends them there. |
 | `run(user, &SiteCommand)`, `run_from(user, &Caller, &SiteCommand)` | A change made as `user`: their role is checked and it is audited as theirs. `run_from` adds the caller's address and client to the audit. Needs the API. |
 | `cloud_status()` | The status's `cloud` part, as `GET /api/v1/status` has it (§SM.8.2): the settings (`location`: the storage location's id; `location_error`), `machine` (this machine's folder), `here` (this machine's own copy and its `jobs`, its programs' folders among them; null until it first ran), `machines` (each other machine by fingerprint: `online`, `folder`, its last `answer`, `at`), `now_at`, `copies`, `verify`, `rclone` (the rclone version IDN pins, as a text: not whether an rclone program is there; one that is needed and missing is said in the location's health). Needs the API. Changed with `run`: `SiteCommand::CloudBackup`, `CloudBackupNow`, `CloudBackupVerify`. |
@@ -392,8 +465,9 @@ HTTP port, `Handle::link_error()` says why.
 | `remote_access()`, `set_remote_access(ra)`, `reach()` | Off-site reach (§SM.17.2). `None` / `NotConnected` without the link component. |
 | `voice_port()`, `voice_info()` | IDN Voice's HTTPS port, and the answer of `GET /api/v1/voice` for this machine, with or without the API. |
 | `set_voice_features(voice, messaging, data, by)` | IDN Voice's three switches for the site changed while it runs ("Voice and messaging" above). |
+| `set_voice_origins(origins, by)` | The other origins whose web pages may use Voice, in place of those listed until now (an endpoint's `SiteManager::set_voice_origins`, the binding's `setVoiceOrigins(origins)`). Until Voice stops: its next start takes `IDN_VOICE_ORIGINS`'s again. Audited as `voice.origins`; `bad_request` for one that isn't an origin, nothing changed. |
 | `send_data(keys, topic, payload)`, `answer_data(request, status, payload)`, `voice_sessions()` | App data on Voice's connection ("Voice and messaging" above). `not_running` while Voice isn't running. |
-| `log(line)` | A line for the Site Manager's log. |
+| `log(line)` | A line for the Site Manager's log: the process's logger (`idn_open_protocol::log::set_logger`), after its `log_name`, and the last 200 lines its API gives (`log` in `GET /api/v1/status`). |
 | `backup(passphrase)`, `stage_restore(…)` | See "Backup and restore". |
 | `stop()` | Stops it and waits for its database to close. |
 
@@ -409,19 +483,30 @@ that return an `io::Error` carry the same code: `idn_common::code::code_of(&e)`.
 use idn_site_manager::host::SiteEvent;
 use idn_site_manager::typed::SiteCommand;
 
-let mut next = 0;
-loop {
-    let got = site.events_wait(next, Duration::from_secs(30));
+// From here on; then who waits already.
+let mut next = site.events(u64::MAX).next;
+for p in site.authority().pending() {
+    // Show `p.name` and `p.code`, as below.
+}
+// On a thread of its own: it ends when the Site Manager stops.
+let events = site.events_reader();
+while let Some(got) = events.wait(next, Duration::from_secs(30)) {
     for e in &got.events {
         if let SiteEvent::JoinRequested { id, name, code, .. } = &e.event {
             // Show `name` and `code`; on the operator's click:
             let cmd = SiteCommand::Approve { id: *id, name: Some("Stage left".into()) };
-            site.run(idn_site_manager::users::ADMIN, &cmd).map_err(io::Error::other)?;
+            if let Err(e) = site.run(idn_site_manager::users::ADMIN, &cmd) {
+                // Over meanwhile, or not taken: show `e`, and go on.
+            }
         }
     }
     next = got.next;
 }
 ```
+
+Events are kept over a restart: read from 0, they begin with those of earlier runs, whose
+requests are gone. A request's `id` is a random number no later request gets, in this run or
+another, so approving an old one is refused (`not_found`) and admits nobody else.
 
 **Naming a machine at approval.** `SiteCommand::Approve { id, name }`: `name` is the
 machine's name in the site instead of the one it asked with. It goes into its
@@ -488,13 +573,20 @@ least 8 characters, 512 MB at most (§SM.8).
   a stopped Site Manager's folder.
 - After putting a database backup back, mark each restored schema before the start, so
   the Site Manager renews what a restore must renew (a new stream id, unused tokens
-  voided): `INSERT INTO meta (key, value) VALUES ('restored', '1') ON CONFLICT (key) DO NOTHING;`
+  voided, the backup's named API keys and login tokens switched off: people sign in again,
+  and programs need new keys): `INSERT INTO meta (key, value) VALUES ('restored', '1') ON CONFLICT (key) DO NOTHING;`
   run in that schema. Or with a call instead of SQL: `idn_store::Store::mark_restored(&backend)`
   from Rust, `markRestored(store)` from the Node.js binding (the endpoint's own `store`
   option). Both take the schema's lock, so they are refused while a Site Manager or endpoint
   runs on it (stop it first), and make nothing in a schema without the store's tables.
 - Both are refused when the state is in Postgres (`IDN_STORE`). Back up the database
   instead and mark it restored (idn-store.md §ST.10.3).
+- With Postgres, a state folder that is older than the database (an old copy of its volume put
+  back) takes the database's files at the start; its own that differ are set aside in
+  `old-files.bad-TIME` there.
+- A Site Manager doesn't start on a folder a command line's restore was cut off in (run the
+  restore again, with `--replace`), nor on one that has the site's keys but has lost its
+  `site.redb`: a new, empty one would forget which machines are revoked.
 
 **Do not use `idn_open_protocol::backup::make` or `stage` on a running Site Manager's
 folder.** The Site Manager holds `site.redb` open while it runs. A copy of the file made
@@ -572,9 +664,11 @@ A restore staged by `stage_restore` doesn't need it: the start notices it.
 `Handle::remote_access()` gives the whole setting (`RemoteAccess`: `quic_public`, `stun`,
 `portmap`, `ddns`, `tunnel`, `site_media`), tokens left out. `set_remote_access(ra)`
 changes it as a whole. `reach()` says how the site is reached now. A setting saved through
-the API wins over the start settings. `tokens_error` is there only while the saved tokens
+the API wins over the start settings. `tokens_error` is there while the saved tokens
 can't be read: DDNS and the tunnel then keep running as they are, or start once the tokens
-can be read, and any change is refused `busy`.
+can be read, and any change is refused `busy`. It is there too when a saved token was given for
+other settings than those saved (a change cut off by a power loss): that token isn't used, and
+its DDNS or tunnel stays off until the setting is saved again with the token.
 
 `quic_public` is a list of up to 8 `host:port` addresses (a forwarded port, a VPN
 address …). Machines on the WebSocket try them one after another, in this order, each for
@@ -642,13 +736,18 @@ let a = SiteManager::start(Config {
   (`0x11`); one more in all is refused. A machine takes either as "try again soon" (after
   1–5 s, then 2–10 s, at most five times in a row), not as QUIC failing, and stays on the
   WebSocket meanwhile. The program's `IDN_DOOR_HANDSHAKES_PER_SITE` and
-  `IDN_DOOR_HANDSHAKES` set them through `DoorOptions::from_env`.
+  `IDN_DOOR_HANDSHAKES` set them through `DoorOptions::from_env`. The places for one site are
+  counted for each service apart (machine links, joins, Voice). Of those in all, an address
+  gets a quarter of its places once many are taken, the last quarter is kept for
+  addresses a machine linked from in the last day, and a handshake then has 3 s. Joins have
+  places of their own after it: 128 in all, 16 an address, 10 s each.
 - A Site Manager that stops (`shutdown`) leaves the door: its connections there end, the
   door stays open for the others. The door closes when the last `Arc<SharedDoor>` is
   dropped (each Site Manager holds one in its `Config`), or at `close()`. `shutdown()`
   deletes the router's mapping first (1 s at most).
 - The health's `door` says `shared`, `addr`, `public` (offered now), `learned` (STUN) and
-  `turned_away` (`busy` for this site, `unknown_site` for the whole door).
+  `turned_away` (`busy` for this site; `unknown_site` and `refused`, no place before the
+  handshake, for the whole door).
 - The tenants program does the same with a top-level `"quic"` (and `"quic_public"`) in
   its file and `"quic": "shared"` for a tenant. The Node.js binding has
   `openDoor(addr, opts)`, `closeDoor()` and an endpoint's `quic: 'shared'`.
@@ -668,7 +767,14 @@ let a = SiteManager::start(Config {
 lanes on). Set `node` to the machine's IDN Node (`Arc<idn_open_protocol::node::Node>`) for
 inputs from the routing matrix, `state_dir` to keep the desk and its snapshots (`None`:
 in memory only), and `mdns: Some(false)` for a headless test. The plugin host is
-`plugin_host`, else `idn-plugin-host` beside your program, else `IDN_PLUGIN_HOST`.
+`plugin_host`, else the one `IDN_PLUGIN_HOST` names, else the helper `idn-plugin-host` (§6). It
+must be of the same build as the desk.
+
+One running desk a `state_dir`: starting another on the same folder is refused (`in_use`)
+until the first is dropped, in another program of the machine too (the running desk holds the
+file `desk.lock` in the folder locked). To start a desk again, drop the old one first
+(`self.desk = None; self.desk = Some(Console::start(cfg)?);`): in `self.desk =
+Console::start(cfg)?` the new one starts while the old one still runs.
 
 The desk owns its clock thread and its other threads. Dropping the `Console` stops them
 (joined), saves the desk and withdraws its output.
@@ -677,10 +783,13 @@ The desk owns its clock thread and its other threads. Dropping the `Console` sto
 
 | Call | Checks |
 |---|---|
-| `command(cmd, &json)` | Runs `POST /api/v1/<cmd>`'s body. Does **not** check the lock or a scope; not audited. |
-| `run(Command)` | The same as typed: `idn_mixer::Command` serializes to `{"cmd", "body"}`. |
+| `command(cmd, &json)` | Runs `POST /api/v1/<cmd>`'s body. Does **not** check the lock or a scope; not audited. Answers nothing but whether it was done. |
+| `run(Command)` | The same, typed: `idn_mixer::Command` serializes to `{"cmd", "body"}`. |
 | `command_as(&idn_web::Who, cmd, &json)` | Checks the caller's scope and the lock (a locked desk takes only `lock`; a musician's own IEM mix: `iem_mix`, `iem_playing`; `identify_input`, `identify_receiver` (without a tone), `latency_test`, `osc_clients`; the markers: `record_marker`, `marker_add`, `marker_set`, `marker_delete`; the track player: `player_load`, `player_play`, `player_pause`, `player_stop`, `player_next`, `player_jump`, `player_loop`, `player_count_in`, not `player_patch`; and `recording_desk`, `peaks_make`, `moves`, `edit_get`, `edit_history`), and writes the audit. |
-| `command_answer_as(…)` | As `command_as`, with the answer (`{"id"}` for `iem_mix_add` and `endpoint_add`, the measurement for `latency_test`). |
+| `command_answer_as(…)` | As `command_as`, with the answer HTTP gives: the new one's `id` (`iem_mix_add`, `endpoint_add`, `render`), the recording's name (`record_start`) and how it went (`record_stop`), the marker, the moves or the edit list, the measurement (`latency_test`); `{}` for a command without one. |
+
+A field added to a command breaks a program that builds that `Command` variant, at its next
+compile. `command(cmd, &json)` with only the fields you set doesn't.
 
 `idn_web::Who::host(user)` is the hosting program's own caller (full control, audited as
 `user`). Helpers on `Console` cover common live changes: `set_fader`, `set_mute`,
@@ -688,7 +797,27 @@ The desk owns its clock thread and its other threads. Dropping the `Console` sto
 `set_talkback`, and more. Channels and buses count from 1.
 
 `restart` is refused in a hosted desk: it works only when the IDN Node started the desk
-(`IDN_SUPERVISED`). Start the `Console` again yourself.
+(`IDN_SUPERVISED`). Start the `Console` again yourself, with the number of channels chosen by the
+command `channel_count` (`Console::start` takes `channels` as given, and doesn't look):
+
+```rust
+channels: idn_mixer::saved_channel_count(&state_dir).unwrap_or(32),
+```
+
+### The HTTP API, OSC, a control surface and cues
+
+`Console::start` starts none of these; the `idn mixer` program does. With the desk in an
+`Arc<Console>`:
+
+| Call | What it gives |
+|---|---|
+| `idn_web::engine::handle_as(&desk, request, who)` | The answer to one request of the desk's HTTP API (MEDIA-API.md §4), from your own web server, as `who`: scope, lock and audit as over HTTP. |
+| `idn_mixer::osc::Osc::start(desk.clone(), port, allow)` | OSC on a UDP port, from the addresses in `allow`; **an empty list lets every machine on the network move the desk** (OSC has no password; the state's `osc.open` says so). |
+| `idn_mixer::surface::Surface::start(desk.clone(), name)` | A MIDI control surface, by part of its port's name. `alive()` says when it was unplugged: start it again. |
+| `idn_mixer::cues::Cues::start(desk.clone())` | Snapshots recalled by the switchers' cue lists over IDN. |
+
+Keep what each returns for as long as it is to run. They hold the desk: drop them before your
+last `Arc<Console>`, or the desk plays on.
 
 ### State and meters
 
@@ -805,6 +934,9 @@ process hosts at most one: its log, crash reports and programs folder are the pr
 - `start(cfg) -> io::Result<Handle>` starts the Node on a thread of its own and returns
   once it is up. When another Node took the endpoint meanwhile, `already_running(&e)` is
   true for its error.
+- `Handle::ended() -> Option<String>`: why the Node's own work has ended though nobody stopped it
+  (the listener for programs failed, a panic); `None` while it runs. Look now and then: `stop()`
+  the handle, which gives the same error, and `start` again.
 - `Config::hosted(place)` is the preset for a product: no HTTP API, no releases taken,
   the product's own stderr and panic hook, the link to the Site Manager on, no local API.
   Change fields after it.
@@ -812,11 +944,30 @@ process hosts at most one: its log, crash reports and programs folder are the pr
 `Config` fields: `place` (`state`, `endpoint`, `system`; `Place::system()`,
 `Place::user(…)`), `programs_dir`, `panel_port`, `lan_panel_port`, `service`,
 `diagnostics`, `panel`, `product`, `release_key`, `product_version`, `auto_switch`,
-`link`, `local_api`, `own_site_manager` (the Site Manager this program runs beside the
+`auto_site`, `link`, `local_api`, `own_site_manager` (the Site Manager this program runs beside the
 Node: its folder and its Discovery Server's address, said before anything can join a
 site; see the restore above, and below what it changes). `start` refuses a `local_api` that isn't a loopback
-address, a `product` that isn't a release product's name (a-z, 0-9, -), and a
-`programs_dir` that differs from one already set in the process.
+address, a `product` that isn't a release product's name (a-z, 0-9, -) or comes without
+its `release_key` (the only key its releases are checked against), and a `programs_dir`
+that differs from one already set in the process.
+
+A Node in no site and with no address set looks for Site Managers on the network every 30 s
+and, finding exactly one, asks it to join; it joins once that site approves. This is on in the
+preset too. A product with a "join a site" page of its own sets `Config::auto_site:
+Some(false)` (for this run, whatever the settings say), or changes the setting for good with
+`set_document({"auto_site": false})`.
+
+A product's releases (`product`, `release_key`, `product_version`) are installed by the
+function the program gives to `host::on_host_release`: `Fn(&Manifest, &Path) ->
+io::Result<()>`, the release's manifest and its checked package.
+
+- `Ok(())` means installed: the release is told as `done`, and a rollout goes on to the next
+  machines. Return it only once the install has ended, not when an installer was merely
+  started. An `Err` is `failed`, with its text.
+- An installer that replaces the running program doesn't return: it ends the process. The next
+  start decides by `product_version`: changed is `done`, the same `failed`.
+- Give it before `start`: a release kept for the next start is handed to it inside `start`,
+  which waits for it. With none given by then, the release stays kept for a later start.
 
 `device_spki_hex(&place)` gives this machine's key (its SPKI, hex) before the Node starts
 (made the first time), for the Site Manager's `Config::host`; the order is: start the
@@ -824,12 +975,17 @@ Node with `Config::own_site_manager`, then the Site Manager with `Config::host =
 Some((spki, name))`.
 
 `Handle`: `endpoint()`, `panel_port()` (0 without the API), `link()` (the link in-process,
-idn-link.md §L.9.1), `clock()`, `site_address()`, `enrollment()` (the membership now; ask
+idn-link.md §L.9.1), `link_error()` and `local_api_error()` (why the link, or the local API,
+isn't running, while it is tried again), `clock()`, `site_address()`, `enrollment()` (the membership now; ask
 again rather than keep it), `token_check(engine)`, `set_site(server)`,
 `join_with_code(code)`, `leave_site()`, `sites_found()`, `search_sites()`, `sites()`,
 `switch_site(which)`, `forget_site(which)`, `site_status()`, `device_spki_hex()`,
-`set_name(name)`, the settings, `set_own_site_manager(Some((dir, server)))` (for a Site
-Manager started after the Node; see the restore above), and `stop()`, which returns once
+`set_name(name)`, the settings, the settings files and secrets, `notices_since(seq)` and
+`problems()` (the Node's events and what is wrong now, typed), `program_logs()` and
+`program_log_tail(app, lines)`, `set_own_site_manager(Some((dir, server)))` (for a Site
+Manager started after the Node; see the restore above), `set_library_transcriber(t)` (what
+makes the media library's transcripts on request; `None`: none are made), `offline_desk` and
+`offline_desk_on`, and `stop()`, which returns once
 the Node and its services have stopped. Dropping the handle stops it too.
 
 The settings come two ways:
@@ -841,15 +997,43 @@ The settings come two ways:
   (what `settings()` gave is taken back as it is), as `PUT /settings/node` does: checked
   as a whole first, nothing taken when one is wrong, null or "" clears an optional one,
   a key that isn't the Node's refused; a LAN password or PIN given in clear is hashed.
-- `set_settings(json)` keeps taking the panel's settings body, as an administrator
-  changes them in its panel: only the keys to change; a key that is no setting is
-  ignored, as the panel ignores it.
+- `set_settings(json)` takes the body of the HTTP API's `POST settings` (its keys:
+  MEDIA-API.md §6, "The Node's settings body"): only the keys to change; "" or null clears an
+  optional one, null leaves any other; a value of another type than its setting's is refused
+  (`bad_request`, naming the key), nothing changed; a key that is no setting is ignored. In a
+  program of your own, use `set_document`.
+
+After the first start the machine's own settings are also kept in `own.toml`, beside
+`node.toml`: `node.toml` is made again from it, with the active site's settings over it, at
+each join, switch and leave, and a backup is taken from it. So change the Node's own keys with
+the calls above, `idn-node set` or the local API. One edited by hand in `node.toml` (the Node
+stopped) has to be edited in `own.toml` too, or it is undone at the next change of site. (The
+modules' tables, `[mqtt]`, `[files]`, …, are in `node.toml` alone.)
+
+The modules' files and secrets, as the local API sets them, each change taken up at once:
+`settings_files()`, `set_module(name, json)`, `switch_module(name, on)`,
+`remove_module(name)`, `secret_names()`, `set_secret(name, value or None)`,
+`settings_backup()` and `restore_settings(backup, replace)`. Storage locations are
+`idn_storage::Storage::at(state folder)`'s.
 
 Both are refused on a machine its site locked (its settings come from the Site Manager
 then), with why (`site_locked`).
 
+**Whose program names a folder.** The Node works with its own account's rights. A program of
+another account than the Node's (the Node as the system's service, a person's program beside it)
+may not start a cloud restore, name a folder as a restore's place, or name a recording's folder for
+the offline desk (`not_allowed`), and the folders it tells for the cloud backup, or has a restore
+looked at into, must be its own: it makes the folder first when the one above belongs to another account. The
+account the Node runs as, root and an elevated administrator are not held to this, so a Node in
+your own process takes all of it from your program, as before. No account's folder is copied when it is one
+of the system's, a whole home folder, or one with the Node's state folder in it.
+
+**Another site, or none**: the remote sessions of the site left end at once, a question on the
+screen too. While the person at the machine is asked to allow a session, no other session's input
+is taken (`busy`).
+
 `join_with_code`, `leave_site`, `switch_site`, `forget_site`, `set_name`, `set_settings`,
-`settings`, `set_document`, `offline_desk` and `offline_desk_on` refuse with
+`settings`, `set_document`, the modules' calls, `offline_desk` and `offline_desk_on` refuse with
 `idn_node::NodeError { code, text }`. Act on `code`
 ([the list](MEDIA-API.md#refusal-codes)); `to_string()` is the text for a person. The calls
 that return an `io::Error` (`start`, `set_site`, the link's) carry the same code:
@@ -892,7 +1076,9 @@ id of one of the machine's storage locations, those the site sends it included;
 `IDN_LIBRARY_ARCHIVE_FOLDER` (`/`: the location's top), `_NAME`, `_AFTER_DAYS`,
 `_RECORDINGS_AFTER_DAYS`, `_MIN_MB`, `_RESTORE_ON_OPEN`, `_RESTORE_ON_OPEN_MAX_MB`,
 `IDN_LIBRARY_LISTENED`, `IDN_LIBRARY_LISTENED_KEEP_DAYS`); a setting it refuses is said in
-the log and the library runs without an archive.
+the log and the library runs without an archive. A program that embeds the Node reaches that
+library with `idn_node::media::index_of(folder)` (its `archive_status()`, `set_archive` and
+the rest), once the Node's media folder is open.
 
 Finished recordings play in a web page (MEDIA-API.md, "Playing a recording in a
 browser") from segments the library codes and keeps under `.library/play-cache/` (2 GB by
@@ -904,9 +1090,11 @@ links, so the page's machine must reach the links' port (a host's: the one it ga
 `serve_links`), or a proxy in front of it passing `GET` and `HEAD` under `/lib/`.
 
 A Node stopped with `stop()` can be started again in the same process, with its link.
-`stop()` waits at most 5 s for programs' requests still being worked on (a large file being
-taken into the library, a share that no longer answers). One that takes longer is logged,
-goes on by itself and holds the media library until it ends: a Node started again on the
+`stop()` closes the media library first: a long request of it (a large file being taken in,
+a folder walked) ends at its next step with `not_running: the library is closing`. It waits
+at most 5 s for programs' requests still being worked on; one that takes longer (at a share
+that no longer answers) is logged, goes on by itself and holds the media library until it
+ends: a Node started again on the
 same folder meanwhile waits up to 10 s for the library and may then run without it.
 
 An enrolment token is an approval: the machine that joins with it is a machine of the
@@ -916,9 +1104,20 @@ the token with `SiteManager::mint_token_waiting(name, tags, ttl)` (`POST /api/to
 machine holds no certificate and is sent nothing, and it asks again every 10 s.
 `SiteManager::waiting()` lists such requests; `admit_waiting(token_id)` lets it join at
 its next asking, `refuse_waiting(token_id)` ends it (the status's `waiting_error`).
+The request outlives a restart of the machine: its token is kept meanwhile in the state
+folder, in `waiting-join.json`, a file for the machine's account alone. `waiting_error` with
+`waiting` still set: the site admitted the machine, and its certificate couldn't be kept here
+(a full disk); it is tried again.
+
+A machine its site revoked is told so when its link next connects, and lets go of the site: it
+asks it no more, also after a restart. A link client on its own (`LinkClient` with no `sites`)
+then has `revoked` set in its status, until it joins a site again; items still in its outbox for
+that site are deleted, as when it leaves. A `SiteStore` of your own does this in `revoked`.
 
 The link's calls that wait (`enrol`, `request`, `send_*`) block; from async code run them
-with `spawn_blocking`. Until the link has started they answer `NotConnected`. See
+with `spawn_blocking`. Until the link has started they answer `NotConnected` (try again;
+`link_error()` says why when a start failed), and once the Node has stopped the code
+`not_running` (try no more). See
 `media/idn-node/examples/hosted_link.rs` and MEDIA-API.md, "Embedding the Node in a
 product".
 
@@ -965,7 +1164,7 @@ Windows, `IDN Site Manager` beside it).
 What the Node gives the process goes with it at `stop()`: the site clock, the machine's rate
 and video settings (your own senders are back on the defaults until a Node runs again), its
 direct links to other machines, and your program as the carrier of its releases. The installer
-given with `host::on_host_release` stays, and is called only while a Node runs; call it again
+given with `host::on_host_release` stays, and is called only while a Node runs or starts; call it again
 before the next start to put another in its place.
 
 **Transfers paused while the site is live.** Each part follows its own order (`storage.live`),
@@ -1009,6 +1208,10 @@ display service (whose `tv` command is the same over its API).
   `from: Tv | AudioSystem`, and two asks not answered hold about two seconds. Where
   neither says it, `mute(Some(true | false))` presses the remote's Mute Function or
   Restore Volume Function key, which sets the state without asking.
+- An adapter that was unplugged (a USB one) is looked for again at each next ask, as `open`
+  looked for it, so a `Tv` and its `watch` go on once it is back. The kernel may give it
+  another number then: `Which::Device("/dev/cec0")` doesn't follow it, `Auto` and
+  `Connector` do.
 - Linux only (the kernel's CEC framework, `/dev/cecN`; the program's user in the `video`
   group). On Windows, macOS and Android every call answers `idn_cec::NO_CEC` ("no
   HDMI-CEC on this machine") and `adapters()` is empty, so your program needs no `cfg`.
@@ -1021,17 +1224,23 @@ them before you start the part that reads them. The ones a host most likely meet
 
 | Variable | Read by |
 |---|---|
-| `IDN_STORE`, `IDN_STORE_SCHEMA` | The Site Manager's store: unset (`site.redb` in the folder) or Postgres. |
-| `IDN_STORE_MIGRATE` | On Postgres: `on` lets the Site Manager make its schema and tables at the start (needs `CREATE` on the database). Off (the default): run the SQL in `migrations/postgres/` yourself first. |
+| `IDN_STORE`, `IDN_STORE_SCHEMA` | The Site Manager's store: unset (`site.redb` in the folder) or Postgres (needs the crate's `postgres` feature). |
+| `IDN_STORE_MIGRATE` | On Postgres: `on` lets the Site Manager make its schema and tables at the start (needs `CREATE` on the database). Off (the default): run the SQL in `migrations/postgres/` yourself first, in the store's schema and in Voice's (`<schema>__voice`). |
 | `IDN_STORE_ANSWER_TIMEOUT` | On Postgres: how long a call waits, in seconds, before the server is asked whether it is still there; one that isn't fails every call at once until it is back, a slow statement is waited for (default 5; 0: never asked). |
 | `IDN_STORE_CA` | On Postgres: a PEM file of the certificates to trust for the database's TLS, instead of the public authorities. |
+| `IDN_STORE_POOL` | On Postgres: how many connections for reads the stores of one process share at the most (default 8, at least 2; `PgConfig::pool` wins). See "Connections to Postgres" above. 0: none are shared, each store has its own. |
+| `IDN_STORE_READER_IDLE` | On Postgres: how long, in seconds, a connection beyond those at rest stays open unused (default 300; 0: for good). |
 | `IDN_STORE_STATEMENT_TIMEOUT` | On Postgres: the longest one statement may run, in seconds (default 60; 0: no limit). |
-| `IDN_STORE_KEY`, `IDN_STORE_KEY_OLD` | On Postgres: a key (64 hex digits) the state folder's files are sealed under in the database, and the key before it when changing or removing one. |
+| `IDN_STORE_KEY`, `IDN_STORE_KEY_OLD` | On Postgres: a key (64 hex digits) the state folder's files are sealed under in the database, and the key before it when changing or removing one. A folder that was sealed refuses a database that no longer says so; for one put back from before the sealing, `PgConfig::files_seal_again` (or remove `store-files-sealed.tmp` from the state folder). |
+| `IDN_CLOUD_S3_UPLOADS` | Cloud backup: how many files are sent to an S3 store at once (default 4, 1 to 16). The speed limit is shared by them. |
+| `IDN_CLOUD_SPEED_SHARE` | Cloud transfers: `off` lets this program keep a location's whole speed limit to itself. By default the programs of one machine share it. |
+| `IDN_DATA_DOWNLOAD_MAX_GB`, `IDN_DATA_DOWNLOAD_KEEP_FREE_GB` | IDN Data: the biggest download, in GB (default 64; 0: no limit), and the room every download leaves on the media disk (default 2). |
 | `IDN_TOKENS_PER_USER` | The Site Manager; out of range (10 to 10000) fails `start`. |
 | `IDN_SITE_HOST_SPKI`, `IDN_SITE_HOST_NAME` | This machine for a restore, when `Config::host` is `None`. |
 | `IDN_VOICE`, `IDN_MESSAGING` | The program's `voice` and `messaging` (a host gives them in `Config`). |
 | `IDN_LOGIN_HOURS` | How long a login lasts, in hours, in every program and on Voice's page (default 12; 1 to 720). |
 | `IDN_VOICE_HTTPS` | IDN Voice's HTTPS listener. |
+| `IDN_VOICE_ORIGINS` | Other origins whose web pages may use Voice, guests included (`https://HOST[:PORT]`, comma-separated; `VoiceConfig::origins`, `Voice::set_origins` and `Handle::set_voice_origins` while it runs). Unset: Voice's own pages alone. VOICE-CLIENT.md §2. |
 | `IDN_VOICE_REC_STORE`, `IDN_VOICE_REC_LOCATION`, `IDN_VOICE_REC_FOLDER` | Where Voice's recordings are kept (`database`, or `location`: a storage location's id and the folder in it), through `link_from_env` or read at `start` without the link component; `location` with no id fails `start`. |
 | `IDN_STORAGE_FOLDERS`, `IDN_STORAGE_RAW_RCLONE` | What storage locations made over an endpoint's `/api/storage` may be, through `link_from_env`: the folders they may lie in, and raw rclone remotes (section 1). |
 | `IDN_LIBRARY_ARCHIVE_LOCATION`, `IDN_LIBRARY_ARCHIVE_FOLDER` | The storage location (its id) and the folder in it the Node's library archives to; unset: no archive. |
@@ -1039,6 +1248,11 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_TUNNEL`, `IDN_TUNNEL_TOKEN`, `IDN_TUNNEL_HOST`, `IDN_CLOUDFLARED` | The tunnel, through `link_from_env` and the remote access setting. |
 | `IDN_PLUGIN_HOST`, `IDN_DESK_BLOCK` | The desk's plugin host; its default block size. |
 | `IDN_NODE` | The Node's endpoint that IDN's programs and `running_node()` look at. |
+| `IDN_MALLOC_TUNE`, `IDN_MALLOC_ARENAS`, `IDN_MALLOC_MMAP_KB` | What `idn_common::memory::tune()` sets on Linux ("Memory over days" below): `off` leaves glibc's own behaviour; the most arenas (default 4, 1 to 64); the mmap threshold in KiB (default 256, 16 to 32768). |
+| `IDN_VAAPI_DEVICE` | The render node VA-API uses, on a machine with more than one GPU. |
+| `IDN_SWITCHER_SOFTWARE_GPU` | On: the switcher may use a software GPU. |
+| `IDN_ROUTING_LOG` | On: each audio route's notes in the log. |
+| `IDN_LINK_CC` | The site link's congestion control. |
 
 On/off switches take `0`, `off`, `false` or `no` (any case) as off.
 
@@ -1048,7 +1262,8 @@ desk) and its IEM feeds, and the Site Manager's site media, run `idn-codec`; a s
 location that is a Google Drive, an SMB share or a raw rclone remote runs rclone
 (`IDN_RCLONE`, else `rclone` in the programs folder; only the version IDN pins is run).
 A location that is a folder or an S3 store is written
-by IDN's own code: no rclone needed. `idn-codec` is looked for in IDN's programs folder
+by IDN's own code: no rclone needed. (A backup has an S3 store copy a renamed file itself, where the
+store can.) `idn-codec` is looked for in IDN's programs folder
 only (not the `PATH`): the folder set with `idn_common::paths::set_programs_dir(dir)` (the hosted
 Site Manager's and the hosted Node's `Config::programs_dir` set it; the Node.js binding's `setProgramsDir(dir)`), else
 the folder of your process's executable.
@@ -1080,6 +1295,7 @@ async worker:
 |---|---|
 | Site Manager | `host::start`; `Handle::stop` (up to 15 s for the database); `events_wait`; `join_own_site` (up to 15 s); `backup`, `stage_restore`, `backup_stopped` (files and key derivation); `run`, `run_from`. |
 | Mixing desk | `Console::start`; dropping the `Console`; `wait_change`; `latency_test`; `spectrum`; `routing` and `route`. |
+| Video switcher | `Service::start`; `close`; `stop`; dropping the last `Arc<Service>`; `command*`, `run*` and `handle*` (a file, a card or an address may be opened, a setup loaded; a `file` input that listens for its sender has no end); `events*` (for as long as the client is there); `recordings`; `use_library` and `attach_node` (up to 3 s each for a library that doesn't answer); `prepare_gpu*`. |
 | IDN Node | `host::start` (returns once the Node is up); `Handle::stop`; the link's `enrol`, `request`, `send_*`. |
 
 ## 6. Helpers in your own executable
@@ -1171,3 +1387,89 @@ it, as above. A plugin that crashes then takes down the plugin host's process, n
 desk; the desk plays that sound dry and starts the host again. The calls also take over
 what belongs to the whole process (the plugin host its standard output, the session
 agent its log file).
+
+## 7. The video switcher: its shaders ahead of the first start
+
+The switcher (`idn-switcher`) composites on the GPU, and the GPU's driver compiles its
+shaders when a switcher starts. The driver keeps the result in a cache on disk, so only the
+first start pays: on one GPU 2.7 s and about 800 MB for a moment, against 0.2 s and nothing
+extra from a filled cache. Fill it beforehand, in a short-lived process:
+
+```sh
+idn-switcher prepare        # or: idn switcher prepare
+```
+
+It prints one line with the GPU and the time, and ends with status 0; without a usable GPU
+(or in a build without the GPU compositor) it says so and ends with status 1. That is no
+fault of the install: a switcher there composites on the CPU. What the GPU can't run of the
+rest is said on standard error, and doesn't change the status.
+
+From your own program, `idn_switcher::prepare_gpu()` does the same and returns a
+`PrepareReport` (`adapter`, `took`, `left_out`) or why there is no GPU to use. A host that
+gives its switcher a device (`SwitcherConfig::gpu_device`) calls
+`idn_switcher::prepare_gpu_on(device, queue)` with one made the same way. Both block until
+done; in a long-lived process the memory is that process's for the moment, so prefer the
+command or a helper process (§6).
+
+- **When**: once after an install, and after each update of IDN or of the GPU's driver (the
+  driver doesn't use what another version of either left), before a switcher starts. Again
+  does no harm: with the cache filled it takes a fraction of a second.
+- **As whom**: the account the switcher runs as, with the same environment. The cache belongs
+  to the account, the GPU and the driver's version; one filled by an installer running as
+  `root` is of no use to a service with an account of its own.
+- **Where the cache is** (Linux, Mesa's drivers): the folder in `MESA_SHADER_CACHE_DIR`, else
+  under `XDG_CACHE_HOME`, else under `.cache` in the account's home. It must be writable and
+  be kept: a service account without a home needs one of the two variables set, for
+  `prepare` and for the switcher alike, and a container needs a volume there (else each new
+  container compiles again).
+- **What it costs** when the driver has to compile: seconds, and several hundred MB of memory
+  for a moment, in that process instead of the switcher's.
+- **Windows**: the graphics driver keeps a cache of its own, with nothing to set. The call is
+  harmless there.
+
+The program's size and SDR or HDR make no difference: everything is prepared for all of them.
+
+## 8. Hosting the video switcher
+
+`idn_switcher::service::Service` is the switcher as its program runs it: the engine with its
+commands, saved setup, show, files, streams and recordings. (`idn_switcher::Switcher` is the
+engine alone, which saves nothing.) Its commands and state are in MEDIA-API.md §3.
+
+```rust
+use idn_switcher::{SwitcherConfig, service::{self, ServiceConfig}};
+
+let mut switcher = SwitcherConfig { name: "Main".into(), ..Default::default() };
+// The format chosen with the `format` command the last time.
+if let Some((width, height, fps, _name)) = service::saved_format(&dir) {
+    (switcher.width, switcher.height, switcher.fps) = (width, height, fps);
+}
+let svc = service::Service::start(ServiceConfig {
+    switcher,
+    dir: Some(dir),
+    node, // the machine's Node, or None and `attach_node` once it is there
+    ..Default::default()
+})?;
+```
+
+- **Start.** It returns once the saved setup is back. An input whose address, file or library
+  doesn't answer isn't waited for: it holds its place, is tried again, and is a problem
+  (`input_not_restored`) meanwhile. Two services at once each need a `dir` of their own.
+- **Without its Node yet.** With `node: None` the outputs are sent unencrypted. When the
+  machine has a Node that doesn't answer yet, wait for it before the start, or start with
+  `switcher.secure: Some(SecureConfig::refusing())`: the outputs then take no receiver (the
+  state's `waiting_for_node`) until `attach_node`, which gives them the Node's encryption
+  while recordings and streams go on. When they can't take it (in the log),
+  `switcher().waits_for_node()` stays true: call `attach_node` again later. Outputs started
+  unencrypted stay so.
+- **Its folder.** `dir` has to be on its disk before the start. When another disk is mounted
+  there later, nothing is saved until the switcher starts again (the problem
+  `state_not_saved`): what is on that disk was never read. (Not told on Windows.)
+- **Serve.** `handle` and `events` are for this machine's own clients and give full control.
+  For the network, `handle_as` and `events_as` with the `Who` your front found
+  (`token_check`).
+- **Format.** After `format` answers `restart_needed`, stop the service and start another.
+- **Stop.** First stop your web server, and let go of your own `Arc`s of the service and of
+  `switcher()`; then `stop(within)`. It ends the push channels and long polls, finishes the
+  recordings and waits for the engine's end, `within` and `SwitcherConfig::stop_wait` at most.
+  `false`: something still runs, or a recording's file isn't finished (in the log, with the
+  event `stream_failed`). A program that is ending anyway calls `close(within)` alone.

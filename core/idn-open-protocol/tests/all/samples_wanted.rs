@@ -397,3 +397,120 @@ fn a_picture_on_the_gpu_with_its_compressed_one_keeps_its_gpu_picture() {
     );
     assert_eq!(none.load(Ordering::Relaxed), 0);
 }
+
+/// A 64 × 36 picture of ready planes, its luma `v`.
+fn ready(v: u8) -> PlanarFrame {
+    let plane = |w: usize, v: u8| Plane {
+        width: w,
+        height: 36,
+        data: vec![v; w * 36],
+    };
+    PlanarFrame {
+        layout: Fourcc::Shq2,
+        width: 64,
+        height: 36,
+        planes: Arc::new(vec![plane(64, v), plane(32, 128), plane(32, 128)]),
+        timestamp: None,
+        timecode: None,
+        audio: None,
+        coded: None,
+    }
+}
+
+fn output(name: &str) -> (Publisher, Output) {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new(name)).unwrap();
+    (publisher, out)
+}
+
+/// A receiver over the network of `out`.
+fn network_receiver(out: &Output) -> Input {
+    Input::open(InputConfig {
+        machine: false,
+        ..InputConfig::new(&format!("127.0.0.1:{}", out.port()))
+    })
+    .unwrap()
+}
+
+/// A source that makes no picture while nothing takes them: a receiver that comes counts
+/// before it has had one, and has its first within a second of asking (told by what counts
+/// only those that had one, it would stay black).
+#[test]
+fn a_resting_source_has_a_picture_for_a_receiver_that_comes() {
+    let (_publisher, out) = output("Resting");
+    let recording = Arc::new(AtomicBool::new(false));
+    let r = recording.clone();
+    let tap = out.tap_while(move || r.load(Ordering::Relaxed), |_| {});
+    assert!(!out.pictures_taken(), "a tap that wants none");
+    recording.store(true, Ordering::Relaxed);
+    assert!(out.pictures_taken(), "a tap that wants some");
+    drop(tap);
+    assert!(!out.pictures_taken());
+
+    // The first of a size always goes, the next ones not.
+    assert!(!out.picture_rests(64, 36));
+    out.send_planes(ready(50)).unwrap();
+    for _ in 0..10 {
+        assert!(out.picture_rests(64, 36));
+    }
+    assert!(!out.picture_rests(128, 72), "another size");
+    assert_eq!(out.stats().rested, 10);
+
+    // From here on nothing is sent but what `pictures_taken` asks for.
+    let input = network_receiver(&out);
+    let (end, mut asked) = (Instant::now() + Duration::from_secs(15), None);
+    'pictures: loop {
+        assert!(Instant::now() < end, "no picture came");
+        if out.pictures_taken() {
+            asked.get_or_insert_with(Instant::now);
+            out.send_planes(ready(200)).unwrap();
+        }
+        while let Some(ev) = input.recv(Duration::from_millis(20)) {
+            if matches!(ev, InputEvent::Video(_)) {
+                break 'pictures;
+            }
+        }
+    }
+    let waited = asked.expect("sent only when asked").elapsed();
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+}
+
+/// The same planes sent again (a still picture) are encoded once, however often they go; a
+/// changed picture is encoded and shown.
+#[test]
+fn a_still_picture_of_ready_planes_is_encoded_once() {
+    let (_publisher, out) = output("Still");
+    let input = network_receiver(&out);
+    let shown = |v: u8, still: &PlanarFrame| {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(Instant::now() < end, "never shown");
+            out.send_planes(still.clone()).unwrap();
+            while let Some(ev) = input.recv(Duration::from_millis(20)) {
+                if let InputEvent::Video(f) = ev
+                    && f.picture.planes[0].data[0].abs_diff(v) < 8
+                {
+                    return;
+                }
+            }
+        }
+    };
+    let still = ready(60);
+    shown(60, &still);
+    let before = out.stats().shq_encodes;
+    for _ in 0..30 {
+        out.send_planes(still.clone()).unwrap();
+        while input.recv(Duration::from_millis(10)).is_some() {}
+    }
+    // (One or two more for a quality that moved meanwhile.)
+    let again = out.stats().shq_encodes - before;
+    assert!(
+        again <= 3,
+        "{again} encodes of a still picture sent 30 times"
+    );
+    shown(190, &ready(190));
+}

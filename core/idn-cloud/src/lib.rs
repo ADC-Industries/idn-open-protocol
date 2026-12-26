@@ -27,6 +27,7 @@ mod own;
 pub mod restore;
 pub mod rules;
 pub mod runner;
+pub mod site_names;
 pub mod sources;
 pub mod verify;
 

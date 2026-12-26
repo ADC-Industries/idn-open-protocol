@@ -94,6 +94,11 @@ impl DeviceRates {
         }
     }
 
+    /// Takes one notice's place at `now`: false over [`NODE_NOTICES_PER_SEC`].
+    pub(super) fn notice(&mut self, now: std::time::Instant) -> bool {
+        self.notices.take(now)
+    }
+
     /// Whether both have had the time to fill since they were last used (nothing is lost
     /// by forgetting them).
     pub(super) fn idle(&self, now: std::time::Instant) -> bool {
@@ -139,7 +144,7 @@ impl MessageGate {
     }
 
     fn notice_at(&mut self, fingerprint: &str, now: std::time::Instant) -> bool {
-        let ok = self.device.lock_ok().notices.take(now);
+        let ok = self.device.lock_ok().notice(now);
         if !ok && self.said.insert("notices") {
             idn_open_protocol::log::log(&format!(
                 "trust: alerts and notices from {fingerprint} dropped: too many (over 5 a second)"
@@ -245,7 +250,12 @@ impl Authority {
     /// message, answered `<idn_stream_result ok="true"/>` (or `ok="false" error="…"
     /// code="…"`)
     /// once the application takes it; the rest of the connection is the application's.
-    pub(super) fn node_stream(&self, mut s: TcpStream) -> io::Result<()> {
+    /// `place`: its place among the connections not yet known, given back once it is.
+    pub(super) fn node_stream(
+        &self,
+        mut s: TcpStream,
+        place: Option<idn_open_protocol::access::limits::ConnSlot>,
+    ) -> io::Result<()> {
         proto::send(&mut s, "<idn_starttls_ok/>")?;
         let _ = s.set_read_timeout(None);
         idn_open_protocol::transport::keepalive(&s, Duration::from_secs(10));
@@ -267,6 +277,7 @@ impl Authority {
                 "a stream from a device not enrolled here, or revoked",
             ));
         }
+        drop(place);
         tls.set_write_timeout(Some(idn_open_protocol::transport::WRITE_TIMEOUT))?;
         // Read a byte at a time (what follows the first message is the application's),
         // the whole message within [`STREAM_FIRST_WAIT`]: a device sending a byte at a

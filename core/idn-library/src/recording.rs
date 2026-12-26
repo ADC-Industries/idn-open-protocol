@@ -15,19 +15,26 @@
 //! older than [`STALE`] in a folder where no file changed for as long. Such a recording's
 //! tracks' headers are then put right to what the files hold, and the lock removed
 //! ([`finish_abandoned`]).
+//!
+//! A recording that is one file (a video switcher's) lies under [`FOLDER`] too, at any
+//! depth, and is an ordinary item. While it is written its recorder keeps a hidden mark
+//! beside it ([`mark_file_growing`]): it and its later parts can't be deleted, moved or
+//! played and are left out of the backup, by the same rule for a mark left behind.
 
 use idn_common::pcm::Pcm;
 use idn_common::sync::LockOk as _;
 use idn_common::wav::{WavChunks, WavFmt};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+mod away;
 mod folder;
 mod store;
+pub use away::{FolderSeen, library_there};
 pub(crate) use folder::parts_where;
 pub use folder::{
     DEPTH_MAX, Manifest, ManifestTrack, PARTS_MAX, RecordingFolder, part_name, part_path,
@@ -158,6 +165,146 @@ pub fn changed_within(dir: &Path, within: Duration) -> bool {
     fresh(&m, SystemTime::now(), within) || touched_within(dir, within, 0)
 }
 
+/// The folder of the library on this machine, as its Node `node` says: its media folder
+/// when that is the site's library, else `None`.
+pub fn node_library(node: &idn_open_protocol::node::Node) -> io::Result<Option<PathBuf>> {
+    let r = node.request(idn_open_protocol::xml::Element::new("media"))?;
+    let library = r.name == "media" && r.attr("library") == Some("true");
+    let dir = r.attr("dir").filter(|d| library && !d.is_empty());
+    Ok(dir.map(PathBuf::from))
+}
+
+/// Whether this program can write recordings into the library at `library` (its Node may
+/// run as another user): its [`FOLDER`], made when missing, takes a file. Refused with
+/// nothing made while the library's disk isn't there ([`library_there`]).
+pub fn can_record_in(library: &Path) -> io::Result<()> {
+    library_there(library)?;
+    let dir = library.join(FOLDER);
+    let made = match std::fs::create_dir(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        r => r,
+    };
+    let probe = dir.join(format!(".idn-recording-probe-{}", std::process::id()));
+    let r = made.and_then(|()| std::fs::write(&probe, b""));
+    let _ = std::fs::remove_file(&probe);
+    r
+}
+
+/// The mark of file `name` still being written: a hidden file beside it, never an item.
+fn file_lock(name: &str) -> String {
+    format!(".{name}.{LOCK}")
+}
+
+/// The file whose later part `name` is by its name (`service-2.mp4`: `service.mp4`).
+fn first_part(name: &str) -> Option<String> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let (first, n) = stem.rsplit_once('-')?;
+    let part = !first.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    part.then(|| format!("{first}.{ext}"))
+}
+
+/// The recording in the one file `file` is being written from now, or still is: said again
+/// more often than every [`STALE`] while it lasts (a paused one's file doesn't change).
+/// Its later parts (`NAME-2.EXT`, …) count with it.
+pub fn mark_file_growing(file: &Path) -> io::Result<()> {
+    std::fs::write(
+        lock_beside(file)?,
+        json!({"since": idn_common::epoch::secs()}).to_string(),
+    )
+}
+
+/// The recording in the file `file`, and its parts, are written whole (no mark there is
+/// fine).
+pub fn clear_file_growing(file: &Path) -> io::Result<()> {
+    match std::fs::remove_file(lock_beside(file)?) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Where the mark of `file` lies.
+fn lock_beside(file: &Path) -> io::Result<PathBuf> {
+    let name = file.file_name().and_then(|n| n.to_str());
+    let name = name.ok_or_else(|| idn_common::err::invalid_input("not a file's name"))?;
+    Ok(file.with_file_name(file_lock(name)))
+}
+
+/// Whether the file `file` is a recording still being written, or a part of one: a mark is
+/// there ([`mark_file_growing`]), and it or the file changed within [`STALE`].
+pub fn file_growing(file: &Path) -> bool {
+    let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let now = SystemTime::now();
+    let is_fresh =
+        |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && fresh(&m, now, STALE));
+    [Some(name.to_owned()), first_part(name)]
+        .into_iter()
+        .flatten()
+        .map(|n| file.with_file_name(file_lock(&n)))
+        .any(|lock| lock.is_file() && (is_fresh(&lock) || is_fresh(file)))
+}
+
+/// Whether the item at `path` of the library at `library` is a file still being written
+/// ([`file_growing`]): only under [`FOLDER`].
+pub fn path_growing(library: &Path, path: &str) -> bool {
+    path.strip_prefix(FOLDER)
+        .is_some_and(|r| r.starts_with('/'))
+        && file_growing(&library.join(path))
+}
+
+/// The files with a mark under the folder of recordings `recordings`, by their path in it
+/// (multitracks' folders not looked into).
+fn marked_files(recordings: &Path) -> Vec<String> {
+    fn inside(dir: &Path, at: &str, left: usize, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            if is_dir && left > 0 && !name.starts_with('.') && !is_recording(&e.path()) {
+                inside(&e.path(), &format!("{at}{name}/"), left - 1, out);
+            } else if !is_dir
+                && let Some(file) = name
+                    .strip_prefix('.')
+                    .and_then(|n| n.strip_suffix(LOCK)?.strip_suffix('.'))
+                    .filter(|f| !f.is_empty())
+            {
+                out.push(format!("{at}{file}"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    inside(recordings, "", DEPTH_MAX, &mut out);
+    out.sort();
+    out
+}
+
+/// Which of `paths` (of the library at `library`) are files still being written
+/// ([`path_growing`]); no file is looked at while there is no mark.
+pub(crate) fn growing_files<'a>(
+    library: &Path,
+    paths: impl Iterator<Item = &'a String>,
+) -> BTreeSet<String> {
+    if marked_files(&library.join(FOLDER)).is_empty() {
+        return BTreeSet::new();
+    }
+    paths
+        .filter(|p| path_growing(library, p))
+        .cloned()
+        .collect()
+}
+
+/// The filter rules that leave a switcher's recordings out of a library's cloud backup
+/// (the library's setting `backup_switcher_recordings` off): the videos under [`FOLDER`],
+/// known by their place and ending.
+pub fn switcher_excludes() -> Vec<String> {
+    ["[mM][pP]4", "[mM][kK][vV]"]
+        .iter()
+        .map(|ext| format!("/{FOLDER}/**.{ext}"))
+        .collect()
+}
+
 /// Whether what `m` is of changed within `within` before `now` (a time ahead of this clock
 /// counts as now).
 fn fresh(m: &std::fs::Metadata, now: SystemTime, within: Duration) -> bool {
@@ -223,11 +370,20 @@ pub fn finish_abandoned(dir: &Path) -> io::Result<bool> {
 }
 
 /// [`finish_abandoned`] for every recording in the library at `library`'s [`FOLDER`]: a
-/// line for each one put right, and for each that failed (once a folder: not again at
+/// line for each one put right (a single file's old mark is removed, its file left as it
+/// is), and for each that failed (once a folder: not again at
 /// every look while it fails the same way).
 pub fn finish_abandoned_in(library: &Path) -> Vec<String> {
     static SAID: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
     let mut lines = Vec::new();
+    for rel in marked_files(&library.join(FOLDER)) {
+        let file = library.join(FOLDER).join(&rel);
+        if !file_growing(&file) && clear_file_growing(&file).is_ok() {
+            lines.push(format!(
+                "recording {rel:?} left unfinished by its recorder: taken as it is"
+            ));
+        }
+    }
     for e in std::fs::read_dir(library.join(FOLDER))
         .into_iter()
         .flatten()
@@ -774,8 +930,8 @@ pub fn take_out(dir: &Path, file: &str) -> Result<bool, String> {
 }
 
 /// The backup's rules (rclone's filter rules, from the library's folder `library`) for
-/// the recordings being written now: each such folder in [`FOLDER`] left out of this
-/// copy, to be copied whole by a later one. Asked before each copy of the library.
+/// the recordings being written now: each such folder in [`FOLDER`], and each single file
+/// with its parts and its mark, left out of this copy, to be copied whole by a later one. Asked before each copy of the library.
 pub fn growing_excludes(library: &Path) -> Vec<String> {
     growing_in(&library.join(FOLDER))
         .into_iter()
@@ -796,6 +952,22 @@ pub fn growing_in(recordings: &Path) -> Vec<String> {
             format!("/{}/**", glob_escaped(&name))
         })
         .collect();
+    for rel in marked_files(recordings) {
+        if !file_growing(&recordings.join(&rel)) {
+            continue;
+        }
+        let (at, name) = rel.rsplit_once('/').unwrap_or(("", &rel));
+        let folder = match at {
+            "" => "/".to_owned(),
+            at => format!("/{}/", glob_escaped(at)),
+        };
+        out.push(format!("{folder}{}", glob_escaped(name)));
+        out.push(format!("{folder}{}", glob_escaped(&file_lock(name))));
+        if let Some((stem, ext)) = name.rsplit_once('.') {
+            let (stem, ext) = (glob_escaped(stem), glob_escaped(ext));
+            out.push(format!("{folder}{stem}-[0-9]*.{ext}"));
+        }
+    }
     out.sort();
     out
 }

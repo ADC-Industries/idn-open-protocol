@@ -20,7 +20,7 @@ export interface LinkSettings {
   data_max_bytes?: number;
   data_piece_bytes?: number;
   /** Where IDN's link (QUIC) is; browsers stay on the WebSocket. */
-  quic?: { port: number; addrs: string[]; cert_sha256?: string } | null;
+  quic?: { port: number; addrs: string[]; cert_sha256?: string; server_name?: string } | null;
 }
 
 export interface Me {
@@ -235,7 +235,7 @@ export interface CallMessage {
   call: number;
   state: 'ringing' | 'answered' | 'answered elsewhere' | 'ended';
   with: string;
-  why?: 'hung up' | 'declined' | 'no answer' | 'link lost' | 'driver changed' | 'access changed' | string;
+  why?: 'hung up' | 'declined' | 'no answer' | 'link lost' | 'driver changed' | 'access changed' | 'voice switched off' | string;
   missed?: boolean;
 }
 export interface MessageMessage { t: 'message'; message: TextMessage }
@@ -327,7 +327,7 @@ export type AudioState = 'locked' | 'running' | 'unavailable' | 'closed';
 
 /** How to sign in: exactly one. */
 export type SignIn =
-  /** `?auth=first`, then the credential as the first message. A function is asked again at each reconnect. */
+  /** `?auth=first`, then the credential as the first message. A function is asked again at each reconnect; one that rejects (or gives no text) then is asked again after the reconnect's wait, at the first connect() it rejects that. */
   | { credential: string | (() => string | Promise<string>) }
   /** `?guest=NAME` (Guest and password channels only). */
   | { guest: string }
@@ -357,7 +357,7 @@ export interface VoiceClientOptions {
   holdMessageS?: number;
   /** ... an SOS (default 3600). */
   holdSosS?: number;
-  /** Commands waiting at most (default 100). */
+  /** Commands waiting at most (default 100); joins, leaves and those sent don't count. */
   holdCmds?: number;
   /** The WebSocket class (default the browser's). */
   WebSocket?: new (url: string) => WebSocketLike;
@@ -371,6 +371,8 @@ export interface VoiceClientOptions {
   wakePongMs?: number;
   /** Where `visibilitychange` (document), `pageshow` and `online` (window) are listened for (tests). */
   wakeTargets?: { document?: EventTarget & { visibilityState?: string }; window?: EventTarget };
+  /** Take `hello.link`'s values as sent, not held within their ranges (tests). */
+  linkAsSent?: boolean;
   /** The clock, Unix ms (tests). */
   now?: () => number;
 }
@@ -491,7 +493,7 @@ export class VoiceError extends Error {
   /**
    * `auth`, `credential`, `unreachable`, `closed`, `bye`, `refused`, `not-sent`, `busy`,
    * `ended`, `released`, `replaced`, `no-target`, `bad-target`, `no-audio`, `mic-refused`,
-   * `no-mic`, `mic-busy`, `mic-failed`; of app data `timeout`, `machine_offline`, `too_large`,
+   * `no-mic`, `mic-busy`, `mic-failed`, `audio-locked`; of app data `timeout`, `machine_offline`, `too_large`,
    * `bad_request`; or the server's own (`turned_off`, `not_allowed`, …).
    */
   code: string;
@@ -549,7 +551,10 @@ export class VoiceClient extends Emitter<VoiceEvents> {
 
   join(channel: number, opts?: { password?: string }): Promise<JoinedMessage>;
   leave(channel: number): Promise<LeftMessage>;
-  /** Push-to-talk down. No target: `talkDefault`. Resolves at the server's `talking` on. */
+  /**
+   * Push-to-talk down. No target: `talkDefault`. Resolves at the server's `talking` on.
+   * Rejects with `released` when the button went up before that: no fault, show nothing.
+   */
   startTalk(target?: TalkTarget): Promise<TalkStarted>;
   /** The driver who talked last in a dispatch line, as this client heard it (to answer them), or null. */
   lastDriver(channel: number): { key: string; name: string } | null;
@@ -557,6 +562,7 @@ export class VoiceClient extends Emitter<VoiceEvents> {
   stopTalk(): void;
   call(user: string): Promise<CallMessage>;
   answer(call: number, accept?: boolean): Promise<CallMessage>;
+  /** Rejects with `not_found` when there is no such call of yours any more. */
   hangup(call: number): Promise<CallMessage>;
   sendMessage(to: MessageTarget, text: string): Promise<void>;
   history(to: MessageTarget): Promise<HistoryMessage>;
@@ -842,7 +848,7 @@ export interface TimelineSettings {
   listenedAfterMs: number;
   /** `previous()` within this of a clip's start goes to the clip before, ms. Default 1000. */
   previousGraceMs: number;
-  /** Entries asked for a page (the server gives 1000 at most). Default 500. */
+  /** Entries asked for a page, 1000 at most (what the server gives). Default 500. */
   pageLimit: number;
   /** Entries in one window at most. Default 50000. */
   maxEntries: number;

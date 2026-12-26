@@ -366,11 +366,10 @@ pub(crate) fn channels(
         return Err("the device advertises transmitter channels but listed none".into());
     }
     if counts.tx > 0 {
-        let names = inv::parse_tx_names(&ask(
-            socket,
-            arc,
-            &inv::tx_names_request(ids.next(), counts.tx),
-        )?)
+        let names = inv::parse_tx_names(
+            &ask(socket, arc, &inv::tx_names_request(ids.next(), counts.tx))?,
+            1,
+        )
         .map_err(m)?;
         let mut named = std::collections::BTreeSet::new();
         for (n, label) in names {
@@ -392,7 +391,7 @@ pub(crate) fn channels(
                 &inv::tx_names_request_from(ids.next(), start, counts.tx),
             )
             .ok()
-            .and_then(|d| inv::parse_tx_names(&d).ok()) else {
+            .and_then(|d| inv::parse_tx_names(&d, start).ok()) else {
                 break;
             };
             if names.is_empty() {

@@ -1,11 +1,12 @@
 //! Markers in the desk's recordings (§M.13): placed in the recording being made, or added,
 //! changed and deleted on any recording; each change an event on the push channel
 //! (`marker_added`, `marker_changed`, `marker_deleted`, with the recording and the
-//! marker). An offline desk following a recording another desk is making (§M.36) leaves
-//! its markers to that desk, and tells their changes as it reads them.
+//! marker; `marker_wavs_failed` when a finished one's WAVs then couldn't be given them).
+//! An offline desk following a recording another desk is making (§M.36) leaves its markers
+//! to that desk, and tells their changes as it reads them.
 
 use super::*;
-use crate::record::markers::{self, Marker, MarkerFields, MarkerList, Store};
+use crate::record::markers::{self, Marker, MarkerFields, MarkerList, Store, Wavs};
 
 /// The marker commands (run with who placed them, answered with the marker).
 pub(super) fn is_marker_command(cmd: &str) -> bool {
@@ -173,19 +174,24 @@ impl Console {
         Ok((dir, live))
     }
 
-    /// The event for a marker changed in the recording in `dir` (a warning when its WAVs
-    /// couldn't be given it), and the state moved on: the marker.
-    fn marker_event(
-        &self,
-        name: &str,
-        dir: &std::path::Path,
-        (m, wav): (Marker, Option<String>),
-    ) -> Marker {
+    /// The event for a marker changed in the recording in `dir`, its `wavs` given it
+    /// shortly after (an event of its own when they couldn't be), and the state moved on:
+    /// the marker.
+    fn marker_event(&self, name: &str, dir: &std::path::Path, (m, wavs): (Marker, Wavs)) -> Marker {
         let recording = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        say(&self.shared, name, &recording, &m, wav);
+        say(&self.shared, name, &recording, &m);
+        let events = self.shared.events.clone();
+        wavs.later(move |e| {
+            events.put(idn_web::problems::event(
+                "marker_wavs_failed",
+                "warning",
+                &format!("The markers of {recording} are not in its WAV files: {e}"),
+                json!({"recording": recording, "error": e}),
+            ));
+        });
         self.bump();
         m
     }
@@ -207,25 +213,17 @@ impl Console {
 const FOLLOWED: &str = "the recording is being made: add markers on its desk";
 
 /// The event for marker `m` of `recording` changed (`name`: `marker_added`,
-/// `marker_changed`, `marker_deleted`), a warning when its WAVs couldn't be given it.
-fn say(sh: &Shared, name: &str, recording: &str, m: &Marker, wav: Option<String>) {
+/// `marker_changed`, `marker_deleted`).
+fn say(sh: &Shared, name: &str, recording: &str, m: &Marker) {
     let what = match name {
         "marker_added" => "added to",
         "marker_changed" => "changed in",
         _ => "deleted from",
     };
-    let mut text = format!("Marker {:?} {what} {recording}", m.name);
-    let mut fields = json!({"recording": recording, "marker": m});
-    let level = match wav {
-        Some(e) => {
-            text.push_str(&format!(" (not in its WAV files: {e})"));
-            fields["wav_error"] = json!(e);
-            "warning"
-        }
-        None => "info",
-    };
+    let text = format!("Marker {:?} {what} {recording}", m.name);
+    let fields = json!({"recording": recording, "marker": m});
     sh.events
-        .put(idn_web::problems::event(name, level, &text, fields));
+        .put(idn_web::problems::event(name, "info", &text, fields));
 }
 
 /// The events for the markers of `recording` that changed from `before` to `after` (as
@@ -243,11 +241,11 @@ pub(super) fn say_changes(
             Some(b) if b != m => "marker_changed",
             Some(_) => continue,
         };
-        say(sh, name, recording, m, None);
+        say(sh, name, recording, m);
         told = true;
     }
     for b in before.iter().filter(|b| after.iter().all(|m| m.id != b.id)) {
-        say(sh, "marker_deleted", recording, b, None);
+        say(sh, "marker_deleted", recording, b);
         told = true;
     }
     told

@@ -140,8 +140,7 @@ pub mod wire {
                 format!("IDN Node message of {n} bytes"),
             ));
         }
-        let mut b = vec![0u8; n];
-        r.read_exact(&mut b).await?;
+        let b = idn_common::body::read_async(r, n).await?;
         let s = String::from_utf8(b).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "IDN Node message not UTF-8")
         })?;
@@ -918,6 +917,11 @@ impl Node {
     /// The encryption settings for outputs, inputs and channels: the machine's site
     /// membership and passphrase, signed for by the Node. Use it wherever a
     /// [`SecureConfig`] goes.
+    ///
+    /// The devices it has encrypted with are remembered across starts, for this program (by
+    /// the name it connected with) in this user's state folder: a device of a name once
+    /// encrypted is refused in plain text, until it is forgotten
+    /// ([`StickyStore::forget_all`], or `idn trusted-devices forget`).
     pub fn secure_config(&self) -> SecureConfig {
         SecureConfig {
             key: None,
@@ -925,7 +929,10 @@ impl Node {
             // The Node's setting is read from the membership at each connection, so a
             // change applies to running programs ([`SecureConfig::requires`]).
             require: false,
-            sticky: StickyStore::in_memory(),
+            sticky: StickyStore::of_program(
+                &idn_common::paths::state_dir_or_temp(),
+                &self.conn.app,
+            ),
             input_scope: None,
         }
     }
@@ -1296,6 +1303,154 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].name, "idn_directory_result");
         assert_eq!(got[0].children.len(), 1);
+    }
+
+    /// A Node that doesn't answer the first question after it came back is asked again: the
+    /// program has its state then, not "not running" for good.
+    #[test]
+    fn a_node_slow_after_its_start_is_asked_again() {
+        use crate::trust::TrustState;
+        let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = test_conn(tx);
+        let (etx, events) = std::sync::mpsc::channel();
+        *conn.events.lock_ok() = Some(etx);
+        let weak = Arc::downgrade(&conn);
+        std::thread::spawn(move || {
+            let mut asked = 0;
+            while let Some(m) = sent.blocking_recv() {
+                let m = crate::xml::parse(&m).expect("XML");
+                let Some(c) = weak.upgrade() else { return };
+                let id = m.attr("id").expect("an id").to_owned();
+                if m.name == "identity" {
+                    asked += 1;
+                    if asked > 1 {
+                        c.dispatch(
+                            Element::new("identity")
+                                .with_attr("id", &id)
+                                .with_attr("state", "none"),
+                        );
+                    }
+                } else {
+                    c.dispatch(
+                        Element::new("error")
+                            .with_attr("id", &id)
+                            .with_attr("code", "not_found")
+                            .with_attr("text", "none here"),
+                    );
+                }
+            }
+        });
+        let identity = Element::new("identity")
+            .with_attr("device_key", &b64(&[7u8; 32]))
+            .with_attr("state", "none");
+        let e = Enrollment::via_node(conn.clone(), &identity, events).unwrap();
+        assert_eq!(e.state(), TrustState::NoAuthority);
+        conn.event(Element::new("node_lost"));
+        idn_common::testing::wait_for("the loss", Duration::from_secs(10), || {
+            matches!(e.state(), TrustState::Error(_))
+        });
+        conn.event(Element::new("node_connected"));
+        idn_common::testing::wait_for("its state again", Duration::from_secs(20), || {
+            e.state() == TrustState::NoAuthority
+        });
+    }
+
+    /// A Node that answers every request with "none here"; what it says by itself is sent
+    /// with [`Conn::event`].
+    fn node_with_nothing() -> (Arc<Conn>, std::sync::mpsc::Receiver<Element>) {
+        let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = test_conn(tx);
+        let (etx, events) = std::sync::mpsc::channel();
+        *conn.events.lock_ok() = Some(etx);
+        let weak = Arc::downgrade(&conn);
+        std::thread::spawn(move || {
+            while let Some(m) = sent.blocking_recv() {
+                let m = crate::xml::parse(&m).expect("XML");
+                let Some(c) = weak.upgrade() else { return };
+                if let Some(id) = m.attr("id") {
+                    c.dispatch(
+                        Element::new("error")
+                            .with_attr("id", id)
+                            .with_attr("code", "not_found")
+                            .with_attr("text", "none here"),
+                    );
+                }
+            }
+        });
+        (conn, events)
+    }
+
+    /// A machine that joins a site uses its links no more: the Node then says so in the
+    /// machine's identity, and a running session with a linked computer ends.
+    #[test]
+    fn joining_a_site_ends_the_sessions_of_linked_computers() {
+        use std::io::Read as _;
+        let (conn, events) = node_with_nothing();
+        let fp = "ab".repeat(32);
+        let identity = |on: &str| {
+            let pair = Element::new("pair").with_attr("fp", &fp);
+            Element::new("identity")
+                .with_attr("device_key", &b64(&[7u8; 32]))
+                .with_attr("state", "none")
+                .with_child(Element::new("pairs").with_attr("on", on).with_child(pair))
+        };
+        let e = Enrollment::via_node(conn.clone(), &identity("true"), events).unwrap();
+        assert_eq!(e.pairs().len(), 1);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (session, _) = l.accept().unwrap();
+        let lease = e.pair_lease(&fp);
+        lease.track(&session);
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        assert!(peer.read(&mut [0u8; 1]).is_err(), "open while linked");
+        conn.event(identity("false"));
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "ended");
+        assert!(e.pairs().is_empty());
+    }
+
+    /// A Node that switches to another site: the sessions with the old site's machines end.
+    /// No revocation list could end them later: the new site's says nothing of them.
+    #[test]
+    fn switching_sites_ends_the_old_sites_sessions() {
+        use crate::trust::pki::{Ca, KeyFile};
+        use std::io::Read as _;
+        let (conn, events) = node_with_nothing();
+        let dev = KeyFile::generate().unwrap();
+        let (a, b) = (
+            Ca::from_key(KeyFile::generate().unwrap()).unwrap(),
+            Ca::from_key(KeyFile::generate().unwrap()).unwrap(),
+        );
+        let identity = |ca: &Ca| {
+            let (cert, _) = ca.issue(&dev.spki(), "Booth", "app").unwrap();
+            Element::new("identity")
+                .with_attr("device_key", &b64(&dev.public))
+                .with_attr("state", "enrolled")
+                .with_attr("cert", &b64(&cert))
+                .with_attr("ca", &b64(&ca.cert_der()))
+        };
+        let e = Enrollment::via_node(conn.clone(), &identity(&a), events).unwrap();
+        let peer_key = KeyFile::generate().unwrap();
+        let (peer_cert, _) = a.issue(&peer_key.spki(), "Cam", "output").unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (session, _) = l.accept().unwrap();
+        e.track_session(&peer_cert, &session, false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        assert!(peer.read(&mut [0u8; 1]).is_err(), "open in its site");
+        conn.event(identity(&b));
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "ended");
+        // (The new site's identity is taken on right after the old sessions end.)
+        let until = Instant::now() + Duration::from_secs(5);
+        while e.creds().unwrap().anchor.ca_der != b.cert_der() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.creds().unwrap().anchor.ca_der, b.cert_der());
     }
 
     /// The Node's error answers keep their kind, code and text; a request without an answer

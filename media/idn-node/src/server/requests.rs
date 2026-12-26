@@ -4,6 +4,7 @@
 
 use super::operations::{OPERATIONS, ProgramAccess as Access, ProgramDoor};
 use super::*;
+use crate::asker::Asker;
 use Access::{AdminWhileApproving, ApprovedLinking, ApprovedPanel, Open};
 use std::sync::LazyLock;
 
@@ -123,6 +124,16 @@ impl NodeCore {
         Ok(())
     }
 
+    /// Whose program `cid` is, for the paths its requests name ([`crate::asker`]).
+    pub(super) fn asker(&self, cid: u64) -> Asker {
+        let clients = self.clients.lock_ok();
+        let Some(c) = clients.get(&cid) else {
+            return Asker::Other(None);
+        };
+        let own = c.admin || c.owner.as_ref().is_some_and(crate::ipc::is_this_account);
+        Asker::of(own, c.owner.clone())
+    }
+
     pub(super) fn req_media(&self, rq: &Req<'_>) -> Element {
         let mut e = self.media.element().with_attr("id", &rq.id);
         if let Some(c) = &self.member.read_ok().channel {
@@ -161,7 +172,7 @@ impl NodeCore {
     /// ([`idn_open_protocol::node::folders`]).
     pub(super) fn req_folders(&self, rq: &Req<'_>) -> Element {
         let told = idn_open_protocol::node::folders::from_element(rq.m);
-        match self.cloud().told(told) {
+        match self.cloud().told(told, &self.asker(rq.cid)) {
             Ok(()) => {
                 self.hand_over_folders();
                 rq.ok()
@@ -178,7 +189,10 @@ impl NodeCore {
         else {
             return rq.error(Code::BadRequest, "json: not JSON");
         };
-        match self.cloud().here_asked(&v, self.in_site()) {
+        match self
+            .cloud()
+            .here_asked(&v, self.in_site(), &self.asker(rq.cid))
+        {
             Ok(r) => rq.ok().with_attr("json", &r.to_string()),
             Err(e) => rq.refused(e),
         }
@@ -195,8 +209,10 @@ impl NodeCore {
             _ => return rq.error(Code::BadRequest, "path or file: a file of the media folder"),
         };
         // An archived library item: its bytes are in the library's bucket, not here; it
-        // is restored first (`archive_restore`), then sent.
-        if !path.exists()
+        // is restored first (`archive_restore`), then sent. (Not looked for on another
+        // computer: the machine's own account signed in to it.)
+        if !idn_common::fsutil::on_network(&path)
+            && !path.exists()
             && let Some(rel) = idn_library::index::rel(&dir, &path)
             && let Some(ix) = self.media.index()
             && let Some(id) = ix.id_of(&rel)

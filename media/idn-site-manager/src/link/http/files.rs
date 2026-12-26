@@ -48,7 +48,8 @@ pub(super) async fn file_put(
     }
 }
 
-/// `GET /api/files`: [`ops::files_list`], `[{id, name, size, sha256, from, time_ms}]`.
+/// `GET /api/files`: [`ops::files_list`], `[{id, name, size, sha256, from, time_ms,
+/// waiting?}]`.
 pub(super) async fn files_list(State(app): State<App>, h: HeaderMap) -> Response {
     if let Err(e) = require(&app, &h, link_needs("GET", "files")) {
         return e;

@@ -13,9 +13,6 @@ idn-open-protocol = { path = "../../core/idn-open-protocol" }
 # Sound cards: WASAPI on Windows, CoreAudio on macOS, ALSA on Linux (JACK and ASIO
 # behind features).
 cpal = "0.18"
-# AES67's sockets: multicast on a chosen interface, shared ports, DSCP (the version the
-# core library already uses).
-socket2 = { version = "0.6.5", features = ["all"] }
 idn-dsp = { path = "../../core/idn-dsp" }
 # Real-time priority for the audio threads (Windows' low-latency mode).
 idn-common = { path = "../../core/idn-common" }

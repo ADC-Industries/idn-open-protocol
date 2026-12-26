@@ -5,6 +5,12 @@
 /// the desk and on a phone.
 pub use idn_iem::levels::gain as db;
 
+use idn_common::sync::LockOk as _;
+use idn_iem::levels::METER_SAMPLE_MAX;
+use realfft::{RealFftPlanner, RealToComplex};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
 /// A gain (or level) to decibels, −144 for silence.
 pub fn to_db(v: f32) -> f32 {
     if v <= 1e-7 {
@@ -563,60 +569,34 @@ impl DeEss {
     }
 }
 
-/// An in-place radix-2 FFT of `re`/`im` (length a power of two).
-pub fn fft(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let a = -2.0 * std::f32::consts::PI / len as f32;
-        let (wr, wi) = (a.cos(), a.sin());
-        for start in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0f32, 0.0f32);
-            for k in 0..len / 2 {
-                let (u, v) = (start + k, start + k + len / 2);
-                let tr = re[v] * cr - im[v] * ci;
-                let ti = re[v] * ci + im[v] * cr;
-                re[v] = re[u] - tr;
-                im[v] = im[u] - ti;
-                re[u] += tr;
-                im[u] += ti;
-                let nr = cr * wr - ci * wi;
-                ci = cr * wi + ci * wr;
-                cr = nr;
-            }
-        }
-        len <<= 1;
-    }
+/// The FFT of `n` real samples, planned once for each length.
+pub(crate) fn real_fft(n: usize) -> Arc<dyn RealToComplex<f32>> {
+    static PLANS: Mutex<BTreeMap<usize, Arc<dyn RealToComplex<f32>>>> = Mutex::new(BTreeMap::new());
+    PLANS
+        .lock_ok()
+        .entry(n)
+        .or_insert_with(|| RealFftPlanner::<f32>::new().plan_fft_forward(n))
+        .clone()
 }
 
-/// The spectrum of `x` (a power-of-two length, at `rate`) in `bands` bands spaced
+/// The spectrum of `x` (at `rate`) in `bands` bands spaced
 /// evenly in log frequency from 20 Hz to 20 kHz: each band's level in dBFS (a full-scale
 /// sine reads 0), from a Hann-windowed FFT.
 pub fn spectrum(x: &[f32], rate: f32, bands: usize) -> Vec<f32> {
     let n = x.len();
-    let mut re: Vec<f32> = x
+    let mut windowed: Vec<f32> = x
         .iter()
         .enumerate()
         .map(|(i, v)| v * (0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / n as f32).cos()))
         .collect();
-    let mut im = vec![0.0; n];
-    fft(&mut re, &mut im);
+    let fft = real_fft(n);
+    let mut bins = fft.make_output_vec();
+    fft.process(&mut windowed, &mut bins)
+        .expect("lengths from the plan");
     // The Hann window's gain (0.5) and the half spectrum (×2) cancel: |X| / (n/4) per sine.
-    let mag: Vec<f32> = (0..n / 2)
-        .map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt() / (n as f32 / 4.0))
+    let mag: Vec<f32> = bins[..n / 2]
+        .iter()
+        .map(|c| c.norm_sqr().sqrt() / (n as f32 / 4.0))
         .collect();
     let bin = rate / n as f32;
     (0..bands)
@@ -686,6 +666,28 @@ mod loudness_tests {
     }
 }
 
+/// The largest sample of `samples` (without its sign) and the sum of their squares, in one
+/// pass over groups of eight, which the compiler turns into vector code (one sample after
+/// another, it may not reorder the sum). A sample that is no number is passed over by the
+/// peak.
+#[allow(clippy::needless_range_loop)] // three parallel lists of eight
+fn peak_and_power(samples: &[f32]) -> (f32, f32) {
+    let (mut peaks, mut sums) = ([0f32; 8], [0f32; 8]);
+    let (groups, rest) = samples.as_chunks::<8>();
+    for g in groups {
+        for k in 0..8 {
+            let a = g[k].abs();
+            peaks[k] = if a > peaks[k] { a } else { peaks[k] };
+            sums[k] += g[k] * g[k];
+        }
+    }
+    let peak = peaks.iter().fold(0f32, |m, v| m.max(*v));
+    (
+        rest.iter().fold(peak, |m, v| m.max(v.abs())),
+        sums.iter().sum::<f32>() + rest.iter().map(|v| v * v).sum::<f32>(),
+    )
+}
+
 /// A meter: peak (held for 1.5 s) and RMS over the last ~300 ms, as levels (not dB).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Meter {
@@ -699,8 +701,12 @@ pub struct Meter {
 impl Meter {
     /// Takes a block of `samples` (duration `secs`).
     pub fn take(&mut self, samples: &[f32], secs: f32) {
-        let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let sq = samples.iter().map(|v| v * v).sum::<f32>() / samples.len().max(1) as f32;
+        let (peak, power) = peak_and_power(samples);
+        // (Once a block, not for each sample: one that is no number, or infinite, stayed in
+        // the meter for good.)
+        let peak = peak.min(METER_SAMPLE_MAX);
+        let sq = power / samples.len().max(1) as f32;
+        let sq = if sq.is_finite() { sq } else { 0.0 };
         let a = (secs / 0.3).min(1.0);
         self.ms += a * (sq - self.ms);
         self.rms = self.ms.sqrt();
@@ -766,6 +772,74 @@ mod tests {
         let notch = Filter::new(Shape::Notch, r, 1000.0, 0.0, 2.0);
         assert!(gain(&notch, 1000.0) < -30.0, "{}", gain(&notch, 1000.0));
         assert!(gain(&notch, 100.0).abs() < 0.3);
+    }
+
+    /// The peak and the power of a block are those taken one sample after another: the peak
+    /// exactly, the power but for its last digits, for blocks of any length.
+    #[test]
+    fn a_meter_reads_as_sample_by_sample() {
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        for n in [0usize, 1, 7, 8, 9, 44, 64, 96, 441, 1024] {
+            let hiss: Vec<f32> = (0..n).map(|_| noise()).collect();
+            let sine: Vec<f32> = (0..n).map(|k| (k as f32 * 0.13).sin() * 1e-4).collect();
+            // One loud sample in silence, wherever it is.
+            let mut click = vec![0.0f32; n];
+            if let Some(v) = click.last_mut() {
+                *v = -0.75;
+            }
+            for x in [hiss, sine, click, vec![0.0; n]] {
+                let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let power = x.iter().map(|v| v * v).sum::<f32>();
+                let (p, w) = peak_and_power(&x);
+                assert_eq!(p, peak, "{n}");
+                assert!((w - power).abs() <= power * 1e-4, "{n}: {w} {power}");
+            }
+        }
+        let (p, _) = peak_and_power(&[0.5, f32::NAN, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, f32::NAN]);
+        assert_eq!(p, 0.5, "what is no number isn't a peak");
+        // A meter over some blocks: the hold and the fall, and the level, as before.
+        let mut m = Meter::default();
+        let (mut held, mut held_for, mut ms) = (0f32, 0f32, 0f32);
+        let secs = 96.0 / 48_000.0;
+        for b in 0..2000 {
+            let loud = if b < 100 { 0.5 } else { 0.01 };
+            let x: Vec<f32> = (0..96).map(|_| noise() * loud).collect();
+            m.take(&x, secs);
+            let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            ms += secs / 0.3 * (x.iter().map(|v| v * v).sum::<f32>() / 96.0 - ms);
+            if peak >= held {
+                (held, held_for) = (peak, 0.0);
+            } else {
+                held_for += secs;
+                if held_for > 1.5 {
+                    held = (held * db(-20.0 * secs)).max(peak);
+                }
+            }
+            assert_eq!(m.peak, held, "block {b}");
+            assert!((to_db(m.rms) - to_db(ms.sqrt())).abs() < 0.001, "block {b}");
+        }
+    }
+
+    /// A block with samples that are no numbers doesn't stay in a meter: after it, quiet
+    /// sound reads as quiet.
+    #[test]
+    fn a_meter_falls_back_after_what_is_no_number() {
+        for bad in [f32::NAN, f32::INFINITY, 1e30] {
+            let mut m = Meter::default();
+            let mut x = [0.01f32; 96];
+            x[50] = bad;
+            m.take(&x, 0.002);
+            assert!(m.peak <= METER_SAMPLE_MAX && m.rms.is_finite(), "{bad}");
+            for _ in 0..5000 {
+                m.take(&[0.01; 96], 0.002);
+            }
+            assert!((to_db(m.peak) + 40.0).abs() < 0.1, "{bad}: {}", m.peak);
+            assert!((to_db(m.rms) + 40.0).abs() < 0.1, "{bad}: {}", m.rms);
+        }
     }
 
     #[test]

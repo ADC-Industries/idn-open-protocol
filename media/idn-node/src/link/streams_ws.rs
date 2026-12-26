@@ -3,7 +3,6 @@
 use crate::link::client::LinkClient;
 use crate::link::streams::*;
 use idn_link::stream;
-use std::io;
 
 /// The local API's `GET /streams/{service}` (idn-link.md §L.9.3): the service opened in
 /// `class`, then the WebSocket's binary messages carry the bytes both ways; a text message
@@ -19,15 +18,9 @@ pub async fn websocket(
     let mut st = match node.open_stream(&service, class).await {
         Ok(s) => s,
         Err(e) => {
-            let code = match e.kind() {
-                io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-                io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
-                io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
-                io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
-                io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            return crate::refused::axum(code, e);
+            let (status, code) = stream::http_refusal(&e);
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            return crate::refused::axum(status, code.why(e));
         }
     };
     ws.on_upgrade(move |socket| async move {

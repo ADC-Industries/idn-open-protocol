@@ -14,12 +14,23 @@ fn shown_cue(c: &crate::show::Cue) -> Value {
 }
 
 /// A cue read from the state and sent back: its addresses whole again, as in `own` (the cue
-/// it was), else as in any of the show's (one copied from another cue).
-pub(super) fn whole_cue(v: &mut Value, own: Option<&crate::show::Cue>, all: &[crate::show::Cue]) {
+/// it was, else the only one shown just so), else as in any of the show's (one copied from
+/// another cue). The error: an address that can't be told from another shown alike.
+pub(super) fn whole_cue(
+    v: &mut Value,
+    own: Option<&crate::show::Cue>,
+    all: &[crate::show::Cue],
+) -> Result<(), String> {
+    let own = own.or_else(|| {
+        let given = shown_cue(&crate::show::Cue::from_json(v).ok()?);
+        let mut same = all.iter().filter(|c| shown_cue(c) == given);
+        let first = same.next()?;
+        same.all(|c| c == first).then_some(first)
+    });
     if let Some(own) = own {
-        whole_addresses(v, &own.to_json());
+        whole_addresses(v, &own.to_json())?;
     }
-    whole_addresses(v, &all.iter().map(crate::show::Cue::to_json).collect());
+    whole_copies(v, &all.iter().map(crate::show::Cue::to_json).collect())
 }
 
 /// The shows saved by name (`shows.json`).
@@ -226,9 +237,9 @@ impl Service {
     /// addresses' secrets hidden, whole again as `was` has them. Each cue takes its own:
     /// the one it was read from (shown just so), else the one of its name, else the one in
     /// its place, so cues moved about keep their own stream keys, shown alike.
-    pub(super) fn whole_show(v: &mut Value, was: &crate::show::Show) {
+    pub(super) fn whole_show(v: &mut Value, was: &crate::show::Show) -> Result<(), String> {
         let Some(cues) = v.get_mut("cues").and_then(Value::as_array_mut) else {
-            return;
+            return Ok(());
         };
         let shown: Vec<Value> = was.cues.iter().map(shown_cue).collect();
         let given: Vec<Option<crate::show::Cue>> = cues
@@ -257,8 +268,9 @@ impl Service {
             }
         }
         for (cue, own) in cues.iter_mut().zip(own) {
-            whole_cue(cue, own.map(|k| &was.cues[k]), &was.cues);
+            whole_cue(cue, own.map(|k| &was.cues[k]), &was.cues)?;
         }
+        Ok(())
     }
 
     /// The show changed: the clients' long poll answers.
@@ -267,9 +279,9 @@ impl Service {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A cue's switcher command: `input` or `camera` given by label become the `id`, and
-    /// that input's number in their own place too (`monitor_solo` and `iso_add` take it as
-    /// `input`: they failed with "input: a number").
+    /// A cue's switcher command: an `input` or `camera` given by label becomes that input's
+    /// number, in its own place where the command has that field (`monitor_solo`, `iso_add`,
+    /// `stinger`), else as the `id`.
     pub(super) fn run_switcher_action(&self, command: &str, mut body: Value) -> Result<(), String> {
         for key in ["input", "camera"] {
             if let Some(label) = body[key].as_str().map(str::to_owned) {
@@ -277,8 +289,14 @@ impl Service {
                     .sw
                     .input_by_label(&label)
                     .ok_or(format!("no input {label:?}"))?;
-                body["id"] = json!(id);
-                body[key] = json!(id);
+                if checked::takes(command, key) {
+                    body[key] = json!(id);
+                } else if checked::takes_input(command) {
+                    if let Some(b) = body.as_object_mut() {
+                        b.remove(key);
+                    }
+                    body["id"] = json!(id);
+                }
             }
         }
         // (Checked when the show is read too; again here, for a show from before.)

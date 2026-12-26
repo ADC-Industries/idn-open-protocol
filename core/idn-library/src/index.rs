@@ -23,7 +23,7 @@
 pub(crate) mod cbor;
 mod journal;
 mod set_map;
-mod shared;
+pub(crate) mod shared;
 
 pub(crate) use journal::FolderNow;
 pub use journal::{JOURNAL_FILE, OLD_JOURNAL_FILE};
@@ -40,6 +40,7 @@ use std::time::UNIX_EPOCH;
 mod aside;
 mod expected;
 mod forms;
+pub(crate) mod reach;
 mod scan;
 mod store;
 mod trash;
@@ -48,9 +49,11 @@ pub use expected::ExpectedBack;
 pub(crate) use expected::in_recording;
 pub use forms::Stamped;
 use forms::*;
-pub(crate) use scan::{Checked, END_BYTES, EndsOf, Righted, sha256_paced};
-pub use scan::{Look, look, sha256_of, sha256_of_until};
+pub(crate) use scan::look_until;
+pub(crate) use scan::{Checked, END_BYTES, EndsOf, Righted};
+pub use scan::{Look, look, sha256_of, sha256_of_until, sha256_paced};
 pub use trash::PROTECTED;
+pub(crate) use trash::is_object_of;
 pub(crate) use trash::protected_refusal;
 
 /// The index's file in the library's [`META_DIR`].
@@ -182,6 +185,9 @@ pub(crate) struct Unneeded {
     /// Where it is: deleted there, wherever the archive is kept by then. `None`: noted while
     /// the library had no archive set; it is where the next one set is.
     pub(crate) place: Option<ObjectPlace>,
+    /// The item it was being sent for, whose file was still here then: deleted only while
+    /// that item has its bytes elsewhere ([`Index::has_its_bytes`]).
+    pub(crate) item: Option<String>,
 }
 
 impl Unneeded {
@@ -193,6 +199,9 @@ impl Unneeded {
 
     fn to_json(&self) -> Value {
         let mut v = json!({"key": self.key});
+        if let Some(id) = &self.item {
+            v["item"] = json!(id);
+        }
         if let Some((location, folder)) = &self.place {
             v["location"] = json!(location);
             v["folder"] = json!(folder);
@@ -208,6 +217,7 @@ impl Unneeded {
         Some(Unneeded {
             key: v["key"].as_str().filter(|k| !k.is_empty())?.to_owned(),
             place,
+            item: v["item"].as_str().map(str::to_owned),
         })
     }
 }
@@ -219,6 +229,9 @@ pub struct Protected {
     pub by: String,
     /// When (Unix seconds).
     pub at: u64,
+    /// The machine's key fingerprint ("" the library's machine) and the user, as asked over
+    /// the site: who else than an administrator may unprotect it (`None`: nobody).
+    pub(crate) who: Option<(String, String)>,
 }
 
 /// A font's names as its file gives them.
@@ -335,6 +348,10 @@ pub struct Root {
     /// Its items, sets and aliases kept in the share's own `.library/`, so every server
     /// indexing it sees the same ids.
     pub shared_index: bool,
+    /// The mount point it was under when last seen there (`None`: on the system's own disk,
+    /// or not known): with nothing mounted there now, the folder isn't the share
+    /// ([`Root::there`]).
+    pub mount: Option<PathBuf>,
 }
 
 /// At most this many bytes of a holder's data on an item…
@@ -459,6 +476,9 @@ pub struct Change {
     /// More about it, as fields beside `seq`, `kind` and `id` on the feed (`merged`:
     /// `{"into"}`; `set_changed`: `{"what", "rev", …}`).
     pub detail: Option<Value>,
+    /// Who could see the set then (`set_changed` only; `None`: anyone): by these an event
+    /// of a set that is gone now is shown or not.
+    pub(crate) rights: Option<Rights>,
 }
 
 /// A title's most characters ([`Index::set_info`]).
@@ -493,6 +513,9 @@ pub struct Index {
     pub(crate) trash_days: u64,
     /// The preview copies' settings (kept in the file only when not the defaults).
     pub(crate) previews: crate::proxy::Previews,
+    /// Switchers' recordings are left out of the library's cloud backup (kept in the file
+    /// only when they are).
+    pub(crate) switcher_recordings_out: bool,
     /// Items whose files a look found gone, with when (Unix seconds), oldest first: one
     /// whose file comes back is that item again ([`GONE_KEPT_S`]). The flag: an item of a
     /// copy of the library, put here to come back with its file
@@ -504,8 +527,17 @@ pub struct Index {
     /// Folders indexed in place (a NAS share), by name, with their switches: their
     /// items' paths `@NAME/…`.
     pub(crate) roots: BTreeMap<String, Root>,
+    /// Those that didn't answer when last asked ([`reach::ask`]), those that weren't mounted
+    /// then, and those whose own index is gone or can't be read: left as they are
+    /// ([`Index::out`]; not kept in the file).
+    pub(crate) silent: BTreeSet<String>,
+    pub(crate) unmounted: BTreeSet<String>,
+    pub(crate) lost: BTreeMap<String, reach::Lost>,
     /// The library's folders as last looked at (not kept in the file).
     pub(crate) folders: Vec<String>,
+    /// The paths of the files still being written by their recorder, as last looked at
+    /// ([`crate::recording::path_growing`]; not kept in the file).
+    pub(crate) growing: BTreeSet<String>,
     /// Path → ids and SHA-256 → ids, kept with `items` (through [`Index::put`] and
     /// [`Index::take`]) so a lookup doesn't scan every item (not kept in
     /// the file).
@@ -525,6 +557,15 @@ pub struct Index {
     pub(crate) written: std::cell::RefCell<journal::Written>,
     /// What this server knows of the shares whose index is kept on them ([`shared`]).
     pub(crate) shares: std::cell::RefCell<BTreeMap<String, shared::ShareState>>,
+    /// What the library's own files kept for a share ([`Index::owe`]) has reached the share
+    /// since the last save: those files are to be written again, without it.
+    pub(crate) owed_paid: std::cell::Cell<bool>,
+    /// Files and folders copied to another disk for the change being made now
+    /// ([`Index::with_copies`]).
+    pub(crate) copies: std::cell::RefCell<Vec<crate::copies::Copied>>,
+    /// Those are read and written by the library's server with this index let go
+    /// ([`Index::begin_reads`]), not as part of a change or a save.
+    pub(crate) shares_apart: bool,
     /// Items the files record as not held here (written by older versions: their bytes
     /// were elsewhere), left out as the files were read; gone from them at the next write
     /// (not kept in the file).
@@ -535,6 +576,8 @@ pub struct Index {
     /// Every set event after this place is in `set_events` (the place at the open, or of
     /// the last one let go of).
     pub(crate) set_events_from: u64,
+    /// Set once the library closes: a walk or a copy of files under way ends.
+    pub(crate) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// An indexed folder's name ([`Index::add_root`]): 1–32 letters, digits, `-`, `_`.
@@ -665,6 +708,12 @@ pub fn readable_index(dir: &Path) -> io::Result<String> {
         e["files"] = json!(files);
     }
     serde_json::to_string_pretty(&v).map_err(io::Error::other)
+}
+
+/// Whether the library whose [`readable_index`] is `text` leaves switchers' recordings out
+/// of its cloud backup ([`Index::backup_switcher_recordings`] off).
+pub fn switcher_recordings_left_out(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|v| v["backup_switcher_recordings"] == false)
 }
 
 /// What an indexed folder read-only to the library is refused with.

@@ -15,6 +15,9 @@ pub struct SetAside {
     pub moved: u64,
 }
 
+/// The newest recordings held against their files at a start, at most.
+const LAST_CHECKED: usize = 500;
+
 impl Hub {
     /// At the start, once the hub and its hooks are made: what waited for the store at the
     /// last stop is written, files without an entry are listed or set aside, and SOS alerts
@@ -22,13 +25,16 @@ impl Hub {
     pub(super) fn take_up(&self) -> std::io::Result<()> {
         // (No file's number given again, to a talk that would write over it: whether the
         // files can be looked through now or not.)
-        for (id, _) in record::files(&self.dir) {
-            self.store.numbers_after(id);
+        let files = record::try_files(&self.dir);
+        for (id, _) in files.iter().flatten() {
+            self.store.numbers_after(*id);
         }
         self.store.take_up_waiting();
-        match self.store.flush() {
-            Ok(()) => self.sort_files(),
-            // (A file's entry may be among what waits: none is judged now.)
+        // (A file's entry may be among what waits: none is judged then. Nor is it said that
+        // no sound is here with the folder not read: a waiting recording's only copy
+        // elsewhere may be kept by that.)
+        match self.store.flush().and(files) {
+            Ok(files) => self.sort_files(files),
             Err(e) => self.log(&format!("recordings' files not looked through: {e}")),
         }
         self.reopen_sos()
@@ -43,10 +49,10 @@ impl Hub {
     /// without either (an older database put back) is moved to `rec/unlisted/`, kept
     /// there for `keep_days`; one whose sound is in the site's bucket already (a stop came
     /// between the upload and the file's removal) is removed. With the entries not
-    /// readable, nothing is touched.
-    fn sort_files(&self) {
-        let files = record::files(&self.dir);
+    /// readable, nothing is touched; nor is a file that can't be read.
+    fn sort_files(&self, files: Vec<(u64, u64)>) {
         let (mut moved, mut listed, mut cut_short) = (0, 0, 0);
+        let mut kept = Vec::new();
         if files.is_empty() {
             self.store.no_sounds_here();
         } else {
@@ -63,14 +69,29 @@ impl Hub {
                         record::remove(&self.dir, id);
                     }
                     // (Its note left by a stop between the entry's write and its removal.)
-                    Some(_) => record::remove_note(&self.dir, id),
+                    Some(sent) => {
+                        record::remove_note(&self.dir, id);
+                        if !sent {
+                            kept.push(id);
+                        }
+                    }
                     None if bytes == 0 => record::remove(&self.dir, id),
                     None => {
-                        if let Some(t) = record::rebuilt(&self.dir, id) {
-                            cut_short += u64::from(t.cut_short);
-                            self.store.put_transmission_when_recorded(move || Some(t));
-                            listed += 1;
-                            continue;
+                        match record::rebuilt(&self.dir, id) {
+                            Ok(Some(t)) => {
+                                cut_short += u64::from(t.cut_short);
+                                self.store.put_transmission_when_recorded(move || Some(t));
+                                listed += 1;
+                                continue;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                self.log(&format!(
+                                    "recording {id} without an entry can't be read: left where it \
+                                     is ({e})"
+                                ));
+                                continue;
+                            }
                         }
                         match record::set_aside(&self.dir, id, now_ms()) {
                             Ok(Some(_)) => moved += 1,
@@ -81,6 +102,7 @@ impl Hub {
                 }
             }
         }
+        cut_short += self.find_cut_short(kept);
         record::remove_lone_notes(&self.dir);
         self.recorder.found_cut_short(cut_short);
         if listed > 0 {
@@ -107,6 +129,40 @@ impl Hub {
                 json!({"moved": moved, "files": files, "bytes": bytes}),
             );
         }
+    }
+
+    /// Of the recordings `ids` with a file here, those that ended in the last hour before
+    /// the stop held against their files: one that has fewer frames than its entry says (a
+    /// power cut took what the system hadn't put on the disk) is marked cut short, with
+    /// what there is. How many.
+    fn find_cut_short(&self, mut ids: Vec<u64>) -> u64 {
+        ids.sort_unstable();
+        let mut last = None;
+        let mut found = 0;
+        for id in ids.into_iter().rev().take(LAST_CHECKED) {
+            let Ok(Some(mut t)) = self.store.transmission(id) else {
+                continue;
+            };
+            if t.end_ms < *last.get_or_insert(t.end_ms) - 3_600_000 {
+                break;
+            }
+            let Ok((frames, end)) = record::measured(&self.dir, id) else {
+                continue;
+            };
+            if frames >= t.frames {
+                continue;
+            }
+            self.log(&format!(
+                "recording {id}: {frames} of its {} packets are in its file: marked cut short",
+                t.frames
+            ));
+            found += u64::from(!t.cut_short);
+            t.cut_short = true;
+            t.frames = frames;
+            t.end_ms = t.start_ms + i64::from(end);
+            let _ = self.store.put_transmission(&t);
+        }
+        found
     }
 
     /// The files without an entry set aside: how many there are.
@@ -167,9 +223,8 @@ impl Hub {
         match self.store.settings() {
             Ok(s) => {
                 self.settings_found(s);
-                Err(idn_common::err::other(
-                    "the site's settings could be read only now: look at them and save again",
-                ))
+                Err(Code::Conflict
+                    .io("the site's settings could be read only now: look at them and save again"))
             }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 self.store.keep_damaged_settings()
@@ -417,6 +472,35 @@ mod tests {
             assert!(record::path(&d, 5).exists() && !note.exists());
             assert_eq!(h.store.next_transmission().unwrap(), 6);
         }
+    }
+
+    /// A power cut took the end of a recording whose entry was written: the next start marks
+    /// it cut short with what its file has; one that is whole stays as it is, and so does
+    /// one from long before.
+    #[test]
+    fn a_recording_a_power_cut_shortened_is_marked() {
+        let d = TempDir::new("voice-power-cut");
+        let now = now_ms();
+        {
+            let s = store(&d);
+            let of = |id, end_ms, frames| Transmission {
+                frames,
+                ..entry(id, end_ms)
+            };
+            s.put_transmission(&of(1, now - 7_200_000, 50)).unwrap();
+            s.put_transmission(&of(2, now - 5_000, 1)).unwrap();
+            s.put_transmission(&of(3, now, 50)).unwrap();
+            s.flush().unwrap();
+        }
+        for id in [1, 2, 3] {
+            file(&d, id);
+        }
+        let h = hub(&d);
+        let t = |id| h.store.transmission(id).unwrap().unwrap();
+        assert_eq!((t(1).frames, t(1).cut_short), (50, false));
+        assert_eq!((t(2).frames, t(2).cut_short), (1, false));
+        assert_eq!((t(3).frames, t(3).cut_short), (1, true));
+        assert_eq!(h.recordings_cut_short(), 1);
     }
 
     /// The program was killed during a talk: its recording is listed cut short at the next

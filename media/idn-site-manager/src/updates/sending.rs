@@ -120,13 +120,15 @@ impl Updates {
     }
 
     /// Sends `r` to each of `to` (each checked first), [`sends_at_once`] at a time (a
-    /// thread each: 200 machines were 200 threads); their results in order.
+    /// thread each: 200 machines were 200 threads); their results in order. `downgrade`:
+    /// also where a newer one is installed (the machine refuses it otherwise).
     pub(super) fn send_all(
         &self,
         to: &[&Reach],
         r: &Release,
         token: &str,
         when: &str,
+        downgrade: bool,
         by: &str,
     ) -> Vec<SendResult> {
         let mut out = Vec::with_capacity(to.len());
@@ -141,7 +143,7 @@ impl Updates {
                 );
                 break;
             }
-            out.extend(self.send_some(some, r, token, when, by));
+            out.extend(self.send_some(some, r, token, when, downgrade, by));
         }
         out
     }
@@ -153,13 +155,16 @@ impl Updates {
         r: &Release,
         token: &str,
         when: &str,
+        downgrade: bool,
         by: &str,
     ) -> Vec<SendResult> {
         std::thread::scope(|s| {
             let running: Vec<_> = to
                 .iter()
                 .map(|(fp, ways, facts)| {
-                    let t = s.spawn(move || self.send_one(fp, ways, facts, r, token, when, by));
+                    let t = s.spawn(move || {
+                        self.send_one(fp, ways, facts, r, token, when, downgrade, by)
+                    });
                     (fp.clone(), t)
                 })
                 .collect();
@@ -189,6 +194,7 @@ impl Updates {
         r: &Release,
         token: &str,
         when: &str,
+        downgrade: bool,
         by: &str,
     ) -> Result<Via, String> {
         let (via, res) = match self.refusal(fp, facts, r) {
@@ -197,7 +203,7 @@ impl Updates {
                 // The way it last went out on with no answer, if any.
                 let mut unanswered_on = None;
                 let (way, tried) = crate::reach::deliver(ways, |w| {
-                    let t = w.send(fp, r, token, when, by);
+                    let t = w.send(fp, r, token, when, downgrade, by);
                     if matches!(t, Tried::NoAnswer { sent: true, .. }) {
                         unanswered_on = Some(w.name());
                     }

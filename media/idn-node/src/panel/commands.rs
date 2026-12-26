@@ -23,6 +23,25 @@ pub(super) const NOT_FROM_PROGRAMS: &[&str] = &[
     "site/forget",
 ];
 
+/// Why the table's rule `access` for a command doesn't let it, if it doesn't: from a session
+/// a program opened (`limited`), or on a machine its site `locked`.
+fn not_let(
+    access: Option<PanelAccess>,
+    limited: bool,
+    locked: impl FnOnce() -> bool,
+) -> Option<refused::Refusal> {
+    match access {
+        Some(PanelAccess::Full) if limited => Some(Code::NotAllowed.why(
+            "this panel was opened by a program: the site is changed from the IDN Node's own panel",
+        )),
+        Some(PanelAccess::Unlocked) if locked() => Some(
+            Code::SiteLocked
+                .why("this machine is locked by the site: change it from the Site Manager"),
+        ),
+        _ => None,
+    }
+}
+
 impl State {
     /// Operation `O` of the Node, asked with the JSON `body`.
     fn ask<O: Ask>(&self, body: &[u8]) -> Response {
@@ -47,17 +66,7 @@ impl State {
     /// Command `cmd` with its JSON `body`, from a session opened by a program (`limited`)
     /// or another, once the table's rule for it lets it.
     pub(super) fn command(&self, cmd: &str, body: &[u8], limited: bool) -> Response {
-        let no = match command_access(cmd) {
-            Some(PanelAccess::Full) if limited => Some(Code::NotAllowed.why(
-                "this panel was opened by a program: the site is changed from the IDN Node's own panel",
-            )),
-            Some(PanelAccess::Unlocked) if self.core.site_locked() => Some(
-                Code::SiteLocked
-                    .why("this machine is locked by the site: change it from the Site Manager"),
-            ),
-            _ => None,
-        };
-        if let Some(why) = no {
+        if let Some(why) = not_let(command_access(cmd), limited, || self.core.site_locked()) {
             return refused::http("403 Forbidden", why);
         }
         // (Before a route is kept: the Site Manager's commands of the same names go to the
@@ -181,6 +190,29 @@ impl State {
                 "404 Not Found",
                 Code::NotFound.why(format!("no command {cmd:?}")),
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session a program opened can't change the site, and a locked machine's screens and
+    /// drivers aren't changed by any session; the rest is let through.
+    #[test]
+    fn programs_and_a_locked_machine_are_refused_what_the_table_says() {
+        for cmd in COMMANDS {
+            let code = |limited, locked| {
+                not_let(command_access(cmd), limited, || locked).map(|no| no.code)
+            };
+            let site = NOT_FROM_PROGRAMS.contains(cmd);
+            let computer = matches!(*cmd, "vscreens" | "drivers/install");
+            assert_eq!(code(false, false), None, "{cmd}");
+            let from_program = site.then_some(Code::NotAllowed);
+            assert_eq!(code(true, false), from_program, "{cmd}");
+            let on_locked = computer.then_some(Code::SiteLocked);
+            assert_eq!(code(false, true), on_locked, "{cmd}");
         }
     }
 }

@@ -45,6 +45,10 @@ impl Worker {
         if from.is_none_or(|f| seq < f) {
             return;
         }
+        if sound && let Some(h) = m.held.as_mut() {
+            h.blocks.push(seq);
+            return;
+        }
         // The picture ring imported as a GPU buffer, the first time (S2).
         #[cfg(feature = "gpu")]
         if !sound
@@ -143,6 +147,22 @@ impl Worker {
             {
                 Some(sh) => self.machine_picture(sh),
                 None => self.stat(|s| s.video_dropped += 1),
+            }
+        }
+    }
+
+    /// Hands over the ring sound held at the hand-over once the connection's last block is
+    /// in, or was waited for long enough (`now`: whatever it waits for).
+    pub(super) fn release_ring_sound(&mut self, now: bool) {
+        let last = self.session.source.last_audio.as_ref().map(|a| a.timecode);
+        let Some(m) = self.session.machine.as_mut() else {
+            return;
+        };
+        let due = |h: &mut HeldSound| now || last == Some(h.after) || Instant::now() >= h.until;
+        if let Some(h) = m.held.take_if(due) {
+            let epoch = m.epoch;
+            for seq in h.blocks {
+                self.machine_item(epoch, true, seq);
             }
         }
     }

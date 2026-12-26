@@ -359,13 +359,13 @@ pub struct Surface {
 }
 
 impl Surface {
-    /// Connects the first MIDI input and output whose names contain `name` (any case) to
-    /// `console`.
     /// Whether it still reaches the surface (false once a send failed: open it again).
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
 
+    /// Connects the first MIDI input and output whose names contain `name` (any case) to
+    /// `console`. It holds the desk until it is dropped.
     pub fn start(console: Arc<Console>, name: &str) -> Result<Surface, String> {
         let want = name.to_lowercase();
         let midi_in = midir::MidiInput::new("IDN Mixer").map_err(|e| e.to_string())?;

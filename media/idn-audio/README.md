@@ -76,9 +76,10 @@ Manager lists only routable receivers (through the machine's Node): `recv --rout
 a sound card, `mic` as a program (a virtual microphone); a plain `recv` doesn't appear
 there. `aes67 send` reports itself as a network device.
 
-A playback device that goes away (a USB interface unplugged) is opened again once it is
-back: tried after 3 s away, then less and less often (up to every 60 s); the status line
-says it is away meanwhile.
+A sound card that goes away (a USB interface unplugged), `recv`'s or `send`'s, is opened
+again once it is back: tried after 3 s away, then less and less often (up to every 60 s); the
+status line says it is away meanwhile. (`send --loopback` on Windows: only when the device
+also reported an error, as one that plays nothing gives no sound either.)
 
 ## Identify
 

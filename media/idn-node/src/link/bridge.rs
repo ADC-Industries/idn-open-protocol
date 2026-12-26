@@ -77,16 +77,74 @@ async fn until_stopped<T>(node: LinkClient, work: impl std::future::Future<Outpu
     }
 }
 
-/// Starts the endpoint; where it listens.
+/// The clients connecting to `l` served by `broker`, each until `node` is stopped; `open`:
+/// without a login (this machine's own).
+async fn take_clients(node: LinkClient, broker: Broker, l: tokio::net::TcpListener, open: bool) {
+    // One failed accept (a client reset before it was taken, too many open files) isn't
+    // the end of the broker: it stopped for good, the panel still saying it listened.
+    loop {
+        let (s, from) = match l.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                idn_open_protocol::log::log(&format!("mqtt: a connection not taken: {e}"));
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let b = broker.clone();
+        tokio::spawn(until_stopped(node.clone(), async move {
+            if open {
+                b.serve_open(s, from.to_string()).await
+            } else {
+                b.serve(s, from.to_string()).await
+            }
+        }));
+    }
+}
+
+/// `e` with what it is about in front.
+fn of(what: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
+/// `[mqtt] loopback` must be an address of this machine alone (`127.0.0.1:1883`,
+/// `[::1]:1883`, `localhost:1883`): who connects there gives no login. Any other is refused.
+/// (It was bound as written: `0.0.0.0:1883` let the whole network in.)
+pub(crate) fn check_loopback(addr: &str) -> io::Result<()> {
+    let ours = match addr.parse::<std::net::SocketAddr>() {
+        Ok(a) => a.ip().to_canonical().is_loopback(),
+        // (No other name: where it leads is for whoever answers for it to say.)
+        Err(_) => addr.rsplit_once(':').is_some_and(|(host, port)| {
+            host.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok()
+        }),
+    };
+    if ours {
+        return Ok(());
+    }
+    Err(idn_common::err::invalid_input(format!(
+        "[mqtt] loopback = {addr:?} must be an address of this machine only (127.0.0.1:PORT, \
+         [::1]:PORT or localhost:PORT), it asks for no login: for the network, use [mqtt] \
+         listen with a username and a password"
+    )))
+}
+
+/// Starts the endpoint; where it listens. An error says what couldn't be had (the database,
+/// or the address), and leaves nothing of the endpoint behind: it may be started again.
 pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<String> {
     let rt = crate::link::client::runtime();
     let _g = rt.enter();
-    let (broker, mut hooks) = Broker::open_as(&state.join("mqtt.redb"), Role::Local)?;
     let loopback = cfg
         .loopback
         .clone()
         .unwrap_or_else(|| default_loopback(state, node.sites().site_manager_beside()).into());
-    let l = rt.block_on(tokio::net::TcpListener::bind(&loopback))?;
+    check_loopback(&loopback)?;
+    let (broker, mut hooks) =
+        Broker::open_as(&state.join("mqtt.redb"), Role::Local).map_err(|e| of("mqtt.redb", e))?;
+    let l = rt
+        .block_on(tokio::net::TcpListener::bind(&loopback))
+        .map_err(|e| of(&loopback, e))?;
+    // (As bound, too: `localhost` is what the machine's hosts file makes of it.)
+    check_loopback(&l.local_addr()?.to_string())?;
     // Everything that can fail before anything runs (the loopback endpoint was
     // up and acknowledging messages nobody took on when the plant's then failed).
     let plant = match &cfg.listen {
@@ -96,55 +154,25 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
                     "[mqtt] listen needs a username and a password",
                 ));
             };
-            broker.set_user(u, p)?;
-            Some(rt.block_on(tokio::net::TcpListener::bind(addr))?)
+            // (The only one: a login the settings had before let its devices in for good.)
+            broker.only_login(u, p)?;
+            Some(
+                rt.block_on(tokio::net::TcpListener::bind(addr))
+                    .map_err(|e| of(addr, e))?,
+            )
         }
         None => None,
     };
-    let b = broker.clone();
-    let ending = node.clone();
-    rt.spawn(until_stopped(node.clone(), async move {
-        // One failed accept (a client reset before it was taken, too many open
-        // files) isn't the end of the broker: it stopped for good, the panel still
-        // saying it listened.
-        loop {
-            let (s, from) = match l.accept().await {
-                Ok(x) => x,
-                Err(e) => {
-                    idn_open_protocol::log::log(&format!("mqtt: a connection not taken: {e}"));
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    continue;
-                }
-            };
-            let (b, n) = (b.clone(), ending.clone());
-            tokio::spawn(until_stopped(n, async move {
-                b.serve_open(s, from.to_string()).await
-            }));
-        }
-    }));
+    rt.spawn(until_stopped(
+        node.clone(),
+        take_clients(node.clone(), broker.clone(), l, true),
+    ));
     // On the plant's network: with a login only.
     if let Some(l) = plant {
-        let b = broker.clone();
-        let ending = node.clone();
-        rt.spawn(until_stopped(node.clone(), async move {
-            // One failed accept (a client reset before it was taken, too many open
-            // files) isn't the end of the broker: it stopped for good, the panel still
-            // saying it listened.
-            loop {
-                let (s, from) = match l.accept().await {
-                    Ok(x) => x,
-                    Err(e) => {
-                        idn_open_protocol::log::log(&format!("mqtt: a connection not taken: {e}"));
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        continue;
-                    }
-                };
-                let (b, n) = (b.clone(), ending.clone());
-                tokio::spawn(until_stopped(n, async move {
-                    b.serve(s, from.to_string()).await
-                }));
-            }
-        }));
+        rt.spawn(until_stopped(
+            node.clone(),
+            take_clients(node.clone(), broker.clone(), l, false),
+        ));
     }
     let filters = if cfg.up.is_empty() {
         vec!["#".to_owned()]
@@ -293,6 +321,34 @@ mod tests {
             super::BESIDE_SITE_MANAGER,
             format!("127.0.0.1:{}", ports::NODE_MQTT_LOOPBACK)
         );
+    }
+
+    /// The endpoint without a login is on the machine's own addresses only.
+    #[test]
+    fn the_open_endpoint_is_on_loopback_only() {
+        for ok in [
+            "127.0.0.1:1883",
+            "127.0.0.2:1885",
+            "[::1]:1883",
+            "[::ffff:127.0.0.1]:1883",
+            "localhost:1883",
+        ] {
+            assert!(super::check_loopback(ok).is_ok(), "{ok}");
+        }
+        for no in [
+            "0.0.0.0:1883",
+            "[::]:1883",
+            "192.168.1.20:1883",
+            "[::ffff:192.168.1.20]:1883",
+            "localhost.example.org:1883",
+            "plant-pc:1883",
+            "localhost",
+            "localhost:mqtt",
+            "",
+        ] {
+            let e = super::check_loopback(no).expect_err(no);
+            assert!(e.to_string().contains("[mqtt] loopback"), "{no}: {e}");
+        }
     }
 
     /// The port suggested when the endpoint's is taken is another one (it said 1885 when

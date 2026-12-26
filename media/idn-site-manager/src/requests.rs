@@ -190,7 +190,8 @@ impl State {
         )
     }
 
-    /// `GET /release/PRODUCT/VERSION/PLATFORM` (`rest`): a piece of an update's package.
+    /// `GET /release/PRODUCT/VERSION/PLATFORM?offset&len` (`rest`): a piece of an update's
+    /// package, for the update's token (`Authorization: Bearer`, never in the address).
     fn get_release_piece(&self, r: &Request, rest: &str) -> Response {
         // `/release/PRODUCT/VERSION/PLATFORM`.
         let mut parts = rest.splitn(3, '/');
@@ -206,7 +207,7 @@ impl State {
             platform,
             num("offset"),
             num("len") as usize,
-            r.param("token").unwrap_or(""),
+            web::bearer(r).unwrap_or(""),
         ) {
             Ok(b) => Response::ok("application/octet-stream", b),
             Err(status) => Response::json_err(status, "no"),
@@ -502,11 +503,85 @@ fn crash_app(name: &str) -> String {
     rest.to_owned()
 }
 
+/// How long the matrix's levels are waited for, all machines together.
+const LEVELS_WAIT: Duration = Duration::from_millis(400);
+
+/// Threads that ask machines for their levels, shared by the Site Managers in this process:
+/// made as they are needed, at most [`Askers::MOST`], and ended [`Askers::IDLE`] after their
+/// last work. (Each machine had a new thread for each reading, several a second while
+/// someone looked.)
+struct Askers {
+    state: Mutex<Asking>,
+    work: std::sync::Condvar,
+}
+
+/// What an [`Askers`] has to do, and its threads: all, and those waiting for work.
+struct Asking {
+    jobs: VecDeque<Box<dyn FnOnce() + Send>>,
+    threads: usize,
+    waiting: usize,
+}
+
+impl Askers {
+    const MOST: usize = 32;
+    const IDLE: Duration = Duration::from_secs(10);
+
+    const fn new() -> Askers {
+        Askers {
+            state: Mutex::new(Asking {
+                jobs: VecDeque::new(),
+                threads: 0,
+                waiting: 0,
+            }),
+            work: std::sync::Condvar::new(),
+        }
+    }
+
+    /// `job` run by one of the threads, as soon as one is free.
+    fn run(&'static self, job: Box<dyn FnOnce() + Send>) {
+        let mut s = self.state.lock_ok();
+        s.jobs.push_back(job);
+        if s.waiting < s.jobs.len() && s.threads < Askers::MOST {
+            // (One that can't start: the others do its work; with none, the job waits for
+            // the next that can, its asker not beyond its own time.)
+            let started = std::thread::Builder::new()
+                .name("idn-site-levels".into())
+                .spawn(move || self.serve());
+            s.threads += usize::from(started.is_ok());
+        }
+        drop(s);
+        self.work.notify_one();
+    }
+
+    /// A thread's life: jobs as they come, until none came for [`Askers::IDLE`].
+    fn serve(&self) {
+        use idn_common::sync::CondvarOk as _;
+        let mut s = self.state.lock_ok();
+        loop {
+            if let Some(job) = s.jobs.pop_front() {
+                drop(s);
+                // (A job that panics doesn't take the thread out of the count.)
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                s = self.state.lock_ok();
+                continue;
+            }
+            s.waiting += 1;
+            let (g, late) = self.work.wait_timeout_ok(s, Askers::IDLE);
+            s = g;
+            s.waiting -= 1;
+            if late && s.jobs.is_empty() {
+                s.threads -= 1;
+                return;
+            }
+        }
+    }
+}
+
 /// The matrix's levels from every machine with transmitters (`{"tx": …}`), asked of each
-/// at once (0.4 s at most). One answer serves every page for 200 ms (two pages open asked
-/// every machine twice as often), and a machine that didn't answer in time is left out
-/// for 5 s (its asks piled up, a thread each). `dir`: the Site Manager's folder, whose
-/// answer this is (two Site Managers in one process never serve each other's).
+/// at once ([`Askers`]; [`LEVELS_WAIT`] at most). One answer serves every page for 200 ms
+/// (two pages open asked every machine twice as often), and a machine that didn't answer
+/// in time is left out for 5 s. `dir`: the Site Manager's folder, whose answer this is (two
+/// Site Managers in one process never serve each other's).
 pub(super) fn site_levels(a: &Authority, dir: &std::path::Path) -> String {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -544,46 +619,51 @@ pub(super) fn site_levels(a: &Authority, dir: &std::path::Path) -> String {
         .map(|r| r.fingerprint)
         .filter(|fp| !skip.contains(fp))
         .collect();
-    let ask = |a: &Authority, fp: &str| {
+    // Each asked within what is left of the wait (`None`: its turn came too late, nothing
+    // said of the machine), and whether it was slow.
+    let until = Instant::now() + LEVELS_WAIT;
+    let ask = move |a: &Authority, fp: &str| {
         let t0 = Instant::now();
-        let r = a.node_levels(fp, Duration::from_millis(400));
-        (r, t0.elapsed())
-    };
-    // The last machine asked on this thread, the others each on one of its own meanwhile
-    // (one thread fewer every 200 ms; none for a site of one).
-    let mine = fps.pop();
-    let asks: Vec<_> = fps
-        .into_iter()
-        .map(|fp| {
-            let a = a.clone();
-            // (How long it took measured in its own thread: joined after a slow one, a
-            // quick failure was taken for slow too.)
-            let h = std::thread::spawn({
-                let fp = fp.clone();
-                move || ask(&a, fp.as_str())
-            });
-            (fp, h)
+        let left = until.saturating_duration_since(t0);
+        (!left.is_zero()).then(|| {
+            let r = a.node_levels(fp, left);
+            // (Slow: no answer in the whole wait, or nearly. Not one asked late in it: it may
+            // only be a little slower.)
+            (r, left >= LEVELS_WAIT / 2 && t0.elapsed() >= left)
         })
-        .collect();
-    let here = mine.map(|fp| {
-        let r = ask(a, fp.as_str());
-        (fp, r)
-    });
+    };
+    static ASKERS: Askers = Askers::new();
+    // The last machine asked on this thread, the others by the askers meanwhile (none for a
+    // site of one).
+    let mine = fps.pop();
+    let (told, answers) = std::sync::mpsc::channel();
+    for fp in fps {
+        let (a, told) = (a.clone(), told.clone());
+        ASKERS.run(Box::new(move || {
+            let r = ask(&a, &fp);
+            let _ = told.send((fp, r));
+        }));
+    }
+    if let Some(fp) = mine {
+        let r = ask(a, &fp);
+        let _ = told.send((fp, r));
+    }
+    drop(told);
     let mut tx = serde_json::Map::new();
-    let answers = asks
-        .into_iter()
-        .map(|(fp, h)| (fp, h.join()))
-        .chain(here.map(|(fp, r)| (fp, Ok(r))));
-    for (fp, answer) in answers {
+    // (Every asker answers by the end of the wait, give or take; the moment more is for one
+    // that is late to say so.)
+    let end = until + Duration::from_millis(100);
+    while let Ok((fp, answer)) = answers.recv_timeout(end.saturating_duration_since(Instant::now()))
+    {
         match answer {
-            Ok((Ok(l), _)) => {
+            Some((Ok(l), _)) => {
                 if let serde_json::Value::Object(m) =
                     idn_open_protocol::node::meters::levels_json(&l)
                 {
                     tx.extend(m);
                 }
             }
-            Ok((Err(_), took)) if took >= Duration::from_millis(400) => {
+            Some((Err(_), true)) => {
                 SLOW.lock_ok()
                     .get_or_insert_with(HashMap::new)
                     .insert(fp, Instant::now());
@@ -604,6 +684,43 @@ pub(super) fn action_of(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    /// The askers run every job, several at once, on no more threads than they may have;
+    /// one that panics costs none.
+    #[test]
+    fn the_askers_do_every_job_on_a_few_threads() {
+        use super::Askers;
+        use idn_common::sync::LockOk as _;
+        use std::time::Duration;
+        static POOL: Askers = Askers::new();
+        let (told, heard) = std::sync::mpsc::channel();
+        for i in 0..Askers::MOST * 4 {
+            let told = told.clone();
+            POOL.run(Box::new(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                if i % 10 == 0 {
+                    panic!("a job's own (this test's)");
+                }
+                told.send(i).unwrap();
+            }));
+            assert!(POOL.state.lock_ok().threads <= Askers::MOST);
+        }
+        drop(told);
+        let mut got = Vec::new();
+        while let Ok(i) = heard.recv_timeout(Duration::from_secs(30)) {
+            got.push(i);
+        }
+        got.sort();
+        let want: Vec<usize> = (0..Askers::MOST * 4).filter(|i| i % 10 != 0).collect();
+        assert_eq!(got, want);
+        // The same threads take the next job.
+        let before = POOL.state.lock_ok().threads;
+        assert!((1..=Askers::MOST).contains(&before));
+        let (told, heard) = std::sync::mpsc::channel();
+        POOL.run(Box::new(move || told.send(()).unwrap()));
+        heard.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(POOL.state.lock_ok().threads <= Askers::MOST);
+    }
+
     #[test]
     fn a_crash_reports_program() {
         for (name, app) in [

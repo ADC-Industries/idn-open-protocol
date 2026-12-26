@@ -4,6 +4,7 @@
 use super::dns::name;
 use super::engine::{Config, Engine, Entry, Interfaces, Rules, Ttls};
 use super::{MDNS_GROUP, SERVICE};
+use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
@@ -102,11 +103,13 @@ fn entries(host: &HostInfo, sources: &[Published]) -> Vec<Entry> {
     sources.iter().map(|s| entry(host, s)).collect()
 }
 
+/// The first wait before a listing port held by another program is tried again, and the
+/// longest.
+const BIND_AGAIN: Duration = Duration::from_secs(2);
+const BIND_AGAIN_MOST: Duration = Duration::from_secs(30);
+
 /// Listing-port connections kept open at once; the oldest is closed beyond that.
 const MAX_LISTING_OPEN: usize = 64;
-
-/// How often a responder on every interface looks for new ones.
-const IFACE_SCAN: Duration = Duration::from_secs(5);
 
 /// Publishes sources on mDNS and serves the listing port until dropped. The host's
 /// address record is usually also owned by the system's mDNS responder, so it is
@@ -139,7 +142,6 @@ impl Responder {
                 shared_host: true,
                 repeats: 2,
                 reannounce: None,
-                rescan: IFACE_SCAN,
                 rules: Rules::SOURCES,
                 // As it always heard: every group the host joined (see the field).
                 own_groups_only: false,
@@ -150,9 +152,7 @@ impl Responder {
             entries(&host, &sources),
         )?;
         let sources = Arc::new(Mutex::new(sources));
-        let listing = serve_listing
-            .then(|| Listing::start(host.listing_port, sources.clone()))
-            .flatten();
+        let listing = serve_listing.then(|| Listing::start(host.listing_port, sources.clone()));
         let on_signal = crate::shutdown::register(engine.goodbye_hook());
         Ok(Responder {
             _on_signal: on_signal,
@@ -206,26 +206,43 @@ pub struct Listing {
 }
 
 impl Listing {
-    /// `None` when another NDI process on this host holds the port already (§5.2 says
-    /// every process listens; only one can): then that process lists its sources and
-    /// this one goes without, which is logged, not an error.
-    pub fn start(port: u16, sources: Arc<Mutex<Vec<Published>>>) -> Option<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
-            .and_then(|l| l.set_nonblocking(true).map(|_| l));
-        let listener = match listener {
-            Ok(l) => l,
+    /// Where another NDI process on this host holds the port already (§5.2 says every
+    /// process listens; only one can), that process lists its sources and this one goes
+    /// without, which is logged, not an error; the port is tried again until it is free.
+    /// (Tried once, a port let go later was served by nobody.)
+    pub fn start(port: u16, sources: Arc<Mutex<Vec<Published>>>) -> Self {
+        let bind = move || {
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+                .and_then(|l| l.set_nonblocking(true).map(|_| l))
+        };
+        let mut bound = match bind() {
+            Ok(l) => Some(l),
             Err(e) => {
                 crate::log::log(&format!(
                     "listing port {port} held by another program on this host ({e}): this \
-                     program's sources are found by mDNS and Discovery Servers, not by that port"
+                     program's sources are found by mDNS and Discovery Servers, not by that \
+                     port until it is free"
                 ));
-                return None;
+                None
             }
         };
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let (stop, sources) = (stop.clone(), sources.clone());
             std::thread::spawn(move || {
+                let mut pace = Backoff::new(BIND_AGAIN, BIND_AGAIN_MOST);
+                let listener = loop {
+                    if let Some(l) = bound.take() {
+                        break l;
+                    }
+                    if super::ds::sleep_or_stop(&stop, pace.next()) {
+                        return;
+                    }
+                    bound = bind().ok();
+                    if bound.is_some() {
+                        crate::log::log(&format!("listing port {port} is free now: served here"));
+                    }
+                };
                 // Connections are kept open after sending the list, as NDI hosts do, until
                 // the peer closes them (checked every second), at most MAX_LISTING_OPEN.
                 let mut open: std::collections::VecDeque<std::net::TcpStream> = Default::default();
@@ -256,10 +273,10 @@ impl Listing {
                 }
             })
         };
-        Some(Listing {
+        Listing {
             sources,
             _worker: idn_common::worker::Worker::from_parts(stop, thread),
-        })
+        }
     }
 
     /// Lists `p` (replacing a source of the same name).
@@ -299,6 +316,36 @@ mod tests {
     use super::super::dns::{self, RData, Record, TYPE_PTR, TYPE_SRV, TYPE_TXT, name_eq};
     use super::super::engine::{Host, HostPlace, PACKET_MOST, announcement};
     use super::*;
+
+    /// A listing port another program holds at the start is served once it is let go, with
+    /// the sources added meanwhile.
+    #[test]
+    fn a_held_listing_port_is_taken_once_free() {
+        let held = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let listing = Listing::start(port, Default::default());
+        listing.add(Published {
+            name: "HOST (Late)".into(),
+            port: 5961,
+            groups: vec!["public".into()],
+            routing: false,
+            idn_ext: None,
+        });
+        drop(held);
+        let mut doc = Vec::new();
+        idn_common::testing::wait_for("the listing", Duration::from_secs(20), || {
+            let Ok(mut c) = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+                return false;
+            };
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut b = [0u8; 4096];
+            let n = std::io::Read::read(&mut c, &mut b).unwrap_or(0);
+            doc = b[..n].to_vec();
+            n > 0
+        });
+        let doc = String::from_utf8_lossy(&doc);
+        assert!(doc.contains("HOST (Late)"), "{doc}");
+    }
 
     #[test]
     fn many_sources_are_split_into_packets_that_fit_the_mtu() {

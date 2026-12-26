@@ -34,7 +34,9 @@ mod versions;
 use playback::*;
 pub(super) use playback::{ExportMoves, own_settings, placed_again, start};
 use versions::*;
-pub(super) use versions::{places, stored, touch_moved, touch_turn, versions_on_list};
+pub(super) use versions::{
+    places, save_touches, stored, touch_moved, touch_turn, unwritten, versions_on_list,
+};
 
 /// Changes waiting for the writer, at most (more dropped and counted).
 const QUEUE: usize = 256;
@@ -42,6 +44,8 @@ const QUEUE: usize = 256;
 const IDLE: Duration = Duration::from_millis(20);
 /// The moves' file synced this often.
 const SYNC_EVERY: Duration = Duration::from_secs(1);
+/// The longest a recording's stop waits for its moves' writer.
+const WRITER_WAIT: Duration = Duration::from_secs(10);
 /// The playback looks at the soundcheck's place this often.
 const FOLLOW_EVERY: Duration = Duration::from_millis(10);
 /// A jump forward longer than this (seconds) is a locate: the moves' settings set whole.
@@ -53,6 +57,10 @@ const TOUCH_HOLD_MS: u64 = 1000;
 const BASE_MAX: u64 = 256 << 20;
 /// A touch into a mix version is written this often while it goes on.
 const VERSION_SAVE_EVERY: Duration = Duration::from_secs(5);
+/// Touches ended and waiting to be written, at most.
+const UNWRITTEN_MAX: usize = 64;
+/// A touch that couldn't be written is tried again this often.
+const TOUCH_AGAIN: Duration = Duration::from_secs(5);
 /// A recording still being made: its recorded moves looked at again this often.
 const GROWN_EVERY: Duration = Duration::from_secs(1);
 
@@ -163,6 +171,9 @@ pub(super) struct Moves {
     /// A touch's end and an edit list's ripple (§M.37) take turns here: a touch is never
     /// written where its moves were before a ripple moved them.
     touch_turn: Mutex<()>,
+    /// Touches ended, not written yet: those that couldn't be are tried again. Changed
+    /// only with `touch_turn` held.
+    unwritten: Mutex<Vec<Touch>>,
 }
 
 /// Where the moves of changes made now go: the recording's sample now (`None`: none).
@@ -263,10 +274,11 @@ impl Out {
         if self.kept.len() == self.saved {
             return;
         }
-        if let Some(Err(e)) = self.save.as_mut().map(|f| f(&self.kept)) {
-            self.failed(e);
+        match self.save.as_mut().map(|f| f(&self.kept)) {
+            // (Not taken for saved: tried again, also with the hand at rest.)
+            Some(Err(e)) => self.failed(e),
+            _ => self.saved = self.kept.len(),
         }
-        self.saved = self.kept.len();
     }
 }
 

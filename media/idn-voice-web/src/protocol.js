@@ -114,6 +114,116 @@ export function nextTalkNumber(n) {
   return n >= 0xffffffff || n < 0 || !Number.isInteger(n) ? 1 : n + 1;
 }
 
+/**
+ * The timings and limits a server sends in `hello.link`: the value used until it does, and
+ * the range one is kept within. (The server checks its own settings against the same.)
+ */
+export const LINK_SETTINGS = {
+  ping_s: { default: 10, least: 2, most: 300 },
+  idle_timeout_s: { default: 30, least: 20, most: 600 },
+  link_connect_ms: { default: 3_000, least: 500, most: 30_000 },
+  jitter_start_ms: { default: 200, least: 20, most: 5_000 },
+  jitter_max_ms: { default: 2_000, least: 20, most: 20_000 },
+  data_max_bytes: { default: 16_384, least: 1_024, most: 32_768 },
+  data_piece_bytes: { default: 4_096, least: 1_024, most: 16_384 },
+};
+
+/** `hello.link` before the first `hello`. */
+export function defaultLink() {
+  return Object.fromEntries(Object.entries(LINK_SETTINGS).map(([name, s]) => [name, s.default]));
+}
+
+/** `link` with what the server sent, each value it gave within its range; one that is no number changes nothing. */
+export function learnLink(link, given) {
+  const now = { ...link, ...given };
+  for (const [name, { least, most }] of Object.entries(LINK_SETTINGS)) {
+    const v = given[name];
+    now[name] = typeof v === 'number' && Number.isFinite(v) ? Math.min(most, Math.max(least, v)) : link[name];
+  }
+  return now;
+}
+
+/** A frame length of the server's: 10 or 20 ms (20 for any other). */
+export function frameMsOf(v) {
+  return v === 10 ? 10 : 20;
+}
+
+/** A `ping` is given this long for its answer at least, ms, whatever `link_connect_ms` says. */
+const PING_WAIT_LEAST_MS = 2_000;
+/** The least uplink a `ping` is given time for, bytes a second: one behind a held talk's burst waits for it to go out first. */
+const UPLINK_FLOOR = 4_000;
+/**
+ * What a message costs the uplink beyond its payload, bytes: the WebSocket's framing, the
+ * encryption's, and its part of the packets' own headers. (A voice packet is no larger than
+ * that: with the payload alone counted, a link still sending was given half the time it
+ * needed.)
+ */
+const OVERHEAD = 60;
+
+/** The time `bytes` take at the least uplink, ms. */
+const takes = (bytes) => (bytes * 1_000) / UPLINK_FLOOR;
+
+/**
+ * One connection's uplink: what was given to the socket, what of it the server is known to
+ * have, and when the rest is out at the latest. (Live talk goes out as it is spoken: little
+ * or nothing waits, so a link that dies under it is still noticed in seconds.) Times in ms.
+ */
+export class Uplink {
+  constructor(now) {
+    this._written = 0;
+    this._outBy = now;
+    /** The bytes up to the last `ping` answered, and when its answer came. */
+    this._confirmed = 0;
+    this._confirmedAt = now;
+  }
+
+  /** A message of `payload` bytes given to the socket. */
+  wrote(payload, now) {
+    const n = payload + OVERHEAD;
+    this._written += n;
+    this._outBy = Math.max(this._outBy, now) + takes(n);
+  }
+
+  /** A `ping` that goes `now`, behind all given so far. */
+  ping(now) {
+    return { at: now, bytes: this._written, outBy: Math.max(this._outBy, now) };
+  }
+
+  /** The answer to `ping` came: only what went after it is still on its way. */
+  pong(ping, now) {
+    this._confirmed = ping.bytes;
+    this._confirmedAt = now;
+    this._outBy = now + takes(this._written - ping.bytes);
+  }
+
+  /**
+   * When all that went ahead of the unanswered `ping` is out at the latest: counted again
+   * from the last answer that came after it went.
+   */
+  outBy(ping) {
+    if (ping.at > this._confirmedAt) return ping.outBy;
+    return this._confirmedAt + takes(Math.max(0, ping.bytes - this._confirmed));
+  }
+}
+
+/**
+ * When the oldest unanswered `ping` makes the link dead, ms: the wait after it went and what
+ * was ahead of it had the time to go out (`Uplink.outBy`), or after anything last came.
+ *
+ * What comes from the server meanwhile shows only that the way down works: it puts the
+ * time off, but never past three times the wait. (One frame heard after the ping switched
+ * the rule off, and a page whose uplink had died stayed `online`.)
+ * @param {{at: number, bytes: number, outBy: number}} ping `Uplink.ping`'s
+ * @param {Uplink} uplink
+ * @param {number} lastRecv when anything last came
+ * @param {number} connectMs `link_connect_ms`
+ */
+export function deadAt(ping, uplink, lastRecv, connectMs) {
+  const wait = Math.max(PING_WAIT_LEAST_MS, connectMs);
+  const out = Math.max(ping.at, uplink.outBy(ping));
+  return Math.min(Math.max(out, lastRecv) + wait, out + 3 * wait);
+}
+
 /** The longest wait between reconnect tries, ms. */
 export const BACKOFF_MAX_MS = 10_000;
 /**

@@ -5,6 +5,7 @@
 // (src/worklet.js), each channel at its own volume. Browser only; the client works
 // without it (control only).
 
+import { VoiceError } from './error.js';
 import { KIND_IEM, opusPacketDurationUs } from './protocol.js';
 
 /** A decoder idle this long is closed, ms. */
@@ -49,9 +50,7 @@ export async function awaitStarted(resumed, waitMs = 3000) {
   ]);
   clearTimeout(timer);
   if (!started) {
-    const e = new Error('the sound output is still locked: call this from a click or a key press');
-    e.code = 'audio-locked';
-    throw e;
+    throw new VoiceError('the sound output is still locked: call this from a click or a key press', 'audio-locked');
   }
 }
 

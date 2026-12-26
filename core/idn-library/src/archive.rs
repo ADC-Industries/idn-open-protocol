@@ -68,7 +68,7 @@ use crate::index::{self, Entry, ObjectPlace};
 use crate::server::LibraryServer;
 use deletes::{Elsewhere, Owing};
 use idn_common::sync::LockOk as _;
-use idn_rclone::place::{Place, Trouble, sign_in_refused, trouble};
+use idn_rclone::place::{Place, PutAs, Trouble, sign_in_refused, trouble};
 use idn_storage::Storage;
 use jobs::{JobError, Jobs};
 use location::LocationBucket;
@@ -79,7 +79,7 @@ use serde_json::{Value, json};
 pub use settings::ArchiveSettings;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -178,17 +178,42 @@ pub trait Bucket: Place {
     fn state(&self) -> Value {
         Value::Null
     }
-    /// How long a job waits after `bytes` more were sent (`up`) or fetched: what a speed
-    /// limit asks for.
-    fn owe(&self, up: bool, bytes: u64) -> Duration {
-        let _ = (up, bytes);
-        Duration::ZERO
+    /// [`Place::put`] for a job: within the speed limit, where the bucket has one, and given
+    /// up when `go_on` says no (asked while it waits for the limit too).
+    fn send(
+        &self,
+        path: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        go_on: &dyn Fn() -> bool,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        self.put(path, from, with, &mut |done, size| {
+            go_on() && moved(done, size)
+        })
     }
-    /// Kept while a job sends (`up`) or fetches: a limit is shared by those that do.
-    fn busy(&self, up: bool) -> Option<idn_storage::speed::Busy> {
-        let _ = up;
-        None
+    /// [`Place::fetch`] for a job, as [`Bucket::send`].
+    fn bring(
+        &self,
+        path: &str,
+        to: &Path,
+        go_on: &dyn Fn() -> bool,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<bool> {
+        self.fetch(path, to, &mut |done, size| go_on() && moved(done, size))
     }
+}
+
+/// Whether `e` is the disk here being full, or not to be written: nothing of the bucket's.
+/// (Taken for a bucket not answering, a restore was tried for ever, and held up those behind
+/// it.)
+pub(crate) fn no_room(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull
+            | io::ErrorKind::QuotaExceeded
+            | io::ErrorKind::ReadOnlyFilesystem
+    )
 }
 
 /// Whether a bucket call's error is the bucket not answering (no answer at all, or a
@@ -201,7 +226,8 @@ pub(crate) fn unreachable(e: &io::Error) -> bool {
     match idn_s3::refusal(e) {
         Some(_) => trouble(e) == Trouble::NotReached || sign_in_refused(e),
         None => {
-            e.kind() != io::ErrorKind::InvalidData
+            !no_room(e)
+                && e.kind() != io::ErrorKind::InvalidData
                 && !matches!(
                     trouble(e),
                     Trouble::Refused | Trouble::BadPath | Trouble::Stopped
@@ -432,6 +458,7 @@ impl LibraryServer {
             j.backoff = Duration::ZERO;
             // (Of the bucket before.)
             j.sending.clear();
+            j.last_error = None;
             // (The rule's first look a while after: not at every start.)
             j.rule_at.get_or_insert_with(Instant::now);
         }
@@ -442,11 +469,21 @@ impl LibraryServer {
             *w = Some(
                 std::thread::Builder::new()
                     .name("idn-library-archive".into())
-                    .spawn(move || jobs::worker(weak, stop))
+                    .spawn(move || {
+                        crate::server::kept_running("archive", &stop, || {
+                            jobs::worker(weak.clone(), stop.clone());
+                        });
+                    })
                     .map_err(|e| e.to_string())?,
             );
         }
         Ok(())
+    }
+
+    /// Settings of an archive that were refused, for `why`: the status's `last_error`, until
+    /// an archive is set.
+    pub fn archive_refused(&self, why: &str) {
+        self.archive.jobs.lock_ok().last_error = Some(format!("the archive's settings: {why}"));
     }
 
     /// The archive's settings as the library says them; `None`: no archive.
@@ -526,6 +563,21 @@ impl LibraryServer {
             .collect();
         out.sort();
         out
+    }
+
+    /// The archived recordings: each one's folder in the library, and the paths in it of its
+    /// files whose bytes are in the bucket (its sound files).
+    pub fn archived_recordings(&self) -> Vec<(String, Vec<String>)> {
+        self.index
+            .lock_ok()
+            .items()
+            .filter(|e| e.kind == crate::recording::KIND)
+            .filter_map(|e| {
+                let a = e.archived.as_ref()?;
+                let files = a.files.iter().map(|f| f.file.clone()).collect();
+                Some((e.path.clone(), files))
+            })
+            .collect()
     }
 
     /// Whether item `id` is archived.

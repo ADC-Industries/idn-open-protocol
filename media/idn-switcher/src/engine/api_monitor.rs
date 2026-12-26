@@ -169,57 +169,14 @@ impl Switcher {
             return Err("no routable receiver: the switcher needs the machine's IDN Node".into());
         }
         let delay = delay_ms.min(SOUND_DELAY_MOST as u32);
-        {
-            #[cfg(feature = "card")]
-            let mut card = self.shared.sound.card.lock_ok();
-            match &source {
-                #[cfg(feature = "card")]
-                AudioSource::Card { device, first } => {
-                    let latency = SOUND_BUFFER_MS + delay;
-                    match card.as_ref() {
-                        // The same card: only its delay changes.
-                        Some(c) if c.device == *device && c.first == *first => {
-                            c.lane.set_latency(latency)
-                        }
-                        _ => {
-                            let lane = |latency_ms| {
-                                self.shared.sound.mixer.lane(&LaneConfig {
-                                    latency_ms,
-                                    max_correction_ppm: 1000.0,
-                                    keep_start_level: true,
-                                    ..Default::default()
-                                })
-                            };
-                            // The new card opens before the old one stops: one that won't
-                            // open (unplugged, busy) leaves the working one playing and
-                            // the state naming it. Another pair of the same card stops it
-                            // first (a device may open only once) and is opened again if
-                            // the new pair fails.
-                            let same = card.as_ref().is_some_and(|c| c.device == *device);
-                            let before = card
-                                .take_if(|_| same)
-                                .map(|c| (c.device.clone(), c.first, c.lane.latency_ms()));
-                            let started =
-                                crate::card::CardIn::start(device.clone(), *first, lane(latency));
-                            match started {
-                                Ok(new) => *card = Some(new),
-                                Err(e) => {
-                                    if let Some((d, f, ms)) = before {
-                                        *card = crate::card::CardIn::start(d, f, lane(ms)).ok();
-                                    }
-                                    return Err(e);
-                                }
-                            }
-                        }
-                    }
-                }
-                #[cfg(not(feature = "card"))]
-                AudioSource::Card { .. } => return Err("built without sound cards".into()),
-                #[cfg(feature = "card")]
-                _ => *card = None,
-                #[cfg(not(feature = "card"))]
-                _ => {}
-            }
+        // (One change at a time, to its end: the card and the state name the same source.)
+        #[cfg(feature = "card")]
+        let _change = self.shared.sound.card_change.lock_ok();
+        #[cfg(feature = "card")]
+        self.program_card(&source, delay, crate::card::CardIn::start)?;
+        #[cfg(not(feature = "card"))]
+        if let AudioSource::Card { .. } = source {
+            return Err("built without sound cards".into());
         }
         self.edit(|s| {
             s.audio = source;
@@ -227,6 +184,70 @@ impl Switcher {
             s.delay_ms = delay;
             Ok(())
         })
+    }
+
+    /// The program's sound card as `source` needs it: opened with `open`, its delay
+    /// changed, or closed. The card's own lock is taken only to look and to swap, never
+    /// while a card opens or closes: the state reads the card's, and a card that hung on
+    /// opening held it up for every client. The caller holds `sound.card_change`.
+    #[cfg(feature = "card")]
+    pub(super) fn program_card(
+        &self,
+        source: &AudioSource,
+        delay: u32,
+        open: impl Fn(
+            Option<String>,
+            u16,
+            idn_open_protocol::audio::Lane,
+        ) -> Result<crate::card::CardIn, String>,
+    ) -> Result<(), String> {
+        let card = &self.shared.sound.card;
+        let AudioSource::Card { device, first } = source else {
+            let old = card.lock_ok().take();
+            drop(old);
+            return Ok(());
+        };
+        let latency = SOUND_BUFFER_MS + delay;
+        let lane = |latency_ms| {
+            self.shared.sound.mixer.lane(&LaneConfig {
+                latency_ms,
+                max_correction_ppm: 1000.0,
+                keep_start_level: true,
+                ..Default::default()
+            })
+        };
+        // The new card opens before the old one stops: one that won't open (unplugged,
+        // busy) leaves the working one playing and the state naming it. Another pair of
+        // the same card stops it first (a device may open only once) and is opened again
+        // if the new pair fails.
+        let same = {
+            let mut now = card.lock_ok();
+            if let Some(c) = now.as_ref()
+                && c.device == *device
+                && c.first == *first
+            {
+                // The same card: only its delay changes.
+                c.lane.set_latency(latency);
+                return Ok(());
+            }
+            now.take_if(|c| c.device == *device)
+        };
+        // (Closed here, with the lock free.)
+        let before = same.map(|c| (c.device.clone(), c.first, c.lane.latency_ms()));
+        match open(device.clone(), *first, lane(latency)) {
+            Ok(new) => {
+                let old = card.lock_ok().replace(new);
+                drop(old);
+                Ok(())
+            }
+            Err(e) => {
+                if let Some((d, f, ms)) = before {
+                    let back = open(d, f, lane(ms)).ok();
+                    *card.lock_ok() = back;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Whether the program takes a desk's feed by itself while one is routed to its pair

@@ -96,14 +96,22 @@ player, `media`, the gateways) builds with `default-features = false`, without t
 `capture` (screens and webcams as sources, remote sessions' keyboard and mouse,
 Wayland's screens: idn-input, wayland-client/-protocols, ashpd, tokio), `whep` (browser
 viewing and phone listening over WebRTC: str0m), `voice` (IDN Voice feeds: tungstenite).
-(`idn-open-protocol` itself still brings tokio and tungstenite: its QUIC transport and
-push channel.) `gpu` keeps decoded pictures on an application's GPU device; `sound` adds
+(`idn-open-protocol` itself still brings tokio: its QUIC transport.) `gpu` keeps decoded pictures on an application's GPU device; `sound` adds
 a screen's own sound (idn-audio). The `idn-codec` tool needs `capture`, `whep` and
 `voice`.
 
 `whep` is browser viewing over WebRTC (`idn view`) and, with `ViewerConfig::listen`,
 listening on phones (`idn listen`): named channels, sound only. It serves WHEP and a
 state, no page: the watching and listening pages (and the QR code) are the host program's.
+Without a password the viewer listens on this machine only (`ViewerConfig::bind`), shows no
+source that asks for encryption (`share_secured`) and answers no page of another origin
+(`origins`); each address has a part of the places only (`per_address`).
+
+`ingest` reads each kind of address as the one format it carries (SRT, RIST, UDP and TCP:
+MPEG-TS; RTMP: FLV). Its RTMP server is its own, and checks the app and the stream key before
+it takes anything. An SRT listener's `streamid` is compared by nothing, FFmpeg and SRT
+included: give it a `passphrase`; a listener with a `streamid` alone is refused
+(`ingest::listener_refused`).
 Browsers always get BT.709 SDR: a source in BT.601 or HDR is converted (HDR tone-mapped),
 its own H.264 decoded and encoded again for it instead of passed on.
 
@@ -130,8 +138,8 @@ player, `media`) never uses an encoder, GPL or not. Encoding uses the GPU's enco
 one CPU encoder that can be GPL is H.264's last fallback: OpenH264 (BSD) first, and
 libx264 only where the machine's own FFmpeg has it and there is neither a GPU H.264
 encoder nor OpenH264 (a Linux machine on its system FFmpeg, for site links and browser
-viewing: `Ffmpeg::cpu_h264`). libx264 is never shipped with IDN: the FFmpeg the release's
-Windows zip carries is BtbN's LGPL build with OpenH264, and on Linux it is the user's own
+viewing: `Ffmpeg::cpu_h264`). libx264 is never shipped with IDN: the FFmpeg the Windows
+build uses is BtbN's LGPL build with OpenH264, and on Linux it is the user's own
 library. x265 is never used (HEVC on the CPU is Kvazaar, BSD). Ubuntu's own FFmpeg is
 fine to build against and ship as the LGPL libraries.
 

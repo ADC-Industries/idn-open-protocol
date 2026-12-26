@@ -8,7 +8,7 @@
 // Without FFmpeg there are no files, streams or recordings: their parts go unused.
 #![cfg_attr(not(feature = "ffmpeg"), allow(dead_code, unused_imports))]
 
-use crate::address::{hide_addresses, hide_in_text, hide_password, whole_addresses};
+use crate::address::{hide_addresses, hide_in_text, hide_password, whole_addresses, whole_copies};
 use crate::frame::Frame;
 use crate::{
     AudioSource, Kind, SlideAction, Slideshow, Source, Switcher, SwitcherConfig, TimerAction,
@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod checked;
 mod commands;
-pub(crate) use commands::{ADMIN_NAMES, barred_from_cues};
+pub(crate) use commands::{ADMIN_NAMES, barred_from_cues, is_command};
 mod destinations;
 mod format;
 mod http;
@@ -43,7 +44,9 @@ mod files;
 mod kept_program;
 mod lifecycle;
 mod parsing;
+mod recordings;
 mod report;
+mod threads;
 mod under_way;
 use files::*;
 pub use parsing::parse_format;
@@ -118,9 +121,17 @@ struct Streams {
     roots: Vec<std::path::PathBuf>,
     /// The switcher's own files' folder ([`files_dir_in`]).
     own_files: std::path::PathBuf,
-    /// The folder recordings go in ([`files::recordings_dir`]); `None`: no home to have one
-    /// in.
+    /// The switcher's own folder for recordings ([`files::recordings_dir`]); `None`: no home
+    /// to have one in.
     recordings: Option<std::path::PathBuf>,
+    /// The library on this machine, and whether recordings go in it.
+    places: Mutex<recordings::Places>,
+    /// The look at the library's disk under way.
+    look: recordings::Look,
+    /// Says and takes away the marks of the recordings in the library.
+    marks: recordings::Marks,
+    /// The recordings under way, by id: where each one's file is.
+    recorded: Mutex<std::collections::BTreeMap<u64, recordings::Recorded>>,
     /// The switcher's typed events (§S.37), shared with the service.
     events: Arc<idn_web::problems::Events>,
     /// Each destination's counters and typed reason at the last look (§S.37): dropped
@@ -171,6 +182,9 @@ enum IsoTaps {
     Mix { _tap: idn_open_protocol::api::Tap },
 }
 
+/// Settings by input, by the name of the file they are kept in.
+type SettingsByFile = std::collections::BTreeMap<&'static str, serde_json::Map<String, Value>>;
+
 /// The switcher as a service ([`Service::start`]): the engine with its commands by name,
 /// its saved setup, show, files, streams and recordings, and the HTTP API's answers.
 pub struct Service {
@@ -213,6 +227,24 @@ pub struct Service {
     /// setting's field and the input's id: kept in their file as saved, tried again, and
     /// shown as a problem, until the input has that setting or it is set by a command.
     unapplied: Mutex<std::collections::BTreeMap<(&'static str, u32), Unapplied>>,
+    /// The settings by input of the setup loaded last, by their file, and the count of
+    /// setups ([`setup_gen`](Self::setup_gen)) they are of: taken from here, not from the
+    /// files, which a full disk may have kept as the last setup's.
+    loaded_settings: Mutex<(u64, SettingsByFile)>,
+    /// The setup that was being loaded when the switcher ended: its files and the last one's
+    /// are mixed, a problem until a setup is loaded or saved.
+    half_loaded: Mutex<Option<String>>,
+    /// Saved mixes that couldn't be made for a reason that isn't theirs, as saved: kept in
+    /// `mixes.json` for the next start.
+    unmade_mixes: Mutex<Vec<Value>>,
+    /// The saved shots that couldn't be made though their camera is here: said once.
+    shot_troubles: idn_common::log::Troubles,
+    /// The monitor's saved sound card that couldn't be opened: kept as saved and tried again
+    /// until a command sets another.
+    monitor_card: Mutex<Option<saved::CardWanted>>,
+    /// Held while the monitor's card is set or tried again. (Opening one can take seconds:
+    /// never waited for by the state.)
+    monitor_opening: Mutex<()>,
     /// Held while a command sets one of these settings or a saved one is tried again: one
     /// just cleared doesn't come back.
     applying: Mutex<()>,
@@ -256,8 +288,23 @@ pub struct Service {
     /// Typed failure events (§S.37): the push channel's, the Site Manager's log through
     /// the Node (rate-limited).
     events: Arc<idn_web::problems::Events>,
+    /// Its threads: stopped with it, and those that failed.
+    threads: threads::Threads,
     /// The failure watch's memory between rounds (§S.37).
     watcher: Mutex<problems::Watcher>,
+    /// How long [`Service::stop`] waits for the engine's end
+    /// ([`SwitcherConfig::stop_wait`]).
+    stop_wait: Duration,
+    /// A recording's file wasn't finished when it was closed ([`Streams::close`]).
+    left_unfinished: std::sync::atomic::AtomicBool,
+    /// It is being closed ([`Service::close`]): the push channels and the long polls end.
+    closing: std::sync::atomic::AtomicBool,
+    /// This process is the switcher's own program, which ends to start again with a new
+    /// format. A program that hosts the service is never ended by it.
+    own_program: std::sync::atomic::AtomicBool,
+    /// The engine hasn't ended while the service is there. (Last: its players, streams and
+    /// screens go before it.)
+    _alive: crate::engine::Alive,
 }
 
 /// A saved input still to be made: the input that holds its place, how it is kept, and why
@@ -334,12 +381,25 @@ struct UndoLog {
 
 /// Why a saved input whose making waits on the network isn't here, until it was tried.
 const NOT_ANSWERED: &str = "waiting for its address, or the site's library, to answer";
+/// The same of one made from a file whose disk doesn't answer.
+const DISK_NOT_ANSWERED: &str = "waiting for the disk its file is on to answer";
+
+/// How long the start, or a setup's load, waits for the files of one saved input to open;
+/// once one took longer, the next aren't waited for.
+const FILE_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the saved inputs still to be made are tried again.
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 
 /// Saved inputs that ask the site's library at once, at most.
 const LIBRARY_TRIES: usize = 4;
+/// Saved inputs whose files on this machine are opened at once, and how long one waits for
+/// its turn: those on a disk that hangs don't hold up the others for longer.
+const FILE_TRIES: usize = 4;
+const FILE_TURN: Duration = Duration::from_secs(10);
+
+/// How often a file that couldn't be saved is written again.
+const SAVE_AGAIN: Duration = Duration::from_secs(10);
 
 /// Steps kept each way.
 const UNDO_STEPS: usize = 100;
@@ -375,6 +435,8 @@ const MONITOR_FILE: &str = "monitor.json";
 const CHROMA_FILE: &str = "chroma.json";
 /// What the frame clock follows (`clock`).
 const CLOCK_FILE: &str = "clock.json";
+/// Where recordings go (`recordings`).
+const RECORDINGS_FILE: &str = "recordings.json";
 /// What each screen shows (idn-display §D.3).
 const SCREENS_FILE: &str = "screens.json";
 /// The show loaded, and the shows saved by name (§S.27).
@@ -406,6 +468,8 @@ const SETTING_FILES: &[&str] = &[
 ];
 /// The setup loaded last.
 const SETUP_CURRENT: &str = "setup-current.txt";
+/// The setup being loaded: there only while its files take the place of the last one's.
+const SETUP_LOADING: &str = "setup-loading.txt";
 /// The Planning Center personal access token (this machine only; never in the state).
 const PCO_FILE: &str = "planning-center.json";
 
@@ -443,6 +507,8 @@ struct Media {
     /// Lists (§S.18), by input: how each was made (for `sources.json`) and its player.
     #[cfg(feature = "ffmpeg")]
     lists: Mutex<std::collections::BTreeMap<u32, (Value, idn_ffmpeg::player::ListPlayer)>>,
+    /// The switcher is told to do without the IDN Node ([`ServiceConfig::no_node`]).
+    no_node: bool,
     /// Stream inputs (§S.22), by input: the address and its `idn-codec ingest`.
     streams_in: Mutex<std::collections::BTreeMap<u32, (String, crate::streams::StreamIn)>>,
     /// The file inputs that loop (kept with the setup, §S.28).
@@ -478,15 +544,20 @@ struct MediaFiles {
     trying: Arc<UnderWay<u32>>,
     /// Those of them that ask the site's library, [`LIBRARY_TRIES`] at most.
     asking: Arc<UnderWay<u32>>,
+    /// Those of them that open a file on this machine, [`FILE_TRIES`] at most.
+    opening: Arc<UnderWay<u32>>,
 }
 
 /// The starters built in (G6, §S.32).
 const STARTERS: &str = include_str!("../starters.json");
 
-/// How a program starts the switcher service ([`Service::start`]).
-#[derive(Clone)]
+/// How a program starts the switcher service ([`Service::start`]): the fields it needs, and
+/// `..Default::default()` for the rest.
+#[derive(Clone, Default)]
 pub struct ServiceConfig {
-    /// The engine's: name, format, HDR, outputs, GPU.
+    /// The engine's: name, format, HDR, outputs, GPU. The service sets some of its fields
+    /// itself: `rate` (see [`rate`](Self::rate)), `codec` and `out_codec`, and with a Node
+    /// `secure` and `node`.
     pub switcher: SwitcherConfig,
     /// Its folder (saved setup, shows, templates, setups); default the switcher's state
     /// folder (`idn_common::paths::program_dir("switcher")`). Two services running at once
@@ -495,8 +566,17 @@ pub struct ServiceConfig {
     /// Network sources taken as inputs at the start (before the saved setup is restored).
     pub inputs: Vec<String>,
     /// The machine's IDN Node: site encryption, the desks' feeds, the machine's rate.
+    /// `None`: the one in `switcher.node`, if any; with neither the outputs are sent
+    /// unencrypted, unless `switcher.secure` is given
+    /// ([`SecureConfig::refusing`](idn_open_protocol::secure::SecureConfig::refusing): no
+    /// receiver is taken until a start with the Node).
     pub node: Option<Arc<idn_open_protocol::node::Node>>,
-    /// Its own sound rate, else the machine's given, else asked of the Node, else 48 kHz.
+    /// Do without the machine's IDN Node (`--no-node`): the stream inputs' program, which
+    /// sends each stream as a source, sends it unencrypted. Off (the default): that
+    /// program connects to the Node by itself, and waits for it until it answers.
+    pub no_node: bool,
+    /// Its own sound rate, else the machine's given, else asked of the Node, else 48 kHz
+    /// (`switcher.rate` isn't used).
     pub rate: Option<u32>,
     pub machine_rate: Option<u32>,
     /// The folder recordings go in, made when missing; `None`: `Videos/IDN Recordings` in

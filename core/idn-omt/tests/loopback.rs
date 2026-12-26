@@ -175,9 +175,7 @@ fn a_quiet_audio_connection_stays() {
     let mut both_since: Option<Instant> = None;
     let mut k = 0i64;
     let end = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < end
-        && both_since.is_none_or(|t| t.elapsed() < Duration::from_secs(13))
-    {
+    while Instant::now() < end && both_since.is_none_or(|t| t.elapsed() < Duration::from_secs(13)) {
         let mut uyvy = to_uyvy(idn_open_protocol::shq::Fourcc::Shq2, &planes, None, w, h);
         tx.send_video(&mut uyvy, w, h, (10, 1), false, false, k * 1_000_000)
             .unwrap();
@@ -282,4 +280,54 @@ fn a_frame_cut_off_midway_ends_the_connection() {
     }
     assert!(gone, "still connected after {:?}", started.elapsed());
     drop(s);
+}
+
+/// A source serves 64 receivers, two connections each: one connection more is closed with
+/// nothing sent on it, and taken again once another has gone.
+#[test]
+fn the_connection_after_the_last_is_refused() {
+    use std::io::Read as _;
+    use std::net::TcpStream;
+    let tx = Sender::start(SenderConfig {
+        announce: false,
+        ..SenderConfig::new("Full test")
+    })
+    .unwrap();
+    // (One that says nothing for 10 s is let go: each asks for metadata.)
+    let hello = idn_omt::wire::Frame::metadata(idn_omt::wire::msg::SUBSCRIBE_METADATA, 0);
+    let connect = || {
+        let mut s = TcpStream::connect(("127.0.0.1", tx.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // (Refused already: the read tells.)
+        let _ = hello.write(&mut s, None);
+        s
+    };
+    let up = |n: usize| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while tx.connections() != n && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(tx.connections(), n);
+    };
+    let mut all: Vec<TcpStream> = (0..128).map(|_| connect()).collect();
+    up(128);
+    let mut one = [0u8; 1];
+    let got = connect().read(&mut one);
+    assert!(
+        match &got {
+            Ok(n) => *n == 0,
+            // (Closed with our words unread.)
+            Err(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ),
+        },
+        "{got:?}"
+    );
+    assert_eq!(tx.connections(), 128);
+    drop(all.pop());
+    up(127);
+    let mut again = connect();
+    assert_eq!(again.read(&mut one).unwrap(), 1);
+    up(128);
 }

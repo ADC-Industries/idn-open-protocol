@@ -9,7 +9,7 @@ impl Service {
         let (sw, id) = (c.sw, c.id("id")?);
         // (Sent back as the state shows it: its data's address whole again.)
         let mut v = c.v.clone();
-        whole_addresses(&mut v, &sw.title_to_keep(id));
+        whole_addresses(&mut v, &sw.title_to_keep(id))?;
         let set = || {
             let t = crate::title::Title::from_json(&v)?;
             // Its data source only from the allowed folders (§S.20).
@@ -67,14 +67,15 @@ impl Service {
             .ok_or("name: 1–64 characters")?;
         // (Held from the read to the write: of two templates saved at once, one was lost.)
         let saving = self.store.saving();
-        // (One that can't be read is set aside, not saved over.)
+        // (One that can't be read isn't saved over.)
         let mut all = self.saved_templates();
+        self.store.known(TEMPLATES_FILE)?;
         if v["title"].is_null() {
             all.remove(name);
         } else {
             let mut title = v["title"].clone();
             if let Some(was) = all.get(name) {
-                whole_addresses(&mut title, was);
+                whole_addresses(&mut title, was)?;
             }
             let t = crate::title::Title::from_json(&title)?;
             if all.len() >= 100 && !all.contains_key(name) {

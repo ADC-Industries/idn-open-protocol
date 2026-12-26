@@ -9,10 +9,14 @@ use idn_doctor::{self as doctor, Group, Options, Progress, Status};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Whether `url`'s host is this machine's loopback (`localhost`, `127.x`, `::1`).
+/// Whether `url`'s host is this machine's loopback (`localhost`, `127.x`, `::1`). Never for
+/// an address with a user in it (`localhost:x@other.example`: its host comes after the `@`).
 fn loopback(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
     let host = match authority.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
@@ -172,4 +176,36 @@ pub fn main() {
         }
     }
     std::process::exit(if report.problems() > 0 { 1 } else { 0 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only this machine's own Site Manager is asked with its certificate unchecked (its
+    /// API key goes with the ask).
+    #[test]
+    fn only_this_machine_goes_unchecked() {
+        for url in [
+            "https://localhost",
+            "https://LOCALHOST:1/",
+            "https://127.0.0.1:29200/api",
+            "https://127.0.0.2/",
+            "https://[::1]:1/",
+        ] {
+            assert!(loopback(url), "{url}");
+        }
+        for url in [
+            "https://localhost.example/",
+            "https://localhost:x@other.example/",
+            "https://127.0.0.1@other.example/",
+            "https://127.0.0.1.example/",
+            "https://10.0.0.1/",
+            "https://[2001:db8::1]:1/",
+            "https://other.example/?localhost",
+            "",
+        ] {
+            assert!(!loopback(url), "{url}");
+        }
+    }
 }

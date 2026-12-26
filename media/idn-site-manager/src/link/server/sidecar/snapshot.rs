@@ -26,6 +26,7 @@ const CA_FILES: &[&str] = &[
     "devices.tsv",
     "denied.txt",
     "relays.txt",
+    "passphrases-spent.txt",
     "crl.number",
 ];
 
@@ -256,6 +257,8 @@ const SNAPSHOT_TABLES: &[&dyn snap::AnyTable] = &[
     // Every machine's level in the MQTT topics.
     &crate::topics::TOPICS,
     &SEEN,
+    // The same by machine and time, for its limit.
+    &SEEN_BY,
     &INBOX,
     &OUTBOUND,
     &SETTINGS,
@@ -288,7 +291,8 @@ const SNAPSHOT_TABLES: &[&dyn snap::AnyTable] = &[
 /// Moves a state folder's `site.redb` into a Postgres store at start (idn-store.md §ST.10.3), when the
 /// store has none of a Site Manager's rows yet: every table copied as a snapshot copies
 /// them (`snap::move_from_redb`, done once, the file then renamed `site.redb.moved`; a
-/// move cut off partway is refused at the next start). Returns the rows copied, `None` when there was nothing to move.
+/// move cut off partway is made again from the start). Returns the rows copied, `None` when
+/// there was nothing to move.
 pub fn move_redb_into(store: &Store, data: &Path) -> io::Result<Option<u64>> {
     snap::move_from_redb(store, &data.join("site.redb"), SNAPSHOT_TABLES)
 }
@@ -296,12 +300,28 @@ pub fn move_redb_into(store: &Store, data: &Path) -> io::Result<Option<u64>> {
 /// Puts a snapshot back into a stopped Site Manager's state folder `data` (empty, or
 /// emptied first with `replace`, but for the site's backups there, which no snapshot
 /// holds): every file of it, the manifest checked first. Returns how many files were
-/// copied. The Site Manager then starts as usual (§SC.4.2).
+/// copied. The Site Manager then starts as usual (§SC.4.2). Its named API keys are switched
+/// off here and its login tokens at the next start (§SM.8: those revoked since it was made
+/// would work again).
 ///
 /// Refused, the folder left as it is: while a Site Manager runs on it (in this process
 /// or another), and when its database was moved into Postgres (`site.redb.moved`), whose
 /// state is restored by restoring the database.
 pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u64> {
+    // (As the command line's `restore-snapshot` does, nothing kept.)
+    let files = put_snapshot(from, data, replace, &crate::restore_note(false, false))?;
+    crate::switch_off_api_keys(data)?;
+    crate::mark_logins_off(data)?;
+    crate::restores::restore_ends(data)?;
+    Ok(files)
+}
+
+/// [`restore_snapshot`], with the folder left marked as being restored
+/// ([`crate::restore_begins`], written before anything in it changes; `note`: what of the
+/// snapshot is kept, [`crate::restore_note`]): the caller does what is left to do, then
+/// takes the marks away ([`crate::restore_ends`]). Cut off anywhere before that, the folder
+/// doesn't start until the restore is run again, or the next start does the rest.
+pub fn put_snapshot(from: &Path, data: &Path, replace: bool, note: &str) -> io::Result<u64> {
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(from.join(MANIFEST))?)
         .map_err(|e| idn_common::err::invalid_data(format!("{MANIFEST}: {e}")))?;
     if manifest.get("stream").and_then(|s| s.as_str()).is_none() {
@@ -343,7 +363,17 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
                 ),
             ));
         }
-        snap::empty_dir(data, &[BACKUPS_DIR])?;
+        crate::restores::restore_begins(data, note)?;
+        snap::empty_dir(
+            data,
+            &[
+                BACKUPS_DIR,
+                crate::restores::UNDER_WAY,
+                crate::restores::RENEW,
+            ],
+        )?;
+    } else {
+        crate::restores::restore_begins(data, note)?;
     }
     // The database too (the snapshot's own copy), not the manifest, nor what a snapshot
     // never copies.
@@ -359,7 +389,7 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
 }
 
 /// The name `site.redb` is given once moved into Postgres (`snap::move_from_redb`).
-const MOVED_STORE: &str = "site.redb.moved";
+pub(crate) const MOVED_STORE: &str = "site.redb.moved";
 
 /// Refuses a restore into a state folder whose database was moved into Postgres (its
 /// `site.redb.moved` there and no `site.redb`): the state is the database's, restored by restoring the
@@ -378,9 +408,11 @@ fn refuse_moved_into_postgres(data: &Path) -> io::Result<()> {
 
 /// After any restore into the stopped Site Manager's state folder `data` (a snapshot's,
 /// `restore-snapshot`, or the backup's, `restore`): its `site.redb` renewed
-/// ([`renew_after_restore_store`]). Returns how many tokens were voided (none without a
+/// ([`renew_after_restore_store`]), and the events that waited for the database before it
+/// removed (another moment's, or another site's). Returns how many tokens were voided (none without a
 /// database).
 pub fn renew_after_restore(data: &Path) -> io::Result<usize> {
+    crate::restores::forget_late_events(data)?;
     let path = data.join("site.redb");
     if !path.exists() {
         return Ok(0);
@@ -485,6 +517,11 @@ mod tests {
         for f in ["backups/a.idnsite", "node-logs/ab/1.log", "voice/rec/1.vfr"] {
             put(f);
         }
+        std::fs::write(
+            data.join("api_keys.json"),
+            r#"[{"id": "k1", "created": 1}]"#,
+        )
+        .unwrap();
         let sm = SiteManager::start(Config {
             data_dir: data.clone(),
             snapshot_dirs: vec![snaps.clone()],
@@ -500,7 +537,9 @@ mod tests {
         let (all, few) = (snaps.join("all"), snaps.join("few"));
         let (to_all, to_few) = (all.clone(), few.clone());
         tokio::task::spawn_blocking(move || {
-            assert_eq!(me.snapshot(&to_all).unwrap()["voice_recordings"], true);
+            let made = me.snapshot(&to_all).unwrap();
+            assert_eq!(made["voice_recordings"], true);
+            assert_eq!(crate::dts::interface("Snapshot"), crate::dts::keys(&made));
             let with = SnapshotOptions {
                 voice_recordings: false,
             };
@@ -526,6 +565,22 @@ mod tests {
             b"kept"
         );
         assert!(!other.join("old.json").exists());
+        // Its API keys switched off, its login tokens at the next start.
+        let keys: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(other.join("api_keys.json")).unwrap()).unwrap();
+        assert_eq!(keys[0]["revoked"], true);
+        assert!(other.join("logins-off.pending").exists());
+        // Its marks gone; cut off partway, they stay, and the folder is no site until then.
+        assert!(!other.join(crate::restores::UNDER_WAY).exists());
+        assert!(!other.join(crate::restores::RENEW).exists());
+        put_snapshot(&all, &other, true, "").unwrap();
+        assert!(crate::restores::refuse_under_way(&other).is_err());
+        let again = SiteManager::start(Config {
+            data_dir: other.clone(),
+            ..Default::default()
+        });
+        assert!(again.await.is_err());
+        crate::restores::restore_ends(&other).unwrap();
         assert!(other.join("voice/rec/1.vfr").is_file());
     }
 

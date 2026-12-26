@@ -1,6 +1,6 @@
-//! The site link (roadmap R.18, spec/extensions/idn-remote.md): a remote site's sources
+//! The site link (roadmap R.18, idn-node.md §N.14.2): a remote site's sources
 //! at the main site and the main site's at the remote one. It crosses the internet on the
-//! remote machine's link to the Site Manager (the site's one door, idn-node.md §N.14.2): the IDN Node at
+//! remote machine's link to the Site Manager (the site's one door, §N.14.2): the IDN Node at
 //! the remote end and the Site Manager at the main one hand it to `idn link` on loopback.
 //!
 //! Both ends run the same session. Each tells the other which of its sources may cross
@@ -14,7 +14,7 @@
 //! ```no_run
 //! # fn run(s: idn_ffmpeg::sitelink::LinkSettings, ff: std::sync::Arc<idn_ffmpeg::Ffmpeg>) -> std::io::Result<()> {
 //! use idn_ffmpeg::sitelink::{Gateway, RemoteLink};
-//! // The main site: the Site Manager hands it each remote end's link (idn-node.md §N.14.2).
+//! // The main site: the Site Manager hands it each remote end's link (§N.14.2).
 //! let gateway = Gateway::serve_local("127.0.0.1:0".parse().unwrap(), "token".into(), s.clone(), ff.clone())?;
 //! // A remote site: through its IDN Node's relay to the Site Manager.
 //! let remote = RemoteLink::connect_via("127.0.0.1:29299".parse().unwrap(), "token".into(), s, ff);
@@ -22,6 +22,7 @@
 //! ```
 
 use crate::Ffmpeg;
+use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
@@ -29,13 +30,14 @@ use idn_open_protocol::api::{
 use idn_open_protocol::codec::{
     Codec, CodedPicture, DecoderFactory, EncoderFactory, VideoDecoder, bitrate_for,
 };
-use idn_open_protocol::discovery::{Browser, BrowserConfig, groups_match};
+use idn_open_protocol::discovery::site::SiteAnnouncer;
+use idn_open_protocol::discovery::{Browser, BrowserConfig, DiscoveryServer, groups_match};
 use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
 use idn_open_protocol::link::site_media::Reconnect;
 use idn_open_protocol::link::{Handoff, LinkConfig, SITE_MEDIA, SITE_TRUST, SiteConn, SiteSend};
 use idn_open_protocol::secure::SecureConfig;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -64,6 +66,9 @@ const REFUSED_RETRY: Duration = idn_open_protocol::link::site_media::REFUSED_WAI
 const REFUSED_KEPT: Duration = Duration::from_secs(75);
 /// The most refusals kept.
 const REFUSED_MOST: usize = 256;
+/// The most messages of far receivers waiting for one source, and their bytes together.
+const BACK_MOST: usize = 256;
+const BACK_BYTES: usize = 1 << 20;
 /// Sound packets that can't be decoded are logged at most this often a stream.
 const DECODE_LOG_EVERY: Duration = Duration::from_secs(60);
 /// How often a source that never opens the link's encoder (sound alone, NDI|HX as it
@@ -78,6 +83,21 @@ const MIN_VIDEO: u64 = 1_500_000;
 /// The least a picture is encoded at, however full the link, bits a second (scaled by
 /// its size from 1 Mbit/s at 1080p).
 const MIN_BITRATE: u64 = 300_000;
+
+/// A far source's name is kept out of this side's catalogue this long after its output
+/// here is gone: until the browsers have taken in that it went.
+const NAME_KEPT: Duration = Duration::from_secs(3);
+/// The most sources of one far end offered here by default ([`LinkSettings::sources_most`]).
+pub const FAR_SOURCES: usize = 256;
+/// The longest name of a far source, and its groups' names together, bytes: a source with
+/// longer ones isn't offered here.
+const FAR_NAME_MOST: usize = 255;
+const FAR_GROUPS_MOST: usize = 1024;
+/// A far source that couldn't be offered here is tried again after this.
+const OFFER_AGAIN: Duration = Duration::from_secs(5);
+/// The waits before what couldn't start (a browser, the campus's Discovery Server, the
+/// site's announcement) is tried again: from the first to the longest.
+const START_AGAIN: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(30));
 
 /// How a link end runs.
 #[derive(Clone)]
@@ -101,7 +121,7 @@ pub struct LinkSettings {
     /// the campus, trust relayed to the main site, the site announced on the campus's
     /// LAN); `None`: none (default 5959).
     pub campus_server: Option<u16>,
-    /// How sound crosses (X.12.8).
+    /// How sound crosses (§N.14.2).
     pub sound: SoundCoding,
     /// A remote end takes a source straight from its machine (a hole punched between
     /// the two; idn-link.md §L.4.6), at full quality, when the link's limit is at least
@@ -114,9 +134,12 @@ pub struct LinkSettings {
     /// mDNS, so a sender there was never offered and the main site's sources were found
     /// only on the campus server (a lab check).
     pub mdns_too: bool,
+    /// The most sources of one far end offered here (default [`FAR_SOURCES`]): each takes
+    /// threads of its own here. The rest of its catalogue is left out, said once.
+    pub sources_most: usize,
 }
 
-/// How a source's sound crosses the link (X.12.8).
+/// How a source's sound crosses the link (§N.14.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SoundCoding {
     /// 24-bit samples while the link has room; Opus once it is tight: a limit under
@@ -161,6 +184,7 @@ impl LinkSettings {
             sound: SoundCoding::Auto,
             direct_mbps: None,
             mdns_too: false,
+            sources_most: FAR_SOURCES,
         }
     }
 
@@ -200,7 +224,7 @@ pub struct LinkStatus {
     pub receiving: Vec<String>,
     /// Lost bytes over the last 2 s, %.
     pub loss_pct: f64,
-    /// The video's bit rate as a share of its target now (adaptation, X.12.4), %.
+    /// The video's bit rate as a share of its target now (adaptation, §N.14.2), %.
     pub video_pct: u32,
     /// Sources that don't come across, with why: those the far side won't send, those
     /// this side can't decode, and those sent that the far side can't decode.
@@ -208,10 +232,13 @@ pub struct LinkStatus {
     /// The far side's pictures that couldn't be decoded here since the link connected, also
     /// those of a video said in `refused` (its errors are logged no more).
     pub video_errors: u64,
+    /// Messages of the far side's receivers to a source (tally, metadata) dropped since the
+    /// link connected: more came than the source was handed.
+    pub messages_dropped: u64,
 }
 
 impl LinkStatus {
-    /// As JSON, for the Node's report and the Site Manager (X.12.5).
+    /// As JSON, for the Node's report and the Site Manager (§N.14.2).
     pub fn to_json(&self) -> serde_json::Value {
         json!({
             "peer": self.peer, "connected": self.connected, "note": self.note,
@@ -220,21 +247,79 @@ impl LinkStatus {
             "loss_pct": self.loss_pct, "video_pct": self.video_pct,
             "refused": self.refused.iter().map(|(source, why)| json!({"source": source, "why": why})).collect::<Vec<_>>(),
             "video_errors": self.video_errors,
+            "messages_dropped": self.messages_dropped,
         })
     }
 }
 
+/// A name this machine offers on behalf of a far site.
+struct HeldName {
+    /// The outputs under it (two links may offer the same one for a moment).
+    outputs: usize,
+    /// When the last of them went.
+    left: Instant,
+}
+
 /// Names this machine offers on behalf of a far site: never sent back across.
-fn offered_here() -> &'static Mutex<HashSet<String>> {
-    static S: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+fn offered_here() -> &'static Mutex<HashMap<String, HeldName>> {
+    static S: std::sync::OnceLock<Mutex<HashMap<String, HeldName>>> = std::sync::OnceLock::new();
     S.get_or_init(Default::default)
+}
+
+/// The names in [`offered_here`] now, with those whose output went a moment ago.
+fn offered_names() -> HashSet<String> {
+    let mut all = offered_here().lock_ok();
+    all.retain(|_, h| h.outputs > 0 || h.left.elapsed() < NAME_KEPT);
+    all.keys().cloned().collect()
+}
+
+/// Holds a name in [`offered_here`] while it lives.
+struct OfferedName(String);
+
+impl OfferedName {
+    fn hold(name: &str) -> OfferedName {
+        offered_here()
+            .lock_ok()
+            .entry(name.to_owned())
+            .or_insert_with(|| HeldName {
+                outputs: 0,
+                left: Instant::now(),
+            })
+            .outputs += 1;
+        OfferedName(name.to_owned())
+    }
+}
+
+impl Drop for OfferedName {
+    fn drop(&mut self) {
+        if let Some(h) = offered_here().lock_ok().get_mut(&self.0) {
+            h.outputs = h.outputs.saturating_sub(1);
+            h.left = Instant::now();
+        }
+    }
+}
+
+/// The output a far source is offered on here. Its name is held for as long as the output
+/// lives, whoever has it (a stream still coming in, a direct feed): let go of earlier, the
+/// output was found by this side's own browsers and offered back to its own site.
+struct FarOutput {
+    // (Dropped first: the name goes after it.)
+    output: Output,
+    _name: OfferedName,
+}
+
+impl std::ops::Deref for FarOutput {
+    type Target = Output;
+    fn deref(&self) -> &Output {
+        &self.output
+    }
 }
 
 fn log(m: &str) {
     idn_open_protocol::log::log(&format!("site link: {m}"));
 }
 
-/// The main site's end: takes the remote ends' links the Site Manager hands it (idn-node.md §N.14.2).
+/// The main site's end: takes the remote ends' links the Site Manager hands it (§N.14.2).
 pub struct Gateway {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -331,11 +416,12 @@ impl Drop for Gateway {
 /// A remote site's end: reaches the main site's gateway through its IDN Node's relay
 /// and stays connected, reconnecting by itself (back-off to a minute).
 pub struct RemoteLink {
-    _campus: Option<idn_open_protocol::discovery::DiscoveryServer>,
     stop: Arc<AtomicBool>,
     current: Arc<Mutex<Option<Arc<Session>>>>,
     status: Arc<Mutex<LinkStatus>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// What of the campus's Discovery Server doesn't run, and why.
+    campus_note: Arc<Mutex<Option<String>>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl RemoteLink {
@@ -348,24 +434,42 @@ impl RemoteLink {
     ) -> RemoteLink {
         let stop = Arc::new(AtomicBool::new(false));
         let addr = "the main site".to_owned();
-        let campus = settings
-            .campus_server
-            .and_then(|port| campus_server(via, &token, port, &settings.secure, &stop));
-        // The campus's sources are found, and the main site's offered, on its server; and
-        // on mDNS too, where this machine's own programs are (its Node gave no server).
-        if let Some(c) = &campus
-            && settings.discovery_server.is_none()
-        {
-            settings.discovery_server = Some(format!("127.0.0.1:{}", c.port()));
-            settings.mdns_too = true;
-        }
         let current: Arc<Mutex<Option<Arc<Session>>>> = Default::default();
+        let mut campus = settings.campus_server.map(|port| Campus {
+            via,
+            token: token.clone(),
+            port,
+            secure: settings.secure.clone(),
+            finds_here: settings.discovery_server.is_none(),
+            server: None,
+            announced: None,
+            note: Default::default(),
+        });
+        // (Tried before the first link, so that it looks there from its start.)
+        if let Some(c) = &mut campus
+            && c.start()
+        {
+            c.look_there(&mut settings);
+        }
+        let campus_note = campus.as_ref().map(|c| c.note.clone()).unwrap_or_default();
         let status = Arc::new(Mutex::new(LinkStatus {
             peer: addr.to_owned(),
             note: "connecting".into(),
             limit_mbps: settings.limit_mbps,
             ..Default::default()
         }));
+        // What the next session runs with: the campus's server may come later.
+        let settings = Arc::new(Mutex::new(Arc::new(settings)));
+        let mut threads = Vec::new();
+        if let Some(c) = campus {
+            let (stop, current, settings) = (stop.clone(), current.clone(), settings.clone());
+            threads.push(
+                std::thread::Builder::new()
+                    .name("idn-site-campus".into())
+                    .spawn(move || c.run(&stop, &current, &settings))
+                    .expect("thread"),
+            );
+        }
         let thread = {
             let (stop, current, status, addr) = (
                 stop.clone(),
@@ -373,7 +477,6 @@ impl RemoteLink {
                 status.clone(),
                 addr.to_owned(),
             );
-            let settings = Arc::new(settings);
             std::thread::Builder::new()
                 .name("idn-site-link".into())
                 .spawn(move || {
@@ -387,7 +490,8 @@ impl RemoteLink {
                         let wait = match r {
                             Ok(conn) => {
                                 log(&format!("connected to {} at {}", conn.peer_name, conn.peer));
-                                let s = Arc::new(Session::new(conn, settings.clone(), ff.clone()));
+                                let with = settings.lock_ok().clone();
+                                let s = Arc::new(Session::new(conn, with, ff.clone()));
                                 *current.lock_ok() = Some(s.clone());
                                 // Closed while it connected (close() found none to end):
                                 // ended here, not run on with nobody to stop it.
@@ -424,21 +528,26 @@ impl RemoteLink {
                 })
                 .expect("thread")
         };
+        threads.push(thread);
         RemoteLink {
-            _campus: campus,
             stop,
             current,
             status,
-            thread: Some(thread),
+            campus_note,
+            threads,
         }
     }
 
     /// The link's state.
     pub fn status(&self) -> LinkStatus {
-        match &*self.current.lock_ok() {
+        let mut st = match &*self.current.lock_ok() {
             Some(s) => s.status(),
             None => self.status.lock_ok().clone(),
+        };
+        if let Some(why) = &*self.campus_note.lock_ok() {
+            st.note = format!("{}; {why}", st.note);
         }
+        st
     }
 }
 
@@ -456,7 +565,7 @@ impl RemoteLink {
 impl Drop for RemoteLink {
     fn drop(&mut self) {
         self.close();
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
@@ -474,63 +583,144 @@ fn handoff(via: SocketAddr, token: &str, service: &str) -> io::Result<std::net::
     Ok(tcp)
 }
 
-/// The campus Discovery Server (X.12.2): discovery answered here, trust connections
+/// The campus Discovery Server (§N.14.2): discovery answered here, trust connections
 /// relayed to the main site's authority through the IDN Node's relay at `via` (the
 /// machine link), and the site announced on the campus's LAN (so its machines find it
-/// and join by themselves).
-fn campus_server(
+/// and join by themselves). What can't start is tried again until it does. (Tried once, a
+/// port still held at the start left the campus without it until the link was set up
+/// again.)
+struct Campus {
     via: SocketAddr,
-    token: &str,
+    token: String,
     port: u16,
-    secure: &SecureConfig,
-    stop: &Arc<AtomicBool>,
-) -> Option<idn_open_protocol::discovery::DiscoveryServer> {
-    let (t, sec) = (token.to_owned(), secure.clone());
-    let relay: Arc<dyn Fn(std::net::TcpStream, Vec<u8>) + Send + Sync> =
-        Arc::new(move |tcp, hello| {
-            if let Err(e) = relay_trust(via, &t, &sec, tcp, &hello) {
-                log(&format!("trust relay: {e}"));
-            }
-        });
-    let ds = match idn_open_protocol::discovery::DiscoveryServer::start_with_relay(port, relay) {
-        Ok(d) => d,
-        Err(e) => {
-            log(&format!(
-                "campus Discovery Server on TCP {port}: {e} (another one runs there? then it is the campus's)"
-            ));
-            return None;
+    secure: SecureConfig,
+    /// The link looks for sources on this server: no other was given.
+    finds_here: bool,
+    server: Option<DiscoveryServer>,
+    announced: Option<SiteAnnouncer>,
+    /// What doesn't run, and why.
+    note: Arc<Mutex<Option<String>>>,
+}
+
+impl Campus {
+    /// The campus's sources are found, and the main site's offered, on its server; and
+    /// on mDNS too, where this machine's own programs are (its Node gave no server).
+    fn look_there(&self, settings: &mut LinkSettings) {
+        if let Some(d) = &self.server
+            && self.finds_here
+        {
+            settings.discovery_server = Some(format!("127.0.0.1:{}", d.port()));
+            settings.mdns_too = true;
         }
-    };
-    log(&format!(
-        "campus Discovery Server on TCP {}; joining and membership go to the main site through the link",
-        ds.port()
-    ));
-    // The site CA (fingerprint): this machine's own membership's.
-    let ca = secure
-        .site
-        .as_ref()
-        .and_then(|e| e.creds())
-        .map(|c| c.anchor.ca_fp.clone());
-    let (stop, p) = (stop.clone(), ds.port());
-    match ca {
-        Some(ca) => {
-            std::thread::spawn(move || {
-                match idn_open_protocol::discovery::site::SiteAnnouncer::start(p, &ca) {
-                    Ok(ann) => {
-                        log("the site announced on the campus's network");
-                        // Kept until the link stops.
-                        while !stop.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_millis(500));
-                        }
-                        drop(ann);
+    }
+
+    /// Whether there is nothing left to start. (Without a site there is nothing to
+    /// announce.)
+    fn complete(&self) -> bool {
+        self.server.is_some() && (self.announced.is_some() || self.secure.site.is_none())
+    }
+
+    /// Starts what doesn't run yet; whether the Discovery Server started now.
+    fn start(&mut self) -> bool {
+        let mut why = None;
+        let mut started = false;
+        if self.server.is_none() {
+            match self.serve() {
+                Ok(d) => {
+                    log(&format!(
+                        "campus Discovery Server on TCP {}; joining and membership go to the main site through the link",
+                        d.port()
+                    ));
+                    if self.secure.site.is_none() {
+                        log(
+                            "the site isn't announced on the campus's network: no site membership here",
+                        );
                     }
-                    Err(e) => log(&format!("announcing the site: {e}")),
+                    self.server = Some(d);
+                    started = true;
+                }
+                Err(e) => {
+                    why = Some(format!(
+                        "campus Discovery Server on TCP {}: {e} (another one runs there? then it is the campus's)",
+                        self.port
+                    ));
+                }
+            }
+        }
+        if let Some(d) = &self.server
+            && self.announced.is_none()
+            && let Some(site) = &self.secure.site
+        {
+            // The site CA (fingerprint): this machine's own membership's.
+            let announced = match site.creds() {
+                Some(c) => SiteAnnouncer::start(d.port(), &c.anchor.ca_fp),
+                None => Err(io::Error::other("no site membership here")),
+            };
+            match announced {
+                Ok(a) => {
+                    log("the site announced on the campus's network");
+                    self.announced = Some(a);
+                }
+                Err(e) => why = Some(format!("announcing the site: {e}")),
+            }
+        }
+        let mut note = self.note.lock_ok();
+        if let Some(w) = why.as_ref().filter(|w| note.as_ref() != Some(*w)) {
+            log(&format!("{w}; tried again"));
+        }
+        *note = why;
+        started
+    }
+
+    fn serve(&self) -> io::Result<DiscoveryServer> {
+        let (via, token, secure) = (self.via, self.token.clone(), self.secure.clone());
+        let relay: Arc<dyn Fn(std::net::TcpStream, Vec<u8>) + Send + Sync> =
+            Arc::new(move |tcp, hello| {
+                if let Err(e) = relay_trust(via, &token, &secure, tcp, &hello) {
+                    log(&format!("trust relay: {e}"));
                 }
             });
-        }
-        None => log("the site isn't announced on the campus's network: no site membership here"),
+        DiscoveryServer::start_with_relay(self.port, relay)
     }
-    Some(ds)
+
+    /// Until the link stops: what doesn't run tried again, and the sessions from then on
+    /// given a server that came late. One under way takes it up by connecting again, once
+    /// nothing crosses it.
+    fn run(
+        mut self,
+        stop: &AtomicBool,
+        current: &Mutex<Option<Arc<Session>>>,
+        settings: &Mutex<Arc<LinkSettings>>,
+    ) {
+        let mut wait = Backoff::new(START_AGAIN.0, START_AGAIN.1);
+        let mut next = Instant::now() + wait.next();
+        let mut renew = false;
+        while !stop.load(Ordering::Relaxed) {
+            if !self.complete() && Instant::now() >= next {
+                if self.start() && self.finds_here {
+                    let mut with = settings.lock_ok();
+                    let mut new = LinkSettings::clone(&with);
+                    self.look_there(&mut new);
+                    *with = Arc::new(new);
+                    renew = true;
+                }
+                next = Instant::now() + wait.next();
+            }
+            // (None connected: one being dialled may still have the settings from before.)
+            let session = current.lock_ok().clone();
+            if renew && let Some(s) = session {
+                let old = !Arc::ptr_eq(&s.settings, &settings.lock_ok());
+                if !old {
+                    renew = false;
+                } else if s.idle() {
+                    renew = false;
+                    s.conn
+                        .close("the campus's Discovery Server runs now: connecting again");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 /// One trust connection (its `hello` read, without its NUL) carried to the main site's
@@ -592,27 +782,75 @@ struct Sub {
     reserved: Arc<AtomicU64>,
     /// The far end asked for a keyframe.
     keyframe: Arc<AtomicBool>,
-    /// What the far side's receivers send the source: tally, metadata (PTZ…), X.12.3.
-    back: Arc<Mutex<Vec<Back>>>,
+    /// What the far side's receivers send the source: tally, metadata (PTZ…), §N.14.2.
+    back: Arc<Mutex<Waiting>>,
     /// What the far end wants it as (`want`), and whether that is still to be taken up.
     want: Arc<Mutex<(Ask, bool)>>,
 }
 
 /// From a far receiver to the real source.
+#[derive(Debug, PartialEq)]
 enum Back {
     Tally(bool, bool),
     Meta(String),
 }
 
+impl Back {
+    fn bytes(&self) -> usize {
+        match self {
+            Back::Tally(..) => 0,
+            Back::Meta(xml) => xml.len(),
+        }
+    }
+}
+
+/// What far receivers sent a source, until its sending thread takes it. (That thread can
+/// stand in a send on a link that is full: with no limit the list grew for as long.)
+#[derive(Default)]
+struct Waiting {
+    list: VecDeque<Back>,
+    bytes: usize,
+}
+
+impl Waiting {
+    /// `b` added, in place of an earlier tally if it is one (only the newest counts); then
+    /// the oldest dropped down to [`BACK_MOST`] and [`BACK_BYTES`]. How many were dropped.
+    fn push(&mut self, b: Back) -> u64 {
+        if matches!(b, Back::Tally(..)) {
+            self.list.retain(|x| !matches!(x, Back::Tally(..)));
+        }
+        self.bytes += b.bytes();
+        self.list.push_back(b);
+        let mut dropped = 0;
+        while self.list.len() > BACK_MOST || (self.bytes > BACK_BYTES && self.list.len() > 1) {
+            // (Not the tally: a light would stay as it was, with nothing to set it right.)
+            let oldest = self.list.iter().position(|x| matches!(x, Back::Meta(_)));
+            let Some(old) = oldest.and_then(|i| self.list.remove(i)) else {
+                break;
+            };
+            self.bytes -= old.bytes();
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// All of it, in order.
+    fn take(&mut self) -> VecDeque<Back> {
+        self.bytes = 0;
+        std::mem::take(&mut self.list)
+    }
+}
+
 /// A far source offered here.
 struct Offer {
-    output: Arc<Output>,
+    output: Arc<FarOutput>,
+    groups: Vec<String>,
     /// The source's address at the far end (for a direct path), as its catalogue said.
     to: Option<SocketAddr>,
     /// Fed straight from the source's machine now (stopped by setting it).
-    direct: Option<Arc<AtomicBool>>,
-    /// The last direct feed failed then (the link's copy used meanwhile).
-    direct_failed: Arc<Mutex<Option<Instant>>>,
+    direct: Option<direct::Direct>,
+    /// How the last direct feed failed (the link's copy used meanwhile).
+    direct_failed: Arc<Mutex<direct::Failed>>,
     /// Its receivers' tally as last told to the far end.
     tally: (bool, bool),
     subscribed: bool,
@@ -621,6 +859,50 @@ struct Offer {
     retry_at: Option<Instant>,
     /// Its streams coming in now (its video and its sound are one each).
     receiving: Arc<AtomicUsize>,
+    /// No longer offered: its streams still coming in end.
+    gone: Arc<AtomicBool>,
+}
+
+impl Offer {
+    fn new(output: FarOutput, groups: Vec<String>, to: Option<SocketAddr>) -> Offer {
+        Offer {
+            output: Arc::new(output),
+            groups,
+            to,
+            direct: None,
+            direct_failed: Default::default(),
+            tally: (false, false),
+            subscribed: false,
+            unused_since: None,
+            retry_at: None,
+            receiving: Default::default(),
+            gone: Default::default(),
+        }
+    }
+
+    /// The source is at `to` now. A direct feed from its last address is left to end by
+    /// itself: it may still get pictures, and one that doesn't fails within seconds.
+    fn moved(&mut self, to: Option<SocketAddr>) {
+        if self.to != to {
+            self.to = to;
+            // (Its own: a failure at the last address doesn't count for this one.)
+            self.direct_failed = Default::default();
+        }
+    }
+}
+
+/// What the far side offers, and what of it isn't offered here yet.
+#[derive(Default)]
+struct Far {
+    /// Its catalogue as it last came, as much of it as is taken.
+    list: Vec<offers::FarSource>,
+    /// How many of its catalogue aren't taken (said when the first is left out).
+    left_out: usize,
+    /// Sources that couldn't be offered here, and when that was tried.
+    failed: HashMap<String, Instant>,
+    /// Outputs of sources no longer offered that something still holds: a source back
+    /// meanwhile is offered again once its old output is gone (two of one name otherwise).
+    leaving: HashMap<String, std::sync::Weak<FarOutput>>,
 }
 
 /// One of a source's streams coming in, counted while it lives. (With a flag for them all,
@@ -642,10 +924,11 @@ impl Drop for Receiving {
 
 impl Drop for Offer {
     /// A far source no longer offered here (gone from the catalogue, the link ended): its
-    /// direct feed stops with it.
+    /// direct feed stops with it, and its streams coming in.
     fn drop(&mut self) {
+        self.gone.store(true, Ordering::Relaxed);
         if let Some(d) = &self.direct {
-            d.store(true, Ordering::Relaxed);
+            d.stop.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -712,18 +995,25 @@ struct Session {
     stop: AtomicBool,
     subs: Mutex<HashMap<String, Sub>>,
     offers: Mutex<HashMap<String, Offer>>,
+    /// (Taken before `offers`.)
+    far: Mutex<Far>,
+    /// Where this side's sources are looked for: each with the Discovery Server it asks
+    /// (`None`: mDNS).
+    browsers: Mutex<Vec<(Option<String>, Arc<Browser>)>>,
+    /// Why one of them doesn't run.
+    no_browser: Mutex<Option<String>>,
     publishers: Mutex<HashMap<String, Publisher>>,
     /// Our catalogue as last sent.
     catalogue: Mutex<Catalogue>,
     received: AtomicU64,
     rates: Mutex<(Instant, u64, u64, f64, f64)>,
-    /// Adaptation (X.12.4): the video bit rate as a share of each stream's target, in %,
+    /// Adaptation (§N.14.2): the video bit rate as a share of each stream's target, in %,
     /// and whether a picture's send blocked lately (the link's back-pressure).
     scale: std::sync::atomic::AtomicU32,
     blocked: AtomicBool,
     /// Bytes sent and lost at the last measurement, the loss then (%), clean since.
     adapt: Mutex<(u64, u64, f64, Option<Instant>)>,
-    /// The far side decodes Opus sound (its hello said so; X.12.8).
+    /// The far side decodes Opus sound (its hello said so; §N.14.2).
     far_opus: AtomicBool,
     /// The far side takes AAC as it came (its hello said so): an NDI|HX source's sound
     /// crosses as AAC, as its video crosses as it came, not decoded and coded again.
@@ -731,6 +1021,8 @@ struct Session {
     refusals: Mutex<Refusals>,
     /// [`LinkStatus::video_errors`].
     video_errors: AtomicU64,
+    /// [`LinkStatus::messages_dropped`].
+    messages_dropped: AtomicU64,
 }
 
 impl Session {
@@ -743,6 +1035,9 @@ impl Session {
             stop: AtomicBool::new(false),
             subs: Default::default(),
             offers: Default::default(),
+            far: Default::default(),
+            browsers: Default::default(),
+            no_browser: Default::default(),
             publishers: Default::default(),
             catalogue: Default::default(),
             received: AtomicU64::new(0),
@@ -754,6 +1049,7 @@ impl Session {
             far_aac: AtomicBool::new(false),
             refusals: Default::default(),
             video_errors: AtomicU64::new(0),
+            messages_dropped: AtomicU64::new(0),
         }
     }
 
@@ -801,19 +1097,13 @@ impl Session {
                 me.stop.store(true, Ordering::Relaxed);
             });
         }
-        // Each with the Discovery Server it asks (`None`: mDNS). (One that can't start is
-        // left out: the others still list.)
-        let browsers: Vec<(Option<String>, Arc<Browser>)> = self
-            .settings
-            .browser_configs()
-            .into_iter()
-            .filter_map(|c| {
-                let server = c.discovery_server.clone();
-                idn_open_protocol::discovery::shared(c)
-                    .ok()
-                    .map(|b| (server, b))
-            })
-            .collect();
+        // The browsers, and the far side's sources that can't be offered yet. (On a thread
+        // of its own: a name looked up may take seconds.)
+        {
+            let me = self.clone();
+            std::thread::spawn(move || me.tend());
+        }
+        let mut looked = 0;
         let mut tick = 0u64;
         let why = loop {
             if let Some(why) = self.conn.closed() {
@@ -826,7 +1116,9 @@ impl Session {
                 self.conn.close("revoked");
                 break format!("{} is revoked", self.conn.peer_name);
             }
-            if tick.is_multiple_of(4) && !browsers.is_empty() {
+            let browsers = self.browsers.lock_ok().clone();
+            if !browsers.is_empty() && (tick.is_multiple_of(4) || browsers.len() != looked) {
+                looked = browsers.len();
                 self.send_catalogue(&browsers);
             }
             self.use_offers();
@@ -838,16 +1130,9 @@ impl Session {
         for (_, s) in self.subs.lock_ok().drain() {
             s.stop.store(true, Ordering::Relaxed);
         }
-        // `offers` before `offered_here`, as `offer` takes them (the
-        // other order deadlocked with a catalogue arriving as the link dropped). Taken out
-        // first, so neither is held while the outputs are dropped.
+        self.browsers.lock_ok().clear();
+        // Taken out first, so the lock isn't held while the outputs are dropped.
         let gone: Vec<_> = self.offers.lock_ok().drain().collect();
-        {
-            let mut offered = offered_here().lock_ok();
-            for (name, _) in &gone {
-                offered.remove(name);
-            }
-        }
         drop(gone);
         // The connection closed on every way out (ended by `stop`, it stayed open with its
         // stream threads while the next link was dialled).
@@ -885,7 +1170,7 @@ impl Session {
                     *s.want.lock_ok() = (want_of(v), true);
                 }
             }
-            // The far receivers' tally and metadata, for the real source (X.12.3).
+            // The far receivers' tally and metadata, for the real source (§N.14.2).
             "tally" | "meta" => {
                 if let Some(s) = self.subs.lock_ok().get(&source) {
                     let b = if v["t"] == "tally" {
@@ -896,7 +1181,8 @@ impl Session {
                     } else {
                         Back::Meta(v["xml"].as_str().unwrap_or_default().to_owned())
                     };
-                    s.back.lock_ok().push(b);
+                    let dropped = s.back.lock_ok().push(b);
+                    self.messages_dropped.fetch_add(dropped, Ordering::Relaxed);
                 }
             }
             "refused" => {

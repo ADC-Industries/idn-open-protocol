@@ -17,11 +17,36 @@ fn the_default_listen_is_the_mqtt_port() {
     assert_eq!(at.port(), idn_common::ports::MQTT);
 }
 
+/// The broker's settings not readable now (a folder where the file is): told with why, and
+/// not written over; read again, they are as they were.
+#[test]
+fn mqtt_settings_that_cant_be_read_are_not_off() {
+    let dir = idn_common::testing::TempDir::new("idn-site-mqtt-unread");
+    let m = opened(&dir);
+    m.set(true, "127.0.0.1:0").unwrap();
+    let file = settings_path(&dir);
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let now = m.settings();
+    assert_eq!(now["on"], true, "as it runs: {now}");
+    assert!(now["error"].is_string(), "{now}");
+    let e = m.set(false, "").unwrap_err();
+    assert_eq!(idn_common::code::code_of(&e), idn_common::code::Code::Busy);
+    assert!(m.running() && file.is_dir());
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let now = m.settings();
+    assert!(now["error"].is_null() && now["on"] == true, "{now}");
+    m.set(false, "").unwrap();
+    assert!(!m.running());
+}
+
 /// The list as the Site Manager publishes it: each machine's name and its topic.
 fn levels(m: &SiteMqtt, machines: Value) -> Vec<(String, String)> {
     m.publish_machines(&json!({ "machines": machines }));
     let said = m.said.lock_ok();
-    let list: Value = serde_json::from_str(said.get("").unwrap()).unwrap();
+    let list: Value = serde_json::from_slice(said.list.as_ref().unwrap()).unwrap();
     list.as_array()
         .unwrap()
         .iter()
@@ -95,13 +120,13 @@ fn machines_published_with_the_link_and_no_tcp_broker() {
                 "online": online, "revoked": false}]})
     };
     m.publish_machines(&machine(true));
-    assert!(m.said.lock_ok().is_empty() && reports(&m).is_empty());
+    assert!(m.said.lock_ok().list.is_none() && reports(&m).is_empty());
     assert_eq!(m.level_of("ab12").as_deref(), Some("lobby"));
     assert!(m.level_of("cd34").is_none());
     m.set_link();
     assert!(m.publishes());
     m.publish_machines(&machine(false));
-    assert!(m.said.lock_ok().contains_key(""), "the list published");
+    assert!(m.said.lock_ok().list.is_some(), "the list published");
     assert_eq!(reports(&m), ["idn/lobby/report"]);
 }
 
@@ -143,6 +168,60 @@ fn a_report_kept_from_before_a_start_goes_with_its_machine() {
     again.set_link();
     again.publish_machines(&json!({ "machines": [lobby] }));
     assert_eq!(reports(&again), ["idn/lobby/report"]);
+}
+
+/// A machine's report is published at once when something changed, and once a minute while
+/// only its running numbers move; one kept from before a start is replaced at once.
+#[test]
+fn a_report_whose_numbers_alone_move_goes_once_a_minute() {
+    use std::time::Duration;
+    let dir = idn_common::testing::TempDir::new("idn-site-mqtt-quiet");
+    let m = opened(&dir);
+    m.set_link();
+    let start = Instant::now();
+    let site = |online: bool, n: u64| {
+        let machine = |name: &str, fp: &str, online: bool| {
+            json!({"name": name, "fingerprint": fp, "kind": "node", "online": online,
+                "version": "1", "node": {"last_seen_s": n},
+                "health": {"health/cpu/percent": {"value": n, "time_ms": n}},
+                "link": {"online": {"rtt_ms": n, "bandwidth": {"at_ms": n, "slow": []}}}})
+        };
+        json!({"machines": [machine("Booth", "ab12", online), machine("Lobby", "cd34", true)]})
+    };
+    let seen = |m: &SiteMqtt, level: &str| -> Value {
+        let r = m.broker().retained_matching(&topic::report(level));
+        serde_json::from_slice(&r[0].payload).unwrap()
+    };
+    let at = |s: u64| start + Duration::from_secs(s);
+    // The list and both reports.
+    assert_eq!(m.publish_at(&site(true, 0), at(0)), 3);
+    // Ten minutes of rounds, every number moving at each.
+    let sent: Vec<usize> = (1..=120u64)
+        .map(|r| m.publish_at(&site(true, r), at(r * 5)))
+        .collect();
+    assert_eq!(sent.iter().filter(|n| **n > 0).count(), 10, "{sent:?}");
+    assert_eq!(sent.iter().sum::<usize>(), 20, "{sent:?}");
+    assert_eq!(seen(&m, "booth")["node"]["last_seen_s"], 120);
+    // Offline: at the next round, with the list, the other machine's not again.
+    assert_eq!(m.publish_at(&site(false, 121), at(605)), 2);
+    let booth = seen(&m, "booth");
+    assert_eq!(
+        (&booth["online"], &booth["node"]["last_seen_s"]),
+        (&json!(false), &json!(121))
+    );
+    assert_eq!(seen(&m, "lobby")["node"]["last_seen_s"], 120);
+    // Started again: every report once in full, though only its numbers are others.
+    let again = SiteMqtt::with_broker(
+        &dir,
+        Some(m.broker().clone()),
+        topics(&dir, "again.redb"),
+        None,
+    )
+    .unwrap();
+    again.set_link();
+    again.publish_at(&site(false, 122), at(610));
+    assert_eq!(seen(&again, "lobby")["node"]["last_seen_s"], 122);
+    assert_eq!(again.publish_at(&site(false, 123), at(615)), 0);
 }
 
 /// A machine renamed keeps its topic (its new name in its report); gone from the site, its
@@ -233,6 +312,37 @@ fn the_sites_broker_carries_machines_and_programs_topics() {
     assert!(m.settings()["listening"].is_null());
 }
 
+/// A port another program holds at the start is tried again until it can be had, the
+/// settings saying why meanwhile; turned off, it isn't tried any more.
+#[test]
+fn a_port_held_by_another_is_tried_again() {
+    let dir = idn_common::testing::TempDir::new("idn-site-mqtt-held");
+    let m = opened(&dir);
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = held.local_addr().unwrap();
+    m.turn_on(addr).unwrap();
+    let s = m.settings();
+    assert!(!m.running() && s["on"] == true, "{s}");
+    assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()), "{s}");
+    drop(held);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !m.running() {
+        assert!(std::time::Instant::now() < end, "{}", m.settings());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let s = m.settings();
+    assert!(
+        s["error"].is_null() && s["listening"] == addr.to_string(),
+        "{s}"
+    );
+    m.set(false, "127.0.0.1:0").unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    m.turn_on(held.local_addr().unwrap()).unwrap();
+    m.set(false, "127.0.0.1:0").unwrap();
+    let s = m.settings();
+    assert!(s["error"].is_null() && s["on"] == false, "{s}");
+}
+
 /// The journal's events reach the broker's clients, on `idn/site/events`.
 #[test]
 fn the_journals_events_are_published() {
@@ -243,7 +353,7 @@ fn the_journals_events_are_published() {
     m.set(true, "127.0.0.1:0").unwrap();
     let addr: SocketAddr = m.settings()["listening"].as_str().unwrap().parse().unwrap();
     let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-    let journal = crate::journal::Journal::open(&store, None).unwrap();
+    let journal = crate::journal::Journal::open(&store, &dir, None).unwrap();
     journal.set_broker(m.broker().clone());
     let rt = tokio::runtime::Runtime::new().unwrap();
     let got = rt.block_on(async {

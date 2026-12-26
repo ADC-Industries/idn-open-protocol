@@ -8,8 +8,9 @@
 //!   up here.
 //! - `restore/preview` is `cloud_backup_restore`'s look.
 //! - `restore/take_place`: this Site Manager, one no machine has joined yet, becomes the lost
-//!   one: its newest `.idnsite` file is fetched into the scheduled backups' folder and
-//!   staged as a site restore is ([`crate::backups::stage`]), in place at the next start.
+//!   one: its newest `.idnsite` file is fetched, staged as a site restore is
+//!   ([`crate::backups::stage`]), in place at the next start, and kept with the scheduled
+//!   backups then.
 //!   It is a job of its own ([`Taking`]): the call answers at once, `restore/sources` says
 //!   how it goes.
 //!   The site's settings name their storage locations by id, and the backup's own list of
@@ -39,6 +40,10 @@ use idn_cloud::runner::ANSWER_WAIT;
 use idn_cloud::verify::Only;
 use idn_cloud::{Asked, Where};
 
+/// The folder in the scheduled backups' one that a lost site's backup is fetched into: emptied
+/// once it is staged. One that couldn't be staged (a wrong passphrase) isn't fetched again.
+const TAKING_DIR: &str = "taking-over";
+
 /// Text field `k` of `v`, trimmed.
 fn text(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or("").trim().to_owned()
@@ -63,8 +68,8 @@ struct TakingNow {
 
 impl Taking {
     /// `{"running": null | {"from", "started"}, "last": null | {"from", "started", "ended",
-    /// "stopped", "error", and when it was staged "restart": true, "created", "file",
-    /// "folder_known"}}`.
+    /// "stopped", "error", "code" (the error's, or null), and when it was staged "restart":
+    /// true, "created", "file", "folder_known"}}`.
     fn state(&self) -> Value {
         let n = self.now.lock_ok();
         let running = n.running.as_ref();
@@ -104,16 +109,17 @@ impl Taking {
         };
         // (A stop isn't an error.)
         let stopped = n.stop && done.is_err();
-        let (mut last, error) = match done {
-            Ok(v) => (v, String::new()),
-            Err(_) if stopped => (json!({}), String::new()),
-            Err(e) => (json!({}), e.text),
+        let (mut last, error, code) = match done {
+            Ok(v) => (v, String::new(), None),
+            Err(_) if stopped => (json!({}), String::new(), None),
+            Err(e) => (json!({}), e.text, Some(e.code)),
         };
         last["from"] = json!(from);
         last["started"] = json!(started);
         last["ended"] = json!(idn_common::epoch::secs());
         last["stopped"] = json!(stopped);
         last["error"] = json!(error);
+        last["code"] = json!(code);
         n.last = last;
         drop(n);
         self.ended.notify_all();
@@ -214,7 +220,7 @@ impl State {
                         job: text(v, "job"),
                         machine: text(v, "machine"),
                     };
-                    self.cloud.runner.sources(at, only).map_err(busy)?;
+                    self.cloud.runner.sources(at, only)?;
                 }
             }
             _ => return Err("do: stop, or nothing".into()),
@@ -336,10 +342,13 @@ impl State {
     /// "folder_known"}`. When it can't be done the storage locations are as they were.
     fn take_place(&self, t: TakePlace) -> Result<Value, SiteError> {
         let recovery = t.at.recovery.clone();
+        // (Into a folder of its own: one that isn't staged in the end, another site's still,
+        // stayed among this site's backups, was in their copies and never removed.)
+        let into = self.backups_folder().join(TAKING_DIR);
         let file = self
             .cloud
             .runner
-            .site_backup(t.at, &t.from, t.as_of, &self.backups_folder())?;
+            .site_backup(t.at, &t.from, t.as_of, &into)?;
         let name = file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -389,6 +398,12 @@ impl State {
                 "cloud restore: the backups' passphrase couldn't be kept: {e}"
             ));
         }
+        // (The site's own from now on: beside those it makes.)
+        let kept = self.backups_folder().join(&name);
+        if !kept.exists() {
+            let _ = std::fs::rename(&file, &kept);
+        }
+        let _ = std::fs::remove_dir_all(&into);
         self.log(&format!(
             "cloud restore: a backup of {} from {} staged; restart the Site Manager to take its \
              place",
@@ -545,6 +560,7 @@ mod tests {
             (&last["error"], &last["stopped"], &last["restart"]),
             (&json!("no site backup"), &json!(false), &Value::Null)
         );
+        assert_eq!(last["code"], "bad_request");
         t.begin("Other (cc22dd)").unwrap();
         t.stop();
         t.end(Err("stopped".into()));

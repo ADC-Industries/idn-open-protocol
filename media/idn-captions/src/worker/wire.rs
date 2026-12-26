@@ -37,8 +37,7 @@ pub(crate) fn read_frame(r: &mut impl Read, max: usize) -> io::Result<Option<Fra
     if len > max {
         return Err(bad(format!("a frame of {len} bytes (at most {max})")));
     }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
+    let mut body = idn_common::body::read(r, len)?;
     let nl = body
         .iter()
         .position(|&b| b == b'\n')

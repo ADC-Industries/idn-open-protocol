@@ -9,14 +9,16 @@
 //! The audio thread only copies: a send's blocks go into a ring that a pump thread sends
 //! from every 2 ms (every 4 ms while the host sends nothing); the Node and the receiving
 //! live on a control thread, and the audio thread takes their results without waiting
-//! (`try_lock`); a block that finds them busy is skipped (a send) or passes dry (a
-//! return). Rendering offline (faster than real time) neither sends nor returns.
+//! (`try_lock`): a send's block that finds the ring busy waits in a buffer of the audio
+//! thread's own and goes in with the next one; a return's passes dry. Rendering offline
+//! (faster than real time) neither sends nor returns.
 //!
 //! What a send sends is stamped with the time its first sample was due on the host's clock,
 //! counted in samples (`host_clock`), as the ASIO driver stamps its outputs: not with the
 //! moment the pump sends it.
 
 use crate::host_clock::HostClock;
+use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
     AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig, SamplePool, Samples,
@@ -25,7 +27,7 @@ use idn_open_protocol::audio::{Follow, LaneConfig, Mixer, RoutedLanes};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +36,7 @@ pub const SLOTS: std::ops::RangeInclusive<u32> = 1..=64;
 /// Channels of each plugin (a stereo track).
 pub const CHANNELS: usize = 2;
 /// What a send's ring holds, at most (interleaved stereo frames): half a second at 96 kHz.
+/// The audio thread's own buffer before it ([`SendOwn`]) holds as much.
 const RING_FRAMES: usize = 48_000;
 /// How often the pump sends what the ring holds.
 const PUMP: Duration = Duration::from_millis(2);
@@ -42,6 +45,11 @@ const PUMP: Duration = Duration::from_millis(2);
 const PUMP_QUIET: Duration = Duration::from_millis(4);
 /// No sound into the ring for this long: the pump looks less often ([`PUMP_QUIET`]).
 const QUIET_AFTER: Duration = Duration::from_millis(500);
+/// A source or receiver that couldn't be made (the IDN Node not running yet) is tried again
+/// after the first of these, then after longer waits, up to the second.
+const RETRY: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(5));
+/// Lost blocks are logged at most this often.
+const LOST_LOG_EVERY: Duration = Duration::from_secs(10);
 /// The pump's blocks a send's pool keeps buffers for (64 ms of 2 ms blocks: those the
 /// output and its receivers still hold).
 const POOL_BLOCKS: usize = 32;
@@ -76,16 +84,26 @@ pub fn use_node(node: Arc<Node>) {
 }
 
 /// The machine's IDN Node, connected once per host process (as the OBS plugin does) and
-/// asked again on each use until one answers.
-fn node() -> Option<Arc<Node>> {
+/// asked again on each use until one answers. The error: why none did.
+fn node() -> Result<Arc<Node>, String> {
     let mut n = NODE.lock_ok();
-    if n.is_none() {
-        match Node::connect("IDN audio plugins") {
-            Ok(x) => *n = Some(Arc::new(x)),
-            Err(e) => log(&format!("IDN Node: not used ({e})")),
-        }
+    if let Some(n) = &*n {
+        return Ok(n.clone());
     }
-    n.clone()
+    let x = Node::connect("IDN audio plugins").map_err(|e| e.to_string())?;
+    Ok(n.insert(Arc::new(x)).clone())
+}
+
+/// The Node a send takes its encryption from, of the answer `asked` for it. `None`
+/// (unencrypted) only where the Node is turned off for the host's whole process (`off`,
+/// `IDN_NODE=off`); one that doesn't answer yet is an error, and is asked again. (A send
+/// made in a host that started before the Node went out unencrypted for good.)
+fn node_for_send<T>(asked: Result<T, String>, off: bool) -> Result<Option<T>, String> {
+    match asked {
+        Ok(n) => Ok(Some(n)),
+        Err(_) if off => Ok(None),
+        Err(e) => Err(format!("waiting for the IDN Node ({e})")),
+    }
 }
 
 fn log(m: &str) {
@@ -124,8 +142,6 @@ type Running = (Arc<AtomicBool>, Vec<std::thread::JoinHandle<()>>);
 struct SendRing {
     /// Interleaved frames.
     sound: VecDeque<f32>,
-    /// The host's clock, by the blocks it asked for.
-    clock: HostClock,
     /// When the ring's first sample was due (monotonic ns), while it holds any.
     front_at: i64,
 }
@@ -141,6 +157,18 @@ impl std::ops::DerefMut for SendRing {
     fn deref_mut(&mut self) -> &mut VecDeque<f32> {
         &mut self.sound
     }
+}
+
+/// A send's part that is the audio thread's alone: its lock is never waited for (only a
+/// start takes it too, before the host processes).
+struct SendOwn {
+    /// The host's clock, by the blocks it asked for.
+    clock: HostClock,
+    /// Interleaved frames not in the ring yet, because the pump had it. Its room is made
+    /// once.
+    sound: Vec<f32>,
+    /// When the first of them was due (monotonic ns), while there are any.
+    front_at: i64,
 }
 
 /// What one plugin instance shares between the host's threads.
@@ -159,9 +187,10 @@ pub struct Engine {
     /// Send: the track's sound (interleaved), copied in by the audio thread, sent by the
     /// pump. Its room is made once: the audio thread never allocates.
     ring: Mutex<SendRing>,
-    /// Send: frames of the host's not taken into the ring because the pump had it: they
-    /// count for the time of the next ones.
-    missed: AtomicU32,
+    /// Send: what the audio thread keeps for itself.
+    own: Mutex<SendOwn>,
+    /// Send: blocks lost since the start, the pump far behind ([`Self::blocks_lost`]).
+    lost: AtomicU64,
     control: Mutex<Option<Running>>,
     /// What the control thread last did, for the log and the tests.
     status: Arc<Mutex<String>>,
@@ -181,10 +210,14 @@ impl Engine {
             scratch: Mutex::new(Vec::new()),
             ring: Mutex::new(SendRing {
                 sound: VecDeque::with_capacity(RING_FRAMES * CHANNELS),
-                clock: HostClock::default(),
                 front_at: 0,
             }),
-            missed: AtomicU32::new(0),
+            own: Mutex::new(SendOwn {
+                clock: HostClock::default(),
+                sound: Vec::with_capacity(RING_FRAMES * CHANNELS),
+                front_at: 0,
+            }),
+            lost: AtomicU64::new(0),
             control: Mutex::new(None),
             status: Arc::default(),
         })
@@ -226,6 +259,12 @@ impl Engine {
         self.output.lock_ok().as_ref().map(|o| o.port())
     }
 
+    /// A send's blocks lost since it was activated: the pump was behind by all that the ring
+    /// and the audio thread's own buffer hold.
+    pub fn blocks_lost(&self) -> u64 {
+        self.lost.load(Ordering::Relaxed)
+    }
+
     /// What the control thread last did.
     pub fn status(&self) -> String {
         self.status.lock_ok().clone()
@@ -259,12 +298,13 @@ impl Engine {
             Err(e) => log(&format!("control thread: {e}")),
         }
         if self.kind == Kind::Send {
+            self.ring.lock_ok().clear();
             {
-                let mut ring = self.ring.lock_ok();
-                ring.clear();
-                ring.clock = HostClock::default();
+                let mut own = self.own.lock_ok();
+                own.sound.clear();
+                own.clock = HostClock::default();
             }
-            self.missed.store(0, Ordering::Relaxed);
+            self.lost.store(0, Ordering::Relaxed);
             let (me, stop) = (self.clone(), stop.clone());
             match std::thread::Builder::new()
                 .name("idn-audio-plugins-send".into())
@@ -295,12 +335,14 @@ impl Engine {
     fn control_loop(&self, stop: &AtomicBool) {
         // Send: the publisher with its output. Return: the receiver and its router.
         let mut live: Option<(String, Box<dyn std::any::Any>)> = None;
-        let mut failed_at: Option<(String, std::time::Instant)> = None;
+        // The name last tried in vain, and when it is tried again.
+        let mut failed: Option<(String, std::time::Instant)> = None;
+        let mut waits = Backoff::new(RETRY.0, RETRY.1);
         while !stop.load(Ordering::Relaxed) {
             let slot = self.name();
-            let retry = failed_at
+            let retry = failed
                 .as_ref()
-                .is_none_or(|(s, t)| *s != slot || t.elapsed() >= Duration::from_secs(5));
+                .is_none_or(|(s, at)| *s != slot || std::time::Instant::now() >= *at);
             if live.as_ref().map(|(s, _)| s) != Some(&slot) && retry {
                 // The old one first: a return's receiver name must be free again.
                 *self.output.lock_ok() = None;
@@ -312,16 +354,21 @@ impl Engine {
                 let note = match made {
                     Ok(x) => {
                         live = Some((slot, x));
-                        failed_at = None;
+                        failed = None;
+                        waits.reset();
                         format!("{} up", self.name())
                     }
                     Err(e) => {
-                        failed_at = Some((slot, std::time::Instant::now()));
+                        failed = Some((slot, std::time::Instant::now() + waits.next()));
                         format!("{}: {e}", self.name())
                     }
                 };
-                log(&note);
-                *self.status.lock_ok() = note;
+                // (The same reason again and again: said once.)
+                let mut status = self.status.lock_ok();
+                if *status != note {
+                    log(&note);
+                    *status = note;
+                }
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -331,18 +378,33 @@ impl Engine {
 
     /// A send's pump: every 2 ms, what the ring holds goes out as one block (every
     /// [`PUMP_QUIET`], 4 ms, while no sound has come for half a second: the host stopped).
+    /// Real-time where the system allows it at once: later than the few ms a receiver holds,
+    /// its sound has a hole. (Never through RealtimeKit, which starts a process and limits
+    /// the host's whole process.)
     fn pump(&self, stop: &AtomicBool) {
+        idn_common::rt::audio_this_thread_quick();
         let mut buf: Vec<f32> = Vec::new();
         // The blocks' buffers, back from the output once it has sent them (shared sound
         // buffers: two were made for every block).
         let pool = SamplePool::new(POOL_BLOCKS * CHANNELS);
         let mut last_sound = std::time::Instant::now();
+        // The lost blocks logged so far, and when.
+        let (mut said, mut said_at) = (0, None::<std::time::Instant>);
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(if last_sound.elapsed() >= QUIET_AFTER {
                 PUMP_QUIET
             } else {
                 PUMP
             });
+            let lost = self.blocks_lost();
+            if lost > said && said_at.is_none_or(|t| t.elapsed() >= LOST_LOG_EVERY) {
+                log(&format!(
+                    "{}: {} blocks lost, sending was held up",
+                    self.name(),
+                    lost - said
+                ));
+                (said, said_at) = (lost, Some(std::time::Instant::now()));
+            }
             let front_at = {
                 let mut r = self.ring.lock_ok();
                 buf.clear();
@@ -373,10 +435,12 @@ impl Engine {
         }
     }
 
-    /// The source `HOST (DAW Send N)`, with the Node's site identity when one runs.
+    /// The source `HOST (DAW Send N)`, with the Node's site identity; an error while the
+    /// Node doesn't answer ([`node_for_send`]).
     fn start_send(&self) -> Result<Box<dyn std::any::Any>, String> {
         let mut cfg = PublisherConfig::default();
-        if let Some(n) = node() {
+        let off = idn_open_protocol::node::endpoints().is_empty();
+        if let Some(n) = node_for_send(node(), off)? {
             cfg.secure = Some(n.secure_config());
             cfg.link = Some(n.link_config());
             cfg.discovery_server = n
@@ -400,7 +464,8 @@ impl Engine {
 
     /// The routable receiver `DAW Return N` on the Node, its routes played into the mixer.
     fn start_return(&self) -> Result<Box<dyn std::any::Any>, String> {
-        let node = node().ok_or("a return needs the IDN Node on this machine")?;
+        let node =
+            node().map_err(|e| format!("a return needs the IDN Node on this machine ({e})"))?;
         let mixer = self.mixer.lock_ok().clone().ok_or("not active")?;
         let rx = Arc::new(
             AudioReceiver::register_as(
@@ -454,6 +519,25 @@ impl Engine {
         Ok(Box::new((router, rx)))
     }
 
+    /// The audio thread's own sound into the ring, unless the pump has the ring just now or
+    /// left no room in it: then it stays for the next time.
+    fn hand_over(&self, own: &mut SendOwn) {
+        if own.sound.is_empty() {
+            return;
+        }
+        let Some(mut ring) = self.ring.try_lock_ok() else {
+            return;
+        };
+        if ring.len() + own.sound.len() > ring.capacity() {
+            return;
+        }
+        if ring.is_empty() {
+            ring.front_at = own.front_at;
+        }
+        ring.extend(own.sound.iter());
+        own.sound.clear();
+    }
+
     /// The audio thread, a block of `frames` frames in place: each channel holds the
     /// track's sound and keeps it (send), or gets the routed sound added (return).
     pub fn process(&self, channels: &mut [&mut [f32]], frames: usize) {
@@ -462,27 +546,31 @@ impl Engine {
         }
         match self.kind {
             Kind::Send => {
-                // Into the ring (no allocation: its room was made); the pump sends it.
-                let Some(mut ring) = self.ring.try_lock_ok() else {
-                    self.missed.fetch_add(frames as u32, Ordering::Relaxed);
-                    return;
-                };
+                // Into the audio thread's own buffer, and from there into the ring if the
+                // pump doesn't have it just now, else with the next block (skipped, the
+                // block was a hole in the sound: a click each time the two met). No
+                // allocation: the room of both was made.
+                let mut own = self.own.lock_ok();
                 let now = idn_open_protocol::ptp::mono_ns();
-                let missed = self.missed.swap(0, Ordering::Relaxed) as usize;
                 let rate = self.rate.load(Ordering::Relaxed);
-                let due = ring.clock.block(frames, missed, rate, now);
-                if ring.is_empty() {
-                    ring.front_at = due;
+                // (A lost block counts for the time of the next ones too.)
+                let due = own.clock.block(frames, rate, now);
+                self.hand_over(&mut own);
+                if own.sound.len() + frames * CHANNELS > own.sound.capacity() {
+                    // The pump is far behind: this block is lost.
+                    self.lost.fetch_add(1, Ordering::Relaxed);
+                    return;
                 }
-                if ring.len() + frames * CHANNELS > ring.capacity() {
-                    return; // the pump is far behind: this block is skipped
+                if own.sound.is_empty() {
+                    own.front_at = due;
                 }
                 for i in 0..frames {
                     for c in 0..CHANNELS {
                         let ch = channels.get(c).or(channels.first());
-                        ring.push_back(ch.map_or(0.0, |s| s[i]));
+                        own.sound.push(ch.map_or(0.0, |s| s[i]));
                     }
                 }
+                self.hand_over(&mut own);
             }
             Kind::Return => {
                 let (Some(mixer), Some(mut scratch)) =
@@ -576,6 +664,18 @@ mod tests {
         }
     }
 
+    /// A send without its Node isn't made, unless the Node is turned off for the process.
+    #[test]
+    fn a_send_waits_for_its_node() {
+        let gone = || Err::<(), _>("no such file".to_owned());
+        assert_eq!(
+            node_for_send(gone(), false),
+            Err("waiting for the IDN Node (no such file)".into())
+        );
+        assert_eq!(node_for_send(gone(), true), Ok(None));
+        assert_eq!(node_for_send(Ok(7), false), Ok(Some(7)));
+    }
+
     /// The pump's blocks: each channel apart, in buffers of the pool's that come back once
     /// sent and are used for the next block (none made per block).
     #[test]
@@ -613,6 +713,58 @@ mod tests {
         assert!(e.ring.lock_ok().front_at > first);
     }
 
+    /// Blocks written while the pump has the ring are kept, and go in before the next one:
+    /// every sample once and in order, stamped with the time the first was due.
+    #[test]
+    fn blocks_written_while_the_pump_is_busy_are_kept() {
+        let e = Engine::new(Kind::Send, "Test");
+        let write = |v: f32| {
+            let (mut l, mut r) = (vec![v; 64], vec![-v; 64]);
+            e.process(&mut [&mut l[..], &mut r[..]], 64);
+        };
+        let before = idn_open_protocol::ptp::mono_ns();
+        {
+            let ring = e.ring.lock_ok();
+            write(1.0);
+            let first = idn_open_protocol::ptp::mono_ns();
+            write(2.0);
+            write(3.0);
+            assert!(ring.is_empty());
+            assert!((before..=first).contains(&e.own.lock_ok().front_at));
+        }
+        let due = e.own.lock_ok().front_at;
+        write(4.0);
+        let ring = e.ring.lock_ok();
+        let want: Vec<f32> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|&v| [v, -v].repeat(64))
+            .collect();
+        assert_eq!(ring.iter().copied().collect::<Vec<f32>>(), want);
+        assert_eq!(ring.front_at, due);
+        assert_eq!(e.blocks_lost(), 0);
+    }
+
+    /// A pump that never comes: the blocks past what the ring and the audio thread's own
+    /// buffer hold are lost, and counted; neither buffer grows.
+    #[test]
+    fn blocks_past_all_room_are_counted() {
+        let e = Engine::new(Kind::Send, "Test");
+        let room = |e: &Engine| {
+            (
+                e.ring.lock_ok().capacity(),
+                e.own.lock_ok().sound.capacity(),
+            )
+        };
+        let had = room(&e);
+        let fits = had.0 / (480 * CHANNELS) + had.1 / (480 * CHANNELS);
+        let (mut l, mut r) = (vec![0.1f32; 480], vec![0.2f32; 480]);
+        for _ in 0..fits + 7 {
+            e.process(&mut [&mut l[..], &mut r[..]], 480);
+        }
+        assert_eq!(e.blocks_lost(), 7);
+        assert_eq!(room(&e), had);
+    }
+
     /// The audio thread's cost per block (a profile): `cargo test --release -p idn-audio-plugins
     /// block_cost -- --ignored --nocapture`.
     #[test]
@@ -646,6 +798,8 @@ mod tests {
     #[test]
     #[ignore = "a profile"]
     fn send_cost() {
+        // SAFETY: a profile, run by itself (without the Node a send waits for it).
+        unsafe { std::env::set_var("IDN_NODE", "off") };
         let cpu = || {
             let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
             let f: Vec<f64> = s

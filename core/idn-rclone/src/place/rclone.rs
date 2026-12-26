@@ -113,8 +113,10 @@ pub struct RclonePlace<'a> {
     stop: Stop<'a>,
     /// The number the next file there is named with: two at once never share one.
     next: AtomicU64,
-    /// What rclone says the remote is and can do (null when it didn't): asked for once.
+    /// What rclone says the remote is and can do: asked for until it answers, then kept.
     info: OnceLock<Value>,
+    /// That it gave no answer was said in the log.
+    info_missed: AtomicBool,
 }
 
 impl RclonePlace<'static> {
@@ -150,6 +152,7 @@ impl<'a> RclonePlace<'a> {
             stop,
             next: AtomicU64::new(0),
             info: OnceLock::new(),
+            info_missed: AtomicBool::new(false),
         }
     }
 
@@ -161,6 +164,8 @@ impl<'a> RclonePlace<'a> {
         let text = self.remote.hide(&e.to_string());
         if rc::refused(&text) {
             told(Trouble::Refused, text)
+        } else if e.kind() == io::ErrorKind::Other && unreached(&text) {
+            told(Trouble::NotReached, text)
         } else {
             reworded(e, text)
         }
@@ -351,13 +356,36 @@ impl<'a> RclonePlace<'a> {
         }
     }
 
-    /// What rclone says of the remote (its `operations/fsinfo`), asked of the folder `dir`.
+    /// What rclone says of the remote (its `operations/fsinfo`), asked of the folder `dir`:
+    /// null when it doesn't answer, asked twice, and then asked again the next time. (One
+    /// failed call was kept as the answer: a remote that takes `A` and `a` for one name
+    /// counted as telling them apart for the rest of the run.)
     fn info(&self, dir: &str) -> &Value {
-        self.info.get_or_init(|| {
+        static NONE: Value = Value::Null;
+        match self.info_asked(dir) {
+            Ok(v) => v,
+            Err(e) => {
+                if !self.info_missed.swap(true, Ordering::Relaxed) {
+                    idn_open_protocol::log::log(&format!(
+                        "copies: what the remote can do isn't known, the usual is taken: {e}"
+                    ));
+                }
+                &NONE
+            }
+        }
+    }
+
+    /// [`RclonePlace::info`], or why rclone gave none.
+    fn info_asked(&self, dir: &str) -> io::Result<&Value> {
+        if let Some(v) = self.info.get() {
+            return Ok(v);
+        }
+        let ask = || {
             self.r
                 .call("operations/fsinfo", &json!({ "fs": self.remote.fs(dir) }))
-                .unwrap_or_default()
-        })
+        };
+        let v = ask().or_else(|_| ask()).map_err(|e| self.said(e))?;
+        Ok(self.info.get_or_init(|| v))
     }
 
     /// What `operations/stat` is asked with for the file at `path`.
@@ -577,6 +605,52 @@ fn remove_left(at: &Path) {
             _ => return,
         }
     }
+}
+
+/// The name of a file rclone fetches into the folder it is for ([`Place::read_into`]):
+/// `idn-<16 hex digits>.part`.
+const PART_PREFIX: &str = "idn-";
+const PART_END: &str = ".part";
+
+/// How long nothing came to such a file before it counts as left behind.
+const PART_LEFT: Duration = Duration::from_secs(3600);
+
+/// The files in the folder `dir` itself that a program ended in the middle of a fetch left
+/// there, removed: those named as rclone is told to fetch into it, untouched for an hour
+/// (another program may be fetching into the same folder). Whatever can't be removed is left.
+pub fn clear_parts(dir: &Path) {
+    let before = idn_common::epoch::secs().saturating_sub(PART_LEFT.as_secs());
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let digits = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(PART_PREFIX)?.strip_suffix(PART_END));
+        let ours =
+            digits.is_some_and(|d| d.len() == 16 && d.bytes().all(|b| b.is_ascii_hexdigit()));
+        if ours
+            && e.metadata()
+                .is_ok_and(|m| m.is_file() && super::folder::last_touched(&m) < before)
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Whether rclone's error `text` says that no connection was made or that it broke off.
+fn unreached(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "connection refused",
+        "actively refused",
+        "connection reset",
+        "forcibly closed",
+        "i/o timeout",
+        "no route to host",
+        "network is unreachable",
+        "no such host",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
 }
 
 /// Waits `d`, or until `stop` is set: whether the whole wait passed without a stop.
@@ -831,14 +905,23 @@ impl Place for RclonePlace<'_> {
     }
 
     fn remove_all(&self, dir: &str) -> io::Result<()> {
+        self.remove_all_unless(dir, &|| false)
+    }
+
+    /// (One job of rclone's, told to stop: it deletes file by file and ends between two, but
+    /// for a remote that removes a folder in one step.)
+    fn remove_all_unless(&self, dir: &str, stop: &dyn Fn() -> bool) -> io::Result<()> {
         let dir = folder(dir)?;
         if dir.is_empty() {
             return Err(top_kept());
         }
-        match self.job(
-            "operations/purge",
-            json!({"fs": self.remote.fs(dir), "remote": ""}),
-        ) {
+        if stop() {
+            return Err(stopped());
+        }
+        let params = json!({"fs": self.remote.fs(dir), "remote": ""});
+        match self.job_watched("operations/purge", params, &mut |_| {
+            if stop() { Err(stopped()) } else { Ok(()) }
+        }) {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -923,6 +1006,14 @@ impl Place for RclonePlace<'_> {
             .is_none_or(|p| p <= TIMES_WITHIN)
     }
 
+    /// (A remote that only has no answer is used as the usual one.)
+    fn known(&self) -> io::Result<()> {
+        match self.info_asked("") {
+            Err(e) if super::trouble(&e) == Trouble::NotReached => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// (rclone's `operations/about`: a remote that has no such question can't tell.)
     fn space(&self) -> io::Result<Option<Space>> {
         let v = match self.job("operations/about", json!({ "fs": self.remote.fs("") })) {
@@ -951,14 +1042,17 @@ impl Place for RclonePlace<'_> {
             .parent()
             .and_then(|d| Some((d, as_rclone_takes(d).filter(|d| !d.is_empty())?)))
         else {
-            let mut out = File::create(to)?;
+            let mut out = File::create_new(to)?;
             return self.read(path, &mut |b| {
                 io::Write::write_all(&mut out, b)?;
                 got(b.len())
             });
         };
         // (A name of its own: the file's may hold what rclone writes otherwise.)
-        let name = format!("idn-{}.part", idn_open_protocol::random::token_hex(8));
+        let name = format!(
+            "{PART_PREFIX}{}{PART_END}",
+            idn_open_protocol::random::token_hex(8)
+        );
         let here = dir.join(&name);
         let mut told = 0u64;
         let copied = self.copy_here(path, folder, &name, &mut |group| {
@@ -1020,12 +1114,7 @@ mod tests {
     use idn_common::testing::TempDir;
 
     fn put(root: &Path, path: &str, data: &[u8], modified: u64) {
-        let p = root.join(path);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, data).unwrap();
-        let f = File::options().write(true).open(&p).unwrap();
-        f.set_modified(UNIX_EPOCH + Duration::from_secs(modified))
-            .unwrap();
+        idn_common::testing::put_file(root, path, data, Some(modified));
     }
 
     fn remote(root: &Path) -> Remote {
@@ -1339,6 +1428,39 @@ mod tests {
         assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
     }
 
+    /// A folder's removal under way ends when told to, rclone's job with it; one told before it
+    /// began asks nothing of rclone, and one never told removes the folder.
+    #[test]
+    fn a_folders_removal_ends_when_told() {
+        let d = TempDir::new("place-rclone-remove-stop");
+        let root = d.join("remote");
+        a_copy(&root);
+        let removed = "IDN/media/box/removed";
+        let r = Stand {
+            hang: true,
+            ..Default::default()
+        };
+        let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &NEVER);
+        let e = p.remove_all_unless(removed, &|| true).unwrap_err();
+        assert_eq!(super::super::trouble(&e), Trouble::Stopped);
+        assert!(r.methods().is_empty());
+        // (Asked before the job, then at each look at it.)
+        let asked = std::cell::Cell::new(0);
+        let e = p
+            .remove_all_unless(removed, &|| asked.replace(asked.get() + 1) >= 2)
+            .unwrap_err();
+        assert_eq!(super::super::trouble(&e), Trouble::Stopped);
+        let calls = r.calls();
+        assert_eq!(calls[0].0, "operations/purge");
+        let (last, with) = calls.last().unwrap();
+        assert_eq!((last.as_str(), &with["jobid"]), ("job/stop", &json!(1)));
+        let r = Stand::default();
+        let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &NEVER);
+        p.remove_all_unless(removed, &|| false).unwrap();
+        assert!(!root.join(removed).exists());
+        assert!(root.join("IDN/media/box/current/intro.mp4").exists());
+    }
+
     #[test]
     fn files_are_put_moved_and_removed_one_at_a_time() {
         let d = TempDir::new("place-rclone-write");
@@ -1485,6 +1607,99 @@ mod tests {
         let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
         assert!(p.keeps_times() && !p.ignores_case() && p.moves());
         assert!(p.renames_folders() && !p.moves_whole_folders());
+    }
+
+    /// What the remote can do, not answered at first: asked again, and only an answer kept.
+    #[test]
+    fn a_failed_question_about_the_remote_is_asked_again() {
+        use std::sync::atomic::AtomicUsize;
+        let d = TempDir::new("place-rclone-info-again");
+        let root = d.join("remote");
+        std::fs::create_dir_all(&root).unwrap();
+        let stop = AtomicBool::new(false);
+        // The first `times` questions fail.
+        let failing = |times: usize| {
+            let asked = AtomicUsize::new(0);
+            Stand {
+                info: Some(json!({"Precision": 3_153_600_000_000_000_000i64,
+                    "Features": {"CaseInsensitive": true}})),
+                fails: Some(Box::new(move |method: &str, _: &Value| {
+                    (method == "operations/fsinfo" && asked.fetch_add(1, Ordering::Relaxed) < times)
+                        .then(|| "connection lost".into())
+                })),
+                ..Default::default()
+            }
+        };
+        let asked = |r: &Stand| {
+            let m = r.methods();
+            m.iter().filter(|m| *m == "operations/fsinfo").count()
+        };
+        // Failed once: the answer is there all the same, and kept.
+        let r = failing(1);
+        let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
+        assert!(p.ignores_case() && !p.keeps_times());
+        assert_eq!(asked(&r), 2);
+        // Failed twice: the usual taken this time, the answer the next.
+        let r = failing(2);
+        let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
+        assert!(!p.ignores_case());
+        assert!(p.ignores_case() && !p.keeps_times());
+        assert_eq!(asked(&r), 3);
+    }
+
+    /// A connection that wasn't made, or broke, is told as such; a refusal is one also when
+    /// its text speaks of a connection.
+    #[test]
+    fn a_network_failure_is_told_as_the_place_not_reached() {
+        let d = TempDir::new("place-rclone-unreached");
+        let stop = AtomicBool::new(false);
+        let kind = |text: &str| {
+            let r = Stand {
+                refuse: Some(text.to_owned()),
+                ..Default::default()
+            };
+            let p = RclonePlace::new(&r, &remote(&d), &d.join("tmp"), &stop);
+            crate::place::trouble(&p.folders("").unwrap_err())
+        };
+        for text in [
+            "couldn't connect: dial tcp 10.0.0.9:445: connect: connection refused",
+            "read tcp 10.0.0.2:5000->10.0.0.9:445: read: connection reset by peer",
+            "dial tcp 10.0.0.9:445: i/o timeout",
+            "dial tcp 10.0.0.9:445: connect: no route to host",
+            "dial tcp: lookup nas.lan: no such host",
+        ] {
+            assert_eq!(kind(text), Trouble::NotReached, "{text}");
+        }
+        assert_eq!(kind("the disk is failing"), Trouble::Other);
+        // What it can do isn't known: only the connection's failure is an error.
+        let known = |text: &'static str| {
+            let r = Stand {
+                fails: Some(Box::new(move |method: &str, _: &Value| {
+                    (method == "operations/fsinfo").then(|| text.into())
+                })),
+                ..Default::default()
+            };
+            let p = RclonePlace::new(&r, &remote(&d), &d.join("tmp"), &stop);
+            p.known()
+        };
+        assert!(known("dial tcp 10.0.0.9:445: i/o timeout").is_err());
+        assert!(known("fsinfo isn't supported").is_ok());
+    }
+
+    /// What a program that was ended left half fetched goes once it is old; nothing else does.
+    #[test]
+    fn files_left_half_fetched_are_removed_once_old() {
+        let d = TempDir::new("place-rclone-parts");
+        let part = "idn-0123456789abcdef.part";
+        for name in [part, "idn-notes.part", "song.part"] {
+            put(&d, name, b"half", JAN2);
+        }
+        clear_parts(&d);
+        // (Its own time is old, but it was written to just now.)
+        #[cfg(unix)]
+        assert!(d.join(part).exists());
+        assert!(d.join("idn-notes.part").exists() && d.join("song.part").exists());
+        clear_parts(&d.join("none"));
     }
 
     /// A remote that neither moves nor copies a file by itself: one cut short under its real

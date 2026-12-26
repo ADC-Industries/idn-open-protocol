@@ -441,6 +441,8 @@ fn the_panels_calls_are_answered() {
         include_str!("../../panel.rs"),
         include_str!("../../panel/front.rs"),
         include_str!("../../panel/api.rs"),
+        // (The password gate all the programs share answers the login and the logout.)
+        include_str!("../../../../../core/idn-web/src/sessions.rs"),
     ]
     .concat();
     let mut without = Vec::new();

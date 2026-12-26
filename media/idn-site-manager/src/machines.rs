@@ -30,6 +30,9 @@ pub struct LinkSide {
     /// The `to/` items the Site Manager keeps for it until its link is back (the queue of
     /// `POST /api/machines/{fp}/to`, idn-site-manager.md §SM.6.4).
     pub down_waiting: usize,
+    /// The limits it is over now, by their problems' names (`requests_limit`, `audit_limit`,
+    /// `values_limit`, `files_limit`).
+    pub over_limits: Vec<&'static str>,
 }
 
 /// What the link knows of each machine with a record there, by fingerprint.
@@ -147,8 +150,13 @@ pub(crate) fn named(
         if name.is_empty() {
             continue;
         }
-        r.report.attrs.retain(|(k, _)| k != "name");
-        r.report.attrs.push(("name".to_owned(), name));
+        if r.report.attr("name") == Some(name.as_str()) {
+            continue;
+        }
+        // (The one copy: the authority's report stays as it came.)
+        let report = std::sync::Arc::make_mut(&mut r.report);
+        report.attrs.retain(|(k, _)| k != "name");
+        report.attrs.push(("name".to_owned(), name));
     }
     reports
 }
@@ -213,7 +221,9 @@ pub(crate) type Revoker = Arc<dyn Fn(&str, &str) -> std::io::Result<bool> + Send
 /// link's revoke follows too (§SM.4.5). A machine the site CA ever enrolled (one that
 /// left the site with its certificates withdrawn included), else no such machine
 /// (`Ok(false)`): its certificate revoked if it holds one, and its fingerprint denied, so
-/// no join by passphrase, code, approval or token lets it back in. The site CA's lists
+/// no join by passphrase, code, approval or token lets it back in; with a new key of its
+/// own it needs a code, a token or approval, as the site's passphrase alone lets nobody in
+/// from then on (`Authority::passphrase_joins`). The site CA's lists
 /// are sent to the store's copy of the folder (`dir`) at once: a container replaced within
 /// the sync must not trust it.
 pub(crate) fn revoke_on_authority(
@@ -408,7 +418,8 @@ mod tests {
                 .with_child(Element::new("audio_tx").with_attr("name", "Mic"))
                 .with_child(Element::new("audio_rx").with_attr("name", "Desk"))
                 .with_child(Element::new("netaudio").with_attr("read_only", "true"))
-                .with_child(Element::new("network_devices")),
+                .with_child(Element::new("network_devices"))
+                .into(),
             age: std::time::Duration::ZERO,
             address: None,
         };
@@ -437,6 +448,15 @@ mod tests {
         // A machine the site has no name for: as it reports.
         let r = named(&a, &linked, vec![report("ff", "PC", "true")]);
         assert_eq!(r[0].report.attr("name"), Some("PC"));
+        // Only a report whose name differs is copied, and the one it came from stays.
+        let same = |name: &str, default: &str| {
+            let one = report(&fp, name, default);
+            let r = named(&a, &LinkSides::new(), vec![one.clone()]);
+            assert_eq!(one.report.attr("name"), Some(name));
+            std::sync::Arc::ptr_eq(&r[0].report, &one.report)
+        };
+        assert!(same("Stage", "false") && same("front-pc", "true"));
+        assert!(!same("FRONT-PC", "true"));
     }
 
     /// A machine's tags: its record's when it has one, else those it was given on the LAN.

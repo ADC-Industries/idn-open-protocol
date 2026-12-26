@@ -9,8 +9,9 @@
 //! before kept for a rollback ([`previous`]).
 //!
 //! Files in the Node's state, `updates/`: `download/<product>/<version>/` (packages being
-//! fetched, each offer's in its own folder); `staged.json` (installed at the next start);
-//! `installing.json` (the carrier's command started: the version, the carrier's mark
+//! fetched, each offer's in its own folder); `staged.json` (installed at the next start,
+//! and how many starts have tried; there until its install begins, [`INSTALL_TRIES`] at
+//! most); `installing.json` (the carrier's command started: the version, the carrier's mark
 //! before it, when; recorded `failed` once older than [`install_timeout`]); `result.json`
 //! (how it went);
 //! `kept/<version>/` (the package of the release installed, and of the one before it, with
@@ -28,12 +29,21 @@ fn bad(m: impl std::fmt::Display) -> io::Error {
 }
 
 /// A file the Node keeps in the updates folder: none when it isn't there; a damaged one
-/// set aside (`NAME.bad-SECS-PID-N`), said in the log, and read as none.
+/// set aside (`NAME.bad-SECS-PID-N`), said in the log, and read as none. (Read for every
+/// status: one that can't be read now is said once.)
 fn load(path: &Path) -> Option<Value> {
-    idn_common::fsutil::load_json(path).unwrap_or_else(|e| {
-        crate::log::log(&format!("update: {e}"));
-        None
-    })
+    match idn_common::fsutil::load_json(path) {
+        Ok(v) => {
+            idn_common::log::file_trouble(path, None);
+            v
+        }
+        Err(e) => {
+            if idn_common::log::file_trouble(path, Some(&e.to_string())) {
+                crate::log::log(&format!("update: {e}"));
+            }
+            None
+        }
+    }
 }
 
 /// The updates folder in a Node's state.
@@ -50,7 +60,7 @@ pub struct Progress {
     pub state: String,
     /// The release's version.
     pub version: String,
-    /// Why it failed.
+    /// Why it failed (`staged`: why the last start couldn't install it).
     pub error: String,
     /// Downloaded, percent.
     pub progress: u8,
@@ -76,15 +86,48 @@ pub fn install_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// An install recorded longer ago than [`install_timeout`] (by `installing.json`'s `at`):
-/// recorded `failed` and its record cleared ([`install_failed`]); whether it was.
+/// Since when the install recorded in each state folder runs, by the process's own clock.
+struct Running {
+    /// `installing.json`'s `at`: which install this is.
+    at: u64,
+    /// When this process first knew of it, and how long it had run by then.
+    since: std::time::Instant,
+    before: Duration,
+}
+
+static RUNNING: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Running>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How long the install recorded at `at` in `state` has run. The time of day tells it only
+/// for one that an earlier process began, and once: from then on, and for one of this
+/// process's, the process's own clock does. (The time of day set right during an install,
+/// as at a machine's first contact with a time server, ended it as failed.)
+fn installing_for(state: &Path, at: u64) -> Duration {
+    use idn_common::sync::LockOk as _;
+    let mut all = RUNNING.lock_ok();
+    if all.get(state).is_none_or(|r| r.at != at) {
+        all.insert(
+            state.to_owned(),
+            Running {
+                at,
+                since: std::time::Instant::now(),
+                before: Duration::from_secs(idn_common::epoch::secs().saturating_sub(at)),
+            },
+        );
+    }
+    all.get(state)
+        .map_or(Duration::ZERO, |r| r.before + r.since.elapsed())
+}
+
+/// An install that has run longer than [`install_timeout`]: recorded `failed` and its
+/// record cleared ([`install_failed`]); whether it was.
 pub fn expire_install(state: &Path) -> bool {
     let Some(p) = load(&dir(state).join("installing.json")) else {
         return false;
     };
     let at = p["at"].as_u64().unwrap_or(0);
     let limit = install_timeout();
-    if idn_common::epoch::secs().saturating_sub(at) < limit.as_secs() {
+    if installing_for(state, at) < limit {
         return false;
     }
     let version = p["version"].as_str().unwrap_or("").to_owned();
@@ -115,6 +158,7 @@ pub fn from_files(state: &Path) -> Option<Progress> {
         return Some(Progress {
             state: "staged".into(),
             version: s["version"].as_str().unwrap_or("").into(),
+            error: s["error"].as_str().unwrap_or("").into(),
             ..Default::default()
         });
     }
@@ -149,16 +193,75 @@ pub struct Staged {
     pub proof: Value,
 }
 
-/// The update staged for this start, taken (its file removed).
+/// The most starts that try to install a staged update.
+pub const INSTALL_TRIES: u64 = 3;
+
+/// The update staged for this start, its try counted. It stays staged until its install
+/// begins ([`begin_install`]), so a start cut off before that has the next one try again;
+/// after [`INSTALL_TRIES`] starts it is given up: recorded `failed`, said in the log, `None`.
+/// (It was removed as it was read: a start cut off then lost the update without a word.)
 pub fn take_staged(state: &Path) -> Option<Staged> {
     let path = dir(state).join("staged.json");
-    let s = load(&path)?;
-    let _ = std::fs::remove_file(&path);
-    Some(Staged {
-        version: s["version"].as_str()?.to_owned(),
-        package: PathBuf::from(s["package"].as_str()?),
+    let mut s = load(&path)?;
+    let (Some(version), Some(package)) = (s["version"].as_str(), s["package"].as_str()) else {
+        // (Nothing any start could install.)
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    let staged = Staged {
+        version: version.to_owned(),
+        package: PathBuf::from(package),
         proof: s["proof"].clone(),
-    })
+    };
+    let tries = s["tries"].as_u64().unwrap_or(0);
+    if tries >= INSTALL_TRIES {
+        give_up(state, &staged.version, s["error"].as_str().unwrap_or(""));
+        return None;
+    }
+    s["tries"] = json!(tries + 1);
+    if let Err(e) = idn_common::fsutil::write(&path, s.to_string()) {
+        // (Not counted, it is tried now and not again: it could be tried for ever.)
+        crate::log::log(&format!("update: {}: {e}", path.display()));
+        let _ = std::fs::remove_file(&path);
+    }
+    Some(staged)
+}
+
+/// The update `version` taken for this start ([`take_staged`]) couldn't be installed, for
+/// `why`: whether the next start tries again. It doesn't after [`INSTALL_TRIES`], nor with
+/// `for_good` (what another try can't change), nor for one whose install had begun: it is
+/// recorded `failed` then.
+pub fn staged_failed(state: &Path, version: &str, why: &str, for_good: bool) -> bool {
+    let path = dir(state).join("staged.json");
+    let Some(mut s) = load(&path).filter(|s| s["version"].as_str() == Some(version)) else {
+        let _ = install_failed(state, version, why);
+        return false;
+    };
+    if for_good {
+        let _ = std::fs::remove_file(&path);
+        let _ = install_failed(state, version, why);
+        return false;
+    }
+    if s["tries"].as_u64().unwrap_or(0) >= INSTALL_TRIES {
+        give_up(state, version, why);
+        return false;
+    }
+    s["error"] = json!(why);
+    let _ = idn_common::fsutil::write(&path, s.to_string());
+    true
+}
+
+/// The staged update `version` isn't tried again; `why` its last try failed (empty: it was
+/// cut off).
+fn give_up(state: &Path, version: &str, why: &str) {
+    let why = if why.is_empty() {
+        format!("{INSTALL_TRIES} starts were cut off before its install began")
+    } else {
+        format!("{INSTALL_TRIES} starts couldn't install it: {why}")
+    };
+    crate::log::log(&format!("update {version}: given up: {why}"));
+    let _ = std::fs::remove_file(dir(state).join("staged.json"));
+    let _ = install_failed(state, version, &why);
 }
 
 /// The manifest of a signed release as an offer carries it (`proof`), checked against
@@ -239,6 +342,8 @@ pub fn command_from_template(
 /// stopping the service ends its whole control group. Without systemd (a container) the
 /// command is started itself. (An unprivileged Node's command is in the service's group: the
 /// carrier's command hands the install to something outside it, see idn-node.md §N.12.)
+/// It gets none of IDN's secrets in its environment: it is another product's, and may log
+/// what it was started with.
 /// The child started (`systemd-run` in the unit's case, which ends when the unit ends,
 /// with its exit status: [`in_unit`]), for the caller to wait on.
 pub fn spawn_detached(
@@ -301,6 +406,7 @@ pub fn spawn_detached(
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
+    idn_common::supervisor::scrub_secrets(&mut c);
     let started = if unit { "systemd-run" } else { program };
     c.spawn()
         .map_err(|e| io::Error::new(e.kind(), format!("starting {started}: {e}")))
@@ -342,17 +448,38 @@ pub fn begin_install(
     let d = dir(state);
     std::fs::create_dir_all(&d)?;
     let kept = keep(state, version, package, proof)?;
-    for f in ["staged.json", "result.json"] {
-        let _ = std::fs::remove_file(d.join(f));
+    let at = idn_common::epoch::secs();
+    {
+        use idn_common::sync::LockOk as _;
+        let now = Running {
+            at,
+            since: std::time::Instant::now(),
+            before: Duration::ZERO,
+        };
+        RUNNING.lock_ok().insert(state.to_owned(), now);
     }
-    idn_common::fsutil::write(
+    let recorded = idn_common::fsutil::write(
         d.join("installing.json"),
         json!({
             "version": version, "package": kept, "from": mark, "rollback": rollback,
-            "at": idn_common::epoch::secs(),
+            "at": at,
         })
         .to_string(),
-    )?;
+    );
+    if let Err(e) = recorded {
+        // (Not begun: the package back where a later try looks for it.)
+        let folder = kept_dir(state).join(version);
+        if kept != package
+            && load(&folder.join("release.json")).is_some_and(|v| v["installed_at"].is_null())
+            && std::fs::rename(&kept, package).is_ok()
+        {
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+        return Err(e);
+    }
+    for f in ["staged.json", "result.json"] {
+        let _ = std::fs::remove_file(d.join(f));
+    }
     Ok(kept)
 }
 
@@ -511,6 +638,9 @@ fn kept_dir(state: &Path) -> PathBuf {
 }
 
 /// Keeps `package` as `kept/<version>/<its name>` with its signed release; the path kept.
+/// Put together beside the folder, which it takes the place of once whole. (The package kept
+/// there before was removed first: with a full disk both were gone, and with them the way
+/// back.)
 fn keep(state: &Path, version: &str, package: &Path, proof: &Value) -> io::Result<PathBuf> {
     if !release::safe_version(version) {
         return Err(bad(format!("{version:?} can't be a folder's name")));
@@ -531,39 +661,76 @@ fn keep(state: &Path, version: &str, package: &Path, proof: &Value) -> io::Resul
     };
     let to = to_dir.join(name);
     let was = load(&to_dir.join("release.json")).unwrap_or_default();
-    if package != to {
-        let _ = std::fs::remove_dir_all(&to_dir);
-        std::fs::create_dir_all(&to_dir)?;
-        if std::fs::rename(package, &to).is_err() {
-            std::fs::copy(package, &to)?;
-        }
+    let record = json!({"version": version, "proof": proof, "package": name.to_string_lossy(),
+        "installed_at": was["installed_at"]})
+    .to_string();
+    if package == to {
+        idn_common::fsutil::write(to_dir.join("release.json"), record)?;
+        return Ok(to);
     }
-    idn_common::fsutil::write(
-        to_dir.join("release.json"),
-        json!({"version": version, "proof": proof, "package": name.to_string_lossy(),
-               "installed_at": was["installed_at"]})
-        .to_string(),
-    )?;
+    // (No version starts with a dot: neither is ever taken for a kept release.)
+    let beside = |what: &str| kept_dir(state).join(format!("{UNFINISHED}{what}-{version}"));
+    let (new, old) = (beside("new"), beside("old"));
+    let _ = std::fs::remove_dir_all(&new);
+    std::fs::create_dir_all(&new)?;
+    let moved = std::fs::rename(package, new.join(name)).is_ok();
+    let made = (|| -> io::Result<()> {
+        if !moved {
+            std::fs::copy(package, new.join(name))?;
+            idn_common::fsutil::sync_file(&new.join(name))?;
+        }
+        idn_common::fsutil::write(new.join("release.json"), record)?;
+        let _ = std::fs::remove_dir_all(&old);
+        let had = to_dir.exists();
+        if had {
+            std::fs::rename(&to_dir, &old)?;
+        }
+        std::fs::rename(&new, &to_dir).inspect_err(|_| {
+            if had {
+                let _ = std::fs::rename(&old, &to_dir);
+            }
+        })
+    })();
+    if let Err(e) = made {
+        // (Where it was, for a later try.)
+        if moved {
+            let _ = std::fs::rename(new.join(name), package);
+        }
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(&old);
     Ok(to)
 }
 
+/// What the folders in `kept/` start with that [`keep`] puts together or takes away.
+const UNFINISHED: &str = ".";
+
 /// Marks `version` the one installed now, and keeps only it and the one installed before.
+/// One whose record can't be read stays: whether it was installed isn't known. (It was
+/// removed as one never installed, the installed release's own package too when its record
+/// couldn't be written.)
 fn set_installed(state: &Path, version: &str) {
     let k = kept_dir(state);
     let f = k.join(version).join("release.json");
     if let Some(mut v) = load(&f) {
         v["installed_at"] = json!(idn_common::epoch::now().as_millis() as u64);
-        let _ = idn_common::fsutil::write(&f, v.to_string());
+        if let Err(e) = idn_common::fsutil::write(&f, v.to_string()) {
+            crate::log::log(&format!("update: {}: {e}", f.display()));
+        }
     }
     let mut all = installed(state);
     all.sort_by_key(|(_, at, _)| std::cmp::Reverse(*at));
-    for (v, _, _) in all.iter().skip(2) {
+    for (v, _, _) in all.iter().skip(2).filter(|(v, _, _)| v != version) {
         let _ = std::fs::remove_dir_all(k.join(v));
     }
-    // Kept but never installed (an install that failed and wasn't decided): gone.
+    // Kept but never installed (an install that failed and wasn't decided), and what a stop
+    // left half made: gone.
     for e in std::fs::read_dir(&k).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
-        if !all.iter().take(2).any(|(v, _, _)| *v == n) {
+        let never =
+            || load(&e.path().join("release.json")).is_some_and(|v| v["installed_at"].is_null());
+        if n.starts_with(UNFINISHED) || (n != version && never()) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -575,6 +742,7 @@ fn installed(state: &Path) -> Vec<(String, u64, Value)> {
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with(UNFINISHED))
         .filter_map(|e| {
             let v = load(&e.path().join("release.json"))?;
             let at = v["installed_at"].as_u64()?;

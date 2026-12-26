@@ -3,15 +3,68 @@
 //! leaving it.
 
 use super::*;
-use idn_common::code::{Code, Refusal};
+use idn_common::code::{Code, Refusal, code_of};
+use idn_common::fsutil::Saved;
 
-/// The outbox's note of the site its items were queued for.
+/// The outbox's note of the site its items were queued for; while it is held for a new site
+/// that can't be read ([`LinkClient::hold_outbox`]), a second line with the number of the
+/// last item that is the site's.
 const OUTBOX_SITE: &str = "outbox.site";
+
+/// The outbox's note as read: the site, and the last item that is its while held.
+fn parse_note(s: &str) -> (String, Option<u64>) {
+    let mut lines = s.lines().map(str::trim);
+    let site = lines.next().unwrap_or_default().to_owned();
+    (site, lines.next().and_then(|n| n.parse().ok()))
+}
+
+/// The outbox in `state` is a new one, its numbers begun again: a note that holds back the
+/// items up to a number of the old one's holds back none. (What is queued for the new site
+/// from here on has lower numbers, and was deleted as the last site's.)
+pub(super) fn outbox_begun_anew(state: &std::path::Path) {
+    let path = state.join(OUTBOX_SITE);
+    let kept = match std::fs::read_to_string(&path).map(|s| parse_note(&s)) {
+        Ok((was, Some(_))) => {
+            idn_common::fsutil::write_atomic(&path, format!("{was}\n0").as_bytes())
+        }
+        _ => Ok(()),
+    };
+    if let Err(e) = kept {
+        idn_open_protocol::log::log(&format!("link: {}: {e}", path.display()));
+    }
+}
 
 /// How long a join by token waits for the Site Manager's answer.
 const JOIN_WAIT: Duration = Duration::from_secs(30);
 /// How often a join that waits to be admitted asks again.
 const WAITING_ASK_EVERY: Duration = Duration::from_secs(10);
+
+/// The longest wait before it asks again when the site admitted this machine and keeping
+/// that failed here (each time it is asked, the site makes a new certificate).
+const WAITING_KEEP_MOST: Duration = Duration::from_secs(600);
+/// The join that waits to be admitted, in the state folder: a private file, as the token is
+/// a secret.
+const WAITING_FILE: &str = "waiting-join.json";
+
+/// What [`WAITING_FILE`] holds.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WaitingJoin {
+    token: String,
+    /// The site's name, empty when it gave none.
+    #[serde(default)]
+    site: String,
+}
+
+/// Whether keeping a site failed for something that may pass (the disk, a file that can't be
+/// read now), not because this machine may not have it.
+fn may_pass(e: &io::Error) -> bool {
+    e.raw_os_error().is_some()
+        || matches!(
+            e.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        )
+        || matches!(code_of(e), Code::Internal | Code::Busy)
+}
 
 /// What the Site Manager answered a join.
 pub(super) enum JoinAnswer {
@@ -39,6 +92,10 @@ impl LinkClient {
     /// again at the next look; but when it is another one than the link's, that link ends and
     /// the outbox is held for it ([`Self::hold_outbox`]). (The machine stayed linked to the
     /// site it was switched away from, and sent it what was queued.)
+    ///
+    /// The first read after a start that couldn't read it: the site of the last run is no
+    /// change, so the link starts on it and nobody is told of another site. (They were, and
+    /// what the Site Manager had set here was cleared until its next hello.)
     pub fn refresh_site(&self) {
         // One at a time, from the read of the active site on: the 2 s refresh and a
         // join's or leave's, interleaved, put back the site read before the other's
@@ -54,7 +111,7 @@ impl LinkClient {
                         .unread
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                     self.hold_outbox();
-                    self.change_site(Err(&e));
+                    self.change_site(Err(&e), false);
                 } else {
                     self.site_unread(&e);
                 }
@@ -70,6 +127,11 @@ impl LinkClient {
         if read_again {
             idn_open_protocol::log::log("link: the active site is read again");
         }
+        let first_read = self
+            .0
+            .site
+            .unread_since_start
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
         let changed = {
             let mut cur = self.0.site.now.lock_ok();
             let changed = match (cur.as_ref(), now.as_ref()) {
@@ -98,12 +160,24 @@ impl LinkClient {
             }
             return;
         }
-        self.change_site(Ok(active));
+        let as_before = first_read && self.is_last_runs(now.as_ref());
+        self.change_site(Ok(active), as_before);
+    }
+
+    /// Whether `site` is the one the outbox's note names: the active site of the last run.
+    fn is_last_runs(&self, site: Option<&LinkSite>) -> bool {
+        let id = site.and_then(|s| crate::machine::sites::ca_id(&s.ca));
+        let note = std::fs::read_to_string(self.0.cfg.state_dir.join(OUTBOX_SITE));
+        match (id, note) {
+            (Some(id), Ok(note)) => !id.is_empty() && parse_note(&note).0 == id,
+            _ => false,
+        }
     }
 
     /// Puts another site in the link's place (`active`, as just read; `Err`: it can't be
-    /// read now, so there is no link until it can). `site.refreshing` is held.
-    fn change_site(&self, active: Result<Option<LinkSite>, &io::Error>) {
+    /// read now, so there is no link until it can). `as_before`: it is the site of the last
+    /// run, only now read, so `on_site` isn't told. `site.refreshing` is held.
+    fn change_site(&self, active: Result<Option<LinkSite>, &io::Error>, as_before: bool) {
         let now = active.as_ref().ok().cloned().flatten();
         let now = linked(now);
         // The new site's settings arrive at its hello, whatever the last site's were:
@@ -129,6 +203,7 @@ impl LinkClient {
                 st.transport = None;
                 st.quic_via = None;
                 st.quic_error = None;
+                st.revoked = false;
                 st.last_error = active
                     .as_ref()
                     .err()
@@ -151,7 +226,7 @@ impl LinkClient {
                 self.follow_outbox(site.as_ref());
             }
             let f = self.0.config.on_site.lock_ok().clone();
-            if let Some(f) = f {
+            if let Some(f) = f.filter(|_| !as_before) {
                 f();
             }
         }
@@ -161,20 +236,38 @@ impl LinkClient {
 
     /// Another site is the active one and can't be read: nothing is sent from the outbox, and
     /// nothing deleted, until it can. What it holds now is the last site's; what is queued
-    /// from here on is the new one's ([`Self::follow_outbox`]).
+    /// from here on is the new one's ([`Self::follow_outbox`]): the number that parts them is
+    /// kept in the outbox's note, for a restart meanwhile. (It was forgotten then, and what
+    /// was queued for the new site deleted with the last one's.)
     fn hold_outbox(&self) {
         self.0
             .site
             .outbox_foreign
             .store(true, std::sync::atomic::Ordering::Relaxed);
         match self.0.outbox.last_seq() {
-            Ok(seq) => *self.0.site.outbox_upto.lock_ok() = Some(seq),
+            Ok(seq) => {
+                *self.0.site.outbox_upto.lock_ok() = Some(seq);
+                let path = self.0.cfg.state_dir.join(OUTBOX_SITE);
+                let kept = std::fs::read_to_string(&path).and_then(|s| {
+                    let (was, _) = parse_note(&s);
+                    idn_common::fsutil::write_atomic(&path, format!("{was}\n{seq}").as_bytes())
+                });
+                if let Err(e) = kept {
+                    idn_open_protocol::log::log(&format!("link: {}: {e}", path.display()));
+                }
+            }
             Err(e) => idn_open_protocol::log::log(&format!("link: reading the outbox: {e}")),
         }
     }
 
-    /// The active site couldn't be read (`e`): said once, until it reads again.
+    /// The active site couldn't be read (`e`): said once, until it reads again. With no link
+    /// for it (a start that couldn't read it), it is the status's `last_error` too. (Only the
+    /// log said why the link was off.)
     pub(super) fn site_unread(&self, e: &io::Error) {
+        if self.site_slot().is_none() {
+            self.0.status.lock_ok().last_error =
+                Some(format!("the active site can't be read now: {e}"));
+        }
         if !self
             .0
             .site
@@ -185,6 +278,16 @@ impl LinkClient {
                 "link: the active site can't be read now: the link and the outbox stay as they are, and it is looked at again: {e}"
             ));
         }
+    }
+
+    /// `site`'s Site Manager answered that it revoked this machine: the store lets go of the
+    /// site ([`SiteStore::revoked`]), and the link with it, at once. Blocks.
+    pub(super) fn site_revoked(&self, site: &LinkSite) {
+        self.0.sites.revoked(site);
+        self.refresh_site();
+        // (Not of a site the store keeps, or one joined meanwhile.)
+        let mut st = self.0.status.lock_ok();
+        st.revoked = !st.enrolled;
     }
 
     /// Whether `site` is still the active site's link (a session started for it).
@@ -210,7 +313,8 @@ impl LinkClient {
     /// nothing is sent from the outbox (`outbox_foreign`) until a later try empties it: noted
     /// as the new site's all the same, the old site's items went to the new site's Site
     /// Manager. The same when the note itself can't be read now (taken for an outbox of no
-    /// site's, the old site's items went there too).
+    /// site's, the old site's items went there too), or not written (the new site's items
+    /// were deleted as the old one's after a restart). Each is said once, not at every try.
     pub(super) fn follow_outbox(&self, site: Option<&LinkSite>) {
         use std::sync::atomic::Ordering::Relaxed;
         let ca = site
@@ -223,8 +327,8 @@ impl LinkClient {
             ""
         };
         let path = self.0.cfg.state_dir.join(OUTBOX_SITE);
-        let was = match std::fs::read_to_string(&path) {
-            Ok(s) => s.trim().to_owned(),
+        let (was, held) = match std::fs::read_to_string(&path) {
+            Ok(s) => parse_note(&s),
             // (`InvalidData`: read, and no note of ours.)
             Err(e)
                 if matches!(
@@ -232,7 +336,7 @@ impl LinkClient {
                     io::ErrorKind::NotFound | io::ErrorKind::InvalidData
                 ) =>
             {
-                String::new()
+                (String::new(), None)
             }
             Err(e) => {
                 if !self.0.site.outbox_foreign.swap(true, Relaxed) {
@@ -245,8 +349,13 @@ impl LinkClient {
             }
         };
         if was == id || (!was.is_empty() && was == ca) {
-            *self.0.site.outbox_upto.lock_ok() = None;
-            self.0.site.outbox_foreign.store(false, Relaxed);
+            // (The number goes first: left behind, what is queued from here on would pass for
+            // another site's at the next switch.)
+            if held.is_none() || self.write_note(&path, &was) {
+                self.outbox_followed();
+            } else {
+                self.0.site.outbox_foreign.store(true, Relaxed);
+            }
             return;
         }
         let mut emptied = true;
@@ -254,9 +363,22 @@ impl LinkClient {
             // (Listed before anything is deleted: nothing of the new site's Site Manager is
             // among them but what is still queued.)
             let copies = self.0.files.kept_out();
-            let upto = self.0.site.outbox_upto.lock_ok().unwrap_or(u64::MAX);
+            // (Not held: all there is now. Kept for a later try: what is queued until then is
+            // the new site's.)
+            let known = (*self.0.site.outbox_upto.lock_ok()).or(held);
+            let upto = match known.map_or_else(|| self.0.outbox.last_seq(), Ok) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.emptying_failed(&e);
+                    emptied = false;
+                    0
+                }
+            };
+            if emptied {
+                *self.0.site.outbox_upto.lock_ok() = Some(upto);
+            }
             let mut gone = 0usize;
-            loop {
+            while emptied {
                 // (A thousand at a time, 16 MiB at most: items may be large.)
                 match self.0.outbox.peek_within(0, 1000, 16 << 20) {
                     Ok(mut b) => {
@@ -266,7 +388,7 @@ impl LinkClient {
                         }
                         let seqs: Vec<u64> = b.iter().map(|(s, _)| *s).collect();
                         if let Err(e) = self.0.outbox.remove_all(&seqs) {
-                            idn_open_protocol::log::log(&format!("link: emptying the outbox: {e}"));
+                            self.emptying_failed(&e);
                             emptied = false;
                             break;
                         }
@@ -277,7 +399,7 @@ impl LinkClient {
                         gone += seqs.len();
                     }
                     Err(e) => {
-                        idn_open_protocol::log::log(&format!("link: emptying the outbox: {e}"));
+                        self.emptying_failed(&e);
                         emptied = false;
                         break;
                     }
@@ -292,16 +414,54 @@ impl LinkClient {
                 self.0.files.site_left(copies, || self.queued_files());
             }
         }
-        self.0.site.outbox_foreign.store(!emptied, Relaxed);
         if !emptied {
-            idn_open_protocol::log::log(&format!(
-                "link: the outbox still holds items for site {was}: nothing is sent from it until they are deleted"
-            ));
+            self.0.site.outbox_foreign.store(true, Relaxed);
+            if self.0.site.outbox_said.is_new("holds", &was) {
+                idn_open_protocol::log::log(&format!(
+                    "link: the outbox still holds items for site {was}: nothing is sent from it until they are deleted"
+                ));
+            }
             return;
         }
-        *self.0.site.outbox_upto.lock_ok() = None;
-        if let Err(e) = idn_common::fsutil::write_atomic(&path, id.as_bytes()) {
-            idn_open_protocol::log::log(&format!("link: {}: {e}", path.display()));
+        if self.write_note(&path, id) {
+            self.outbox_followed();
+        } else {
+            self.0.site.outbox_foreign.store(true, Relaxed);
+        }
+    }
+
+    /// The outbox is the active site's from here on: it may be sent.
+    fn outbox_followed(&self) {
+        let site = &self.0.site;
+        *site.outbox_upto.lock_ok() = None;
+        for what in ["holds", "emptying", "note"] {
+            site.outbox_said.over(what);
+        }
+        site.outbox_foreign
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The outbox couldn't be emptied: said once for each reason.
+    fn emptying_failed(&self, e: &io::Error) {
+        if self.0.site.outbox_said.is_new("emptying", &e.to_string()) {
+            idn_open_protocol::log::log(&format!("link: emptying the outbox: {e}"));
+        }
+    }
+
+    /// The outbox's note written: site `id`'s, with nothing held. Whether it was; when not,
+    /// said once for each reason.
+    fn write_note(&self, path: &std::path::Path, id: &str) -> bool {
+        match idn_common::fsutil::write_atomic(path, id.as_bytes()) {
+            Ok(()) => true,
+            Err(e) => {
+                if self.0.site.outbox_said.is_new("note", &e.to_string()) {
+                    idn_open_protocol::log::log(&format!(
+                        "link: {}: {e}: nothing is sent from the outbox until it is written",
+                        path.display()
+                    ));
+                }
+                false
+            }
         }
     }
 
@@ -358,25 +518,107 @@ impl LinkClient {
         };
         match runtime().block_on(async move { me.join(&t, JOIN_WAIT).await })? {
             JoinAnswer::Joined(joined) => {
-                turn(None);
+                self.keep_waiting(turn(None), None);
                 self.joined(&joined)?;
             }
             JoinAnswer::Waiting(site) => {
                 let site = site.unwrap_or_default();
                 let turn = turn(Some(site.clone()));
+                self.keep_waiting(turn, Some((&token, &site)));
                 // (Said once here, and once as it ends: not at each ask.)
                 idn_open_protocol::log::log(&format!(
                     "link: asked to join {}: waiting for an administrator to admit this machine",
                     site_named(&site)
                 ));
-                let me = self.clone();
-                runtime().spawn(async move {
-                    me.ask_until_admitted(token, site, turn, WAITING_ASK_EVERY)
-                        .await
-                });
+                self.ask_on(token, site, turn);
             }
         }
         Ok(self.status())
+    }
+
+    /// [`ask_until_admitted`](Self::ask_until_admitted), in the background.
+    fn ask_on(&self, token: crate::token::Token, site: String, turn: u64) {
+        let me = self.clone();
+        runtime().spawn(async move {
+            me.ask_until_admitted(token, site, turn, WAITING_ASK_EVERY)
+                .await
+        });
+    }
+
+    /// The waiting join of `turn` written to its file, or (`None`) the file removed: what
+    /// waits now is all it ever holds. Nothing when another turn has come since, which
+    /// does its own.
+    pub(super) fn keep_waiting(&self, turn: u64, what: Option<(&crate::token::Token, &str)>) {
+        let _one = self.0.waiting_file.lock_ok();
+        if self
+            .0
+            .waiting_join
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != turn
+        {
+            return;
+        }
+        let path = self.0.cfg.state_dir.join(WAITING_FILE);
+        let done = match what {
+            Some((token, site)) => serde_json::to_vec(&WaitingJoin {
+                token: token.encode(),
+                site: site.to_owned(),
+            })
+            .map_err(err)
+            .and_then(|b| idn_common::fsutil::write_private(&path, &b)),
+            None => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        if let Err(e) = done {
+            idn_open_protocol::log::log(&format!(
+                "link: the join that waits to be admitted: {}: {e}",
+                path.display()
+            ));
+        }
+    }
+
+    /// A join that waited to be admitted when the link last stopped is asked again from now
+    /// on. (It was forgotten at a restart, and the administrator's yes, hours later, admitted
+    /// a machine that no longer asked.)
+    pub(super) fn take_up_waiting(&self) {
+        let path = self.0.cfg.state_dir.join(WAITING_FILE);
+        let say = |m: &str| idn_open_protocol::log::log(&format!("link: {m}"));
+        let read = |b: &[u8]| {
+            let w: WaitingJoin = serde_json::from_slice(b).ok()?;
+            Some((crate::token::Token::decode(&w.token).ok()?, w.site))
+        };
+        let (token, site) = match idn_common::fsutil::read_saved(&path, read) {
+            Saved::Read(Some(w)) => w,
+            Saved::Read(None) => return,
+            Saved::Damaged(why) => {
+                return say(&format!(
+                    "the join that waited to be admitted is lost: {why}; join with the token again"
+                ));
+            }
+            Saved::Unread(why) => {
+                return say(&format!(
+                    "the join that waits to be admitted can't be read now: {why}; asked again after the next start"
+                ));
+            }
+        };
+        let turn = self
+            .0
+            .waiting_join
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        // Joined already: the stop came between that and the file's removal.
+        let there = self.0.site.now.lock_ok().as_ref().and_then(site_id);
+        if there.is_some_and(|id| id == idn_common::hex::hex(&token.ca_fingerprint)) {
+            return self.keep_waiting(turn, None);
+        }
+        self.0.status.lock_ok().waiting = Some(site.clone());
+        say(&format!(
+            "still waiting for an administrator to admit this machine to {}",
+            site_named(&site)
+        ));
+        self.ask_on(token, site, turn);
     }
 
     /// Ends a token join still waiting to be admitted, if one is: this machine asks no
@@ -385,12 +627,16 @@ impl LinkClient {
     /// hand, leaving. (Only another token join ended it: the machine moved to that site
     /// when it was admitted, hours after it was told to leave.)
     pub fn cancel_waiting(&self) {
-        let mut st = self.0.status.lock_ok();
-        self.0
-            .waiting_join
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        st.waiting = None;
-        st.waiting_error = None;
+        let turn = {
+            let mut st = self.0.status.lock_ok();
+            st.waiting = None;
+            st.waiting_error = None;
+            self.0
+                .waiting_join
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1
+        };
+        self.keep_waiting(turn, None);
     }
 
     /// A join's certificate kept as a remembered site and made the active one.
@@ -403,8 +649,10 @@ impl LinkClient {
     /// A waiting join to `site` (its name, empty when it gave none) asked again every
     /// `every` until the site admits this machine (joined then, as
     /// [`enrol`](Self::enrol) does), refuses it, or forgets the request; ended by a newer
-    /// join, by [`cancel_waiting`](Self::cancel_waiting) and when the link stops. A Site
-    /// Manager that can't be reached is asked again.
+    /// join, by [`cancel_waiting`](Self::cancel_waiting) and when the link stops (taken up
+    /// again at the next start). A Site Manager that can't be reached is asked again, and so
+    /// is one that admitted this machine when keeping that failed here: the disk may have
+    /// room later. (One failed write threw the admission away.)
     pub(super) async fn ask_until_admitted(
         &self,
         token: crate::token::Token,
@@ -415,8 +663,10 @@ impl LinkClient {
         use std::sync::atomic::Ordering::SeqCst;
         let named = site_named(&site);
         let over = || self.0.waiting_join.load(SeqCst) != turn;
+        let mut wait = every;
+        let mut not_kept = Backoff::new(every, WAITING_KEEP_MOST);
         loop {
-            tokio::time::sleep(every).await;
+            tokio::time::sleep(wait).await;
             if self.stopped() {
                 return;
             }
@@ -450,6 +700,18 @@ impl LinkClient {
                         .unwrap_or_else(|e| Err(err(e)))
                     {
                         Ok(()) => (None, format!("link: admitted to {named}: joined")),
+                        Err(e) if may_pass(&e) => {
+                            wait = not_kept.next();
+                            let why = e.to_string();
+                            let mut st = self.0.status.lock_ok();
+                            if !over() && st.waiting_error.as_ref() != Some(&why) {
+                                idn_open_protocol::log::log(&format!(
+                                    "link: admitted to {named}, but keeping the site failed: {why}; tried again"
+                                ));
+                                st.waiting_error = Some(why);
+                            }
+                            continue;
+                        }
                         Err(e) => (
                             Some(e.to_string()),
                             format!("link: admitted to {named}, but keeping the site failed: {e}"),
@@ -471,6 +733,8 @@ impl LinkClient {
                     st.waiting_error = ended;
                 }
             }
+            let me = self.clone();
+            let _ = tokio::task::spawn_blocking(move || me.keep_waiting(turn, None)).await;
             idn_open_protocol::log::log(&line);
             return;
         }

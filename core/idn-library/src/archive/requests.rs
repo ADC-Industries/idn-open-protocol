@@ -4,8 +4,10 @@
 use super::jobs::Job;
 use super::{ARCHIVED, BUCKET_UNREACHABLE, RESTORING, archived_refusal, bucket_bytes};
 use crate::index::{self, Entry};
+use crate::listened::{ListenedPage, ListenedPick};
 use crate::server::{Caller, LibraryServer, refuse_unknown_fields};
 use crate::{Item, Library, kinds};
+use idn_common::code::LIBRARY_VIEWER;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::channel::Peer;
 use serde_json::{Value, json};
@@ -18,7 +20,7 @@ use std::sync::atomic::Ordering;
 /// - `archive_stop` `{}` → `{"stopped", "dropped"}`;
 /// - `archive_status` `{}` → the archive's state;
 /// - `pin` / `unpin` / `protect` / `unprotect` `{"id"}` → the item;
-/// - `listened` `{"id"?, "from"?, "to"?, "after"?, "limit"?}` → `{"entries", "next"}`
+/// - `listened` `{"id"?, "user"?, "from"?, "to"?, "after"?, "limit"?}` → `{"on", "entries", "next"}`
 ///   (administrators only).
 ///
 /// A viewer's token changes nothing; a protection is taken off by an administrator or by
@@ -29,7 +31,6 @@ pub(crate) fn request(
     kind: &str,
     v: &Value,
 ) -> Option<Result<Value, String>> {
-    const VIEWER: &str = "a read-only token doesn't change the library";
     let id = || v["id"].as_str();
     let item = |r: Result<Item, String>| r.map(|i| i.to_json());
     let changes = who.role != "viewer";
@@ -37,7 +38,7 @@ pub(crate) fn request(
         kinds::ARCHIVE | kinds::ARCHIVE_RESTORE => {
             refuse_unknown_fields(kind, v, &["id", "folder"]).and_then(|()| {
                 if !changes {
-                    return Err(VIEWER.into());
+                    return Err(LIBRARY_VIEWER.into());
                 }
                 if kind == kinds::ARCHIVE {
                     lib.archive(id(), v["folder"].as_str())
@@ -48,49 +49,53 @@ pub(crate) fn request(
         }
         kinds::ARCHIVE_STOP => refuse_unknown_fields(kind, v, &[]).and_then(|()| {
             if !changes {
-                return Err(VIEWER.into());
+                return Err(LIBRARY_VIEWER.into());
             }
             Ok(lib.archive_stop())
         }),
         kinds::ARCHIVE_STATUS => Ok(lib.archive_status()),
         kinds::PIN | kinds::UNPIN => refuse_unknown_fields(kind, v, &["id"]).and_then(|()| {
             if !changes {
-                return Err(VIEWER.into());
+                return Err(LIBRARY_VIEWER.into());
             }
             item(lib.pin(id().unwrap_or(""), kind == kinds::PIN))
         }),
         kinds::PROTECT => refuse_unknown_fields(kind, v, &["id"]).and_then(|()| {
             if !changes {
-                return Err(VIEWER.into());
+                return Err(LIBRARY_VIEWER.into());
             }
-            item(lib.protect(id().unwrap_or(""), true, &who.label()))
+            item(lib.protect_by(id().unwrap_or(""), who))
         }),
         kinds::UNPROTECT => refuse_unknown_fields(kind, v, &["id"]).and_then(|()| {
-            let by = lib
+            // (By the machine's key and the user, not by the name shown: two machines may
+            // have the same name.)
+            let own = lib
                 .index
                 .lock_ok()
                 .get(id().unwrap_or(""))
-                .and_then(|e| e.protected.as_ref().map(|p| p.by.clone()));
-            if !(who.admin() || (changes && by.as_deref() == Some(who.label().as_str()))) {
+                .and_then(|e| e.protected.as_ref()?.who.clone())
+                .is_some_and(|(key, user)| key == who.fingerprint && user == who.user);
+            if !(who.admin() || (changes && own)) {
                 return Err(
                     "only an administrator, or who protected it, unprotects an item".into(),
                 );
             }
             item(lib.protect(id().unwrap_or(""), false, &who.label()))
         }),
-        kinds::LISTENED => refuse_unknown_fields(kind, v, &["id", "from", "to", "after", "limit"])
-            .and_then(|()| {
+        kinds::LISTENED => {
+            let known = ["id", "user", "from", "to", "after", "limit"];
+            refuse_unknown_fields(kind, v, &known).and_then(|()| {
                 if !who.admin() {
                     return Err("only the site's administrators read who listened".into());
                 }
-                Ok(lib.listened(
-                    id(),
-                    v["from"].as_u64().unwrap_or(0),
-                    v["to"].as_u64().unwrap_or(u64::MAX),
-                    v["after"].as_u64().unwrap_or(0),
-                    v["limit"].as_u64().unwrap_or(100) as usize,
-                ))
-            }),
+                let pick: ListenedPick = if v.is_object() {
+                    serde_json::from_value(v.clone()).map_err(|e| format!("listened: {e}"))?
+                } else {
+                    ListenedPick::default()
+                };
+                Ok(json!(lib.listened(&pick)))
+            })
+        }
         _ => return None,
     })
 }
@@ -239,18 +244,21 @@ impl LibraryServer {
     /// of it open, its files read lately: [`super::ArchiveSettings::recording_idle`]). A pinned
     /// or protected item is archived when asked (only the rule leaves a pinned one).
     pub fn archive(&self, id: Option<&str>, folder: Option<&str>) -> Result<Value, String> {
+        self.may_change()?;
         let busy = self.busy();
         let ids = {
             let ix = self.index.lock_ok();
             Self::ids_of(&ix, id, folder)?
                 .into_iter()
                 .map(|i| {
+                    // (Each one's file looked at: a whole library's take a while.)
+                    self.go_on()?;
                     let why = ix
                         .get(&i)
                         .and_then(|e| self.archive_refusal(&ix, e, &busy, None));
-                    (i, why)
+                    Ok::<_, String>((i, why))
                 })
-                .collect::<Vec<_>>()
+                .collect::<Result<Vec<_>, String>>()?
         };
         // (A folder's items archived already are not listed as skipped.)
         let ids = ids
@@ -263,6 +271,7 @@ impl LibraryServer {
     /// Queues archived item `id`, or every archived item in `folder`, to be brought back
     /// into the library's folder: as [`archive`](Self::archive) answers.
     pub fn archive_restore(&self, id: Option<&str>, folder: Option<&str>) -> Result<Value, String> {
+        self.may_change()?;
         let ids = {
             let ix = self.index.lock_ok();
             Self::ids_of(&ix, id, folder)?
@@ -306,23 +315,47 @@ impl LibraryServer {
 
     /// Item `id` protected by `by` (`on`) or not: a protected item can't be deleted,
     /// replaced, merged away or removed by a rule until unprotected (archiving it is still
-    /// allowed: a move, not a removal). The item now.
+    /// allowed: a move, not a removal). Over the site only an administrator unprotects one
+    /// protected here. The item now.
     pub fn protect(&self, id: &str, on: bool, by: &str) -> Result<Item, String> {
-        let by = by.to_owned();
+        self.set_protected(
+            id,
+            on.then(|| index::Protected {
+                by: by.to_owned(),
+                at: idn_common::epoch::secs(),
+                who: None,
+            }),
+        )
+    }
+
+    /// Item `id` protected by `who`, who may unprotect it again. The item now.
+    fn protect_by(&self, id: &str, who: &Caller) -> Result<Item, String> {
+        self.set_protected(
+            id,
+            Some(index::Protected {
+                by: who.label(),
+                at: idn_common::epoch::secs(),
+                who: Some((who.fingerprint.clone(), who.user.clone())),
+            }),
+        )
+    }
+
+    /// Item `id`'s protection as `to` says; one protected already stays its first
+    /// protector's.
+    fn set_protected(&self, id: &str, to: Option<index::Protected>) -> Result<Item, String> {
         self.flag(id, move |e| {
-            if e.protected.is_some() == on {
+            if e.protected.is_some() == to.is_some() {
                 return false;
             }
-            e.protected = on.then(|| index::Protected {
-                by: by.clone(),
-                at: idn_common::epoch::secs(),
-            });
+            e.protected = to;
             true
         })
     }
 
     /// Item `id`'s entry changed by `change` (`true`: it changed; told on the feed).
     fn flag(&self, id: &str, change: impl FnOnce(&mut Entry) -> bool) -> Result<Item, String> {
+        self.may_change()?;
+        self.items_there(&[id])?;
         {
             let mut ix = self.index.lock_ok();
             let id = ix.get(id).ok_or("no such item")?.id.clone();
@@ -339,11 +372,16 @@ impl LibraryServer {
 impl LibraryServer {
     /// A play link made, or a fetch begun, for item `id` by machine `from` (`how`:
     /// `link`, `fetch`): its last use kept ([`note_used`](Self::note_used)) and, with the
-    /// listened-to log on ([`set_listened`](Self::set_listened)), written there.
-    pub fn note_played(&self, from: &Peer, id: &str, how: &str) {
+    /// listened-to log on ([`set_listened`](Self::set_listened)), written there with the
+    /// user the site token in the request `ask` names (its JSON; `null`: a request that
+    /// carries none). A token that isn't good names no one: playing needs none, so it
+    /// isn't refused for one.
+    pub fn note_played(&self, from: &Peer, ask: &Value, id: &str, how: &str) {
         self.note_used(id);
         if self.archive.listened.on() {
-            let who = self.caller(from, &Value::Null);
+            let who = self
+                .caller(from, ask)
+                .unwrap_or_else(|_| crate::server::Caller::over(from));
             let id = self
                 .index
                 .lock_ok()
@@ -363,45 +401,30 @@ impl LibraryServer {
         Ok(())
     }
 
-    /// The listened-to log (of item `id` only, when given) from `from` to `to` (Unix
-    /// seconds), after entry `after` (a page's `next`), at most `limit` (1–1000):
-    /// `{"on", "entries": [{"seq", "at", "id", "user", "machine", "how"}], "next"}`
-    /// (`next`: `null` once there is no more).
-    pub fn listened(
-        &self,
-        id: Option<&str>,
-        from: u64,
-        to: u64,
-        after: u64,
-        limit: usize,
-    ) -> Value {
-        let id = id.map(|i| {
-            self.index
-                .lock_ok()
-                .get(i)
-                .map_or_else(|| i.to_owned(), |e| e.id.clone())
-        });
-        let mut v = self.archive.listened.read(
-            &self.dir,
-            id.as_deref(),
-            from,
-            to,
-            after,
-            limit.clamp(1, 1000),
-        );
-        v["on"] = json!(self.archive.listened.on());
-        v
+    /// The page of the listened-to log `pick` asks for ([`idn_common::listened`]): `{"on",
+    /// "entries": [{"seq", "at", "id", "user", "machine", "how"}], "next"}` (`next`: `null`
+    /// once there is no more).
+    pub fn listened(&self, pick: &ListenedPick) -> ListenedPage {
+        let mut pick = pick.clone();
+        pick.id = pick.id.map(|id| self.real_id(&id));
+        self.archive.listened.read(&self.dir, &pick)
     }
 
     /// The file behind a channel file id for machine `from` ([`file`](Self::file)); a
-    /// fetch of an item written in the listened-to log. `Ok(None)`: no such file here
+    /// fetch of an item written in the listened-to log, with the user of the site token
+    /// `token` (as [`note_played`](Self::note_played) names it). `Ok(None)`: no such file here
     /// (answered so). An archived item's, or an archived recording's track (which opens
     /// the recording), is brought back by itself and refused meanwhile with
     /// [`RESTORING`] and how far it is ([`opened_archived`](Self::opened_archived):
     /// [`ARCHIVED`] when it isn't brought back by itself, [`BUCKET_UNREACHABLE`] while the
     /// bucket doesn't answer); with [`super::ArchiveSettings::restore_on_open`] off it is fetched
     /// from the bucket first and served from there (a slower start).
-    pub fn file_for(&self, from: &Peer, id: &str) -> Result<Option<PathBuf>, String> {
+    pub fn file_for(
+        &self,
+        from: &Peer,
+        id: &str,
+        token: Option<&str>,
+    ) -> Result<Option<PathBuf>, String> {
         let Some(rest) = id.strip_prefix(crate::FILE_PREFIX) else {
             return Ok(self.file(id));
         };
@@ -409,6 +432,7 @@ impl LibraryServer {
             Some((i, f)) => (i, Some(f)),
             None => (rest, None),
         };
+        let ask = token.map_or(Value::Null, |t| json!({ "token": t }));
         // (A recording's small files stay in its folder: served from there as any.)
         let in_bucket = match file {
             Some(f) => self.archived_file(item, f),
@@ -426,7 +450,7 @@ impl LibraryServer {
             }
             let p = self.staged(item, file)?;
             if file.is_none() {
-                self.note_played(from, item, "fetch");
+                self.note_played(from, &ask, item, "fetch");
             } else {
                 self.archive.note_read(&self.real_id(item));
             }
@@ -437,7 +461,7 @@ impl LibraryServer {
                 return Ok(None);
             };
             if self.archive.listened.on() {
-                self.note_played(from, item, "fetch");
+                self.note_played(from, &ask, item, "fetch");
             }
             return Ok(Some(p));
         }
@@ -525,22 +549,11 @@ impl Library {
         Item::from_json(&v).ok_or_else(|| io::Error::other("the library's item isn't readable"))
     }
 
-    /// Who listened: the listened-to log (item `id`'s only, when given) from `from` to
-    /// `to` (Unix seconds), after entry `after` (0 the first page; then the answer's
-    /// `next`), at most `limit` entries: `{"on", "entries": [{"seq", "at", "id", "user",
-    /// "machine", "how"}], "next"}`. Needs an administrator's token.
-    pub fn listened(
-        &self,
-        id: Option<&str>,
-        from: u64,
-        to: u64,
-        after: u64,
-        limit: usize,
-    ) -> io::Result<Value> {
-        let mut v = json!({"from": from, "to": to, "after": after, "limit": limit});
-        if let Some(id) = id {
-            v["id"] = json!(id);
-        }
-        self.ask_json(kinds::LISTENED, v.to_string().as_bytes())
+    /// Who listened: the page of the listened-to log `pick` asks for (by item, by user, by
+    /// time; `after`: the page before's `next`), as [`LibraryServer::listened`] answers.
+    /// Needs an administrator's token.
+    pub fn listened(&self, pick: &ListenedPick) -> io::Result<ListenedPage> {
+        let v = self.ask_json(kinds::LISTENED, json!(pick).to_string().as_bytes())?;
+        serde_json::from_value(v).map_err(io::Error::other)
     }
 }

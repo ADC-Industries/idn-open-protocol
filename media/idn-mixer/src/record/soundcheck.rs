@@ -170,11 +170,13 @@ impl Soundcheck {
         ));
         let stop = Arc::new(AtomicBool::new(false));
         let (labels, ins) = (session.labels(), session.inputs());
-        let (s2, stop2) = (st.clone(), stop.clone());
+        let (s2, stop2, dir2) = (st.clone(), stop.clone(), dir.to_owned());
         let (used, used_rx) = sync_channel::<Block>(USED_DEPTH);
         let thread = std::thread::Builder::new()
             .name("idn-mixer-soundcheck".into())
-            .spawn(move || read_ahead(session, &s2, &stop2, &used_rx, block, inputs, ahead))?;
+            .spawn(move || {
+                read_ahead(session, &dir2, &s2, &stop2, &used_rx, block, inputs, ahead)
+            })?;
         Ok(Soundcheck {
             name: dir
                 .file_name()
@@ -259,7 +261,8 @@ impl Soundcheck {
         match t {
             Transport::Play => {
                 if g.ended && g.queue.is_empty() {
-                    g.locate = Some(0);
+                    // (Stopped by an error: its files opened again, on from there.)
+                    g.locate = Some(if g.error.is_some() { g.read_at } else { 0 });
                 }
                 g.playing = true;
             }
@@ -362,7 +365,41 @@ impl Soundcheck {
     }
 
     pub fn status(&self) -> Value {
-        let g = self.st.0.lock_ok();
+        // (What it is now copied, and the JSON made with it let go: the desk's clock takes it
+        // every block.)
+        struct Now {
+            frames: u64,
+            whole: Option<u64>,
+            played: u64,
+            following: bool,
+            playing: bool,
+            at_end: bool,
+            looped: bool,
+            ended: bool,
+            waits: bool,
+            section: Option<Section>,
+            underruns: u64,
+            error: Option<String>,
+            missing: Vec<String>,
+        }
+        let g = {
+            let g = self.st.0.lock_ok();
+            Now {
+                frames: g.frames,
+                whole: g.whole,
+                played: g.played,
+                following: g.following,
+                playing: g.playing,
+                at_end: g.at_end,
+                looped: g.looped,
+                ended: g.ended,
+                waits: g.queue.is_empty(),
+                section: g.section,
+                underruns: g.underruns,
+                error: g.error.clone(),
+                missing: g.missing.clone(),
+            }
+        };
         let secs = |f: u64| f as f64 / self.rate as f64;
         json!({
             "name": self.name,
@@ -371,7 +408,7 @@ impl Soundcheck {
             "seconds": secs(g.frames),
             "following": g.following,
             "seconds_whole": g.whole.map(secs),
-            "waiting": g.playing && g.at_end && g.queue.is_empty(),
+            "waiting": g.playing && g.at_end && g.waits,
             "position": secs(g.played),
             "playing": g.playing,
             "loop": g.looped,
@@ -380,7 +417,7 @@ impl Soundcheck {
                 "to": secs(s.to),
                 "speed": s.speed,
             })),
-            "ended": g.ended && g.queue.is_empty(),
+            "ended": g.ended && g.waits,
             "underruns": g.underruns,
             "error": g.error,
             "missing": g.missing,

@@ -3,9 +3,11 @@
 
 use std::process::Command;
 
-/// The `idn` program running `tool` (`idn recv …`).
+/// The `idn` program running `tool` (`idn recv …`), without this machine's IDN Node (what
+/// sends waits for one).
 pub fn idn(tool: &str) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_idn"));
+    c.env("IDN_NODE", "off");
     c.arg(tool);
     c
 }

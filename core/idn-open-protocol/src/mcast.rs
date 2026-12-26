@@ -756,6 +756,71 @@ impl<T> Sequencer<T> {
 mod tests {
     use super::*;
 
+    /// §E.17.3, §E.17.4: a datagram and a signed message with a known key, taken apart
+    /// here with nothing of ours: the header, the nonce, what is authenticated, what is
+    /// signed.
+    #[test]
+    fn datagrams_and_signatures_are_made_as_the_spec_says() {
+        let g = Group::new(McConfig::default());
+        let raw = [7u8; 32];
+        g.state.lock_ok().current = Key {
+            n: 0x0102,
+            raw,
+            key: Arc::new(aead(&raw)),
+            packets: [0, 0x0304, 0],
+        };
+        let d = g.seal(1, b"packet");
+        let header = [0xe1, 1, 0x02, 0x01, 0x04, 0x03, 0, 0, 0, 0, 0, 0];
+        assert_eq!(d[..12], header);
+        assert_eq!(d.len(), 12 + 6 + 16);
+        let nonce = [1, 0, 0, 0, 0x04, 0x03, 0, 0, 0, 0, 0, 0];
+        let mut body = d[12..].to_vec();
+        let plain = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &raw).unwrap())
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(header),
+                &mut body,
+            )
+            .expect("the spec's nonce and header open it");
+        assert_eq!(plain, b"packet");
+        // The next message of the stream is its first: number 1.
+        let m = g.sign_message(2, b"sound");
+        assert_eq!(m[..5], *b"sound");
+        assert_eq!(m[5..13], [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(m.len(), 5 + 8 + 64);
+        let signed = Sha256::digest(b"idn-mcast/1\x02\x01\0\0\0\0\0\0\0sound");
+        let public = g.signer.as_ref().unwrap().public_key().as_ref().to_vec();
+        UnparsedPublicKey::new(&ED25519, public)
+            .verify(&signed, &m[13..])
+            .expect("signed over what the spec says");
+    }
+
+    /// Receivers leaving one after another don't put the change of key off for ever: it
+    /// comes two delays after the first one asked for.
+    #[test]
+    fn leavers_in_a_row_dont_put_the_new_key_off() {
+        let g = Group::new(McConfig::default());
+        let old = g.state.lock_ok().current.n;
+        g.change_key();
+        // The first asked for two delays ago.
+        {
+            let mut st = g.state.lock_ok();
+            st.asked = st.asked.checked_sub(2 * SWITCH_DELAY).unwrap();
+        }
+        g.change_key();
+        let (n, at) = {
+            let st = g.state.lock_ok();
+            let (k, at) = st.pending.as_ref().unwrap();
+            (k.n, *at)
+        };
+        assert!(at <= Instant::now(), "due now");
+        g.tick();
+        assert_eq!(g.key_changes(), 1);
+        assert_eq!(g.state.lock_ok().current.n, n);
+        // (The last one's: the one before was given to who left since.)
+        assert_eq!(n, old.wrapping_add(2));
+    }
+
     fn keyring_for(g: &Group) -> (Arc<Keyring>, Arc<AtomicUsize>) {
         let rejected = Arc::new(AtomicUsize::new(0));
         let k = Keyring::new(rejected.clone());

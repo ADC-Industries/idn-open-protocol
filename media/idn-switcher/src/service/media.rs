@@ -39,6 +39,54 @@ fn library_item<'a>(cat: &'a idn_library::Catalog, name: &str) -> Option<&'a idn
         .or_else(|| cat.items.iter().find(|i| i.path == name))
 }
 
+/// How a file here compares with a library's item.
+#[derive(Debug, PartialEq)]
+enum Held {
+    /// The item's file, as the library has it now.
+    Same,
+    /// Of its size, but not with its time: it may be an older one.
+    Unsure,
+    /// Not there, or another size.
+    Other,
+}
+
+/// How the file `local` compares with `it`: by its size and its time, which a copy is given
+/// with its bytes ([`mark_copy`]). (By the size alone, a file changed in the library without
+/// growing was never fetched again.)
+fn copy_of(local: &std::path::Path, it: &idn_library::Item) -> Held {
+    let Ok(m) = std::fs::metadata(local) else {
+        return Held::Other;
+    };
+    if m.len() != it.size {
+        return Held::Other;
+    }
+    let time = m.modified().ok();
+    let time = time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    // (Within a second: some disks keep times to two seconds. A library that says neither a
+    // time nor a sum: the size is all there is.)
+    let same = match it.modified {
+        0 => it.sha256.is_none(),
+        at => time.is_some_and(|t| t.as_secs().abs_diff(at) <= 1),
+    };
+    if same { Held::Same } else { Held::Unsure }
+}
+
+/// Gives the copy `local` its item's time in the library, by which it is known again.
+fn mark_copy(local: &std::path::Path, it: &idn_library::Item) {
+    let at = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(it.modified));
+    let Some(at) = at.filter(|_| it.modified > 0) else {
+        return;
+    };
+    let file = std::fs::File::options().write(true).open(local);
+    if let Err(e) = file.and_then(|f| f.set_modified(at)) {
+        // (Its bytes are compared, or fetched, again at the next use.)
+        idn_open_protocol::log::log(&format!(
+            "switcher: {}: its time couldn't be set ({e})",
+            local.display()
+        ));
+    }
+}
+
 impl MediaFiles {
     /// The site's library and its catalog, and when they were asked for: as found in the last
     /// 30 s, else again; with `since` not from before then. With a copy at `local` a library
@@ -95,9 +143,10 @@ impl MediaFiles {
     }
 
     /// The site library's item `item` (`name`: as it was given) at `local` on this machine:
-    /// fetched (`fetch`) unless it is there with its size. `look` gives the library and its
-    /// catalog, and when they were asked for. While the library can't be reached, the copy at
-    /// `local` is used as it is; what the library has no item for is refused.
+    /// fetched (`fetch`) unless it is there as the library has it ([`copy_of`]; one of another
+    /// time with the item's SHA-256 is that too). `look` gives the library and its catalog,
+    /// and when they were asked for. While the library can't be reached, or the item not
+    /// fetched, the copy at `local` (of its size) is used as it is; what the library has no item for is refused.
     fn of_site<L>(
         &self,
         name: &str,
@@ -135,16 +184,35 @@ impl MediaFiles {
         self.library.answered();
         let it =
             library_item(&cat, item).ok_or_else(|| format!("{name}: not in the site's library"))?;
-        let here = || std::fs::metadata(local).map(|m| m.len()).ok() == Some(it.size);
-        if !here() {
-            // (Fetched for another meanwhile: once is enough.)
-            let one = self.fetching.wait(local.to_owned(), usize::MAX, gone);
-            let _one = one.ok_or(NOT_WAITED_FOR)?;
-            if !here() {
-                fetch(&lib, &it.id)
-                    .map_err(|e| format!("{name}: fetching it from the library: {e}"))?;
-            }
+        if copy_of(local, it) == Held::Same {
+            return Ok(());
         }
+        // (Fetched for another meanwhile: once is enough.)
+        let one = self.fetching.wait(local.to_owned(), usize::MAX, gone);
+        let _one = one.ok_or(NOT_WAITED_FOR)?;
+        let copy = copy_of(local, it);
+        if copy == Held::Same {
+            return Ok(());
+        }
+        // The same bytes with another time (put there by hand, the library's file only
+        // touched): not fetched again.
+        let sha = it.sha256.as_deref().filter(|_| copy == Held::Unsure);
+        let same = sha.is_some_and(|sha| {
+            idn_library::index::sha256_paced(local, 0, gone)
+                .is_ok_and(|s| s.eq_ignore_ascii_case(sha))
+        });
+        if !same && let Err(e) = fetch(&lib, &it.id) {
+            if copy != Held::Unsure || gone() {
+                return Err(format!("{name}: fetching it from the library: {e}"));
+            }
+            if self.library.copy_used(local) {
+                idn_open_protocol::log::log(&format!(
+                    "switcher: {name}: it couldn't be fetched from the library ({e}): the copy on this machine is used, it may be older than the library's"
+                ));
+            }
+            return Ok(());
+        }
+        mark_copy(local, it);
         Ok(())
     }
 
@@ -160,7 +228,7 @@ impl MediaFiles {
     /// folder (the Node's; without one, the switcher's own folder), so a saved show works
     /// on any machine with the file there; `library:FOLDER/FILE` (or `library:ID`) the site's
     /// media library's item, fetched into the media folder at the same place the first time (or
-    /// when the library's copy has another size) and played from there, the network not
+    /// when the library's copy has changed since) and played from there, the network not
     /// needed while it plays; the copy there is used as it is while the library can't be
     /// reached. An item of the library this machine's Node serves is played from where it
     /// is. A local path is checked again each time it is read (a link made meanwhile can't
@@ -225,6 +293,44 @@ impl MediaFiles {
         Self::names_in(x).0.iter().any(|n| n.contains("://"))
     }
 
+    /// Whether making the saved input `x` opens files (each may be on a disk that hangs).
+    pub(super) fn opens_file(x: &Value) -> bool {
+        let (opened, _) = Self::names_in(x);
+        !opened.is_empty() || x["list"].is_object() || x["slideshow"].is_object()
+    }
+
+    /// [`make_ready`](Self::make_ready) on a thread of its own, waited for `most` long:
+    /// `None` when it hasn't answered by then (a share whose server is gone).
+    pub(super) fn ready_within(
+        self: &Arc<Self>,
+        x: &Value,
+        most: Duration,
+    ) -> Option<Result<Ready, String>> {
+        let (files, x) = (self.clone(), x.clone());
+        let late = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gone = late.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("idn-switcher-open".into())
+            .spawn(move || {
+                let gone = || gone.load(std::sync::atomic::Ordering::Relaxed);
+                let _ = tx.send(files.make_ready(&x, &gone));
+            });
+        if let Err(e) = started {
+            return Some(Err(e.to_string()));
+        }
+        match rx.recv_timeout(most) {
+            Ok(ready) => Some(ready),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                late.store(true, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Some(Err("its files couldn't be opened (the log says why)".into()))
+            }
+        }
+    }
+
     /// Whether making the saved input `x` asks the site's library (with no Node it is
     /// refused at once).
     pub(super) fn asks_library(&self, x: &Value) -> bool {
@@ -270,7 +376,17 @@ impl MediaFiles {
             let mut pictures = TitlePictures::new();
             // (A file of this machine is read once for all its titles, as they are set.)
             let far = |n: &str| n.contains("://") || n.starts_with("library:");
-            for file in title.pictures().into_iter().filter(|n| far(n)) {
+            for file in title.pictures() {
+                if !far(file) {
+                    // (Its disk answers: the titles' own read of it, which others wait for,
+                    // doesn't hang.)
+                    let read = self.resolve(file).ok().map(std::fs::File::open);
+                    let mut first = [0u8];
+                    if let Some(Ok(mut f)) = read {
+                        let _ = std::io::Read::read(&mut f, &mut first);
+                    }
+                    continue;
+                }
                 if !pictures.contains_key(file) {
                     go_on()?;
                     if let Some(p) = self.title_picture(file)? {
@@ -483,12 +599,23 @@ impl Media {
     }
 
     /// Starts taking a stream in (§S.22) as the source `label`, by `idn-codec ingest`:
-    /// the address the switcher takes it from.
+    /// the address the switcher takes it from. `channels`: those its sound is sent as
+    /// (null: [`CHANNELS`](crate::streams::CHANNELS)).
     pub(super) fn open_stream(
         &self,
         url: &str,
         label: &str,
+        channels: &Value,
     ) -> Result<(String, crate::streams::StreamIn), String> {
+        use crate::streams::{CHANNELS, MAX_CHANNELS};
+        let channels = match channels {
+            Value::Null => CHANNELS,
+            v => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (1..=MAX_CHANNELS).contains(n))
+                .ok_or(format!("channels: 1 to {MAX_CHANNELS}"))?,
+        };
         let ok = [
             "srt://", "rist://", "rtmp://", "rtmps://", "rtsp://", "rtsps://", "udp://", "http://",
             "https://",
@@ -498,7 +625,12 @@ impl Media {
         if !ok {
             return Err("stream: an srt://, rist://, rtmp(s)://, rtsp(s)://, udp:// or http(s):// (HLS) address".into());
         }
-        let i = crate::streams::StreamIn::start(&crate::streams::ingest_exe(), url, label)
+        #[cfg(feature = "ffmpeg")]
+        if let Some(why) = idn_ffmpeg::ingest::listener_refused(url) {
+            return Err(format!("stream: {why}"));
+        }
+        let exe = crate::streams::ingest_exe();
+        let i = crate::streams::StreamIn::start(&exe, url, label, channels, self.no_node)
             .map_err(|e| e.to_string())?;
         Ok((i.address(), i))
     }
@@ -568,6 +700,8 @@ impl Media {
                 json!({"stream": {
                     "url": url, "state": state, "video": st.video,
                     "pictures": st.pictures, "reconnects": st.reconnects, "receivers": st.receivers,
+                    "channels": i.channels(), "source_channels": st.source_channels,
+                    "sent_channels": st.sent_channels,
                 }, "path": url, "state": if st.state == "receiving" { "playing" } else { "waiting" },
                    "error": "", "position": Value::Null, "duration": Value::Null}),
             );
@@ -680,6 +814,7 @@ mod tests {
             fetching: Arc::default(),
             trying: Arc::default(),
             asking: Arc::default(),
+            opening: Arc::default(),
         }
     }
 
@@ -712,6 +847,55 @@ mod tests {
         assert!(!files.library.copy_used(&local), "said already");
         assert_eq!(get(|| No::Gone), Err(NOT_WAITED_FOR.into()));
         assert_eq!(std::fs::read(&local).unwrap(), b"older");
+    }
+
+    /// A copy is known by its item's time: one changed in the library is fetched again though
+    /// its size is the same, one with the same bytes isn't, and the older one is used when it
+    /// can't be fetched.
+    #[test]
+    fn a_copy_changed_in_the_library_is_fetched_again() {
+        let dir = idn_common::testing::TempDir::new("switcher-library-changed");
+        let files = files_in(&dir);
+        let local = dir.join("a.mp4");
+        let fetches = std::cell::Cell::new(0);
+        // The library's file: its bytes, its time, whether it says its sum.
+        let get = |bytes: &str, modified: u64, sum: bool, up: bool| {
+            let of = dir.join("library");
+            std::fs::write(&of, bytes).unwrap();
+            let sha = idn_library::index::sha256_of(&of, 0).unwrap();
+            let look = |_: Option<Instant>| -> Result<(Found<()>, Instant), No> {
+                let cat = json!({"folders": [], "items": [{
+                    "id": "a1", "path": "a.mp4", "size": bytes.len(), "modified": modified,
+                    "sha256": sum.then_some(&sha),
+                }]});
+                let cat = idn_library::Catalog::from_json(&cat).expect("a catalog");
+                Ok(((Arc::new(()), Arc::new(cat)), Instant::now()))
+            };
+            let fetch = |_: &(), _: &str| {
+                fetches.set(fetches.get() + 1);
+                if !up {
+                    return Err("cut off".to_owned());
+                }
+                std::fs::write(&local, bytes).map_err(|e| e.to_string())
+            };
+            let name = "library:a.mp4";
+            files.of_site::<()>(name, "a.mp4", &local, &|| false, &look, &fetch)?;
+            let now = std::fs::read_to_string(&local).unwrap();
+            Ok::<_, String>((now, fetches.get()))
+        };
+        let is = |text: &str, n: i32| -> Result<(String, i32), String> { Ok((text.to_owned(), n)) };
+        assert_eq!(get("one", 1000, true, true), is("one", 1));
+        assert_eq!(get("one", 1000, true, true), is("one", 1), "known again");
+        assert_eq!(get("two", 2000, true, true), is("two", 2), "changed");
+        assert_eq!(get("two", 3000, true, true), is("two", 2), "only touched");
+        assert_eq!(get("two", 3000, false, true), is("two", 2), "marked then");
+        assert_eq!(
+            get("six", 4000, false, false),
+            is("two", 3),
+            "the older one"
+        );
+        assert_eq!(get("six", 4000, false, true), is("six", 4));
+        assert!(get("seven", 5000, true, false).is_err(), "another size");
     }
 
     /// A file put in the library since its catalog was read is found, with one ask more; one

@@ -1,7 +1,9 @@
 //! Media time from the Node's site clock (idn-aoip-device.md §8.1: the device needs no
 //! PTP of its own; media time = site time × rate). The Node's mapping is followed every
 //! 100 ms; the clock unusable for 2 s is "lost": nothing is sent and the heartbeat says
-//! no clock until it is back.
+//! no clock until it is back. A Node that says nothing at all for 30 s (it sends its clock
+//! every 10 s) leaves the clock not followed: said, the sound goes on by the last mapping,
+//! and after ten minutes, when that may be off by a block, the clock is lost.
 
 use idn_aoip_device::engine::MediaClock;
 use idn_open_protocol::ptp::Mapping;
@@ -32,11 +34,39 @@ pub fn ms() -> u64 {
 /// How long the site clock may be unusable before both ways go silent.
 pub const LOST_AFTER: Duration = Duration::from_secs(2);
 
+/// The Node not heard for this long: the clock isn't followed any more.
+const UNHEARD: Duration = Duration::from_secs(30);
+/// And for this long: the last mapping is given up, both ways silent (a part in a million
+/// off is 0.6 ms by then).
+const LET_GO: Duration = Duration::from_secs(600);
+
+/// What the clock last heard is still good for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// The Node says it: followed.
+    Followed,
+    /// The Node says nothing: the last mapping goes on.
+    Unheard,
+    /// Not usable: none, or the last one too old.
+    None,
+}
+
+/// What a clock heard `age_ns` ago (`None`: none usable) is good for.
+fn hold(age_ns: Option<i64>) -> Hold {
+    match age_ns {
+        Some(a) if a < UNHEARD.as_nanos() as i64 => Hold::Followed,
+        Some(a) if a < LET_GO.as_nanos() as i64 => Hold::Unheard,
+        _ => Hold::None,
+    }
+}
+
 /// The site clock as this program follows it.
 #[derive(Default)]
 pub struct SiteClock {
     mapping: RwLock<Option<Mapping>>,
     pub lost: AtomicBool,
+    /// The Node hasn't been heard for [`UNHEARD`]: the last mapping goes on, unfollowed.
+    pub unheard: AtomicBool,
     /// The leader's PTP clock identity (for the clock status a controller asks for).
     pub leader: RwLock<Option<[u8; 8]>>,
 }
@@ -51,19 +81,52 @@ impl SiteClock {
         Some(m.site(idn_open_protocol::ptp::mono_ns()))
     }
 
-    /// Follows the Node's clock until `stop` (a thread).
-    pub fn follow(self: &Arc<SiteClock>, stop: Arc<AtomicBool>) -> std::io::Result<()> {
+    /// Whether the clock is usable and the Node still says it (what other equipment is
+    /// told of this device's clock).
+    pub fn followed(&self) -> bool {
+        !self.unheard.load(Ordering::Relaxed) && self.site_ns().is_some()
+    }
+
+    /// Its state in a word or two, for the status line.
+    pub fn state(&self) -> &'static str {
+        match (self.site_ns().is_some(), self.followed()) {
+            (_, true) => "usable",
+            (true, false) => "not followed",
+            (false, false) => "not usable",
+        }
+    }
+
+    /// Follows the Node's clock until `stop` (the thread returned).
+    pub fn follow(
+        self: &Arc<SiteClock>,
+        stop: Arc<AtomicBool>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
         let me = self.clone();
         std::thread::Builder::new()
             .name("idn-aoip-clock".into())
             .spawn(move || {
                 let mut last_usable = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
-                    if let Some(m) = idn_open_protocol::node::clock::usable_mapping()
+                    let heard = idn_open_protocol::node::clock::heard_mapping();
+                    let now = idn_open_protocol::ptp::mono_ns();
+                    let held = hold(heard.map(|h| h.age_ns(now)));
+                    let unheard = held == Hold::Unheard;
+                    if held != Hold::None && me.unheard.swap(unheard, Ordering::Relaxed) != unheard
                     {
+                        if unheard {
+                            eprintln!(
+                                "idn-aoip: the Node hasn't said its site clock for {} s: not followed; the sound goes on by the last one, silent after {} min of it",
+                                UNHEARD.as_secs(),
+                                LET_GO.as_secs() / 60
+                            );
+                        } else {
+                            println!("site clock: the Node says it again; followed");
+                        }
+                    }
+                    if let Some(h) = heard.filter(|_| held != Hold::None) {
                         last_usable = Instant::now();
                         if let Ok(mut w) = me.mapping.write() {
-                            *w = Some(m);
+                            *w = Some(h.mapping);
                         }
                         if let Ok(mut l) = me.leader.write() {
                             *l = idn_open_protocol::node::clock::ptp_grandmaster()
@@ -82,7 +145,6 @@ impl SiteClock {
                     std::thread::sleep(Duration::from_millis(100));
                 }
             })
-            .map(|_| ())
     }
 
     /// Waits up to 30 s for a usable clock (at start).
@@ -132,6 +194,19 @@ pub fn clock_identity(text: &str) -> Option<[u8; 8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Node that says nothing: the last clock goes on unfollowed, then is given up. The
+    /// Node says it every 10 s, whatever clock it is.
+    #[test]
+    fn a_clock_unheard_is_not_followed_and_later_let_go() {
+        let s = 1_000_000_000;
+        assert_eq!(hold(None), Hold::None);
+        assert_eq!(hold(Some(0)), Hold::Followed);
+        assert_eq!(hold(Some(29 * s)), Hold::Followed);
+        assert_eq!(hold(Some(30 * s)), Hold::Unheard);
+        assert_eq!(hold(Some(599 * s)), Hold::Unheard);
+        assert_eq!(hold(Some(600 * s)), Hold::None);
+    }
 
     #[test]
     fn media_time_and_timestamps() {

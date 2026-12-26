@@ -1,7 +1,7 @@
 //! What a device is (§1): its identity, audio format, channels with their names, and its
 //! receive channels' subscriptions.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// The most characters a device's or a channel's name may have (§1.1, D6 §6.1).
 pub const NAME_MOST: usize = 31;
@@ -162,6 +162,67 @@ pub struct Device {
     /// made) and receive flows.
     pub tx_flows: crate::flowctl::TxFlows,
     pub rx_flows: Vec<crate::flows::RxFlow>,
+    /// Who may change it.
+    pub writers: Writers,
+}
+
+/// Which controllers may change the device: its names, subscriptions, latency and multicast
+/// flows. Anyone may read it, and receivers may always ask for its sound: the network's
+/// protocol has no sign-in, so any controller may write unless this says otherwise.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Writers {
+    #[default]
+    Anyone,
+    /// None: locked.
+    Nobody,
+    /// Those at these addresses, and this machine's own programs (the Node's routes through
+    /// the device are made so). (An address can be forged on a network that lets it.)
+    Only(Vec<Ipv4Addr>),
+}
+
+impl Writers {
+    /// As the switches `IDN_AOIP_LOCKED` and `IDN_AOIP_CONTROLLERS` say.
+    pub fn from_switches() -> Writers {
+        use idn_common::switches;
+        if switches::on("IDN_AOIP_LOCKED") {
+            return Writers::Nobody;
+        }
+        match switches::value("IDN_AOIP_CONTROLLERS") {
+            None => Writers::Anyone,
+            // One that isn't a list lets nobody write rather than everyone.
+            Some(v) => Writers::listed(&v).unwrap_or_else(|e| {
+                idn_open_protocol::log::log(&format!(
+                    "IDN_AOIP_CONTROLLERS: {e}; no controller may change the audio device"
+                ));
+                Writers::Nobody
+            }),
+        }
+    }
+
+    /// The addresses in `list`, separated by commas or spaces.
+    pub fn listed(list: &str) -> Result<Writers, String> {
+        list.split([',', ' '])
+            .filter(|a| !a.is_empty())
+            .map(|a| {
+                a.parse()
+                    .map_err(|_| format!("{a:?} is not an IPv4 address"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Writers::Only)
+    }
+
+    /// Whether a request from `from` may change the device; `here`: whether an address is
+    /// this machine's own (asked only where it decides; loopback always is).
+    pub fn may(&self, from: IpAddr, here: impl FnOnce(IpAddr) -> bool) -> bool {
+        let from = from.to_canonical();
+        match self {
+            Writers::Anyone => true,
+            Writers::Nobody => false,
+            Writers::Only(list) => {
+                list.iter().any(|a| from == *a) || from.is_loopback() || here(from)
+            }
+        }
+    }
 }
 
 impl Device {
@@ -189,6 +250,7 @@ impl Device {
             latency_max_ns: 40_000_000,
             tx_flows: crate::flowctl::TxFlows::new(),
             rx_flows: Vec::new(),
+            writers: Writers::from_switches(),
         }
     }
 
@@ -201,6 +263,21 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list lets those on it change the device, and this machine; a lock nobody, this
+    /// machine included.
+    #[test]
+    fn this_machine_may_change_its_device_unless_locked() {
+        let ip = |a: &str| a.parse::<IpAddr>().unwrap();
+        let here = |a: IpAddr| a == ip("10.0.0.7");
+        let list = Writers::listed("10.0.0.4").unwrap();
+        for may in ["10.0.0.4", "::ffff:10.0.0.4", "10.0.0.7", "127.0.0.1"] {
+            assert!(list.may(ip(may), here), "{may}");
+            assert!(!Writers::Nobody.may(ip(may), here), "{may}");
+        }
+        assert!(!list.may(ip("10.0.0.6"), here));
+        assert!(Writers::Anyone.may(ip("10.0.0.6"), here));
+    }
 
     #[test]
     fn identity_and_names() {

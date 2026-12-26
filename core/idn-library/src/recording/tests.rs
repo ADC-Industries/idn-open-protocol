@@ -96,6 +96,111 @@ fn growing_while_locked_and_not_once_the_lock_is_stale() {
     );
 }
 
+/// A recording in one file: growing with its later parts while its mark is said again or
+/// it is written, left out of the backup meanwhile; an old mark is taken away.
+#[test]
+fn a_file_grows_while_marked_and_not_once_the_mark_is_stale() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-file-growing");
+    let dir = lib.join(FOLDER).join("Sunday");
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["cam.mp4", "cam-2.mp4", "cam-two.mp4", "other.mp4"] {
+        std::fs::write(dir.join(f), b"video").unwrap();
+    }
+    let cam = dir.join("cam.mp4");
+    assert!(!file_growing(&cam));
+    mark_file_growing(&cam).unwrap();
+    let growing_now = |f: &str| path_growing(&lib, &format!("Recordings/Sunday/{f}"));
+    assert!(growing_now("cam.mp4") && growing_now("cam-2.mp4"));
+    assert!(!growing_now("cam-two.mp4") && !growing_now("other.mp4"));
+    assert_eq!(
+        growing_excludes(&lib),
+        [
+            "/Recordings/Sunday/.cam.mp4.recording.lock",
+            "/Recordings/Sunday/cam-[0-9]*.mp4",
+            "/Recordings/Sunday/cam.mp4"
+        ]
+    );
+    // An old mark while the file is still written: growing, and the mark stays.
+    age(&dir, Duration::from_secs(120));
+    std::fs::write(&cam, b"more video").unwrap();
+    assert!(growing_now("cam.mp4"));
+    assert!(finish_abandoned_in(&lib).is_empty());
+    // Nothing for a minute: left by a recorder that stopped.
+    age(&dir, Duration::from_secs(120));
+    assert!(!growing_now("cam.mp4") && growing_excludes(&lib).is_empty());
+    assert_eq!(finish_abandoned_in(&lib).len(), 1);
+    assert!(!dir.join(".cam.mp4.recording.lock").exists());
+    assert_eq!(std::fs::read(&cam).unwrap(), b"more video");
+    assert!(finish_abandoned_in(&lib).is_empty());
+    clear_file_growing(&cam).unwrap();
+}
+
+/// In the library such a file is an item that says so: not deleted, moved or given out
+/// until it is whole, then an item like any other.
+#[test]
+fn a_file_being_written_is_left_alone_until_it_is_whole() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-file-item");
+    let dir = lib.join(FOLDER);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cam = dir.join("cam.mp4");
+    std::fs::write(&cam, b"video").unwrap();
+    mark_file_growing(&cam).unwrap();
+    let s = crate::server::LibraryServer::open(&lib, "Lib").unwrap();
+    s.rescan();
+    let id = s.id_of("Recordings/cam.mp4").unwrap();
+    let it = s.item(&id).unwrap();
+    assert!(it.growing && it.sha256.is_none());
+    assert_eq!(it.kind, "video");
+    let c = s.catalog();
+    assert_eq!(c.items.len(), 1, "its mark is no item");
+    assert_eq!(crate::Catalog::from_json(&c.to_json()).unwrap(), c);
+    let text: Value = serde_json::from_slice(&c.to_json_text()).unwrap();
+    assert_eq!(text, c.to_json());
+    assert_eq!(s.delete(&id, "test", None).unwrap_err(), GROWING);
+    assert_eq!(s.move_item(&id, "Videos", None).unwrap_err(), GROWING);
+    assert!(s.growing(&id) && s.path_of(&id).is_none());
+    assert!(s.file(&format!("lib:{id}")).is_none());
+    // Whole: told as a change, and like any other video.
+    let (_, at, _) = s.changes(0, Duration::ZERO);
+    clear_file_growing(&cam).unwrap();
+    assert!(!s.growing(&id) && s.path_of(&id).is_some());
+    s.rescan();
+    let (changes, ..) = s.changes(at, Duration::ZERO);
+    assert!(changes.iter().any(|c| c.id == id), "{changes:?}");
+    assert!(!s.item(&id).unwrap().growing);
+    let moved = s.move_item(&id, "Videos", None).unwrap();
+    assert_eq!(moved.path, "Videos/cam.mp4");
+    s.delete(&id, "test", None).unwrap();
+}
+
+/// The library's setting that leaves switchers' recordings out of its backup: in by
+/// default, kept, and in what the backup reads.
+#[test]
+fn switchers_recordings_left_out_of_the_backup_when_set() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-backup-set");
+    let s = crate::server::LibraryServer::open(&lib, "Lib").unwrap();
+    let out = || {
+        let text = crate::index::readable_index(&lib).unwrap();
+        crate::index::switcher_recordings_left_out(&text)
+    };
+    assert_eq!(s.space()["backup_switcher_recordings"], true);
+    assert!(s.backup_excludes().is_empty());
+    s.set_backup_switcher_recordings(false).unwrap();
+    assert_eq!(s.space()["backup_switcher_recordings"], false);
+    assert_eq!(s.backup_excludes(), switcher_excludes());
+    assert!(out());
+    s.close().unwrap();
+    let s = crate::server::LibraryServer::open(&lib, "Lib").unwrap();
+    assert_eq!(s.space()["backup_switcher_recordings"], false);
+    let set = json!({"op": "backup_switcher_recordings", "on": true});
+    assert_eq!(s.local(&set).unwrap(), json!({"on": true}));
+    assert!(!out());
+    assert!(
+        s.local(&json!({"op": "backup_switcher_recordings"}))
+            .is_err()
+    );
+}
+
 #[test]
 fn files_inside_only() {
     let lib = idn_common::testing::TempDir::new("lib-rec-files");

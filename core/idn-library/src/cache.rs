@@ -12,9 +12,12 @@
 //! An id merged into another
 //! item (an alias) answers as the kept item's copy: never a second download of one file.
 //! Opening never waits: [`Cache::path`] answers at once, `None` when not here. Kept in
-//! `cache.json` in its folder.
+//! `cache.json` in its folder, and what is pinned once more in `cache-pins.json`, for a
+//! list that is lost.
 
 use super::{Catalog, Library};
+use idn_common::code::Refusal;
+use idn_common::fsutil::{Unread, read_or_busy};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -30,6 +33,10 @@ pub const CHANGES_EVERY: Duration = Duration::from_secs(5);
 /// How often the whole catalog is read again while the library doesn't answer what
 /// changed (away a moment).
 pub const CATALOG_EVERY: Duration = Duration::from_secs(30);
+/// While many items change (an import), the whole catalog is read again after
+/// [`CATALOG_EVERY`], or this many times as long as the last one took to come. (It was read
+/// again every [`CHANGES_EVERY`], by every machine that follows the library.)
+const CATALOG_REST: u32 = 10;
 /// At most this many items pinned by one holder ([`Cache::pins`]).
 pub const MAX_PINS: usize = 10_000;
 /// At most this many holders pinning items or kinds ([`Cache::pins`],
@@ -43,13 +50,18 @@ const MAX_HOLDER_NAME: usize = 128;
 const MAX_KIND_NAME: usize = 32;
 /// At most this many changed items are asked for one by one; more: the catalog read whole.
 const CHANGES_ONE_BY_ONE: usize = 64;
+/// How often the pinned copies' files are looked for in the cache's folder.
+const PINS_LOOK_EVERY: Duration = Duration::from_secs(60);
 /// A fetch or a check that failed is tried again after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// The cache's own file in its folder.
 const CACHE_FILE: &str = "cache.json";
+/// What is pinned, once more beside [`CACHE_FILE`]: read only when that one is lost.
+const PINS_FILE: &str = "cache-pins.json";
 
 /// Where an item stands in the cache ([`Cache::state`]); the names are the library's.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ItemState {
     /// Here, ready to play: its file.
     Local(PathBuf),
@@ -62,7 +74,8 @@ pub enum ItemState {
     },
     /// Wanted or pinned, waiting its turn (or asked for and not yet looked for in the
     /// library: [`Cache::want`] and [`Cache::pins`] make the cache look at once), or a
-    /// copy not yet checked against its item.
+    /// copy not yet checked against its item. Always for a recording: it is read in place,
+    /// never copied here, so don't pin one.
     Waiting,
     /// Pinned or wanted, and not in the library (deleted, or not there yet).
     Missing,
@@ -105,12 +118,14 @@ impl ItemState {
 /// How the pinned items stand ([`Cache::space`], [`Cache::space_of`]): "3 of 40 not on
 /// this box".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Space {
     /// Items pinned.
     pub pinned: usize,
     /// Of those, here.
     pub local: usize,
-    /// Of those, not here (waiting, being fetched, failed or missing in the library).
+    /// Of those, not here (waiting, being fetched, failed or missing in the library; a
+    /// recording pinned stays among them).
     pub not_local: usize,
     /// Every copy kept, pinned or not.
     pub copies: usize,
@@ -161,12 +176,26 @@ struct State {
     /// read whole.
     catalog_at: Option<Instant>,
     whole_at: Option<Instant>,
+    /// How long the last whole catalog took to come.
+    whole_took: Duration,
     /// Items asked for (wanted or pinned) the catalog didn't have, by when they were
     /// asked (`asks`): `Waiting`, not `Missing`, until the library has been asked since.
     unseen: BTreeMap<String, u64>,
     asks: u64,
     /// The library to be asked at once (an item asked for the catalog doesn't have).
     look_now: bool,
+    /// Whether the list couldn't be read: what is pinned isn't known then, so no copy is
+    /// removed to make room, no pin changed and nothing written over it.
+    unread: Unread,
+}
+
+/// The cache's list in `dir` (`None`: none yet). The error: it can't be read now.
+fn read_list(dir: &Path) -> Result<Option<Value>, Refusal> {
+    read_or_busy(
+        &dir.join(CACHE_FILE),
+        |e| idn_open_protocol::log::log(&format!("library cache: {e}")),
+        |b| serde_json::from_slice(b).ok(),
+    )
 }
 
 /// What a change of one holder's pins did ([`State::set_pins`]).
@@ -181,34 +210,37 @@ struct PinChange {
 
 impl State {
     /// The cache's list in `dir`. Copies it doesn't have (one cut short) are removed: kept,
-    /// they were outside the cap for good. With no list, or one that can't be read (set aside,
-    /// and said), the copies there are taken up in a new one, written at once. (They were all
-    /// removed, and the box had no media until its library was in reach again.)
+    /// they were outside the cap for good. With no list, or a damaged one (set aside, and said),
+    /// the copies there are taken up in a new one, written at once, with what was pinned from
+    /// [`PINS_FILE`]. (They were all removed, and the box had no media until its library was
+    /// in reach again.) So are they while the list can't be read, but it isn't written until
+    /// it is ([`State::look_again`]).
     fn open(dir: &Path) -> io::Result<State> {
-        let saved = idn_common::fsutil::load_saved(&dir.join(CACHE_FILE), |b| {
-            serde_json::from_slice::<Value>(b).ok()
-        })
-        .unwrap_or_else(|why| {
-            idn_open_protocol::log::log(&format!("library cache: {why}"));
-            None
-        });
-        let Some(v) = saved else {
+        let (v, unread) = Unread::start(read_list(dir));
+        if v.is_null() {
             let copies = copies_in(dir)?;
-            let st = State {
+            let mut st = State {
                 copies,
+                unread,
                 ..State::default()
             };
-            if !st.copies.is_empty() {
+            st.pins_again(dir);
+            let pinned = !(st.pins.is_empty() && st.kinds.is_empty());
+            if pinned || !st.copies.is_empty() {
                 idn_open_protocol::log::log(&format!(
-                    "library cache: {}: no list of its copies: the {} there taken up again (what \
-                     is pinned isn't known until it is said again)",
+                    "library cache: {}: no list of its copies: the {} there taken up again ({})",
                     dir.display(),
-                    st.copies.len()
+                    st.copies.len(),
+                    if pinned {
+                        "what is pinned is known"
+                    } else {
+                        "what is pinned isn't known until it is said again"
+                    }
                 ));
                 st.save(dir);
             }
             return Ok(st);
-        };
+        }
         let st = State::from_json(&v, dir);
         // (Only its own: an item id and an ending, or a partial copy.)
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -224,13 +256,69 @@ impl State {
         Ok(st)
     }
 
-    /// The list written in `dir` (an error said in the log).
+    /// What is pinned as [`PINS_FILE`] in `dir` has it, with the list lost (one that can't be
+    /// read either: nothing, and said).
+    fn pins_again(&mut self, dir: &Path) {
+        match idn_common::fsutil::load_json::<Value>(&dir.join(PINS_FILE)) {
+            Ok(Some(v)) => {
+                self.pins = by_holder(&v["pins"], MAX_PINS);
+                self.kinds = by_holder(&v["kinds"], MAX_KINDS);
+                self.repin();
+            }
+            Ok(None) => {}
+            Err(e) => idn_open_protocol::log::log(&format!("library cache: {e}")),
+        }
+    }
+
+    /// Before a change of the pins: the list read again if it couldn't be, refused while it
+    /// can't be.
+    fn list_known(&mut self, dir: &Path) -> Result<(), Refusal> {
+        let kept = self.unread.again(|| read_list(dir))?;
+        self.join(kept, dir);
+        Ok(())
+    }
+
+    /// The list read again now and then, if it couldn't be.
+    fn look_again(&mut self, dir: &Path) {
+        let kept = self.unread.look(|| read_list(dir));
+        self.join(kept, dir);
+    }
+
+    /// What the list says, read only now, taken into this: the pins, and of the copies here
+    /// what was known of them.
+    fn join(&mut self, list: Option<Value>, dir: &Path) {
+        let Some(list) = list else { return };
+        let kept = State::from_json(&list, dir);
+        self.pins = kept.pins;
+        self.kinds = kept.kinds;
+        for (id, copy) in kept.copies {
+            let here = self
+                .copies
+                .iter()
+                .find(|(_, c)| c.unchecked && c.file == copy.file)
+                .map(|(id, _)| id.clone());
+            if let Some(here) = here {
+                self.copies.remove(&here);
+                self.copies.insert(id, copy);
+            }
+        }
+        self.repin();
+        self.save(dir);
+    }
+
+    /// The list written in `dir`, and what is pinned beside it (an error said in the log; a
+    /// file that is as it was isn't written); not while the list there can't be read.
     fn save(&self, dir: &Path) {
-        if let Err(e) = idn_common::fsutil::write_private(
-            &dir.join(CACHE_FILE),
-            self.to_json().to_string().as_bytes(),
-        ) {
-            idn_open_protocol::log::log(&format!("library cache: saving: {e}"));
+        if self.unread.is() {
+            return;
+        }
+        let pins = json!({"pins": self.pins, "kinds": self.kinds});
+        for (file, v) in [(CACHE_FILE, self.to_json()), (PINS_FILE, pins)] {
+            if let Err(e) =
+                idn_common::fsutil::write_private(&dir.join(file), v.to_string().as_bytes())
+            {
+                idn_open_protocol::log::log(&format!("library cache: saving {file}: {e}"));
+            }
         }
     }
 
@@ -288,6 +376,23 @@ impl State {
                 self.look_now = true;
             }
         }
+    }
+
+    /// The copy of item `id` let go of when its file is gone from `dir`, and wanted again:
+    /// whether it was. Not while the cache's own list isn't there or can't be read (its disk
+    /// away: every copy would look gone).
+    fn gone(&mut self, dir: &Path, id: &str) -> bool {
+        let gone = |f: &str| matches!(dir.join(f).try_exists(), Ok(false));
+        let lost = self.copies.get(id).is_some_and(|c| gone(&c.file));
+        if !lost || self.unread.is() || !dir.join(CACHE_FILE).is_file() {
+            return false;
+        }
+        self.copies.remove(id);
+        if !self.wanted.iter().any(|w| w == id) {
+            self.wanted.push_back(id.to_owned());
+        }
+        self.asked([&id.to_owned()]);
+        true
     }
 
     /// The id item `id` is kept under: the item an alias was merged into, else itself.
@@ -701,11 +806,10 @@ impl Cache {
     }
 
     /// The items this box must keep, as holder "" (replacing its set before): fetched if
-    /// missing, never removed to make room. [`pins`](Self::pins) with `set`.
-    pub fn pin(&self, ids: &[String]) {
-        if let Err(e) = self.pins("", "set", ids) {
-            idn_open_protocol::log::log(&format!("library cache: pinning: {e}"));
-        }
+    /// missing, never removed to make room. [`pins`](Self::pins) with `set`: its count, and
+    /// refused as it is.
+    pub fn pin(&self, ids: &[String]) -> Result<usize, Refusal> {
+        self.pins("", "set", ids)
     }
 
     /// Holder `holder`'s pins (a program, a show): `how` is `set` (the whole list,
@@ -713,9 +817,10 @@ impl Cache {
     /// item is pinned while any holder pins it: fetched if missing, never removed to make
     /// room. An id merged into another pins the kept item. Its count of pins; refused
     /// beyond [`MAX_PINS`] for one holder or [`MAX_HOLDERS`] holders (an empty list frees
-    /// the holder's place).
-    pub fn pins(&self, holder: &str, how: &str, ids: &[String]) -> Result<usize, String> {
+    /// the holder's place), and (`busy`) while the cache's list can't be read.
+    pub fn pins(&self, holder: &str, how: &str, ids: &[String]) -> Result<usize, Refusal> {
         let mut st = self.state.lock_ok();
+        st.list_known(&self.dir)?;
         let ch = st.set_pins(holder, how, ids)?;
         if ch.changed {
             st.asked(&ch.new);
@@ -727,9 +832,11 @@ impl Cache {
 
     /// Holder `holder` keeps every library item of kinds `kinds` here (`font`, `video`…;
     /// replacing its kinds before; none: no kind), the items of those kinds that appear
-    /// later too. Refused beyond [`MAX_KINDS`] kinds or [`MAX_HOLDERS`] holders.
-    pub fn pin_kinds(&self, holder: &str, kinds: &[String]) -> Result<(), String> {
+    /// later too. Refused beyond [`MAX_KINDS`] kinds or [`MAX_HOLDERS`] holders,
+    /// and as [`pins`](Self::pins).
+    pub fn pin_kinds(&self, holder: &str, kinds: &[String]) -> Result<(), Refusal> {
         let mut st = self.state.lock_ok();
+        st.list_known(&self.dir)?;
         if st.set_kinds(holder, kinds)? {
             self.save(&st);
             self.wake.notify_all();
@@ -780,7 +887,8 @@ impl Cache {
 
     /// The file to play item `id` from, if here (noted as used: kept longer). Answers at
     /// once: `None` when not here (nothing fetched: [`want`](Self::want) asks for it) or
-    /// not yet checked against the item.
+    /// not yet checked against the item. One whose file is gone (removed by someone) is no
+    /// longer here, and wanted again.
     pub fn path(&self, id: &str) -> Option<PathBuf> {
         let mut st = self.state.lock_ok();
         let id = st.kept(id);
@@ -791,7 +899,14 @@ impl Cache {
         let c = st.copies.get_mut(&id)?;
         c.used = idn_common::epoch::secs();
         let p = self.dir.join(&c.file);
-        p.is_file().then_some(p)
+        if p.is_file() {
+            return Some(p);
+        }
+        if st.gone(&self.dir, &id) {
+            self.save(&st);
+            self.wake.notify_all();
+        }
+        None
     }
 
     /// Where item `id` stands (at once; an id the cache knows nothing of: `NotLocal`).
@@ -851,8 +966,26 @@ fn state_of(dir: &Path, st: &State, id: &str) -> ItemState {
 /// The cache's work: the catalog read now and then, stale copies dropped, the next item
 /// fetched (wanted first, then pinned), room made.
 fn work(cache: std::sync::Weak<Cache>, stop: Arc<AtomicBool>) {
+    let mut pins_looked = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let Some(c) = cache.upgrade() else { return };
+        c.state.lock_ok().look_again(&c.dir);
+        // (A pinned copy whose file someone removed was said to be here until it was to be
+        // played.)
+        if pins_looked.elapsed() >= PINS_LOOK_EVERY {
+            pins_looked = Instant::now();
+            let mut st = c.state.lock_ok();
+            let pinned: Vec<String> = st
+                .copies
+                .keys()
+                .filter(|id| st.pinned.contains(*id))
+                .cloned()
+                .collect();
+            let gone = pinned.iter().filter(|id| st.gone(&c.dir, id)).count();
+            if gone > 0 {
+                c.save(&st);
+            }
+        }
         // The library's changes followed (the catalog read whole only at first, when
         // many changed or some were missed, or now and then while it doesn't answer).
         refresh(&c);
@@ -1025,16 +1158,18 @@ type Changed = Vec<(String, Option<super::Item>)>;
 /// The catalog brought up to date, every [`CHANGES_EVERY`]: the library asked what
 /// changed since the catalog's place (a few bytes when nothing did), the items that changed
 /// asked for one by one; the whole catalog read when there is none yet, when many changed
-/// or some were missed, or every [`CATALOG_EVERY`] while the library doesn't answer what
+/// or some were missed (at once when an item is asked for that it doesn't have, else after a
+/// rest, [`whole_rest`]), or every [`CATALOG_EVERY`] while the library doesn't answer what
 /// changed. A copy whose item changed (another SHA-256 or size) goes.
 fn refresh(c: &Cache) {
-    let (have, at, whole_at, asks, now) = {
+    let (have, at, whole_at, whole_took, asks, now) = {
         let mut st = c.state.lock_ok();
         let now = std::mem::take(&mut st.look_now);
         (
             st.catalog.as_ref().map(|cat| cat.version),
             st.catalog_at.filter(|_| !now),
             st.whole_at,
+            st.whole_took,
             st.asks,
             now,
         )
@@ -1073,13 +1208,20 @@ fn refresh(c: &Cache) {
                     update = Some((next, items));
                 }
             }
-            Ok(_) => whole = true,
+            // (Another index there, its feed begun anew: read at once.)
+            Ok((_, next, _)) => {
+                whole = now
+                    || next < since
+                    || whole_at.is_none_or(|t| t.elapsed() >= whole_rest(whole_took));
+            }
             // Away (no changes told): read whole now and then, and at once when asked to
             // look (`want`, `pins`).
             Err(_) => whole = now || whole_at.is_none_or(|t| t.elapsed() >= CATALOG_EVERY),
         }
     }
+    let began = Instant::now();
     let fresh = if whole { c.lib.catalog().ok() } else { None };
+    let took = began.elapsed();
     let looked = fresh.is_some() || update.is_some();
     let mut st = c.state.lock_ok();
     st.catalog_at = Some(Instant::now());
@@ -1088,7 +1230,7 @@ fn refresh(c: &Cache) {
         st.unseen.retain(|_, at| *at > asks);
     }
     if whole {
-        st.whole_at = st.catalog_at;
+        (st.whole_at, st.whole_took) = (st.catalog_at, took);
     }
     match (fresh, update, st.catalog.as_mut()) {
         (Some(cat), _, _) => st.catalog = Some(cat),
@@ -1106,7 +1248,10 @@ fn refresh(c: &Cache) {
         .copies
         .iter()
         .filter(|(id, cp)| {
-            outdated(cat, id, cp) && !st.pinned.contains(*id) && !st.wanted.contains(*id)
+            outdated(cat, id, cp)
+                && !st.unread.is()
+                && !st.pinned.contains(*id)
+                && !st.wanted.contains(*id)
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -1117,6 +1262,12 @@ fn refresh(c: &Cache) {
     }
     st.catalog_changed(&c.dir);
     c.save(&st);
+}
+
+/// How long after a whole catalog that took `took` to come the next is read while many items
+/// change.
+fn whole_rest(took: Duration) -> Duration {
+    CATALOG_EVERY.max(took * CATALOG_REST)
 }
 
 /// Whether copy `cp` of item `id` is no longer the item's bytes in catalog `cat`.
@@ -1153,10 +1304,10 @@ fn apply_changes(cat: &mut Catalog, items: Changed) {
 }
 
 /// Over the cap `cap`: unpinned, unwanted copies removed, least recently used first.
-/// A pinned copy is never removed.
+/// A pinned copy is never removed (nor any while what is pinned isn't known).
 fn make_room(dir: &Path, cap: u64, st: &mut State) {
     let mut total: u64 = st.copies.values().map(|cp| cp.size).sum();
-    if total <= cap {
+    if total <= cap || st.unread.is() {
         return;
     }
     let mut free: Vec<(u64, String)> = st

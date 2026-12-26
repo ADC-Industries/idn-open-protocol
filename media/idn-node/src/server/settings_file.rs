@@ -302,26 +302,77 @@ impl Settings {
         }
     }
 
+    /// [`Self::load_told`], the settings alone.
+    #[cfg(test)]
+    pub(super) fn load(path: &Path) -> io::Result<Self> {
+        Ok(Settings::load_told(path)?.0)
+    }
+
+    /// The Node's part of the settings document at `path` ([`Self::read`]), the defaults when
+    /// there is none; and what was wrong with one that was damaged and set aside.
+    pub(super) fn load_told(path: &Path) -> io::Result<(Self, Option<String>)> {
+        let (s, damaged) = Settings::read_told(path)?;
+        Ok((s.unwrap_or_else(Settings::defaults), damaged))
+    }
+
     /// The Node's part of the settings document at `path` (its other keys aren't the
-    /// Node's). A document that isn't TOML is set aside and said; the defaults then.
-    pub(super) fn load(path: &Path) -> Self {
-        let s = Settings::defaults();
-        // (Not TOML: set aside, `node.toml.bad-…`, and said; one that can't be read is set
-        // aside before the next save. Never saved over with defaults.)
-        let t = match idn_common::fsutil::load_saved(path, parse_document) {
-            Ok(Some(t)) => t,
-            Ok(None) => return s,
-            Err(why) => {
+    /// Node's); `None` when there is none. A document that isn't TOML is set aside
+    /// (`node.toml.bad-…`) and said, and there is none then. One that is there and can't be
+    /// read now is an error ([`Code::Busy`]) and stays where it is: never taken for none.
+    pub(super) fn read(path: &Path) -> io::Result<Option<Self>> {
+        Ok(Settings::read_told(path)?.0)
+    }
+
+    /// [`Self::read`], and what was wrong with a document that was damaged and set aside.
+    fn read_told(path: &Path) -> io::Result<(Option<Self>, Option<String>)> {
+        let t = match read_saved(path, parse_document) {
+            Saved::Read(Some(t)) => t,
+            Saved::Read(None) => return Ok((None, None)),
+            Saved::Damaged(why) => {
                 idn_common::log::log_or_stderr(&format!("idn-node: settings: {why}"));
-                return s;
+                return Ok((None, Some(why)));
             }
+            Saved::Unread(why) => return Err(Code::Busy.io(why)),
         };
-        let mut s = Settings::read_over(s, &t, false).unwrap_or_else(|_| Settings::defaults());
+        let mut s = Settings::read_over(Settings::defaults(), &t, false)
+            .unwrap_or_else(|_| Settings::defaults());
         // Only services there are switched off (as each change keeps it): an id of none
         // is dropped.
         let ids: std::collections::BTreeSet<String> =
             s.services().into_iter().map(|x| x.id).collect();
         s.services_off.0.retain(|id| ids.contains(id));
+        Ok((Some(s), None))
+    }
+
+    /// The settings that say who may do something and can't be read as the file has them,
+    /// each with why: they allow nobody until they are set again.
+    pub(super) fn not_taken(&self) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        if let Some(raw) = &self.clock.leaders_unread {
+            let why = idn_open_protocol::ptp::parse_leaders(raw).err();
+            out.push(("clock.leader", why.unwrap_or_default()));
+        }
+        let n = &self.netaudio;
+        for (key, name, raw) in [
+            ("locked", "netaudio.locked", &n.locked_unread),
+            ("controllers", "netaudio.controllers", &n.controllers_unread),
+        ] {
+            if let Some(raw) = raw {
+                let why = NetAudioSetting::default().set(key, raw).err();
+                out.push((name, why.unwrap_or_default()));
+            }
+        }
+        out
+    }
+
+    /// The settings of a start that couldn't read its own: the defaults, but nothing joined,
+    /// switched to or linked with. (With the plain defaults the machine passed for a new one
+    /// in no site, and asked the first site it found to join.)
+    pub(super) fn while_unread() -> Self {
+        let mut s = Settings::defaults();
+        s.auto_site = false;
+        s.sites.auto_switch = false;
+        s.link_requests = false;
         s
     }
 
@@ -505,6 +556,22 @@ impl Settings {
                                 },
                                 None => fail(strict, "clock.priority: 0 to 255".into())?,
                             },
+                            // (One that can't be read lets no clock lead, rather than
+                            // any.)
+                            "leader" => {
+                                let raw = text_of(cv).unwrap_or_else(|| cv.to_string());
+                                match idn_open_protocol::ptp::parse_leaders(&raw) {
+                                    Ok(l) => {
+                                        s.clock.leaders = l;
+                                        s.clock.leaders_unread = None;
+                                    }
+                                    Err(e) => {
+                                        fail(strict, format!("clock.leader: {e}"))?;
+                                        s.clock.leaders.clear();
+                                        s.clock.leaders_unread = Some(raw);
+                                    }
+                                }
+                            }
                             "protocol" => match cv
                                 .as_str()
                                 .and_then(idn_open_protocol::ptp::Protocol::parse)
@@ -549,7 +616,17 @@ impl Settings {
                 "data" => table_in(&mut s.data, k, &br::DATA_KEYS, v, strict)?,
                 "omt" => table_in(&mut s.omt, k, &br::OMT_KEYS, v, strict)?,
                 "captions" => table_in(&mut s.captions, k, &br::CAPTIONS_KEYS, v, strict)?,
-                "netaudio" => table_in(&mut s.netaudio, k, &br::NETAUDIO_KEYS, v, strict)?,
+                "netaudio" => {
+                    table_in(&mut s.netaudio, k, &br::NETAUDIO_KEYS, v, strict)?;
+                    // (Who may change it, where that can't be read: nobody, rather than
+                    // anyone.)
+                    for key in NetAudioSetting::KEPT {
+                        if let Some(x) = v.get(key) {
+                            let raw = text_of(x).unwrap_or_else(|| x.to_string());
+                            s.netaudio.read_kept(key, &raw);
+                        }
+                    }
+                }
                 "routers" => table_in(&mut s.routers, k, &br::ROUTERS_KEYS, v, strict)?,
                 "sitemanager" => {
                     table_in(&mut s.sitemanager, k, &br::SITE_MANAGER_KEYS, v, strict)?
@@ -641,6 +718,10 @@ impl Settings {
         clock.insert("protocol".into(), text(self.clock.protocol.name()));
         if let Some(p) = self.clock.priority1 {
             clock.insert("priority".into(), int(p.into()));
+        }
+        let leaders = self.clock.leaders_text();
+        if !leaders.is_empty() {
+            clock.insert("leader".into(), text(leaders.as_str()));
         }
         t.insert("clock".into(), toml::Value::Table(clock));
         let mut sites = toml::Table::new();

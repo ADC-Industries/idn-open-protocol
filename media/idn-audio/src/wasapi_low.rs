@@ -110,6 +110,17 @@ fn reopen_backoff() -> idn_common::backoff::Backoff {
     )
 }
 
+/// Why a stream stopped: its device answers `e`.
+fn gone(e: &dyn std::fmt::Display) -> String {
+    format!("the device went ({e}); opening it again")
+}
+
+/// A stream's fault `why`, logged as `what`'s and told to its owner.
+fn fault(what: &str, why: String, on_error: &impl Fn(String)) {
+    crate::said::say(format!("{what}: {why}"));
+    on_error(why);
+}
+
 /// Sleeps up to `d`, waking when `stop` is set.
 fn nap(stop: &AtomicBool, d: std::time::Duration) {
     let until = std::time::Instant::now() + d;
@@ -174,12 +185,12 @@ fn open<T>(
 /// Starts capturing from the device at the smallest period at or above `want` frames:
 /// each packet to `feed` as interleaved f32 in the device's channels ([`capture_format`]).
 /// A device that goes (unplugged, its format changed) is opened again after a second, then
-/// every 2 to 3 s while it stays away; `on_error` counts each loss.
+/// every 2 to 3 s while it stays away; `on_error` is told each loss, and why.
 pub fn start_capture(
     device: Option<&str>,
     want: u32,
     mut feed: impl FnMut(&[f32]) + Send + 'static,
-    on_error: impl Fn() + Send + 'static,
+    on_error: impl Fn(String) + Send + 'static,
 ) -> io::Result<LowLatency> {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<(u32, u32)>>(1);
@@ -188,35 +199,41 @@ pub fn start_capture(
         .name("idn-audio-wasapi-in".into())
         .spawn(move || {
             let _ = wasapi::initialize_mta();
+            let said = |why| fault("audio capture", why, &on_error);
+            let went = |e: &dyn std::fmt::Display| said(gone(e));
             let mut tx = Some(tx);
             let (mut bytes, mut f) = (Vec::<u8>::new(), Vec::<f32>::new());
             // The format the capture's conversion was made for (the first open's).
             let mut made_for: Option<(u32, u16)> = None;
             let mut again = reopen_backoff();
             while !s.load(Ordering::Relaxed) {
-                let (client, fmt, event, cap, period) =
-                    match open(dev_name.as_deref(), Direction::Capture, want, tx.is_some(), |c| c.get_audiocaptureclient()) {
-                        Ok(o) => o,
-                        Err(e) => match tx.take() {
-                            Some(t) => {
-                                let _ = t.send(Err(e));
-                                return;
-                            }
-                            None => {
-                                nap(&s, again.next());
-                                continue;
-                            }
-                        },
-                    };
+                let (client, fmt, event, cap, period) = match open(
+                    dev_name.as_deref(),
+                    Direction::Capture,
+                    want,
+                    tx.is_some(),
+                    |c| c.get_audiocaptureclient(),
+                ) {
+                    Ok(o) => o,
+                    Err(e) => match tx.take() {
+                        Some(t) => {
+                            let _ = t.send(Err(e));
+                            return;
+                        }
+                        None => {
+                            nap(&s, again.next());
+                            continue;
+                        }
+                    },
+                };
                 let rate = fmt.get_samplespersec();
                 let now_fmt = (rate, fmt.get_nchannels());
                 if made_for.is_some_and(|m| m != now_fmt) {
                     // Reopened in another format: the capture's conversion was made for
                     // the old one (its sound would come out garbled).
                     let _ = client.stop_stream();
-                    on_error();
-                    idn_open_protocol::log::log(&format!(
-                        "audio capture: the device is now {} Hz {} ch, the capture was made for {:?}; restart it",
+                    said(format!(
+                        "the device is now {} Hz {} ch, the capture was made for {:?}; restart it",
                         now_fmt.0, now_fmt.1, made_for
                     ));
                     nap(&s, std::time::Duration::from_secs(5));
@@ -229,7 +246,9 @@ pub fn start_capture(
                         let _ = t.send(Ok((period, rate)));
                         idn_common::rt::audio_this_thread();
                     }
-                    None => idn_open_protocol::log::log("audio capture: the low-latency stream opened again"),
+                    None => crate::said::say(
+                        "audio capture: the low-latency stream opened again".into(),
+                    ),
                 }
                 // (Checked when opened.)
                 let pcm = layout(&fmt).unwrap_or(idn_common::pcm::Pcm::F32);
@@ -238,8 +257,7 @@ pub fn start_capture(
                     if event.wait_for_event(200).is_err() {
                         // No event: a device that went stops signalling; asked, it says.
                         if let Err(e) = client.get_current_padding() {
-                            on_error();
-                            idn_open_protocol::log::log(&format!("audio capture: the device went ({e}); opening it again"));
+                            went(&e);
                             break 'stream;
                         }
                         continue;
@@ -249,8 +267,7 @@ pub fn start_capture(
                             Ok(Some(n)) => n,
                             Ok(None) => break,
                             Err(e) => {
-                                on_error();
-                                idn_open_protocol::log::log(&format!("audio capture: the device went ({e}); opening it again"));
+                                went(&e);
                                 break 'stream;
                             }
                         };
@@ -261,8 +278,7 @@ pub fn start_capture(
                         let got = match cap.read_from_device(&mut bytes) {
                             Ok((got, _)) => got,
                             Err(e) => {
-                                on_error();
-                                idn_open_protocol::log::log(&format!("audio capture: the device went ({e}); opening it again"));
+                                went(&e);
                                 break 'stream;
                             }
                         };
@@ -298,10 +314,15 @@ pub fn start_capture(
 
 /// Starts playing `mixer` on the device at the smallest period at or above `want`
 /// frames. `mixer` must have the device's rate and channels ([`mix_format`]). A device
-/// that goes (unplugged, its format changed) is counted as an error on the mixer and
-/// opened again after a second, then every 2 to 3 s while it stays away (the default
-/// device then, if none was named).
-pub fn start(device: Option<&str>, mixer: Arc<Mixer>, want: u32) -> io::Result<LowLatency> {
+/// that goes (unplugged, its format changed) is told to `on_error`, with why, and opened
+/// again after a second, then every 2 to 3 s while it stays away (the default device
+/// then, if none was named).
+pub fn start(
+    device: Option<&str>,
+    mixer: Arc<Mixer>,
+    want: u32,
+    on_error: impl Fn(String) + Send + 'static,
+) -> io::Result<LowLatency> {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<(u32, u32)>>(1);
     let (dev_name, s) = (device.map(str::to_owned), stop.clone());
@@ -309,6 +330,8 @@ pub fn start(device: Option<&str>, mixer: Arc<Mixer>, want: u32) -> io::Result<L
         .name("idn-audio-wasapi".into())
         .spawn(move || {
             let _ = wasapi::initialize_mta();
+            let said = |why| fault("audio playback", why, &on_error);
+            let went = |e: &dyn std::fmt::Display| said(gone(e));
             let mut tx = Some(tx);
             let mut f = Vec::<f32>::new();
             let mut bytes = Vec::<u8>::new();
@@ -353,10 +376,7 @@ pub fn start(device: Option<&str>, mixer: Arc<Mixer>, want: u32) -> io::Result<L
                             return;
                         }
                         None => {
-                            mixer.note_error();
-                            idn_open_protocol::log::log(&format!(
-                                "audio playback: {e}; restart it"
-                            ));
+                            said(format!("{e}; restart it"));
                             nap(&s, std::time::Duration::from_secs(5));
                             continue;
                         }
@@ -369,8 +389,8 @@ pub fn start(device: Option<&str>, mixer: Arc<Mixer>, want: u32) -> io::Result<L
                         idn_common::rt::audio_this_thread();
                         idn_common::rt::flush_denormals();
                     }
-                    None => idn_open_protocol::log::log(
-                        "audio playback: the low-latency stream opened again",
+                    None => crate::said::say(
+                        "audio playback: the low-latency stream opened again".into(),
                     ),
                 }
                 // (Checked when opened.)
@@ -386,10 +406,7 @@ pub fn start(device: Option<&str>, mixer: Arc<Mixer>, want: u32) -> io::Result<L
                     if event.wait_for_event(200).is_err() {
                         // No event: a device that went stops signalling; asked, it says.
                         if let Err(e) = client.get_current_padding() {
-                            mixer.note_error();
-                            idn_open_protocol::log::log(&format!(
-                                "audio playback: the device went ({e}); opening it again"
-                            ));
+                            went(&e);
                             break;
                         }
                         continue;
@@ -397,10 +414,7 @@ pub fn start(device: Option<&str>, mixer: Arc<Mixer>, want: u32) -> io::Result<L
                     let n = match client.get_available_space_in_frames() {
                         Ok(n) => n as usize,
                         Err(e) => {
-                            mixer.note_error();
-                            idn_open_protocol::log::log(&format!(
-                                "audio playback: the device went ({e}); opening it again"
-                            ));
+                            went(&e);
                             break;
                         }
                     };
@@ -412,10 +426,7 @@ pub fn start(device: Option<&str>, mixer: Arc<Mixer>, want: u32) -> io::Result<L
                     bytes.clear();
                     idn_common::pcm::write(pcm, false, &f, &mut bytes);
                     if let Err(e) = render.write_to_device(&bytes, None) {
-                        mixer.note_error();
-                        idn_open_protocol::log::log(&format!(
-                            "audio playback: the device went ({e}); opening it again"
-                        ));
+                        went(&e);
                         break;
                     }
                 }

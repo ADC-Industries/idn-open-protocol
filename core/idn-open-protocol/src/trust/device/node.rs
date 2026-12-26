@@ -1,7 +1,73 @@
 //! A membership held by the IDN Node (§N.5): its requests, its identity, its events' thread.
 
 use super::*;
+use idn_common::backoff::Backoff;
 use idn_common::code::Code;
+
+/// What a program asks the Node for once it is connected again.
+const ASKED: [&str; 3] = ["identity", "options", "clock"];
+/// How long one of them may take.
+const ASK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// The first wait before one not answered is asked again, and the longest.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
+const ASK_AGAIN_MOST: Duration = Duration::from_secs(30);
+
+/// What the Node still has to answer: asked again, with a growing wait, until it has or its
+/// connection is lost. (Asked once, a Node slow right after its start left the program
+/// without its identity until something changed there.)
+struct Asking {
+    left: Vec<&'static str>,
+    at: Instant,
+    pace: Backoff,
+}
+
+impl Asking {
+    fn of(left: &[&'static str]) -> Asking {
+        Asking {
+            left: left.to_vec(),
+            at: Instant::now(),
+            pace: Backoff::new(ASK_AGAIN, ASK_AGAIN_MOST),
+        }
+    }
+
+    /// How long the events may be waited for before the next [`turn`](Asking::turn).
+    fn wait(&self) -> Duration {
+        let most = Duration::from_secs(1);
+        if self.left.is_empty() {
+            return most;
+        }
+        self.at.saturating_duration_since(Instant::now()).min(most)
+    }
+
+    /// The Node sent `what` by itself: no longer to be asked for.
+    fn heard(&mut self, what: &str) {
+        self.left.retain(|l| *l != what);
+    }
+
+    /// Asks for what is left, if it is time; the first without an answer ends the turn. (A
+    /// refusal is an answer.)
+    fn turn(&mut self, e: &Enrollment, node: &crate::node::Conn) {
+        if Instant::now() < self.at {
+            return;
+        }
+        while let Some(&what) = self.left.first() {
+            match node.request(Element::new(what), ASK_WAIT) {
+                Ok(m) => match what {
+                    "identity" => e.apply_node_identity(&m),
+                    "options" => e.apply_options(&m),
+                    _ if m.name == "clock" => crate::node::clock::heard(&m),
+                    _ => {}
+                },
+                Err(x) if crate::node::Refused::of(&x).is_some() => {}
+                Err(_) => {
+                    self.at = Instant::now() + self.pace.next();
+                    return;
+                }
+            }
+            self.left.remove(0);
+        }
+    }
+}
 
 impl Enrollment {
     /// The machine's membership as its IDN Node holds it (spec/extensions/idn-node.md
@@ -40,6 +106,8 @@ impl Enrollment {
             site: RwLock::new(None),
             creds: RwLock::new(None),
             state: Mutex::new(TrustState::Starting),
+            lookup_error: Mutex::new(None),
+            creds_unread: Mutex::new(None),
             events: Default::default(),
             sessions: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
@@ -69,13 +137,12 @@ impl Enrollment {
         }
         let _ = e.me.set(Arc::downgrade(&e));
         e.apply_node_identity(identity);
-        if let Ok(o) = conn.request(Element::new("options"), Duration::from_secs(5)) {
-            e.apply_options(&o);
-        }
+        let mut asking = Asking::of(&["options"]);
+        asking.turn(&e, &conn);
         let weak = Arc::downgrade(&e);
         std::thread::Builder::new()
             .name("idn-trust-node".into())
-            .spawn(move || run_node(weak, events))?;
+            .spawn(move || run_node(weak, events, asking))?;
         Ok(e)
     }
 
@@ -170,10 +237,12 @@ impl Enrollment {
     }
 
     /// Sends a message to the authority over the trust connection, if connected (the IDN
-    /// Node's reports and answers, idn-node.md §N.11.2).
+    /// Node's reports and answers, idn-node.md §N.11.2). Whether it went out: `false` when
+    /// there is no connection or it broke meanwhile. (`true` doesn't say that it arrived: a
+    /// connection whose other end is gone takes messages until that is noticed.)
     #[doc(hidden)]
-    pub fn send_to_authority(&self, e: &Element) {
-        self.trust_send(&e.to_xml());
+    pub fn send_to_authority(&self, e: &Element) -> bool {
+        self.trust_send(&e.to_xml())
     }
 
     /// Opens a dedicated stream to the authority (idn-site-manager.md §SM.10.7: a
@@ -372,14 +441,15 @@ impl Enrollment {
 
 /// The thread of a membership held by the IDN Node: its events, and catching up after the
 /// Node restarts (§N.5).
-fn run_node(weak: std::sync::Weak<Enrollment>, events: std::sync::mpsc::Receiver<Element>) {
+fn run_node(
+    weak: std::sync::Weak<Enrollment>,
+    events: std::sync::mpsc::Receiver<Element>,
+    mut asking: Asking,
+) {
     loop {
-        let m = match events.recv_timeout(Duration::from_secs(1)) {
-            Ok(m) => m,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => match weak.upgrade() {
-                Some(e) if !e.abandoned() => continue,
-                _ => return,
-            },
+        let m = match events.recv_timeout(asking.wait()) {
+            Ok(m) => Some(m),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(_) => return,
         };
         let Some(e) = weak.upgrade() else { return };
@@ -387,30 +457,35 @@ fn run_node(weak: std::sync::Weak<Enrollment>, events: std::sync::mpsc::Receiver
             return;
         }
         let Some(node) = e.node.clone() else { return };
+        let Some(m) = m else {
+            asking.turn(&e, &node);
+            continue;
+        };
         match m.name.as_str() {
-            "identity" => e.apply_node_identity(&m),
-            "idn_options" => e.apply_options(&m),
+            "identity" => {
+                e.apply_node_identity(&m);
+                asking.heard("identity");
+            }
+            "idn_options" => {
+                e.apply_options(&m);
+                asking.heard("options");
+            }
             "idn_directory_result" => e.apply_directory(&m, true),
             "idn_directory_change" => e.apply_directory(&m, false),
-            "clock" => crate::node::clock::heard(&m),
+            "clock" => {
+                crate::node::clock::heard(&m);
+                asking.heard("clock");
+            }
             "node_lost" => {
+                asking = Asking::of(&[]);
                 crate::log::log("IDN Node: connection lost; reconnecting");
                 // Sessions go on; new handshakes wait for the Node (it signs them).
                 e.set(TrustState::Error("IDN Node not running".into()));
             }
             "node_connected" => {
                 crate::log::log("IDN Node: connected again");
-                if let Ok(id) = node.request(Element::new("identity"), Duration::from_secs(5)) {
-                    e.apply_node_identity(&id);
-                }
-                if let Ok(o) = node.request(Element::new("options"), Duration::from_secs(5)) {
-                    e.apply_options(&o);
-                }
-                if let Ok(c) = node.request(Element::new("clock"), Duration::from_secs(5))
-                    && c.name == "clock"
-                {
-                    crate::node::clock::heard(&c);
-                }
+                asking = Asking::of(&ASKED);
+                asking.turn(&e, &node);
                 if let Some(m) = e.endpoint_announcement("endpoint") {
                     node.send(m);
                 }
@@ -420,5 +495,6 @@ fn run_node(weak: std::sync::Weak<Enrollment>, events: std::sync::mpsc::Receiver
             }
             _ => {}
         }
+        asking.turn(&e, &node);
     }
 }

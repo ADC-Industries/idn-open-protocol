@@ -390,7 +390,7 @@ fn who_is_on_the_port() {
     assert_eq!(console.osc_clients(), off);
     assert_eq!(
         console.state()["osc"],
-        json!({"port": null, "clients": 0, "subscribers": 0})
+        json!({"port": null, "open": false, "clients": 0, "subscribers": 0})
     );
     // The keep time is a desk setting, 10 s to a day.
     assert!(
@@ -418,7 +418,7 @@ fn who_is_on_the_port() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    let counts = |clients: u64, subscribers: u64| json!({"port": osc.port(), "clients": clients, "subscribers": subscribers});
+    let counts = |clients: u64, subscribers: u64| json!({"port": osc.port(), "open": true, "clients": clients, "subscribers": subscribers});
     assert_eq!(console.state()["osc"], counts(0, 0));
     // Two queries: listed once, with the last one's address and both counted.
     let v0 = console.version();
@@ -553,7 +553,7 @@ fn senders_are_forgotten_oldest_first_and_after_the_keep_time() {
     sh.sweep(t + keep * 2, keep);
     assert_eq!(
         sh.counts(),
-        json!({"port": 0, "clients": 0, "subscribers": 0})
+        json!({"port": 0, "open": true, "clients": 0, "subscribers": 0})
     );
     let said = client_events(&console);
     let what = |w: &str| said.iter().filter(|e| e.0 == w).count();
@@ -578,4 +578,59 @@ fn senders_are_forgotten_oldest_first_and_after_the_keep_time() {
     assert_eq!(refused[1]["address"], "8.8.8.19");
     assert!(!refused.iter().any(|r| r["address"] == "8.8.8.3"));
     assert_eq!(l["clients"], json!([]));
+}
+
+/// A port without its threads, for a desk of four channels.
+fn shared(name: &str) -> Shared {
+    let cfg = crate::engine::ConsoleConfig {
+        name: name.into(),
+        channels: 4,
+        mdns: Some(false),
+        ..Default::default()
+    };
+    let console = Arc::new(Console::start(cfg).unwrap());
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    Shared::new(console, socket, 0, vec![])
+}
+
+/// One packet can't hold the port: a bundle's messages are done up to a number, and a
+/// query that finds nothing spends its address's budget too, so the rest aren't looked up.
+#[test]
+fn one_packet_cannot_hold_the_port() {
+    let sh = shared("OSC packet test");
+    let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let nothing = vec![Message::new("/nothing", vec![]); 5000];
+    assert!(sh.packet(&nothing, from) <= MAX_MESSAGES);
+    // As many queries as the budget has room for, and no more.
+    let room = (ANSWER_BURST / QUERY_COST as f64) as usize;
+    let ip: SocketAddr = "192.168.7.9:9000".parse().unwrap();
+    let looked = (0..room * 4).filter(|_| sh.may_query(ip)).count();
+    assert!((room..room * 2).contains(&looked), "{looked}");
+}
+
+/// One address has a few of the subscribers' places, not all; another still gets one.
+#[test]
+fn one_address_cannot_take_every_subscription() {
+    let sh = shared("OSC places test");
+    let at = |ip: u8, port: u16| SocketAddr::from(([127, 0, 0, ip], port));
+    let subscribe = Message::new("/subscribe", vec![]);
+    for port in 1..=6 {
+        sh.handle(&subscribe, at(1, port));
+    }
+    assert_eq!(sh.subscribing().len(), MAX_SUBSCRIBERS_PER_ADDRESS);
+    // A renewal is no new place.
+    sh.handle(&subscribe, at(1, 1));
+    sh.handle(&subscribe, at(2, 1));
+    let subs = sh.subscribing();
+    assert_eq!(subs.len(), MAX_SUBSCRIBERS_PER_ADDRESS + 1);
+    assert!(subs.contains(&at(1, 1)) && subs.contains(&at(2, 1)));
+}
+
+/// The state says when any sender on the network is listened to.
+#[test]
+fn a_port_without_an_allow_list_says_it_is_open() {
+    let mut sh = shared("OSC open test");
+    assert_eq!(sh.counts()["open"], true);
+    sh.allow = vec!["192.168.7.1".parse().unwrap()];
+    assert_eq!(sh.counts()["open"], false);
 }

@@ -62,10 +62,10 @@ pub const NOT_MIX: [&str; 22] = [
 /// A strip's keys for listening and for the desk's layout (a channel placed by itself
 /// once its input has sound), not mixing.
 const LISTENING: [&str; 3] = ["solo", "listen", "shown"];
-/// The settings kept whole for a quick locate: every this many seconds of moves, and
-/// this many moves, at the least.
-const CHECKPOINT_S: u64 = 30;
+/// The settings kept whole for a quick locate: every this many moves at first, and this
+/// many of them at most (then every second one goes, and they are twice as far apart).
 const CHECKPOINT_MOVES: usize = 256;
+const CHECKPOINTS_MAX: usize = 32;
 /// `moves.jsonl` read, at most (bytes).
 const FILE_MAX: u64 = 512 << 20;
 /// A plugin's state changed, while two settings are compared.
@@ -430,49 +430,64 @@ pub fn value_of(s: &Settings) -> Result<Value, String> {
     serde_json::to_value(&s).map_err(|e| e.to_string())
 }
 
+/// Every field of the settings but the channels, given to `$each` (one not named here
+/// doesn't compile).
+macro_rules! sections {
+    ($s:expr, $each:ident: $($field:ident)*) => {
+        let Settings { channels: _, $($field: _),* } = $s;
+        $($each!($field);)*
+    };
+}
+
 /// The move from `before` to `after`: what of a mix changed, plugins' states as marks;
 /// `None` when nothing did.
 pub fn change(before: &Settings, after: &Settings) -> Option<Value> {
     let (mut a, mut b) = (before.clone(), after.clone());
     mark_states(&mut a, &mut b);
-    // The channels apart, and only those that differ made into JSON: a fader's step
-    // turned every channel of both settings into JSON to find the one number changed.
-    let apart = a.channels.len() == b.channels.len();
-    let (ca, cb) = if apart {
-        (
-            std::mem::take(&mut a.channels),
-            std::mem::take(&mut b.channels),
-        )
+    // Only the sections that differ made into JSON, and of the channels only those that
+    // do: a fader's step turned the whole of both settings into JSON to find the one
+    // number changed.
+    let mut d = Map::new();
+    if a.channels.len() == b.channels.len() {
+        let channels: Map<String, Value> = a
+            .channels
+            .iter()
+            .zip(&b.channels)
+            .enumerate()
+            .filter(|(_, (x, y))| x != y)
+            .filter_map(|(i, (x, y))| {
+                let (x, y) = (serde_json::to_value(x).ok()?, serde_json::to_value(y).ok()?);
+                diff(&x, &y).map(|d| (i.to_string(), d))
+            })
+            .collect();
+        if !channels.is_empty() {
+            d.insert("channels".into(), Value::Object(channels));
+        }
     } else {
-        (Vec::new(), Vec::new())
-    };
-    let mut va = serde_json::to_value(&a).ok()?;
-    let mut vb = serde_json::to_value(&b).ok()?;
-    for v in [&mut va, &mut vb] {
-        if let Value::Object(m) = v {
-            for k in NOT_MIX {
-                m.remove(k);
+        let x = serde_json::to_value(&a.channels).ok()?;
+        let y = serde_json::to_value(&b.channels).ok()?;
+        d.extend(diff(&x, &y).map(|p| ("channels".to_owned(), p)));
+    }
+    macro_rules! section {
+        ($field:ident) => {
+            if !NOT_MIX.contains(&stringify!($field)) && a.$field != b.$field {
+                let x = serde_json::to_value(&a.$field).ok()?;
+                let y = serde_json::to_value(&b.$field).ok()?;
+                d.extend(diff(&x, &y).map(|p| (stringify!($field).to_owned(), p)));
             }
-        }
+        };
     }
-    let channels: Map<String, Value> = ca
-        .iter()
-        .zip(&cb)
-        .enumerate()
-        .filter(|(_, (x, y))| x != y)
-        .filter_map(|(i, (x, y))| {
-            let (x, y) = (serde_json::to_value(x).ok()?, serde_json::to_value(y).ok()?);
-            diff(&x, &y).map(|d| (i.to_string(), d))
-        })
-        .collect();
-    let mut d = diff(&va, &vb);
-    if !channels.is_empty() {
-        let rest = d.get_or_insert_with(|| Value::Object(Map::new()));
-        if let Value::Object(m) = rest {
-            m.insert("channels".into(), Value::Object(channels));
-        }
+    sections!(&a, section:
+        main aux dca groups matrix fx mute_groups talkback buttons monitor stream solo_afl
+        auto_park block rate outputs automix duckers afv output_delay x32 clock clock_device
+        endpoints iem_mixes iem_control iem_meter_hz includes_iem feedback player_patch
+        record_format recordings_place edit_history_max edit_cut_fade_ms osc_client_keep_s
+        behind_ms record_gap_max_s
+    );
+    if d.is_empty() {
+        return None;
     }
-    let mut d = d?;
+    let mut d = Value::Object(d);
     state_marks(&mut d);
     filter(&d, |k| !k.iter().any(|x| LISTENING.contains(&x.as_str())))
 }
@@ -627,6 +642,16 @@ impl Coalescer {
     }
 }
 
+/// Where the whole lines of `b` end: after its last line end, or at its own end when what
+/// follows is a whole line but for that (a part of an object is never JSON).
+fn lines_end(b: &[u8]) -> usize {
+    let end = b.iter().rposition(|c| *c == b'\n').map_or(0, |i| i + 1);
+    match serde_json::from_slice::<serde::de::IgnoredAny>(&b[end..]) {
+        Ok(_) => b.len(),
+        Err(_) => end,
+    }
+}
+
 /// A recording's moves, as `moves.jsonl` holds them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Log {
@@ -677,11 +702,40 @@ impl Log {
 
     /// The moves of the recording in `dir`: `None` when it has none.
     pub fn load(dir: &Path, rate: u32) -> io::Result<Option<Log>> {
+        Ok(Log::load_to(dir, rate)?.map(|(l, _)| l))
+    }
+
+    /// [`Log::load`], with the bytes of the file its lines take: where
+    /// [`Log::read_on`] goes on.
+    pub fn load_to(dir: &Path, rate: u32) -> io::Result<Option<(Log, u64)>> {
         match idn_common::fsutil::read_capped(&dir.join(FILE), FILE_MAX) {
-            Ok(b) => Ok(Some(Log::parse(&String::from_utf8_lossy(&b), rate))),
+            Ok(b) => {
+                let log = Log::parse(&String::from_utf8_lossy(&b), rate);
+                Ok(Some((log, lines_end(&b) as u64)))
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The moves written to the file in `dir` after its first `from` bytes (a line's
+    /// end), and where the next ones start: a half line at the end is left for then.
+    /// `None` when the file is gone or shorter than that: it is another one.
+    pub fn read_on(dir: &Path, from: u64) -> io::Result<Option<(Vec<Move>, u64)>> {
+        let mut f = match File::open(dir.join(FILE)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if f.metadata()?.len() < from {
+            return Ok(None);
+        }
+        f.seek(SeekFrom::Start(from))?;
+        let mut b = Vec::new();
+        f.take(FILE_MAX).read_to_end(&mut b)?;
+        let end = lines_end(&b);
+        let log = Log::parse(&String::from_utf8_lossy(&b[..end]), 0);
+        Ok(Some((log.moves, from + end as u64)))
     }
 
     /// As the file holds it.
@@ -699,11 +753,7 @@ impl Log {
     /// [`BACKUP`].
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         let path = dir.join(FILE);
-        match std::fs::read(&path) {
-            Ok(old) => idn_common::fsutil::write_atomic(&dir.join(BACKUP), &old)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        idn_common::fsutil::keep_as(&path, &dir.join(BACKUP))?;
         idn_common::fsutil::write_atomic(&path, self.text().as_bytes())
     }
 
@@ -861,40 +911,77 @@ impl Appender {
 pub struct Player {
     base: Value,
     moves: Vec<Move>,
-    /// The settings after the first N moves, every so often.
+    /// The settings after the first N moves, every `step` moves; [`CHECKPOINTS_MAX`] at
+    /// most (each is a whole desk).
     checkpoints: Vec<(usize, Value)>,
+    step: usize,
     /// The leaves the moves set.
     automated: BTreeSet<Keys>,
 }
 
 impl Player {
     /// `log`'s moves over `base` (the settings at the start, as JSON).
-    pub fn new(mut base: Value, log: &Log) -> Player {
+    pub fn new(mut base: Value, log: Log) -> Player {
         strip_states(&mut base);
-        let moves = log.moves.clone();
-        let automated: BTreeSet<Keys> = moves
-            .iter()
-            .flat_map(|m| leaves(&m.set))
-            .map(|(k, _)| k)
-            .filter(|k| replayable(k))
-            .collect();
-        let every = CHECKPOINT_S * u64::from(log.rate.max(1));
-        let mut checkpoints = Vec::new();
-        let mut v = base.clone();
-        let (mut since_at, mut since_n) = (0u64, 0usize);
-        for (i, m) in moves.iter().enumerate() {
-            apply(&mut v, &m.set);
-            since_n += 1;
-            if since_n >= CHECKPOINT_MOVES && m.at >= since_at + every {
-                checkpoints.push((i + 1, v.clone()));
-                (since_at, since_n) = (m.at, 0);
-            }
-        }
-        Player {
+        let mut p = Player {
             base,
-            moves,
-            checkpoints,
-            automated,
+            moves: Vec::new(),
+            checkpoints: Vec::new(),
+            step: CHECKPOINT_MOVES,
+            automated: BTreeSet::new(),
+        };
+        p.append(log.moves);
+        p
+    }
+
+    /// Moves added, each after those at its sample: as if they had been in the log.
+    pub fn append(&mut self, mut more: Vec<Move>) {
+        more.sort_by_key(|m| m.at);
+        let Some(first) = more.first().map(|m| m.at) else {
+            return;
+        };
+        self.automated.extend(
+            more.iter()
+                .flat_map(|m| leaves(&m.set))
+                .map(|(k, _)| k)
+                .filter(|k| replayable(k)),
+        );
+        // (A control's value held back is written after moves made later: some may fall
+        // before the last ones here. The settings kept from there on are made again.)
+        let from = self.moves.partition_point(|m| m.at <= first);
+        let between = from < self.moves.len();
+        self.moves.append(&mut more);
+        if between {
+            self.moves[from..].sort_by_key(|m| m.at);
+        }
+        self.checkpoints.retain(|(n, _)| *n <= from);
+        self.keep_checkpoints();
+    }
+
+    /// The settings kept every `step` moves up to the last one; when there are too many,
+    /// every second one goes and the step doubles.
+    fn keep_checkpoints(&mut self) {
+        loop {
+            let last = self.checkpoints.last();
+            let n = last.map_or(0, |(n, _)| *n);
+            let next = n + self.step;
+            if next > self.moves.len() {
+                return;
+            }
+            if self.checkpoints.len() >= CHECKPOINTS_MAX {
+                let mut i = 0;
+                self.checkpoints.retain(|_| {
+                    i += 1;
+                    i % 2 == 0
+                });
+                self.step *= 2;
+                continue;
+            }
+            let mut v = last.map_or_else(|| self.base.clone(), |(_, v)| v.clone());
+            for m in &self.moves[n..next] {
+                apply(&mut v, &m.set);
+            }
+            self.checkpoints.push((next, v));
         }
     }
 
@@ -940,7 +1027,7 @@ impl Player {
 }
 
 mod version;
-pub use version::{DEFAULT_VERSION, LOCAL_FOLDER, Store, Version, VersionLine, local_dir};
+pub use version::{DEFAULT_VERSION, Held, LOCAL_FOLDER, Store, Version, VersionLine, local_dir};
 
 #[cfg(test)]
 mod tests;

@@ -17,7 +17,7 @@ use idn_common::fsutil::{Saved, read_saved};
 use idn_common::sync::LockOk as _;
 use idn_library::index::Index;
 use idn_library::proxy::make::{
-    self, Copies, ProbeWaits, ffmpeg_here, probe, thumbnail, wants_thumb,
+    self, Copies, ProbeWaits, Thumb, ffmpeg_here, probe, try_thumbnail, wants_thumb,
 };
 use idn_library::server::{UPLOADS_DIR, room_for};
 use idn_library::{self as lib, META_DIR, META_FILE};
@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Whether a request's state is its last: done, failed or cancelled.
 fn finished(state: &Value) -> bool {
@@ -53,6 +53,18 @@ fn written_lately(path: &Path) -> bool {
 /// (looked for at start, then each [`UPLOAD_SWEEP_EVERY`] seconds).
 const UPLOAD_ABANDONED: Duration = Duration::from_secs(24 * 3600);
 const UPLOAD_SWEEP_EVERY: u32 = 3600;
+
+/// How often every item is looked at though the library's files are as they were.
+const WHOLE_EVERY: Duration = Duration::from_secs(300);
+
+/// What a refresh went by: the size and time of each of the library's files (the index's
+/// snapshot and journal, [`META_FILE`]; each by itself, as one may get an older time than
+/// another had), whether FFmpeg's programs were there, and when.
+struct Round {
+    files: [Option<(u64, SystemTime)>; 3],
+    ffmpeg: bool,
+    at: Instant,
+}
 
 /// The partial uploads in `uploads` (a folder each) not written to for `older`, removed.
 fn sweep_uploads(uploads: &Path, older: Duration) {
@@ -102,6 +114,13 @@ pub struct Library {
     /// Requests seen finished (their `N.state` done, failed or cancelled): not read
     /// again each second.
     finished: Mutex<HashSet<String>>,
+    /// How requests ended whose `N.state` couldn't be written yet: written as soon as it can
+    /// be. (The download gone from the list by then, a request that was done was told as
+    /// failed.)
+    ended: Mutex<BTreeMap<String, Value>>,
+    /// What was found of items and couldn't be written into [`META_FILE`], and why, for the
+    /// next refresh to write.
+    unkept: Mutex<(BTreeMap<String, Value>, Option<String>)>,
     /// Items whose `ffprobe` ran out of time: not probed again until their wait is over
     /// (growing while it keeps running out), or their file changes.
     probe_waits: Mutex<ProbeWaits>,
@@ -122,6 +141,8 @@ impl Library {
             writing: Mutex::new(()),
             jobs: Mutex::new(BTreeMap::new()),
             finished: Mutex::new(HashSet::new()),
+            ended: Mutex::new(BTreeMap::new()),
+            unkept: Mutex::default(),
             probe_waits: Mutex::new(ProbeWaits::default()),
             stop,
         })
@@ -131,7 +152,7 @@ impl Library {
         &self.dir
     }
 
-    /// Keeps it going: metadata for new and changed items every 20 s, programs'
+    /// Keeps it going: metadata for new and changed items looked for every 20 s, programs'
     /// download requests every second, abandoned uploads removed at start and each hour,
     /// preview copies one at a time. The requests on a thread of their own: a long
     /// refresh (`ffprobe` and a thumbnail an item at a time) held them up for minutes; the
@@ -140,9 +161,10 @@ impl Library {
         let me = self.clone();
         std::thread::spawn(move || {
             let mut k = 0u32;
+            let mut last = None;
             while !me.stop.load(Ordering::Relaxed) {
                 if k.is_multiple_of(20) {
-                    me.refresh();
+                    me.refresh_if_changed(&mut last);
                 }
                 if k.is_multiple_of(UPLOAD_SWEEP_EVERY) {
                     sweep_uploads(&me.dir.join(META_DIR).join(UPLOADS_DIR), UPLOAD_ABANDONED);
@@ -215,19 +237,53 @@ impl Library {
     pub fn refresh(&self) {
         // (The keeper looks at the folder first: new files get their ids.)
         let _ = self.keep(json!({"op": "rescan"}));
+        self.look_through();
+    }
+
+    /// [`refresh`](Self::refresh), but no item is looked at while there is nothing new: the
+    /// library's files as at `last`, nothing found that is still to be written, no item whose
+    /// probe is to be tried again, FFmpeg's programs as before. Every [`WHOLE_EVERY`] all the
+    /// same. (The whole index was read every 20 s.) Whether they were looked at.
+    fn refresh_if_changed(&self, last: &mut Option<Round>) -> bool {
+        let _ = self.keep(json!({"op": "rescan"}));
+        let meta = self.dir.join(META_DIR);
+        // (Taken before they are read: what is written meanwhile is news to the next.)
+        let now = Round {
+            files: [lib::index::INDEX_FILE, lib::index::JOURNAL_FILE, META_FILE].map(|f| {
+                let m = std::fs::metadata(meta.join(f)).ok()?;
+                Some((m.len(), m.modified().ok()?))
+            }),
+            ffmpeg: ffmpeg_here().is_ok(),
+            at: Instant::now(),
+        };
+        let waits = !self.unkept.lock_ok().0.is_empty() || !self.probe_waits.lock_ok().is_empty();
+        let same = |l: &Round| {
+            l.files == now.files && l.ffmpeg == now.ffmpeg && l.at.elapsed() < WHOLE_EVERY
+        };
+        if !waits && last.as_ref().is_some_and(same) {
+            return false;
+        }
+        *last = self.look_through().then_some(now);
+        true
+    }
+
+    /// [`refresh`](Self::refresh)'s look at every item; `false`: the index can't be read now.
+    fn look_through(&self) -> bool {
         let Ok(ix) = Index::load(&self.dir) else {
-            return;
+            return false;
         };
         let mut known = lib::read_meta(&self.dir);
         let null = Value::Null;
-        let mut fresh: Vec<(String, Value)> = Vec::new();
+        // (Found before and not written yet: not looked for in the same files again.)
+        let mut fresh = std::mem::take(&mut self.unkept.lock_ok().0);
         let missing = ffmpeg_here().err().map(|m| m.to_string());
         for e in ix.items() {
             // (A recording is a folder of tracks: its facts are the library's own.)
-            if e.kind == lib::recording::KIND {
+            // (One still being written: once it is whole.)
+            if e.kind == lib::recording::KIND || lib::recording::path_growing(&self.dir, &e.path) {
                 continue;
             }
-            let k = known.get(&e.id).unwrap_or(&null);
+            let k = fresh.get(&e.id).or(known.get(&e.id)).unwrap_or(&null);
             // (One looked at without FFmpeg's programs: again once they are there.)
             if k["size"].as_u64() == Some(e.size)
                 && k["modified"].as_u64() == Some(e.mtime)
@@ -249,18 +305,22 @@ impl Library {
                 self.probe_waits.lock_ok().timed_out(&e.id, file);
                 continue;
             }
-            self.probe_waits.lock_ok().probed(&e.id);
             let p = p.unwrap_or_default();
             // A sound file's thumbnail is its cover, when it has one.
-            let thumb = wants_thumb(kind, &p)
-                && thumbnail(
-                    &path,
-                    kind,
-                    p["duration"].as_f64(),
-                    &lib::thumb_file(&self.dir, &e.id),
-                    &self.stop,
-                );
-            fresh.push((
+            let thumb = if wants_thumb(kind, &p) {
+                let to = lib::thumb_file(&self.dir, &e.id);
+                try_thumbnail(&path, kind, p["duration"].as_f64(), &to, &self.stop)
+            } else {
+                Thumb::Refused
+            };
+            // (Not made for now, with FFmpeg here: looked at again after a wait.)
+            if thumb == Thumb::Later && missing.is_none() {
+                self.probe_waits.lock_ok().timed_out(&e.id, file);
+                continue;
+            }
+            self.probe_waits.lock_ok().probed(&e.id);
+            let thumb = thumb == Thumb::Made;
+            fresh.insert(
                 e.id.clone(),
                 json!({
                     "size": e.size, "modified": e.mtime,
@@ -269,7 +329,7 @@ impl Library {
                     "audio_tracks": p["audio_tracks"],
                     "unprobed": missing,
                 }),
-            ));
+            );
         }
         // (By the facts as found before this refresh: an item probed now is looked at the
         // next time. A copy said ready but not there, removed while the program was down,
@@ -280,12 +340,13 @@ impl Library {
         self.probe_waits.lock_ok().retain(|id| ids.contains(id));
         let gone = known.keys().any(|k| !ids.contains(k));
         if fresh.is_empty() && !gone {
-            return;
+            return true;
         }
         // What is gone judged by the index now, not as read before the slow work.
         let now = Index::load(&self.dir).map_or(ids, |ix| kept_ids(&ix));
         let dir = self.dir.clone();
-        let _ = self.edit(|items| {
+        let again = fresh.clone();
+        let wrote = self.edit(|items| {
             let gone: Vec<String> = items
                 .keys()
                 .filter(|k| !now.contains(*k))
@@ -307,6 +368,20 @@ impl Library {
                 }
             }
         });
+        // (Said once while it stays so.)
+        let mut unkept = self.unkept.lock_ok();
+        match wrote {
+            Ok(()) => unkept.1 = None,
+            Err(e) => {
+                if unkept.1.as_ref() != Some(&e) {
+                    idn_open_protocol::log::log(&format!(
+                        "library: what was found of its items can't be written, tried again: {e}"
+                    ));
+                }
+                *unkept = (again, Some(e));
+            }
+        }
+        true
     }
 
     /// The downloads programs asked for (`requests/N.json` without `N.state`): started
@@ -328,6 +403,14 @@ impl Library {
                 continue;
             }
             let state = rdir.join(format!("{id}.state"));
+            let ended = self.ended.lock_ok().get(id).cloned();
+            if let Some(v) = ended {
+                if idn_common::fsutil::write_quick(&state, v.to_string()).is_ok() {
+                    self.ended.lock_ok().remove(id);
+                    self.finished.lock_ok().insert(id.to_owned());
+                }
+                continue;
+            }
             let job = self.jobs.lock_ok().get(id).copied();
             let v = match job {
                 // Not a job of this run: finished (left as it is), or cut short by a
@@ -402,10 +485,16 @@ impl Library {
                 },
             };
             // Every second while it downloads: whole, but not synced to the disk each time.
-            if idn_common::fsutil::write_quick(&state, v.to_string()).is_ok() && finished(&v) {
-                self.finished.lock_ok().insert(id.to_owned());
+            let wrote = idn_common::fsutil::write_quick(&state, v.to_string()).is_ok();
+            if finished(&v) {
+                if wrote {
+                    self.finished.lock_ok().insert(id.to_owned());
+                } else {
+                    self.ended.lock_ok().insert(id.to_owned(), v);
+                }
             }
         }
+        self.ended.lock_ok().retain(|id, _| present.contains(id));
         self.finished.lock_ok().retain(|id| present.contains(id));
     }
 
@@ -482,12 +571,35 @@ impl Library {
         self.keep(json!({"op": "delete", "id": id, "by": by, "confirm": confirm, "reason": reason}))
     }
 
+    /// The library's trash, newest first: `{"trash_days", "items": [{"id", "path", "size",
+    /// "sha256", "at", "by", "holders", "merged"}]}`.
+    pub fn trash(&self) -> Result<Value, String> {
+        self.keep(json!({"op": "trash"}))
+    }
+
+    /// Puts item `id` back from the trash; a copy merged into another as `how` says (`"new"`
+    /// or `"unmerge"`). `{"id", "path"}`.
+    pub fn restore(&self, id: &str, how: Option<&str>) -> Result<Value, String> {
+        self.keep(json!({"op": "restore", "id": id, "how": how}))
+    }
+
+    /// Refused while the library's disk is away, as its keeper says: what was put into the
+    /// folder then was on the disk under it, hidden once the library's was back.
+    fn here(&self) -> Result<(), String> {
+        match self.keep(json!({"op": "space"})) {
+            Ok(v) if !v["away"].is_null() => Err(idn_common::code::LIBRARY_AWAY.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Makes folder `path` ("Backgrounds/Easter").
     pub fn new_folder(&self, path: &str) -> Result<(), String> {
         if path.trim_matches('/').is_empty() {
             return Err("a folder's name".into());
         }
-        std::fs::create_dir_all(folder_in(&self.dir, path)?).map_err(|e| e.to_string())
+        let folder = folder_in(&self.dir, path)?;
+        self.here()?;
+        std::fs::create_dir_all(folder).map_err(|e| e.to_string())
     }
 
     /// Removes folder `path` if it is empty.
@@ -542,7 +654,11 @@ impl Library {
             &idn_open_protocol::hash::sha256(format!("{folder}\n{name}").as_bytes())[..8],
         );
         let up = self.dir.join(META_DIR).join(UPLOADS_DIR).join(key);
-        std::fs::create_dir_all(&up).map_err(|e| e.to_string())?;
+        // (Asked at an upload's start; a later piece goes only after those before it.)
+        if offset == 0 {
+            self.here()?;
+            std::fs::create_dir_all(&up).map_err(|e| e.to_string())?;
+        }
         let part = up.join(format!("{name}.part"));
         let have = std::fs::metadata(&part).map_or(0, |m| m.len());
         if offset == 0 && have > 0 {

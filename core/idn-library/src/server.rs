@@ -10,6 +10,9 @@
 use super::index::{self, Entry, Index};
 use super::proxy::make::{self, Copies, CopyStore};
 use super::{Catalog, FILE_PREFIX, META_DIR, META_FILE, PROXY_PREFIX, kinds};
+use idn_common::code::{
+    Code, LIBRARY_AWAY, LIBRARY_CLOSING, LIBRARY_TOKEN, LIBRARY_UNSAVED, LIBRARY_VIEWER,
+};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::channel::{FileInfo, FileSink, Handler, PathSink, Peer, Reply};
 use serde_json::{Value, json};
@@ -31,13 +34,13 @@ mod previews;
 mod requests;
 mod uploads;
 
-pub use coming::{COMING, ComingCounts, NO_SUCH_ITEM};
+pub use coming::{COMING, COMING_LOOK_EVERY, ComingCounts, NO_SUCH_ITEM};
 pub(crate) use items::entry_item;
 pub use items::read_catalog;
 use items::*;
 use parts::*;
 use previews::*;
-pub use requests::{ADMIN_ENGINE, Caller, NO_LINKS};
+pub use requests::{ADMIN_ENGINE, Caller, NO_DOWNLOADS, NO_LINKS, NO_THUMBS};
 pub(crate) use requests::{event_json, refuse_unknown_fields};
 #[cfg(test)]
 use uploads::*;
@@ -50,7 +53,7 @@ pub const HASH_RATE: u64 = 40 * 1024 * 1024;
 /// How often the folder is looked at again (files copied in by hand, renamed, removed).
 pub const RESCAN_EVERY: Duration = Duration::from_secs(20);
 /// Room kept free on the library's disk: an upload that would leave less is refused.
-pub const KEEP_FREE: u64 = 2 * 1024 * 1024 * 1024;
+pub const KEEP_FREE: u64 = idn_open_protocol::diag::KEEP_FREE;
 
 /// Whether `more` bytes fit on the library's disk (`free` bytes free, `None`: not known),
 /// leaving [`KEEP_FREE`]: why not. (A program's uploads beside the library's, a preview
@@ -85,6 +88,25 @@ const ENDS_AT_ONCE: usize = 64;
 /// arriving, its room on the disk and its place among the uploads given back (an offer
 /// whose push never came held both for a day).
 pub(crate) const UPLOAD_IDLE: Duration = Duration::from_secs(15 * 60);
+/// An upload offered whose push never began ends after this long, and the time its program
+/// may need to read the file first (at [`UPLOAD_READ`] bytes a second), at most
+/// [`UPLOAD_IDLE`] in all.
+pub(crate) const UPLOAD_UNSENT: Duration = Duration::from_secs(2 * 60);
+/// The slowest disk an uploading program is reckoned to read from.
+const UPLOAD_READ: u64 = 20_000_000;
+/// The most uploads offered or arriving at a time, in all and of one machine. (All ever
+/// offered in a day counted, whoever offered them: one machine kept every other from
+/// uploading, and the 257th file of a day was refused.)
+pub(crate) const UPLOADS_MOST: usize = 256;
+pub(crate) const UPLOADS_OF_ONE: usize = 64;
+/// The most ended uploads whose state is still told, in all and of one machine: the oldest
+/// are forgotten.
+const UPLOADS_ENDED: usize = 1000;
+const UPLOADS_ENDED_OF_ONE: usize = 200;
+/// The part of the room left a machine may always fill, whatever other machines announced.
+const ROOM_OF_ONE: u64 = 8;
+/// How many bytes of an upload arrive between two looks at the room left.
+const ROOM_EVERY: u64 = 64 * 1024 * 1024;
 /// An upload still receiving without a byte or a push begun for this long is taken as
 /// stalled: the same file offered again from the same machine goes on from its bytes (its
 /// program gave up on the push, as [`crate::Library::upload`] does after this long).
@@ -118,11 +140,16 @@ pub struct LibraryServer {
     pub(crate) known: Known,
     /// The background threads, their stop, and their unwritten changes.
     pub(crate) work: Work,
+    /// The looks at its folder.
+    looks: Looks,
     /// Its folder as held in [`OPEN_DIRS`] (let go at the end of its `Drop`).
     held: PathBuf,
     /// Checks the site token a change to the folders or settings carries
     /// ([`set_admin_check`](Self::set_admin_check)); `None`: no such change over the site.
     admins: Mutex<Option<Arc<idn_web::TokenCheck>>>,
+    /// The folders no administrator of the site has indexed
+    /// ([`set_kept_out`](Self::set_kept_out)).
+    kept_out: Mutex<Vec<PathBuf>>,
     /// Preview copies made here.
     previews: PreviewCopies,
     /// Thumbnails made here.
@@ -273,53 +300,120 @@ fn facts_in(file: &Path) -> BTreeMap<String, (u64, u64, Value)> {
         .unwrap_or_default()
 }
 
+/// A thread of the library's, where it is kept.
+type Thread = Mutex<Option<std::thread::JoinHandle<()>>>;
+
+/// Takes out each of the named `threads` and waits for their ends, `limit` at the longest
+/// for all of them together: the names of those that hadn't ended, left to end by
+/// themselves. The calling thread, when it is one of them, isn't waited for.
+fn join_all_within<const N: usize>(
+    threads: [(&'static str, &Thread); N],
+    limit: Duration,
+) -> Vec<&'static str> {
+    let end = Instant::now() + limit;
+    let mut left = Vec::new();
+    for (name, slot) in threads {
+        let t = slot.lock_ok().take();
+        if let Some(t) = t
+            && t.thread().id() != std::thread::current().id()
+            && !idn_common::worker::join_within(t, end.saturating_duration_since(Instant::now()))
+        {
+            left.push(name);
+        }
+    }
+    left
+}
+
 impl Drop for LibraryServer {
     fn drop(&mut self) {
-        self.work.stop.store(true, Ordering::Relaxed);
-        if let Some(c) = self.previews.copies.get() {
-            c.wake();
-        }
-        // (What the archive's location runs for it, an rclone, ends with the library.)
-        self.archive.halt();
+        self.stop();
         // (No segment coded once the library is gone: those waiting are told.)
         self.playback.stop();
         // (Dropped on the worker itself, when it held the last reference: not waited for,
         // which would never end; it returns at its next look at `stop`. The same for the
         // preview copies' thread, whose copy under way is stopped, and the links' server,
         // whose port is free once it ends.)
-        for w in [
-            &self.work.worker,
-            &self.previews.previews_worker,
-            &self.play.links_worker,
-            &self.archive.worker,
-        ] {
-            idn_common::worker::join_taken(w);
-        }
-        // (The thread that reads the files too, but not for as long as a read of a share that
-        // is gone hangs: it only reads, and ends by itself once it can.)
-        let hasher = self.work.hasher.lock_ok().take();
-        if let Some(w) = hasher
-            && w.thread().id() != std::thread::current().id()
-            && !hashing::join_within(w, OPEN_WAIT)
-        {
-            idn_open_protocol::log::log(
-                "library: closed while a file was still being read (its disk doesn't answer)",
-            );
+        // (Nor for as long as a read of a share that is gone hangs: such a thread no longer
+        // reaches the library, and ends by itself once it can. The close hung with it.)
+        let left = join_all_within(
+            [
+                ("background work", &self.work.worker),
+                ("following of shares", &self.work.follower),
+                ("preview copies", &self.previews.previews_worker),
+                ("play links", &self.play.links_worker),
+                ("archive", &self.archive.worker),
+                ("reading of files", &self.work.hasher),
+            ],
+            OPEN_WAIT,
+        );
+        if !left.is_empty() {
+            idn_open_protocol::log::log(&format!(
+                "library: closed with work still under way, left to end by itself: {} (its \
+                 disk doesn't answer)",
+                left.join(", ")
+            ));
         }
         // What the background changed and hadn't written yet, and the journal folded
         // into the index's file.
-        {
+        let waiting = {
             let ix = self.index.lock_ok();
             let waiting = self.work.index_dirty.load(Ordering::Relaxed) || ix.journal_lines() > 0;
             if waiting && let Err(e) = ix.save_whole() {
                 idn_open_protocol::log::log(&format!("library: saving its index: {e}"));
             }
+            waiting
+        };
+        self.ask_shares(true);
+        // (What was kept here for a share that has it now goes from the library's own files.)
+        self.work.index_dirty.store(false, Ordering::Relaxed);
+        self.follow_shares(waiting, index::shared::Wait::Yes);
+        if self.work.index_dirty.load(Ordering::Relaxed)
+            && let Err(e) = self.index.lock_ok().save_whole()
+        {
+            idn_open_protocol::log::log(&format!("library: saving its index: {e}"));
         }
         self.save_facts();
         // Its folder free for the next instance (all written first).
         OPEN_DIRS.lock_ok().remove(&self.held);
         OPEN_DIRS_CHANGED.notify_all();
     }
+}
+
+/// The whole `work` of one of the library's threads (`what`), begun again after a wait when it
+/// panicked (longer each time), until it returns or `stop` is set. (One bad file ended that
+/// work until the program was started again, with nobody told.)
+pub(crate) fn kept_running(what: &str, stop: &AtomicBool, mut work: impl FnMut()) {
+    /// Work that went on this long before a panic is begun again after the first wait.
+    const STEADY: Duration = Duration::from_secs(600);
+    let mut waits =
+        idn_common::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(300));
+    while !stop.load(Ordering::Relaxed) {
+        let began = Instant::now();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut work)).is_ok() {
+            return;
+        }
+        if began.elapsed() >= STEADY {
+            waits.reset();
+        }
+        let wait = waits.next();
+        idn_open_protocol::log::log(&format!(
+            "library: its {what} ended by a fault of its own (a panic): begun again in {} s",
+            wait.as_secs()
+        ));
+        let until = Instant::now() + wait;
+        while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// `f` (a host's maker or prober), a panic in it taken as `None`.
+fn unharmed<T>(what: &str, f: impl FnOnce() -> T) -> Option<T> {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    if r.is_err() {
+        idn_open_protocol::log::log(&format!("library: {what}: a panic: passed over"));
+    }
+    r.ok()
 }
 
 /// `why` something of the library fails now (`None`: it doesn't), kept in `last`, and said in
@@ -336,6 +430,17 @@ fn say_once(last: &Mutex<Option<String>>, what: &str, why: Option<String>) {
 /// takes ([`crate::filekinds::upload_name_ok`]).
 fn safe_file_name(name: &str) -> Option<String> {
     super::safe_file_name(name).filter(|s| crate::filekinds::upload_name_ok(s))
+}
+
+/// The error for the folder `dir` of the library that a link leads out of it.
+fn led_out(dir: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{}: a link leads out of the library's folder",
+            dir.display()
+        ),
+    )
 }
 
 /// What [`safe_folder`] refuses, as said to the person.
@@ -372,8 +477,13 @@ impl LibraryServer {
     /// and brought up to date, its background work started.
     /// One open at a time on a folder in a program: while another instance on it is still
     /// open (or ending), this waits up to 10 s for its end, then refuses.
+    /// Its own folder in it ([`META_DIR`]) must be there itself, not a link out of `dir`.
     pub fn open(dir: &Path, name: &str) -> io::Result<Arc<LibraryServer>> {
-        std::fs::create_dir_all(dir.join(META_DIR))?;
+        let own = dir.join(META_DIR);
+        if !idn_common::fsutil::stays_inside(dir, &own) {
+            return Err(led_out(&own));
+        }
+        std::fs::create_dir_all(own)?;
         let held = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
         {
             let mut open = open_dirs_wait(OPEN_WAIT, |o| !o.contains(&held));
@@ -404,6 +514,9 @@ impl LibraryServer {
         // (An index that can't be read stops the library, rather than every item getting
         // a new id.)
         let mut ix = Index::load(dir)?;
+        // (From here on the shares' own files are written by the thread that follows them, and
+        // the shares are as that read found them: the open never waits for one that hangs.)
+        ix.shares_apart = true;
         // Items older versions recorded as not held here (their files elsewhere): left
         // out as the index was read, and gone from its files now.
         let not_held = ix.not_held_count();
@@ -415,6 +528,7 @@ impl LibraryServer {
         }
         // (Before the look: what a stop left in the trash unlisted.)
         let mut changed = ix.take_in_aside_note();
+        changed |= ix.take_in_trash_left();
         changed |= ix.rescan();
         // Items a restore this program ended under was bringing back: listed as coming
         // then, not any more (told, for those that go by the changes).
@@ -433,7 +547,11 @@ impl LibraryServer {
         }
         ix.forget_aside_note();
         let archive = crate::archive::Archive::new();
-        let playback = Arc::new(crate::play::Playback::new(dir, archive.reads.clone()));
+        // (One stop for the threads and the long requests, those in the index too.)
+        let stop = Arc::new(AtomicBool::new(false));
+        ix.stop = stop.clone();
+        let playback = crate::play::Playback::new(dir, archive.reads.clone(), stop.clone());
+        let playback = Arc::new(playback);
         let s = Arc::new(LibraryServer {
             dir: dir.to_owned(),
             name: Mutex::new(name.to_owned()),
@@ -450,22 +568,11 @@ impl LibraryServer {
                 facts: Mutex::new(load_facts(dir)),
                 meta: Mutex::new(None),
             },
-            work: Work {
-                stop: Arc::new(AtomicBool::new(false)),
-                worker: Mutex::new(None),
-                hasher: Mutex::new(None),
-                hashing: AtomicBool::new(true),
-                hash_failed: Mutex::new(BTreeMap::new()),
-                index_dirty: AtomicBool::new(false),
-                facts_dirty: AtomicBool::new(false),
-                saved_at: Mutex::new(Instant::now()),
-                save_error: Mutex::new(None),
-                folder_error: Mutex::new(None),
-                #[cfg(test)]
-                no_programs: AtomicBool::new(false),
-            },
+            work: Work::new(stop),
+            looks: Looks::default(),
             held,
             admins: Mutex::new(None),
+            kept_out: Mutex::default(),
             previews: PreviewCopies {
                 copies: OnceLock::new(),
                 previews_on: AtomicBool::new(false),
@@ -492,19 +599,38 @@ impl LibraryServer {
         });
         // (Held by the instance from now on: its `Drop` lets go.)
         holding.0 = None;
+        s.work.shares_due.store(changed, Ordering::Relaxed);
         s.transcripts.attach(Arc::downgrade(&s));
         s.transcripts_tidy();
         let weak = Arc::downgrade(&s);
         let stop = s.work.stop.clone();
         let w = std::thread::Builder::new()
             .name("idn-library".into())
-            .spawn(move || background::run(weak, stop))?;
+            .spawn(move || {
+                kept_running("background work", &stop, || {
+                    background::run(weak.clone(), stop.clone());
+                });
+            })?;
         *s.work.worker.lock_ok() = Some(w);
         let weak = Arc::downgrade(&s);
         let stop = s.work.stop.clone();
         let w = std::thread::Builder::new()
+            .name("idn-library-shares".into())
+            .spawn(move || {
+                kept_running("following of shares", &stop, || {
+                    background::follow(&weak, &stop);
+                });
+            })?;
+        *s.work.follower.lock_ok() = Some(w);
+        let weak = Arc::downgrade(&s);
+        let stop = s.work.stop.clone();
+        let w = std::thread::Builder::new()
             .name("idn-library-hash".into())
-            .spawn(move || hashing::run(weak, stop))?;
+            .spawn(move || {
+                kept_running("reading of files", &stop, || {
+                    hashing::run(weak.clone(), stop.clone());
+                });
+            })?;
         *s.work.hasher.lock_ok() = Some(w);
         Ok(s)
     }
@@ -514,14 +640,14 @@ impl LibraryServer {
     /// to it still held: waits up to 10 s for them to go, then says so (it ends with the
     /// last of them). Its background work (rescans, hashing new files, emptying the trash)
     /// stops at once either way: a handle still serving it (a channel's) answers from what
-    /// it has until dropped, so drop those first.
+    /// it has until dropped, so drop those first. A long request under way (files hashed,
+    /// copied, fetched or walked) ends at its next step, with
+    /// [`LIBRARY_CLOSING`](idn_common::code::LIBRARY_CLOSING). Another handle may close it
+    /// too, before or after. Called from one of its own requests it waits in vain for that
+    /// request's handle: [`stop`](Self::stop) there.
     pub fn close(self: Arc<Self>) -> io::Result<()> {
         let held = self.held.clone();
-        self.work.stop.store(true, Ordering::Relaxed);
-        if let Some(c) = self.previews.copies.get() {
-            c.wake();
-        }
-        self.archive.halt();
+        self.stop();
         drop(self);
         let open = open_dirs_wait(OPEN_WAIT, |o| !o.contains(&held));
         if open.contains(&held) {
@@ -531,6 +657,22 @@ impl LibraryServer {
             ));
         }
         Ok(())
+    }
+
+    /// [`close`](Self::close) begun, and not waited for: its background work and the long
+    /// requests under way end at their next step, for good; it is closed, all saved, once the
+    /// last handle to it is dropped. From any thread, one of its own requests' too, and as
+    /// often as wanted. For a host that waits for its own threads, which may hold the
+    /// library, before it closes it.
+    pub fn stop(&self) {
+        self.work.stop.store(true, Ordering::Relaxed);
+        if let Some(c) = self.previews.copies.get() {
+            c.wake();
+        }
+        // (What the archive's location runs for it, an rclone, ends with the library.)
+        self.archive.halt();
+        // (Those waiting for a change are answered now.)
+        self.changed.notify_all();
     }
 
     /// Serves this library to the site over a channel of its own with `member` (a program
@@ -565,6 +707,7 @@ impl LibraryServer {
     /// listed in the catalog where IDN Data hasn't said them.
     pub fn set_prober(&self, prober: Prober) {
         *self.known.prober.lock_ok() = Some(prober);
+        self.work.changed();
     }
 
     /// The machine's name, as the catalog says it.
@@ -580,16 +723,103 @@ impl LibraryServer {
     /// it stays so), and the background tries again every [`SAVE_EVERY`]. (It was left until
     /// something else changed, and lost when nothing did.)
     pub(crate) fn saved_whether(&self, ix: &Index) -> bool {
+        self.work.changed();
         self.work.index_dirty.store(false, Ordering::Relaxed);
         *self.work.saved_at.lock_ok() = Instant::now();
         let why = ix.save().err().map(|e| e.to_string());
+        self.work.shares_due.store(true, Ordering::Relaxed);
         let wrote = why.is_none();
         if !wrote {
             self.work.index_dirty.store(true, Ordering::Relaxed);
+            // (Its disk gone since the last look: known from here on.)
+            if !ix.folder_is_same() {
+                self.work.folder_error.lock_ok().clone_from(&why);
+            }
         }
         say_once(&self.work.save_error, "saving its index: ", why);
         self.changed.notify_all();
         wrote
+    }
+
+    /// Whether the library's folder wasn't its own when last looked at: its disk gone, or not
+    /// to be read. As the last look left it, not looked at now: up to [`RESCAN_EVERY`] old, or
+    /// since a write that failed for it.
+    pub(crate) fn away(&self) -> bool {
+        self.work.folder_error.lock_ok().is_some()
+    }
+
+    /// Refused while the library is [`away`](Self::away): a change taken then was lost when
+    /// another disk came in its place. Refused too when its index couldn't be written last
+    /// time and can't be now (a full disk): a change answered as done then was gone at the
+    /// next start. (Not to be called with the index held.)
+    pub(crate) fn may_change(&self) -> Result<(), String> {
+        self.not_away()?;
+        if self.index_unsaved() && !self.saved_whether(&self.index.lock_ok()) {
+            self.not_away()?;
+            let why = self.work.save_error.lock_ok().clone().unwrap_or_default();
+            return Err(format!("{LIBRARY_UNSAVED}: {why}"));
+        }
+        Ok(())
+    }
+
+    /// Refused while the library is [`away`](Self::away) only: for what makes room.
+    pub(crate) fn not_away(&self) -> Result<(), String> {
+        if self.away() {
+            return Err(LIBRARY_AWAY.into());
+        }
+        Ok(())
+    }
+
+    /// Refused while an indexed folder one of the items `ids` is in is out of reach
+    /// ([`LIBRARY_FOLDER_AWAY`](idn_common::code::LIBRARY_FOLDER_AWAY)), asked now: one gone
+    /// since the last look took changes that were never written there. Ids of no item are
+    /// passed over. (Not to be called with the index held.)
+    pub(crate) fn items_there(&self, ids: &[&str]) -> Result<(), String> {
+        let roots: BTreeMap<String, index::Root> = {
+            let ix = self.index.lock_ok();
+            ids.iter().filter_map(|id| ix.root_of_item(id)).collect()
+        };
+        self.roots_there(&roots)
+    }
+
+    /// Refused while one of the indexed folders `roots` is out of reach, asked now.
+    pub(crate) fn roots_there(&self, roots: &BTreeMap<String, index::Root>) -> Result<(), String> {
+        if self.ask_roots(roots) {
+            // (One back has its own index read before anything of it is changed.)
+            self.follow_shares(false, index::shared::Wait::No);
+        }
+        let ix = self.index.lock_ok();
+        roots.keys().try_for_each(|n| ix.root_in_reach(n))
+    }
+
+    /// `v` with why the library's folder is out of reach (`"away"`) and why its index
+    /// couldn't be written last time (`"unsaved"`), while either is so.
+    pub(super) fn with_trouble(&self, mut v: Value) -> Value {
+        for (k, at) in [
+            ("away", &self.work.folder_error),
+            ("unsaved", &self.work.save_error),
+        ] {
+            if let Some(why) = &*at.lock_ok() {
+                v[k] = json!(why);
+            }
+        }
+        v
+    }
+
+    /// Refused once the library closes: asked between the steps of a long request.
+    pub(crate) fn go_on(&self) -> Result<(), String> {
+        if self.work.stop.load(Ordering::Relaxed) {
+            return Err(LIBRARY_CLOSING.into());
+        }
+        Ok(())
+    }
+
+    /// `e`, or why a step given up as the library closes ended.
+    pub(crate) fn or_closing(&self, e: io::Error) -> io::Error {
+        if self.go_on().is_err() {
+            return Code::NotRunning.io(LIBRARY_CLOSING);
+        }
+        e
     }
 
     /// Whether the index's last write failed: its files don't have what it says.
@@ -600,6 +830,7 @@ impl LibraryServer {
     /// A background change (a hash): told to waiters at once, written at most every
     /// [`SAVE_EVERY`] (and when the work is done, and at the end).
     pub(crate) fn touched(&self, ix: &Index) {
+        self.work.changed();
         self.work.index_dirty.store(true, Ordering::Relaxed);
         if self.work.saved_at.lock_ok().elapsed() >= SAVE_EVERY {
             self.saved(ix);
@@ -608,15 +839,16 @@ impl LibraryServer {
         }
     }
 
-    /// The prober's facts written, if changed since.
-    fn save_facts(&self) {
+    /// The prober's facts written, if changed since: their file's bytes (`None`: not
+    /// written).
+    fn save_facts(&self) -> Option<usize> {
         if !self.work.facts_dirty.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         // (Not over those of another library, whose disk is mounted there now: kept until
         // the folder is this one's again, or that library is taken in.)
         if !self.index.lock_ok().folder_is_same() {
-            return;
+            return None;
         }
         self.work.facts_dirty.store(false, Ordering::Relaxed);
         let v: serde_json::Map<String, Value> = self
@@ -626,12 +858,14 @@ impl LibraryServer {
             .iter()
             .map(|(k, (sz, mt, f))| (k.clone(), json!({"size": sz, "mtime": mt, "facts": f})))
             .collect();
+        let text = Value::Object(v).to_string();
         if let Err(e) = idn_common::fsutil::write_private(
             &self.dir.join(META_DIR).join(FACTS_FILE),
-            Value::Object(v).to_string().as_bytes(),
+            text.as_bytes(),
         ) {
             idn_open_protocol::log::log(&format!("library: saving its facts: {e}"));
         }
+        Some(text.len())
     }
 
     /// The folder looked at again now (a file copied in by hand): whether anything changed.
@@ -639,7 +873,15 @@ impl LibraryServer {
     /// When the folder has another index than the one held (the library's disk was mounted
     /// there after this opened), that library is taken in, in place of the one held; while
     /// the index is gone from it (its disk is away), nothing changes.
+    ///
+    /// One look at a time: a caller that comes while one is under way has the next, with
+    /// all others that wait.
     pub fn rescan(&self) -> bool {
+        self.looks.look(false, || self.look_now())
+    }
+
+    /// [`rescan`](Self::rescan)'s look, whatever others are under way.
+    fn look_now(&self) -> bool {
         let Some(another) = self.follow_folder() else {
             return false;
         };
@@ -712,20 +954,87 @@ impl LibraryServer {
         Some(true)
     }
 
+    /// The indexed folders asked whether they answer, with the index let go (`shared`: only
+    /// those whose index is kept on them), and are mounted: one that doesn't, or isn't, is
+    /// left alone until it is ([`index::Index::out`]). Whether one is back.
+    fn ask_shares(&self, shared: bool) -> bool {
+        let (_, mut roots) = self.index.lock_ok().look_at();
+        roots.retain(|_, r| r.shared_index || !shared);
+        self.ask_roots(&roots)
+    }
+
+    /// The indexed folders `roots` asked, with the index let go. Whether one is back.
+    fn ask_roots(&self, roots: &BTreeMap<String, index::Root>) -> bool {
+        if roots.is_empty() {
+            return false;
+        }
+        let answers = index::reach::ask(roots);
+        self.index.lock_ok().answered(&answers)
+    }
+
+    /// The index files on the shares read again where others changed them, what they changed
+    /// taken in, and what this server changed since written there (`whole`: whole; `wait`:
+    /// how for another server writing now). The disks are read and written with the index
+    /// let go, each share's for a few seconds at most: one that takes longer is taken up at
+    /// a later turn.
+    fn follow_shares(&self, whole: bool, wait: index::shared::Wait) {
+        use index::reach::ANSWER_WAIT;
+        use index::shared::{LOCK_WAIT, Wait, wait_for};
+        let begun = self.index.lock_ok().begin_reads();
+        wait_for(begun, ANSWER_WAIT);
+        let begun = {
+            let mut ix = self.index.lock_ok();
+            if ix.take_done() {
+                self.saved(&ix);
+            }
+            if self.work.shares_due.swap(false, Ordering::Relaxed) {
+                ix.shares_changed();
+            }
+            ix.begin_writes(whole, wait)
+        };
+        if begun.is_empty() {
+            self.note_paid();
+            return;
+        }
+        let locked = if wait == Wait::Yes {
+            LOCK_WAIT
+        } else {
+            Duration::ZERO
+        };
+        wait_for(begun, ANSWER_WAIT + locked);
+        self.index.lock_ok().take_done();
+        self.note_paid();
+    }
+
+    /// The library's own files to be written again when what they kept for a share is in the
+    /// share's by now ([`Index::owed_paid`]).
+    fn note_paid(&self) {
+        if self.index.lock_ok().owed_paid.take() {
+            self.work.index_dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// [`rescan`](Self::rescan)'s look. `write`: the index is written though the look
     /// changes nothing (one just taken in).
     fn look_again(&self, write: bool) -> bool {
         // (The folders walked without the index held: a big library or a slow share
         // takes a while, and every request waits on the index.)
-        let (dir, roots) = self.index.lock_ok().look_at();
-        let Some(mut look) = index::look(&dir, &roots) else {
+        if self.ask_shares(false) {
+            // (One back has its own index read before its files are looked at.)
+            self.follow_shares(false, index::shared::Wait::No);
+        }
+        let ((dir, roots), out) = {
+            let ix = self.index.lock_ok();
+            (ix.look_at(), ix.outs())
+        };
+        let Some(mut look) = index::look_until(&dir, &roots, &out, &self.work.stop) else {
             return false;
         };
         let (ends, at_archived) = {
             let ix = self.index.lock_ok();
             (ix.ends_to_read(&look), ix.at_archived_places(&look))
         };
-        look.read_ends(ends);
+        look.read_ends(ends, &roots);
         let back = self.read_at_archived(at_archived, &mut look);
         let mut ix = self.index.lock_ok();
         // (Another disk there since the folder was looked at, or none: what was found says
@@ -830,9 +1139,10 @@ impl LibraryServer {
     /// ([`crate::recording::hold_mark`]).
     pub fn recording_hold(&self, from: &Peer, v: &Value) -> Result<Value, String> {
         use crate::recording as rec;
+        self.may_change()?;
+        let viewer = self.caller(from, v)?.role == "viewer";
         let id = v["id"].as_str().unwrap_or("");
         let dir = self.recording_dir(id)?;
-        let viewer = self.caller(from, v).role == "viewer";
         let open: Vec<String> = v["open"]
             .as_array()
             .into_iter()
@@ -900,6 +1210,7 @@ impl LibraryServer {
     /// ([`crate::recording::CHANGED_SINCE`]). An edit list's file is refused while the
     /// list is open on another machine.
     pub fn recording_put(&self, from: &Peer, payload: &[u8]) -> Result<Value, String> {
+        self.may_change()?;
         let at = payload
             .iter()
             .position(|&b| b == b'\n')
@@ -912,8 +1223,8 @@ impl LibraryServer {
         );
         let bytes = &payload[at + 1..];
         crate::recording::put_ok(file, bytes.len() as u64)?;
-        if self.caller(from, &v).role == "viewer" {
-            return Err("a read-only token doesn't change a recording".into());
+        if self.caller(from, &v)?.role == "viewer" {
+            return Err(LIBRARY_VIEWER.into());
         }
         let dir = self.recording_dir(id)?;
         // An edit list open on another machine, or on this one, is that desk's alone:
@@ -990,7 +1301,8 @@ impl LibraryServer {
     /// Item `id` used now (fetched, or a link made to play it): kept as its last use
     /// ([`Entry::used`], in `duplicates` and the catalog), written only once the one kept
     /// is [`USED_EVERY`] old. Not a change to the item: its `rev` stays, nothing on the
-    /// feed.
+    /// feed. (Also while the library's disk is away: kept in memory, and written once it is
+    /// back.)
     pub fn note_used(&self, id: &str) {
         let now = idn_common::epoch::secs();
         let mut ix = self.index.lock_ok();

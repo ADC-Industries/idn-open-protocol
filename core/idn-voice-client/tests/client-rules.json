@@ -287,5 +287,192 @@
         ]
       }
     ]
+  },
+
+  "dead_link": {
+    "about": "When the oldest `ping` not answered makes the link dead, step by step, every time in ms from the connection's start: `connect_ms` is `link_connect_ms`; `talk`: [the first at, every, how many, payload bytes] sound messages sent; `ping`: one sent then; `pong`: the oldest answered then; `heard`: something else came from the server then; `dead`: the link counts as dead then (null: nothing waits for an answer). A message costs its payload and 60 bytes, at 4,000 bytes a second.",
+    "cases": [
+      { "name": "nothing since the ping", "connect_ms": 3000, "steps": [{ "dead": null }, { "ping": 0 }, { "dead": 3000 }] },
+      { "name": "2 s at least", "connect_ms": 500, "steps": [{ "ping": 0 }, { "dead": 2000 }] },
+      { "name": "a link that dies under live talk: in seconds", "connect_ms": 3000, "steps": [{ "ping": 1000 }, { "pong": 1050 }, { "talk": [1050, 20, 50, 60] }, { "ping": 2050 }, { "dead": 5550 }] },
+      { "name": "a held burst ahead of it: the time the burst takes", "connect_ms": 3000, "steps": [{ "talk": [0, 5, 200, 60] }, { "ping": 1000 }, { "dead": 9000 }] },
+      { "name": "many small messages ahead of it: their framing counts", "connect_ms": 3000, "steps": [{ "talk": [0, 5, 570, 60] }, { "ping": 10000 }, { "dead": 20100 }] },
+      { "name": "a burst after a quiet time", "connect_ms": 3000, "steps": [{ "ping": 0 }, { "pong": 50 }, { "talk": [10000, 5, 200, 60] }, { "ping": 11000 }, { "dead": 19000 }] },
+      { "name": "an answer that comes late: what is left is counted from it", "connect_ms": 3000, "steps": [{ "talk": [0, 5, 200, 60] }, { "ping": 1000 }, { "talk": [1000, 5, 200, 60] }, { "ping": 2000 }, { "pong": 8000 }, { "dead": 17000 }, { "pong": 9000 }, { "dead": null }] },
+      { "name": "an answer that comes at once: what it confirmed no longer waits", "connect_ms": 3000, "steps": [{ "talk": [0, 5, 200, 60] }, { "ping": 1000 }, { "pong": 1050 }, { "talk": [1050, 5, 190, 60] }, { "ping": 2000 }, { "dead": 9750 }] },
+      { "name": "something heard since: counted from then", "connect_ms": 3000, "steps": [{ "ping": 0 }, { "heard": 2000 }, { "dead": 5000 }] },
+      { "name": "others heard all along, the way up dead: three times the wait at most", "connect_ms": 3000, "steps": [{ "ping": 0 }, { "heard": 20000 }, { "dead": 9000 }] },
+      { "name": "others heard all along behind a burst", "connect_ms": 3000, "steps": [{ "talk": [0, 5, 200, 60] }, { "ping": 1000 }, { "heard": 20000 }, { "dead": 15000 }] }
+    ]
+  },
+
+  "commands": {
+    "about": "The commands kept until they are sent and confirmed. `holds_s`: how long each kind may wait to be sent. `most`: how many may wait. In a case with its own `most`, step by step: `add`: [t, id]; `joins`: that many; `send`: all that waits goes, a ping after it; `pong`: the oldest ping is answered; `drop`: the connection is gone; `waiting`: the ids not sent, in order, joins left out; `dropped`: the `t` of each the limit dropped since the last look.",
+    "holds_s": { "call": 30, "message": 600, "sos": 3600 },
+    "most": 100,
+    "cases": [
+      {
+        "name": "joins and leaves are not counted: they push nothing out, an SOS least of all",
+        "most": 2,
+        "steps": [
+          { "add": ["sos", 1] },
+          { "add": ["message", 2] },
+          { "joins": 120 },
+          { "waiting": [1, 2] },
+          { "dropped": [] }
+        ]
+      },
+      {
+        "name": "past the most the oldest goes, an SOS only when no other can",
+        "most": 2,
+        "steps": [
+          { "add": ["sos", 1] },
+          { "add": ["call", 2] },
+          { "add": ["message", 3] },
+          { "waiting": [1, 3] },
+          { "dropped": ["call"] },
+          { "add": ["sos", 4] },
+          { "waiting": [1, 4] },
+          { "dropped": ["message"] },
+          { "add": ["sos", 5] },
+          { "waiting": [4, 5] },
+          { "dropped": ["sos"] }
+        ]
+      },
+      {
+        "name": "one sent is not counted; put back by a drop, it is",
+        "most": 2,
+        "steps": [
+          { "add": ["message", 1] },
+          { "add": ["message", 2] },
+          { "send": true },
+          { "add": ["message", 3] },
+          { "add": ["message", 4] },
+          { "waiting": [3, 4] },
+          { "dropped": [] },
+          { "drop": true },
+          { "waiting": [3, 4] },
+          { "dropped": ["message", "message"] }
+        ]
+      },
+      {
+        "name": "one confirmed doesn't come back",
+        "most": 3,
+        "steps": [
+          { "add": ["message", 1] },
+          { "send": true },
+          { "pong": true },
+          { "add": ["message", 2] },
+          { "send": true },
+          { "add": ["message", 3] },
+          { "drop": true },
+          { "waiting": [2, 3] },
+          { "dropped": [] }
+        ]
+      }
+    ]
+  },
+
+  "rejoin_wait": {
+    "about": "How long before a channel is joined again whose joining again was refused with `code` for the `refused`th time: `least_ms`, up to twice that at random; null: not tried again.",
+    "cases": [
+      { "code": "busy", "refused": 1, "least_ms": 1000 },
+      { "code": "busy", "refused": 2, "least_ms": 2000 },
+      { "code": "busy", "refused": 3, "least_ms": 4000 },
+      { "code": "busy", "refused": 4, "least_ms": 8000 },
+      { "code": "busy", "refused": 5, "least_ms": null },
+      { "code": "too_many", "refused": 1, "least_ms": 30000 },
+      { "code": "too_many", "refused": 2, "least_ms": 60000 },
+      { "code": "too_many", "refused": 3, "least_ms": 120000 },
+      { "code": "too_many", "refused": 4, "least_ms": 240000 },
+      { "code": "too_many", "refused": 5, "least_ms": null },
+      { "code": "code_wrong", "refused": 1, "least_ms": null },
+      { "code": "not_allowed", "refused": 1, "least_ms": null },
+      { "code": null, "refused": 1, "least_ms": null }
+    ]
+  },
+
+  "sign_in": {
+    "about": "What a client that comes back does when the server refuses its sign-in with the first message, known by its `code`, never by its text: `end` (the session is over: the application is told) or `again` (tried again, or the other way tried).",
+    "cases": [
+      { "error": "not an enrolled handset (or it was revoked): enrol with a new code", "code": "not_signed_in", "then": "end" },
+      { "error": "not a credential of this site", "code": "not_signed_in", "then": "end" },
+      { "error": "not a sign-in of this site (withdrawn, replaced or expired)", "code": "not_signed_in", "then": "end" },
+      { "error": "a text of a newer server", "code": "not_signed_in", "then": "end" },
+      { "error": "a fault of the server's", "code": "internal", "then": "again" },
+      {
+        "error": "QUIC is off on this site: use the WebSocket",
+        "code": "not_running",
+        "then": { "native": "again", "browser": "end" },
+        "difference": "Only a client on QUIC is refused so: it goes on on the WebSocket, where the browser is already."
+      },
+      {
+        "error": "the first frame is auth",
+        "code": "bad_request",
+        "then": { "native": "again", "browser": "end" },
+        "difference": "Neither library sends anything else first."
+      },
+      {
+        "error": "HTTPS only",
+        "code": "not_allowed",
+        "then": { "native": "again", "browser": "end" },
+        "difference": "The native library asks this way only on QUIC, which is always encrypted."
+      }
+    ]
+  },
+
+  "link_settings": {
+    "about": "The timings and limits in `hello.link`: the value a client uses until the server says, and the range it holds one within, the server's own (idn_voice_audio::hello). `only`: read by that library alone.",
+    "cases": [
+      { "name": "ping_s", "default": 10, "least": 2, "most": 300 },
+      { "name": "idle_timeout_s", "default": 30, "least": 20, "most": 600 },
+      { "name": "link_connect_ms", "default": 3000, "least": 500, "most": 30000 },
+      { "name": "link_retry_s", "default": 60, "least": 5, "most": 3600, "only": "native" },
+      { "name": "link_keepalive_ms", "default": 5000, "least": 1000, "most": 60000, "only": "native" },
+      { "name": "jitter_start_ms", "default": 200, "least": 20, "most": 5000 },
+      { "name": "jitter_max_ms", "default": 2000, "least": 20, "most": 20000 },
+      { "name": "data_max_bytes", "default": 16384, "least": 1024, "most": 32768 },
+      { "name": "data_piece_bytes", "default": 4096, "least": 1024, "most": 16384 }
+    ]
+  },
+
+  "data": {
+    "about": "App data. `topics`, `ids`: which may be used. `cuts`: a text cut in pieces of `size` bytes of UTF-8 at most, between characters. `joins`: pieces as they come, [n, i, of, s], and what each gives: the whole message, or null (more to come, or passed over).",
+    "topics": {
+      "good": ["a", "orders/new", "A-b_c.9", "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"],
+      "bad": ["", "a b", "é", "a:b", "a\n", "ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"]
+    },
+    "ids": {
+      "good": ["1", "é 1", "éééééééééééééééééééééééééééééééé"],
+      "bad": ["", "ééééééééééééééééééééééééééééééééé"]
+    },
+    "cuts": [
+      { "text": "abcdefghij", "size": 4, "pieces": ["abcd", "efgh", "ij"] },
+      { "text": "abcdefgh", "size": 4, "pieces": ["abcd", "efgh"] },
+      { "text": "aé€😀b", "size": 4, "pieces": ["aé", "€", "😀", "b"] },
+      { "text": "ééé", "size": 5, "pieces": ["éé", "é"] }
+    ],
+    "joins": [
+      { "name": "in order", "pieces": [[1, 0, 2, "a"], [1, 1, 2, "b"]], "whole": [null, "ab"] },
+      { "name": "of one piece", "pieces": [[7, 0, 1, "one"]], "whole": ["one"] },
+      { "name": "one missing: the rest is passed over", "pieces": [[1, 0, 3, "a"], [1, 2, 3, "c"], [1, 1, 3, "b"], [1, 2, 3, "c"]], "whole": [null, null, null, null] },
+      { "name": "another before the last was whole: that one is joined", "pieces": [[2, 0, 2, "x"], [3, 0, 2, "y"], [3, 1, 2, "z"]], "whole": [null, null, "yz"] },
+      { "name": "a first piece again begins the message again", "pieces": [[2, 0, 2, "x"], [2, 0, 2, "y"], [2, 1, 2, "z"]], "whole": [null, null, "yz"] },
+      { "name": "another count of pieces", "pieces": [[2, 0, 3, "x"], [2, 1, 2, "y"], [2, 2, 3, "z"]], "whole": [null, null, null] },
+      { "name": "begun in the middle", "pieces": [[4, 1, 2, "x"]], "whole": [null] },
+      { "name": "of no pieces", "pieces": [[5, 0, 0, "x"]], "whole": [null] }
+    ]
+  },
+
+  "numbers": {
+    "about": "`packet_max`: the largest Opus packet a client sends, bytes. `frame_header`: the bytes in front of the packet in a sound frame from the server. `frame_ms`: a frame length the server gives, and the one used.",
+    "packet_max": 4000,
+    "frame_header": 13,
+    "frame_ms": [
+      { "given": 10, "used": 10 },
+      { "given": 20, "used": 20 },
+      { "given": 40, "used": 20 },
+      { "given": 5, "used": 20 }
+    ]
   }
 }

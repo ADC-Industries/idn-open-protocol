@@ -253,7 +253,7 @@ impl Play {
     /// format or the colours out, or say others than the pictures' own, and the output
     /// kept its description of BT.709 in 8 bits.
     fn say_colour(&mut self, frame: &Frame) {
-        if !std::mem::take(&mut self.describe) {
+        if !std::mem::take(&mut self.describe) || self.ctl.stop.load(Ordering::Relaxed) {
             return;
         }
         let Some(s) = self.vstream.as_ref() else {
@@ -364,6 +364,10 @@ impl Play {
         let Some(item) = self.queue.remove(&k) else {
             return;
         };
+        // (Stopped while a read hung: the next item may play into this output by now.)
+        if self.ctl.stop.load(Ordering::Relaxed) {
+            return;
+        }
         let tc = self.tc0 + k.0 * 10;
         self.last_tc = self.last_tc.max(tc);
         match item {
@@ -784,8 +788,10 @@ impl Play {
 
     /// The next queued item is due within a few milliseconds: reading ahead stops so
     /// that it goes out on time (decoding a picture here takes ~10 ms at 4K, and several
-    /// in a row held the hand-over up).
-    pub(super) fn due_soon(&mut self) -> bool {
+    /// in a row held the hand-over up). With half of `read_ahead` (µs) or more waiting,
+    /// within as long as a step of reading takes lately ([`Steps`]); with less, or the
+    /// sound short, the reading comes first.
+    pub(super) fn due_soon(&mut self, read_ahead: i64) -> bool {
         if !self.clock_started || self.paused {
             return false;
         }
@@ -793,7 +799,42 @@ impl Play {
             return false;
         };
         let due = self.due_at(t);
-        due <= self.clock.elapsed() + Duration::from_millis(4)
+        let margin = if self.ahead() * 2 >= read_ahead && !self.sound_short() {
+            self.steps.margin()
+        } else {
+            Steps::LEAST
+        };
+        due <= self.clock.elapsed() + margin
+    }
+}
+
+/// How long a step of reading on (a packet read and decoded) takes: the longest of the
+/// last seconds, so that none is begun that would hold up what is due meanwhile.
+#[derive(Default)]
+pub(super) struct Steps {
+    longest: Duration,
+    at: Option<Instant>,
+}
+
+impl Steps {
+    /// The margin kept whatever the steps take, and the most it grows to: a step held up
+    /// for longer (a disk waking, a share that doesn't answer) is no measure of the next.
+    pub(super) const LEAST: Duration = Duration::from_millis(4);
+    const MOST: Duration = Duration::from_millis(30);
+    /// How long the longest counts.
+    const KEPT: Duration = Duration::from_secs(2);
+
+    /// A step begun at `at` took `took`.
+    pub(super) fn took(&mut self, at: Instant, took: Duration) {
+        let old = self.at.is_none_or(|a| at.duration_since(a) > Self::KEPT);
+        if old || took >= self.longest {
+            (self.longest, self.at) = (took, Some(at));
+        }
+    }
+
+    /// How long before something is due no more steps are begun.
+    pub(super) fn margin(&self) -> Duration {
+        self.longest.clamp(Self::LEAST, Self::MOST)
     }
 }
 

@@ -58,20 +58,19 @@ impl Core {
         if self.stop.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (flow, to, mcast) = {
+        let mcast = {
             let mut n = self.net.lock_ok();
-            (n.flow, n.desk_udp, n.mcast.take())
-        };
-        if let Some(to) = to {
-            let _ = self.socket.send_to(
-                &Packet::Bye {
-                    flow,
+            if let Some(to) = n.desk_udp {
+                n.sent += 1;
+                let bye = Packet::Bye {
+                    flow: n.flow,
                     client: self.client,
-                }
-                .to_bytes(),
-                to,
-            );
-        }
+                    count: n.sent,
+                };
+                let _ = self.socket.send_to(&bye.sealed(&n.key), to);
+            }
+            n.mcast.take()
+        };
         if let Some((stop, t)) = mcast {
             stop.store(true, Ordering::Relaxed);
             join_unless_current(t);
@@ -122,7 +121,80 @@ impl Core {
         Ok(())
     }
 
-    /// An AUDIO packet in (from the desk's address, or the group).
+    /// A packet in from the desk's address (or, `mcast`, on the group's port): taken only
+    /// with the tag of its key, the session's or the group's. (An address can be forged:
+    /// any host could put its own sound in the ears, or end the session.)
+    pub(super) fn packet(&self, b: &[u8], mcast: bool) {
+        let key = {
+            let n = self.net.lock_ok();
+            let k = if mcast { &n.flow_key } else { &n.key };
+            k.clone()
+        };
+        if !key.holds(b) {
+            if !mcast {
+                self.untagged(b);
+            }
+            return;
+        }
+        match wire::parse(b) {
+            Some(Packet::Audio(a)) => self.audio(a, mcast),
+            Some(Packet::Reply(r)) if !mcast && self.newer(&r) => self.reply(r),
+            _ => {}
+        }
+    }
+
+    /// A desk that started again has no key of this phone's to tag its "no such session"
+    /// with. Nobody vouches for it, so it ends nothing here: the desk's API is asked, now
+    /// and then at most.
+    fn untagged(&self, b: &[u8]) {
+        let Some(Packet::Reply(r)) = wire::parse(b) else {
+            return;
+        };
+        if r.status != Reply::Unknown || r.client != self.client {
+            return;
+        }
+        let now = Instant::now();
+        let mut n = self.net.lock_ok();
+        if n.hinted
+            .is_none_or(|t| now.duration_since(t) >= UNTAGGED_EVERY)
+        {
+            n.hinted = Some(now);
+            self.refetch.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether REPLY `r` is newer than those before it (not one sent again); the frames'
+    /// number taken from it.
+    fn newer(&self, r: &wire::Reply) -> bool {
+        let mut n = self.net.lock_ok();
+        if r.client != self.client || r.count <= n.heard {
+            return false;
+        }
+        n.heard = r.count;
+        if n.seq.is_none_or(|s| ahead(r.seq, s) > 0) {
+            n.seq = Some(r.seq);
+        }
+        true
+    }
+
+    /// The desk's API refused this phone's token as it was shown again, by `e`: refused as
+    /// the desk's REPLY would (a session it still answers goes on, unless it is to change
+    /// to a new token).
+    pub(super) fn not_joined(&self, e: &Error) {
+        let refused = Session::Refused(e.clone());
+        let mut n = self.net.lock_ok();
+        if !not_listening(&refused) || (n.session == Session::Ok && !n.rejoin) {
+            return;
+        }
+        n.session = refused;
+        n.keepalive_sent = None;
+        n.next_subscribe = Instant::now() + Duration::from_secs(3);
+        self.jitter.lock_ok().reset();
+        drop(n);
+        self.net_cv.notify_all();
+    }
+
+    /// An AUDIO packet in, its tag checked.
     pub(super) fn audio(&self, a: wire::Audio, mcast: bool) {
         {
             let mut n = self.net.lock_ok();
@@ -130,6 +202,17 @@ impl Core {
             // multicast copy still sent for other phones isn't this one's to play.)
             if a.flow != n.flow || not_listening(&n.session) {
                 return;
+            }
+            // (An old packet sent again: dropped here. One of seconds ago looked like the
+            // flow started again, and emptied the buffer.)
+            let Some(off) = n.seq.map(|s| ahead(a.seq, s)) else {
+                return;
+            };
+            if !(-FRAMES_BEHIND..=FRAMES_AHEAD).contains(&off) {
+                return;
+            }
+            if off > 0 {
+                n.seq = Some(a.seq);
             }
             if a.layout != n.layout {
                 self.refetch.store(true, Ordering::Relaxed);
@@ -343,7 +426,7 @@ impl Core {
             let _ = t.join();
             n = self.net.lock_ok();
         }
-        let subscribe = n.session != Session::Ok && now >= n.next_subscribe;
+        let subscribe = n.session != Session::Ok && now >= n.next_subscribe && !n.rejoin;
         let renew = n.session == Session::Ok && now.duration_since(n.last_keepalive) >= n.keepalive;
         let Some(to) = n.desk_udp else {
             return;
@@ -362,21 +445,24 @@ impl Core {
                 n.subscribed_at = None;
                 n.mcast_audio_at = None;
             }
+            n.sent += 1;
             let p = Packet::Subscribe(wire::Subscribe {
                 flow: n.flow,
                 client: self.client,
                 flags,
-                token: self.token.lock_ok().clone(),
+                count: n.sent,
             });
-            let _ = self.socket.send_to(&p.to_bytes(), to);
+            let _ = self.socket.send_to(&p.sealed(&n.key), to);
         } else if renew {
             n.last_keepalive = now;
             n.keepalive_sent = Some(now);
+            n.sent += 1;
             let p = Packet::Keepalive {
                 flow: n.flow,
                 client: self.client,
+                count: n.sent,
             };
-            let _ = self.socket.send_to(&p.to_bytes(), to);
+            let _ = self.socket.send_to(&p.sealed(&n.key), to);
         }
         drop(n);
         for e in events {
@@ -387,8 +473,13 @@ impl Core {
     /// The description fetched again (a new flow or layout): its channels, ports, group.
     pub(super) fn refresh(&self) -> Result<(), Error> {
         let token = self.token.lock_ok().clone();
-        let d = fetch_description(&self.endpoint, &token)?;
+        let end = Instant::now() + http::REQUEST_WITHIN;
+        let d = fetch_description(&self.endpoint, self.client, &token, end)?;
         self.described(d);
+        // (Unless a newer one was given meanwhile.)
+        if *self.token.lock_ok() == token {
+            self.net.lock_ok().rejoin = false;
+        }
         Ok(())
     }
 
@@ -403,9 +494,22 @@ impl Core {
             last.flow != d.flow || last.multicast != d.multicast
         };
         let mut back = false;
+        let mut ended = false;
         {
             let mut n = self.net.lock_ok();
             let now = Instant::now();
+            n.flow_key = d.flow_key.clone();
+            if n.key != d.key {
+                // The desk had no session of this phone's: a new one, under its new key.
+                n.key = d.key.clone();
+                n.heard = 0;
+                n.seq = None;
+                n.keepalive_sent = None;
+                n.subscribe_sent = false;
+                ended = n.session == Session::Ok;
+                n.session = Session::Connecting;
+                n.next_subscribe = now;
+            }
             let other_flow = d.flow != n.flow;
             if other_flow {
                 n.flow = d.flow;
@@ -445,6 +549,11 @@ impl Core {
                     n.subscribe_sent = false;
                 }
             }
+        }
+        if ended {
+            self.event(Event::Disconnected {
+                reason: "the desk had no session (it started again, or ours timed out)".into(),
+            });
         }
         if back {
             self.event(Event::TransportChanged {
@@ -618,19 +727,94 @@ impl Core {
     }
 }
 
+/// The first wait before a try that failed is made again, and the longest: each is twice
+/// the one before.
+pub(super) const RETRY_FIRST: Duration = Duration::from_millis(500);
+const RETRY_MOST: Duration = Duration::from_secs(5);
+
+/// When something that failed is tried again.
+pub(super) struct Retry {
+    pub(super) wait: Duration,
+    next: Instant,
+}
+
+impl Retry {
+    pub(super) fn new() -> Retry {
+        Retry {
+            wait: RETRY_FIRST,
+            next: Instant::now(),
+        }
+    }
+
+    pub(super) fn due(&self) -> bool {
+        Instant::now() >= self.next
+    }
+
+    pub(super) fn failed(&mut self) {
+        self.next = Instant::now() + self.wait;
+        self.wait = (self.wait * 2).min(RETRY_MOST);
+    }
+
+    pub(super) fn worked(&mut self) {
+        *self = Retry::new();
+    }
+}
+
+/// How often an untagged "no such session" is followed at most.
+const UNTAGGED_EVERY: Duration = Duration::from_secs(2);
+/// How far a frame's number may be behind the newest known (2 s: as far as the buffer
+/// takes it without starting afresh), and before it (20 s: a REPLY says the number every
+/// second or so; a count that has gone round makes no packet of months ago new).
+const FRAMES_BEHIND: i32 = 400;
+const FRAMES_AHEAD: i32 = 4000;
+
+/// How many frames `a` is after `b` (the numbers wrap).
+fn ahead(a: u32, b: u32) -> i32 {
+    a.wrapping_sub(b) as i32
+}
+
+/// How long a receive loop waits after an error that may last.
+pub(super) const ERROR_WAIT: Duration = Duration::from_millis(50);
+
+/// After the receive error `e`: waits [`ERROR_WAIT`], unless it passes on its own (the read
+/// timeout, an interruption, or what Windows reports for one datagram). The socket broken
+/// or the network gone gives the same error at once, again and again: the loop spun, a
+/// whole core of the phone's. (Written out here: this crate is without IDN's common one on
+/// a phone.)
+pub(super) fn wait_after(e: &std::io::Error) {
+    if !passes_by_itself(e) {
+        std::thread::sleep(ERROR_WAIT);
+    }
+}
+
+/// Whether the receive error `e` is over with the next try.
+pub(super) fn passes_by_itself(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind as K;
+    /// WSAEMSGSIZE (a datagram larger than the buffer) and WSAENETRESET (one whose way was
+    /// too long): one datagram each.
+    const ONE_OFF: [i32; 2] = [10040, 10052];
+    matches!(
+        e.kind(),
+        K::WouldBlock | K::TimedOut | K::Interrupted | K::ConnectionReset
+    ) || (cfg!(windows) && e.raw_os_error().is_some_and(|c| ONE_OFF.contains(&c)))
+}
+
 /// The UDP session's thread: answers, unicast audio, the timers.
 pub(super) fn net_loop(core: Arc<Core>) {
     let mut buf = vec![0u8; wire::MAX_PACKET + 1];
+    // Joining the group, when it fails; and the failure told (once while it stays so).
+    let mut joining = Retry::new();
+    let mut join_said: Option<Error> = None;
     while !core.stop.load(Ordering::Relaxed) {
-        // (From the desk's address only.)
-        if let Ok((len, from)) = core.socket.recv_from(&mut buf)
-            && core.net.lock_ok().desk_udp == Some(from)
-        {
-            match wire::parse(&buf[..len]) {
-                Some(Packet::Audio(a)) => core.audio(a, false),
-                Some(Packet::Reply(r)) => core.reply(r),
-                _ => {}
+        match core.socket.recv_from(&mut buf) {
+            Ok((len, from)) => {
+                // (From the desk's address only.)
+                let desk = core.net.lock_ok().desk_udp;
+                if desk == Some(from) {
+                    core.packet(&buf[..len], false);
+                }
             }
+            Err(e) => wait_after(&e),
         }
         core.tick();
         // The group joined when multicast is wanted.
@@ -643,6 +827,7 @@ pub(super) fn net_loop(core: Arc<Core>) {
             (n.transport == Transport::Multicast && (n.mcast.is_none() || finished))
                 .then_some(n.group)
                 .flatten()
+                .filter(|_| joining.due())
         };
         if let Some(g) = join {
             let old = core.net.lock_ok().mcast.take();
@@ -650,7 +835,11 @@ pub(super) fn net_loop(core: Arc<Core>) {
                 let _ = t.join();
             }
             match mcast_start(&core, g) {
-                Ok(m) => core.net.lock_ok().mcast = Some(m),
+                Ok(m) => {
+                    core.net.lock_ok().mcast = Some(m);
+                    joining.worked();
+                    join_said = None;
+                }
                 Err(e) => {
                     let mut n = core.net.lock_ok();
                     n.error = Some(e.to_string());
@@ -667,8 +856,11 @@ pub(super) fn net_loop(core: Arc<Core>) {
                         });
                     } else {
                         drop(n);
-                        core.event(Event::Error(e));
-                        std::thread::sleep(Duration::from_millis(500));
+                        joining.failed();
+                        if join_said.as_ref() != Some(&e) {
+                            join_said = Some(e.clone());
+                            core.event(Event::Error(e));
+                        }
                     }
                 }
             }
@@ -702,13 +894,18 @@ pub(super) fn mcast_start(
         .spawn(move || {
             let mut buf = vec![0u8; wire::MAX_PACKET + 1];
             while !st.load(Ordering::Relaxed) && !c.stop.load(Ordering::Relaxed) {
-                if let Ok((len, from)) = sock.recv_from(&mut buf) {
-                    // (From the desk's machine only: another sender on the group is noise.)
-                    let desk_ip: Option<IpAddr> = c.net.lock_ok().desk_udp.map(|d| d.ip());
-                    let ok = desk_ip.is_none_or(|ip| ip == from.ip() || ip.is_loopback());
-                    if ok && let Some(Packet::Audio(a)) = wire::parse(&buf[..len]) {
-                        c.audio(a, true);
+                let (len, from) = match sock.recv_from(&mut buf) {
+                    Ok(got) => got,
+                    Err(e) => {
+                        wait_after(&e);
+                        continue;
                     }
+                };
+                // (From the desk's machine only: another sender on the group is noise.)
+                let desk_ip: Option<IpAddr> = c.net.lock_ok().desk_udp.map(|d| d.ip());
+                let ok = desk_ip.is_none_or(|ip| ip == from.ip() || ip.is_loopback());
+                if ok {
+                    c.packet(&buf[..len], true);
                 }
             }
             let _ = sock.leave_multicast_v4(&group, &iface);
@@ -722,10 +919,13 @@ pub(super) fn mcast_start(
 /// description fetched again when the flow changes.
 pub(super) fn push_loop(core: Arc<Core>) {
     let mut ws: Option<tungstenite::WebSocket<http::Stream>> = None;
-    let mut backoff = Duration::from_millis(500);
+    let mut connecting = Retry::new();
     let mut heard = Instant::now();
-    let mut next_try = Instant::now();
+    // The description fetched again: when last, when next, and the failure told (once
+    // while it stays so).
     let mut last_fetch: Option<Instant> = None;
+    let mut fetching = Retry::new();
+    let mut fetch_said: Option<Error> = None;
     let mut said_down = false;
     let mut last_flush = Instant::now();
     // Whether this channel is subscribed to the desk's meters (a new one isn't).
@@ -733,19 +933,39 @@ pub(super) fn push_loop(core: Arc<Core>) {
     // The mix the desk was told this phone plays, on this channel (§I.8.4).
     let mut told: Option<String> = None;
     while !core.stop.load(Ordering::Relaxed) {
-        if core.refetch.load(Ordering::Relaxed)
-            && last_fetch.is_none_or(|t| t.elapsed() > Duration::from_millis(500))
+        // (Sooner than its wait when the desk has answered since the last try: it is back.)
+        let at_once = core.refetch_now.swap(false, Ordering::SeqCst);
+        if core.refetch.load(Ordering::SeqCst)
+            && (at_once
+                || last_fetch.is_none_or(|t| {
+                    t.elapsed() > RETRY_FIRST
+                        && (fetching.due() || core.net.lock_ok().last_reply.is_some_and(|r| r > t))
+                }))
         {
+            // (Before the try: one asked for while it is under way, a new token's, is made
+            // after it.)
+            core.refetch.store(false, Ordering::SeqCst);
+            let done = core.refresh();
+            // (From the try's end: one that waited out its time is not made again at once.)
             last_fetch = Some(Instant::now());
-            match core.refresh() {
-                Ok(()) => core.refetch.store(false, Ordering::Relaxed),
+            match done {
+                Ok(()) => {
+                    fetching.worked();
+                    fetch_said = None;
+                }
                 Err(e) => {
+                    core.refetch.store(true, Ordering::SeqCst);
+                    fetching.failed();
                     core.net.lock_ok().error = Some(e.to_string());
-                    core.event(Event::Error(e));
+                    core.not_joined(&e);
+                    if fetch_said.as_ref() != Some(&e) {
+                        fetch_said = Some(e.clone());
+                        core.event(Event::Error(e));
+                    }
                 }
             }
         }
-        if ws.is_none() && Instant::now() >= next_try {
+        if ws.is_none() && connecting.due() {
             let token = core.token.lock_ok().clone();
             match core.endpoint.websocket("/api/v1/events", &token) {
                 Ok(w) => {
@@ -757,7 +977,7 @@ pub(super) fn push_loop(core: Arc<Core>) {
                     meters_asked = false;
                     told = None;
                     heard = Instant::now();
-                    backoff = Duration::from_millis(500);
+                    connecting.worked();
                     said_down = false;
                     core.push_up.store(true, Ordering::Relaxed);
                     // What was on its way: sent again.
@@ -769,8 +989,7 @@ pub(super) fn push_loop(core: Arc<Core>) {
                     core.event(Event::PushConnected);
                 }
                 Err(e) => {
-                    next_try = Instant::now() + backoff;
-                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                    connecting.failed();
                     if !said_down {
                         said_down = true;
                         core.event(Event::PushDisconnected {
@@ -900,7 +1119,7 @@ pub(super) fn push_loop(core: Arc<Core>) {
         if let Some(reason) = down {
             ws = None;
             core.push_up.store(false, Ordering::Relaxed);
-            next_try = Instant::now() + backoff;
+            connecting.failed();
             said_down = true;
             core.event(Event::PushDisconnected { reason });
         }

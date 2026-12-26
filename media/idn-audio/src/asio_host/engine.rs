@@ -144,6 +144,17 @@ pub(super) fn notify(bit: u64) {
     });
 }
 
+/// The rate a driver runs at (as it `says`), when it isn't the one it was opened at.
+fn moved(was: u32, says: f64) -> Option<u32> {
+    (says.is_finite() && says > 0.0 && (says - f64::from(was)).abs() > 0.5)
+        .then(|| says.round() as u32)
+}
+
+/// Why the streams of a driver whose rate changed ended.
+fn rate_text(rate: u32) -> String {
+    format!("the driver's rate changed to {rate} Hz: open it again")
+}
+
 /// The driver running, on the engine thread.
 pub(super) struct Active {
     pub(super) id: DriverId,
@@ -175,6 +186,11 @@ impl Active {
 
     pub(super) fn frames(&self) -> u32 {
         self.frames.load(Ordering::Relaxed)
+    }
+
+    /// Its rate now, when it isn't the one its streams were opened at.
+    fn other_rate(&self) -> Option<u32> {
+        self.loaded.rate().ok().and_then(|r| moved(self.rate, r))
     }
 
     /// Tells the streams (all, or `only`) that `why`.
@@ -349,6 +365,12 @@ impl State {
                 Ordering::Relaxed,
             );
         }
+        // Its rate changed since (the notice not looked at yet): the stream there and this
+        // one are both for the old rate.
+        if let Some(rate) = a.other_rate() {
+            self.let_go(rate);
+            return Err(err(ErrorKind::StreamInvalidated, rate_text(rate)));
+        }
         let (k, id) = (usize::from(!o.input), o.slot.id);
         if o.input {
             a.input = Some(o.slot);
@@ -362,8 +384,8 @@ impl State {
             a.remove(k, id);
             if a.idle() {
                 self.active = None;
-            } else if let Err(e2) = run(a, start) {
-                a.tell(ErrorKind::StreamInvalidated, &e2.to_string(), None);
+            } else {
+                self.go_on(start);
             }
             return Err(e);
         }
@@ -385,8 +407,34 @@ impl State {
             self.active = None;
             return;
         }
-        if let Err(e) = run(a, start) {
+        self.go_on(start);
+    }
+
+    /// The driver, stopped, run again for the streams it has; let go when its rate isn't
+    /// theirs any more.
+    fn go_on(&mut self, start: Instant) {
+        let Some(a) = &mut self.active else { return };
+        if let Some(rate) = a.other_rate() {
+            self.let_go(rate);
+        } else if let Err(e) = run(a, start) {
             a.tell(ErrorKind::StreamInvalidated, &e.to_string(), None);
+        }
+    }
+
+    /// The driver, stopped, let go because its rate is `rate` now: its streams were made
+    /// for another, so they are told and end here, and their owners, who hear no more of
+    /// them, open the device again at the new rate. (They ran on: the sound at the wrong
+    /// pitch, cut again and again, until someone restarted it.)
+    fn let_go(&mut self, rate: u32) {
+        let Some(mut a) = self.active.take() else {
+            return;
+        };
+        forget(&a.id);
+        a.tell(ErrorKind::StreamInvalidated, &rate_text(rate), None);
+        for (k, id) in a.ids.into_iter().enumerate() {
+            if let Some(id) = id {
+                a.remove(k, id);
+            }
         }
     }
 
@@ -417,12 +465,11 @@ impl State {
             LATENCY[1].store(o, Ordering::Relaxed);
         }
         // A rate that really changed (some drivers say so at every clock lock; 0 or
-        // nonsense: ignored): the switch's timing set up again, the streams told (they
-        // were opened at the old rate).
-        let r = f64::from_bits(NEW_RATE.load(Ordering::SeqCst));
-        let rate_changed =
-            bits & N_RATE != 0 && r.is_finite() && r > 0.0 && (r - a.rate as f64).abs() > 0.5;
-        if bits & N_RESET != 0 || rate_changed {
+        // nonsense: ignored): the streams, opened at the old one, end ([`State::let_go`]).
+        let said = (bits & N_RATE != 0)
+            .then(|| moved(a.rate, f64::from_bits(NEW_RATE.load(Ordering::SeqCst))))
+            .flatten();
+        if bits & N_RESET != 0 || said.is_some() {
             // The driver's settings changed (its panel): the buffers set up again for the
             // same streams, at the rate and size it has now.
             stop(a);
@@ -431,27 +478,24 @@ impl State {
                 self.active = None;
                 return;
             }
-            let was = a.rate;
-            if let Ok(p) = probe_of(&a.loaded) {
+            // (What it says when asked counts before its notice.)
+            let probe = probe_of(&a.loaded).ok();
+            let now = match &probe {
+                Some(p) => Some(p.rate).filter(|r| *r != a.rate),
+                None => said,
+            };
+            if let Some(rate) = now {
+                self.let_go(rate);
+                return;
+            }
+            if let Some(p) = probe {
                 a.frames.store(
                     snap(a.asked_frames.unwrap_or(p.frames.2), &p),
                     Ordering::Relaxed,
                 );
-                a.rate = p.rate;
                 a.probe = p;
-            } else if rate_changed {
-                a.rate = r.round() as u32;
             }
-            if a.rate != was {
-                a.tell(
-                    ErrorKind::StreamInvalidated,
-                    &format!("the driver's rate changed to {} Hz", a.rate),
-                    None,
-                );
-            }
-            if let Err(e) = run(a, start) {
-                a.tell(ErrorKind::StreamInvalidated, &e.to_string(), None);
-            }
+            self.go_on(start);
         }
     }
 }
@@ -506,4 +550,28 @@ pub(super) fn admit(a: &Active, o: &Open) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A driver's rate counts as another only when it really is: not a hair off, not
+    /// nonsense.
+    #[test]
+    fn a_rate_that_really_changed() {
+        assert_eq!(moved(48_000, 44_100.0), Some(44_100));
+        assert_eq!(moved(44_100, 48_000.2), Some(48_000));
+        for same in [
+            48_000.0,
+            48_000.4,
+            47_999.6,
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert_eq!(moved(48_000, same), None, "{same}");
+        }
+    }
 }

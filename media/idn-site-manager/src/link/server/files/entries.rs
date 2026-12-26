@@ -166,7 +166,7 @@ pub(super) struct Entry {
     /// Its bytes when last looked at (a plain file's).
     pub(super) len: u64,
     /// The offer it holds (an `<id>.offer.json` read and understood, as [`pending_in`]
-    /// reads it): [`committed_in`] counts its size, less what its fetch holds.
+    /// reads it): [`committed_in`] counts what it promises, less what its fetch holds.
     pub(super) promise: Option<Box<Pending>>,
     /// Looked at again at every ask: a name that may grow in place (a fetch's `.part`, an
     /// upload's `.up.part`, a temporary file), one that isn't a plain file, or one that

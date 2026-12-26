@@ -37,7 +37,7 @@ test("a machine links through the application's HTTP server", { timeout: 60000 }
   await s.stream.ack([item.seq]);
 
   // The loopback port serves the link and /healthz, never the API.
-  const base = `http://127.0.0.1:${ep.linkAddress.port}`;
+  const base = `http://127.0.0.1:${ep.info().linkPort}`;
   assert.equal((await fetch(`${base}/healthz`)).status, 200);
   assert.equal((await fetch(`${base}/api/health`)).status, 404);
   assert.equal((await fetch(`${base}/api/machines`)).status, 404);

@@ -241,3 +241,40 @@ fn an_answers_own_cache_control_stands_alone() {
         "{kept}"
     );
 }
+
+/// Every answer has each security header once, as it is meant, and one empty line before
+/// its body.
+#[test]
+fn every_answer_has_the_security_headers() {
+    let answers = [
+        Response::ok("text/html", "page"),
+        Response::json_err("404 Not Found", "no such page"),
+        Response::redirect("/login"),
+    ];
+    for r in answers {
+        let mut out = Vec::new();
+        r.write(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body.as_bytes(), r.body, "{text}");
+        let of = |name: &str| -> Vec<&str> {
+            head.split("\r\n")
+                .skip(1)
+                .map(|l| l.split_once(": ").unwrap_or_else(|| panic!("{l:?}")))
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+                .collect()
+        };
+        assert_eq!(of("X-Content-Type-Options"), ["nosniff"]);
+        assert_eq!(of("X-Frame-Options"), ["DENY"]);
+        assert_eq!(of("Referrer-Policy"), ["no-referrer"]);
+        assert_eq!(of("Cache-Control"), ["no-store"]);
+        assert_eq!(
+            of("Content-Security-Policy"),
+            [
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+              img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            ]
+        );
+    }
+}

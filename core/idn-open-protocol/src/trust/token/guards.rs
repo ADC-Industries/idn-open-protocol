@@ -29,12 +29,14 @@ const GUARDS: &[(Guard, &[&str])] = &[
 /// control and sequence number (the Node's host API), a display's token on the link, the
 /// switcher's audio rate.
 const OTHER_HEADERS: &[&str] = &[
+    "X-IDN-Age-Ms",
     "X-IDN-Client",
     "X-IDN-Control",
     "X-IDN-Display-Token",
     "X-IDN-Rate",
     "X-IDN-Seq",
     "X-IDN-Session",
+    "X-IDN-Taken-Ms",
 ];
 
 /// This file (its patterns are not guards): left out of the scan.

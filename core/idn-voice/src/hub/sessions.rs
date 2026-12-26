@@ -13,11 +13,17 @@ impl Hub {
     /// site's `guests_per_address` or `guests_all`; or, with [`Code::Internal`], a person
     /// whose settings can't be read now: what is switched off for them isn't known. (They
     /// were let in with everything on.)
+    /// (`tx`: a plain channel, not bounded in bytes; a client's connection has its own.)
     pub fn connect(
         &self,
-        mut who: Who,
+        who: Who,
         tx: tokio::sync::mpsc::UnboundedSender<Out>,
     ) -> Result<(Sid, Arc<FrameQueue>), Refusal> {
+        self.connect_on(who, out::OutTx::plain(tx))
+    }
+
+    /// [`Self::connect`] on a connection's own queue.
+    fn connect_on(&self, mut who: Who, tx: out::OutTx) -> Result<(Sid, Arc<FrameQueue>), Refusal> {
         let dispatch = self.dispatch(&who);
         let settings = if who.user {
             self.store.try_user_settings(who.key()).map_err(|e| {
@@ -42,14 +48,14 @@ impl Hub {
                     )
             })
         {
-            return Err("not an enrolled handset".into());
+            return Err(Code::NotSignedIn.why(crate::http::NOT_ENROLLED));
         }
         // A person's the same way (its credential withdrawn, replaced or past its time).
         let people = self.people.lock_ok();
         if let Some(p) = &who.person
             && !Self::person_live(&people, p)
         {
-            return Err("your sign-in was withdrawn or has expired".into());
+            return Err(Code::NotSignedIn.why("your sign-in was withdrawn or has expired"));
         }
         let mut st = self.st.lock_ok();
         drop(hs);
@@ -64,7 +70,11 @@ impl Hub {
         }
         let id = st.next_sid;
         st.next_sid = st.next_sid.wrapping_add(1).max(1);
-        let frames = Arc::new(FrameQueue::new(self.budget.clone()));
+        // (A guest's holds a smaller share of the site's budget.)
+        let frames = Arc::new(match who.guest_from {
+            Some(_) => FrameQueue::with_part(self.budget.clone(), frames::SHARE_GUEST),
+            None => FrameQueue::new(self.budget.clone()),
+        });
         let resume = who.handset.as_ref().map(|_| signin::resume_token());
         let s = Session {
             who: who.clone(),
@@ -83,6 +93,12 @@ impl Hub {
             sent: Default::default(),
             talks: Default::default(),
             calls: Default::default(),
+            joins: Default::default(),
+            sound: Default::default(),
+            guest_recorded: 0,
+            lookups: Default::default(),
+            replays: Default::default(),
+            replays_audited: Default::default(),
             asked: Default::default(),
             data: Default::default(),
         };
@@ -108,12 +124,66 @@ impl Hub {
         Ok((id, frames))
     }
 
+    /// A session made afresh for `who`, signed in a moment ago ([`Hub::connect`]): a
+    /// handset's earlier sessions taken over ([`Hub::handset_connected`]), then the record
+    /// as it is now followed, a handset's or a person's. (Assigned between its sign-in and
+    /// its session, it stayed who it had been until the next change.) It reads the store:
+    /// off the runtime.
+    pub(crate) fn begin(
+        &self,
+        who: Who,
+        tx: out::OutTx,
+    ) -> Result<(Sid, Arc<FrameQueue>), Refusal> {
+        let handset = who.handset.as_ref().map(|h| h.id.clone());
+        let person = who.person.as_ref().map(|p| p.id.clone());
+        let made = self.connect_on(who, tx)?;
+        if let Some(id) = handset {
+            self.handset_connected(made.0);
+            self.handset_follow(&id);
+        }
+        if let Some(id) = person {
+            self.person_follow(&id);
+        }
+        Ok(made)
+    }
+
+    /// Site user `name`'s account was removed: their sessions end, their direct messages,
+    /// settings and switches go, and the recordings to, by or with them stay as a former
+    /// user's, so whoever is given the name next has none of it. The host calls it where it
+    /// removes a user (and where it makes one, for a removal it couldn't tell of). It
+    /// reads and writes the store: off the runtime's threads.
+    pub fn forget_user(&self, name: &str) -> std::io::Result<()> {
+        // (Neither is a site user's name to remove.)
+        if is_handset_key(name) || is_person_key(name) {
+            return Ok(());
+        }
+        let _admin = self.admin.lock_ok();
+        {
+            let mut st = self.st.lock_ok();
+            let theirs: Vec<Sid> = st
+                .sessions
+                .iter()
+                .filter(|(_, s)| s.who.answers_to(name))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in theirs {
+                self.end_session_locked(&mut st, id, "your account was removed");
+            }
+            st.answerable.retain(|(a, b), _| a != name && b != name);
+        }
+        self.store.forget_user(name)?;
+        self.st.lock_ok().switched.remove(name);
+        Ok(())
+    }
+
     /// Whether a guest from `from` goes into the audit now: the first from an address in
     /// a minute does, the rest of that minute's don't.
     pub(crate) fn guest_audit_due(&self, from: std::net::IpAddr) -> bool {
         const EACH: Duration = Duration::from_secs(60);
         let mut m = self.guest_audits.lock_ok();
         m.retain(|_, at| at.elapsed() < EACH);
+        // (An IPv6 host has a /64 of addresses: each was audited anew.)
+        let from = idn_web::limits::address_key(from);
         if m.contains_key(&from) {
             return false;
         }
@@ -122,14 +192,22 @@ impl Hub {
     }
 
     /// Whether another guest from `from` may connect now: `Err(why)` past the site's
-    /// `guests_per_address` or `guests_all`.
+    /// `guests_per_address` or `guests_all`, or once a quarter of `guests_all` (no less
+    /// than `guests_per_address`) are from its IPv6 /64: one host has all of those
+    /// addresses, and took every place; a venue's network is one too, so its guests get
+    /// more places than one address does.
     fn guest_room(st: &State, from: std::net::IpAddr) -> Result<(), String> {
-        let (mut all, mut here) = (0u32, 0u32);
+        use idn_web::limits::address_key;
+        let (mut all, mut here, mut near) = (0u32, 0u32, 0u32);
+        let net = address_key(from);
         for g in st.sessions.values().filter_map(|s| s.who.guest_from) {
             all += 1;
             here += u32::from(g == from);
+            near += u32::from(address_key(g) == net);
         }
-        if here >= st.settings.guests_per_address {
+        let s = &st.settings;
+        let net_most = (s.guests_all / 4).max(s.guests_per_address);
+        if here >= s.guests_per_address || near >= net_most {
             return Err("too many guests from this address; try again later".into());
         }
         if all >= st.settings.guests_all {
@@ -206,5 +284,54 @@ impl Hub {
 
     pub fn who(&self, id: Sid) -> Option<Who> {
         self.st.lock_ok().sessions.get(&id).map(|s| s.who.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LoginRefused, User};
+    use std::net::IpAddr;
+
+    struct NoHost;
+
+    impl Host for NoHost {
+        fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
+            None
+        }
+        fn login(&self, _: &str, _: &str, _: IpAddr) -> Result<User, LoginRefused> {
+            Err(LoginRefused::Wrong)
+        }
+        fn users(&self) -> Vec<User> {
+            Vec::new()
+        }
+        fn audit(&self, _: &str, _: &str, _: Value) {}
+    }
+
+    /// One IPv6 host, with any number of addresses, takes a quarter of the guests' places
+    /// and is audited once; a guest of another network still gets in.
+    #[test]
+    fn one_ipv6_network_does_not_take_every_guest_place() {
+        let d = idn_common::testing::TempDir::new("voice-guest-net");
+        let store = Store::open(d.path(), None).unwrap();
+        let hub = Hub::new(store, d.path().to_path_buf(), Arc::new(NoHost), None).unwrap();
+        let mut kept = Vec::new();
+        let mut guest = |from: String| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            kept.push(rx);
+            let who = Who {
+                guest_from: Some(from.parse().unwrap()),
+                ..Default::default()
+            };
+            hub.connect(who, tx).map(|_| ())
+        };
+        // (More than one address gets: a venue's guests are all in one such network.)
+        let tried = (0..200).map(|n| guest(format!("2001:db8:1:2::{n:x}")));
+        assert_eq!(tried.filter(Result::is_ok).count(), 50);
+        guest("2001:db8:1:3::1".into()).unwrap();
+        guest("192.0.2.1".into()).unwrap();
+        assert!(hub.guest_audit_due("2001:db8:1:2::1".parse().unwrap()));
+        assert!(!hub.guest_audit_due("2001:db8:1:2::2".parse().unwrap()));
+        assert!(hub.guest_audit_due("2001:db8:1:3::1".parse().unwrap()));
     }
 }

@@ -31,6 +31,13 @@ const GRACE_S: u64 = 60;
 /// The device program's IDN receiver (`idn-aoip --name`, as the Node starts it).
 pub(super) const AOIP_NAME: &str = "AoIP";
 
+/// Why the device's subscriptions stay as they are.
+const LOCKED: &str = "this machine's network audio device is locked (its settings \
+     netaudio.locked, or one of who may change it that can't be read)";
+
+/// What the log said last of the channels each table's sweep couldn't let go.
+static NOT_LET_GO: idn_common::log::Troubles = idn_common::log::Troubles::new();
+
 /// One change at a time (two clicks at once took one channel twice).
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -64,9 +71,10 @@ struct Pool {
 
 impl Pool {
     /// The table as saved (times ahead of now taken as now: a clock set back would hold
-    /// them for good).
-    fn load(path: &std::path::Path) -> Pool {
-        let mut p = Pool::load_raw(path);
+    /// them for good). `Err` ([`Code::Busy`]): it can't be read now, and nothing is saved
+    /// over it (every pool subscription would be lost).
+    fn load(path: &std::path::Path) -> Result<Pool, Refusal> {
+        let mut p = Pool::load_raw(path)?;
         let now = idn_common::epoch::secs();
         for i in &mut p.ins {
             i.at = i.at.min(now);
@@ -74,27 +82,21 @@ impl Pool {
         for o in &mut p.outs {
             o.at = o.at.min(now);
         }
-        p
+        Ok(p)
     }
 
-    fn load_raw(path: &std::path::Path) -> Pool {
-        // (One that can't be read is set aside, not saved over with an empty table: every
-        // pool subscription lost.)
-        let doc = match idn_common::fsutil::load_saved(path, |b| {
-            std::str::from_utf8(b)
-                .ok()
-                .and_then(idn_open_protocol::xml::parse)
-        }) {
-            Ok(Some(doc)) => doc,
-            Ok(None) => return Pool::default(),
-            Err(e) => {
-                idn_open_protocol::log::log(&format!("network audio pools: {e}"));
-                return Pool::default();
-            }
+    fn load_raw(path: &std::path::Path) -> Result<Pool, Refusal> {
+        let doc = idn_common::fsutil::read_or_busy(
+            path,
+            |why| idn_open_protocol::log::log(&format!("network audio pools: {why}")),
+            |b| idn_open_protocol::xml::parse(std::str::from_utf8(b).ok()?),
+        )?;
+        let Some(doc) = doc else {
+            return Ok(Pool::default());
         };
         let n = |e: &Element, k: &str| e.attr(k).and_then(|v| v.parse::<u64>().ok());
         let s = |e: &Element, k: &str| e.attr(k).unwrap_or("").to_owned();
-        Pool {
+        Ok(Pool {
             ins: doc
                 .children_named("in")
                 .filter_map(|e| {
@@ -123,7 +125,7 @@ impl Pool {
                     })
                 })
                 .collect(),
-        }
+        })
     }
 
     fn element(&self) -> Element {
@@ -213,10 +215,11 @@ impl NodeCore {
     }
 
     /// The pool's table for the report (`<pool source in out>` with its entries), while the
-    /// network audio device is on.
+    /// network audio device is on (without entries while it can't be read).
     pub(super) fn netaudio_pool_element(&self) -> Element {
         let s = self.settings();
         Pool::load(&self.site_file(FILE))
+            .unwrap_or_default()
             .element()
             .with_attr("source", &self.aoip_source())
             .with_attr("in", &s.netaudio.channels.unwrap_or(64).to_string())
@@ -237,7 +240,7 @@ impl NodeCore {
         }
         let _turn = TURN.lock_ok();
         let path = self.site_file(FILE);
-        let mut pool = Pool::load(&path);
+        let mut pool = Pool::load(&path)?;
         let doc = self.netaudio_devices()?;
         let own = doc
             .children_named("device")
@@ -350,6 +353,9 @@ impl NodeCore {
                         own_t.rx
                     ))
                 })?;
+            if s.netaudio.takes_no_changes() {
+                return Err(Code::NotAllowed.why(LOCKED));
+            }
             let id = next_id();
             let (req, opcode) = subscribe_request(own_t, id, k, &channel, &src_name)?;
             let reply = ask(self.netaudio_interface(), own_t.arc, &req)?;
@@ -497,6 +503,7 @@ impl NodeCore {
         let old = |at: u64| idn_common::epoch::secs().saturating_sub(at) >= GRACE_S;
         let mut freed = Vec::new();
         let mut failed: Vec<String> = Vec::new();
+        let locked = self.settings().netaudio.takes_no_changes();
         // Its inputs not read (listed before its first read, or the read failed):
         // the pool's inputs kept as they are (dropped unread, a subscription stayed
         // on the device with no entry).
@@ -512,6 +519,11 @@ impl NodeCore {
             // Undone only while it is still the pool's subscription; one that fails
             // kept for the next sweep, the others going on.
             if subscribed(own, i.k) == Some((i.device.clone(), i.channel.clone())) {
+                // (Not asked: it would refuse, at every sweep.)
+                if locked {
+                    failed.push(format!("input {}: {LOCKED}", i.k));
+                    continue;
+                }
                 let id = next_id();
                 let done = unsubscribe_request(own_t, id, i.k).and_then(|(req, opcode)| {
                     let reply = ask(self.netaudio_interface(), own_t.arc, &req)?;
@@ -542,11 +554,13 @@ impl NodeCore {
             }
             self.sweep_out(w, pool, &o, &mut freed, &mut failed);
         }
-        if !failed.is_empty() {
-            self.log(&format!(
-                "network audio: pool channels not let go: {}",
-                failed.join("; ")
-            ));
+        // (Said once while it stays so, not at each sweep.)
+        let why = failed.join("; ");
+        let table = path.display().to_string();
+        if why.is_empty() {
+            NOT_LET_GO.over(&table);
+        } else if NOT_LET_GO.is_new(&table, &why) {
+            self.log(&format!("network audio: pool channels not let go: {why}"));
         }
         if !freed.is_empty() {
             pool.save(path)?;
@@ -556,7 +570,7 @@ impl NodeCore {
             ));
         }
         if !failed.is_empty() && freed.is_empty() {
-            return Err(Code::OutsideFailed.why(format!("not let go: {}", failed.join("; "))));
+            return Err(Code::OutsideFailed.why(format!("not let go: {why}")));
         }
         Ok(vec![("did".into(), format!("{} let go", freed.len()))])
     }
@@ -742,7 +756,12 @@ mod tests {
             }],
         };
         p.save(&path).unwrap();
-        assert_eq!(Pool::load(&path), p);
+        assert_eq!(Pool::load(&path), Ok(p));
+        // One that can't be read (a folder where it is) is no empty table: nothing is changed
+        // from it.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(Pool::load(&path).unwrap_err().code, Code::Busy);
     }
 
     #[test]

@@ -49,6 +49,7 @@ pub mod identify;
 mod playback;
 pub mod program;
 pub mod reopen;
+mod said;
 #[cfg(target_os = "linux")]
 pub mod virtual_dev;
 #[cfg(windows)]
@@ -126,12 +127,12 @@ pub struct DeviceInfo {
 /// The audio host: the platform's, or the one named by `IDN_AUDIO_HOST` (`jack`,
 /// `asio`, … when built with the feature).
 fn host() -> io::Result<cpal::Host> {
+    // ASIO: IDN's own host (no Steinberg SDK).
+    #[cfg(all(any(windows, target_os = "linux"), feature = "asio"))]
+    if by_asio() {
+        return Ok(asio_host::host());
+    }
     if let Some(want) = idn_common::switches::value("IDN_AUDIO_HOST") {
-        // ASIO: IDN's own host (no Steinberg SDK).
-        #[cfg(all(any(windows, target_os = "linux"), feature = "asio"))]
-        if want.trim().eq_ignore_ascii_case("asio") {
-            return Ok(asio_host::host());
-        }
         let id = cpal::available_hosts()
             .into_iter()
             .find(|h| format!("{h:?}").eq_ignore_ascii_case(want.trim()))
@@ -146,7 +147,16 @@ fn host() -> io::Result<cpal::Host> {
     Ok(cpal::default_host())
 }
 
-fn name_of(d: &cpal::Device) -> String {
+/// Whether the sound cards are ASIO's, through IDN's own host: a card's callback is then
+/// its driver's buffer switch, for capture and playback alike.
+fn by_asio() -> bool {
+    cfg!(all(any(windows, target_os = "linux"), feature = "asio"))
+        && idn_common::switches::value("IDN_AUDIO_HOST")
+            .is_some_and(|want| want.trim().eq_ignore_ascii_case("asio"))
+}
+
+/// A device's name, as [`devices`] lists it.
+pub fn name_of(d: &cpal::Device) -> String {
     d.description()
         .map(|d| d.name().to_owned())
         .unwrap_or_else(|_| "(unnamed)".into())
@@ -249,7 +259,7 @@ pub fn is_x32(name: &str) -> bool {
 
 /// The device named `name`: by name or identifier exactly (case ignored), else the
 /// first whose name or identifier contains it; or the default one for the direction.
-fn find_device(name: Option<&str>, input: bool) -> io::Result<cpal::Device> {
+pub fn find_device(name: Option<&str>, input: bool) -> io::Result<cpal::Device> {
     let host = host()?;
     let dir = if input { "capture" } else { "playback" };
     let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
@@ -379,7 +389,10 @@ fn pick_format(
     let ranges: Vec<cpal::SupportedStreamConfigRange> = if input {
         device.supported_input_configs().ok().map(Iterator::collect)
     } else {
-        device.supported_output_configs().ok().map(Iterator::collect)
+        device
+            .supported_output_configs()
+            .ok()
+            .map(Iterator::collect)
     }
     .unwrap_or_default();
     let offers = |r: u32, c: u16| {
@@ -408,8 +421,48 @@ pub(crate) fn top_of_tree(found: &[(u32, u32)]) -> Option<u32> {
         .map(|(pid, _)| *pid)
 }
 
+/// The most frames of silence put in at once while a program is quiet (10 ms).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SILENCE: u64 = 480;
+
+/// How many pieces of [`SILENCE`] one program's sound (48 kHz) needs now to keep time: its
+/// last sound came `due` frames ago, `padded` of silence went in since. None until it was
+/// quiet for 30 ms, then up to 10 ms behind the clock.
+// (Used by app.rs, Windows' own; tested everywhere.)
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn silence_due(due: u64, padded: u64) -> u64 {
+    if due <= 3 * SILENCE {
+        return 0;
+    }
+    due.saturating_sub(padded + SILENCE).div_ceil(SILENCE)
+}
+
+/// Failed calls in a row to a program's sound after which it is taken to be over (a quarter
+/// of a second or so: they are a wait of up to 20 ms apart).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const FAILS: u32 = 12;
+
 #[cfg(test)]
 mod tree_tests {
+    /// A quiet program's sound: nothing for 30 ms, then silence to within 10 ms of the
+    /// clock at each look, never ahead of it.
+    #[test]
+    fn a_quiet_programs_silence_keeps_time() {
+        use super::{SILENCE, silence_due};
+        let mut padded = 0;
+        for due in (0..=48_000).step_by(960) {
+            let n = silence_due(due, padded);
+            if due <= 1440 {
+                assert_eq!(n, 0, "quiet for {due} frames");
+                continue;
+            }
+            padded += n * SILENCE;
+            assert!(padded <= due, "{padded} of {due}");
+            assert!(due - padded <= SILENCE, "{padded} of {due}");
+        }
+        assert_eq!(silence_due(2000, 1520), 0, "10 ms behind: enough");
+    }
+
     #[test]
     fn the_top_of_a_programs_tree_is_taken() {
         // A helper listed before the main process, which the explorer started.
@@ -426,8 +479,14 @@ mod tree_tests {
     #[test]
     fn a_missing_sound_server_device_names_its_package() {
         let linux = cfg!(target_os = "linux");
-        assert_eq!(super::missing_plugin("pipewire").contains("pipewire-alsa"), linux);
-        assert_eq!(super::missing_plugin("pulse").contains("libasound2-plugins"), linux);
+        assert_eq!(
+            super::missing_plugin("pipewire").contains("pipewire-alsa"),
+            linux
+        );
+        assert_eq!(
+            super::missing_plugin("pulse").contains("libasound2-plugins"),
+            linux
+        );
         assert_eq!(super::missing_plugin("Focusrite USB"), "");
     }
 }

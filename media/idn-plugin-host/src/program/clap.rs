@@ -400,13 +400,14 @@ impl Plugin for Clap {
         self.to_audio.set(id, value);
     }
 
-    fn save(&mut self) -> Vec<u8> {
+    fn save(&mut self) -> Result<Vec<u8>, String> {
         let h = self.instance.plugin_handle();
         let mut out = Vec::new();
         if let Some(s) = h.get_extension::<PluginState>() {
-            let _ = s.save(&h, &mut out);
+            s.save(&h, &mut out)
+                .map_err(|e| format!("it couldn't save its settings: {e:?}"))?;
         }
-        out
+        Ok(out)
     }
 
     fn load(&mut self, state: &[u8]) -> Result<(), String> {

@@ -27,7 +27,15 @@ pub(crate) struct Alert {
     last: Instant,
     /// When dispatch was last sent it (`sos_realert_s`).
     sent: Instant,
+    /// Whether dispatch was told of it: not yet, for one past `sos_per_min`.
+    told: bool,
+    /// When it was last written down, and whether it changed since.
+    written: Instant,
+    unwritten: bool,
 }
+
+/// An alert pressed again and again is written down this often at most.
+const WRITE_EVERY: Duration = Duration::from_secs(1);
 
 impl Alert {
     /// An alert still open as the store's log kept it, open again after a restart.
@@ -47,7 +55,21 @@ impl Alert {
             count: r.count,
             last: now.checked_sub(quiet).unwrap_or(now),
             sent: now,
+            told: true,
+            written: now,
+            unwritten: false,
         }
+    }
+
+    /// The alert, changed, to be written down now; none too soon after the last time, or
+    /// not told yet (the tick writes it then).
+    fn write_due(&mut self) -> Option<SosRecord> {
+        self.unwritten = self.written.elapsed() < WRITE_EVERY;
+        if self.unwritten {
+            return None;
+        }
+        self.written = Instant::now();
+        Some(self.record(None))
     }
 
     pub(super) fn id(&self) -> u64 {
@@ -119,6 +141,15 @@ fn raised_by(who: &Who) -> Option<SosFrom> {
     })
 }
 
+/// Whose alerts are counted together: a handset's, or a person's (whatever connection they
+/// come by).
+fn key_of(r: &SosFrom) -> String {
+    match r {
+        SosFrom::Handset { handset_id, .. } => format!("handset:{handset_id}"),
+        SosFrom::Person { person_id, .. } => format!("person:{person_id}"),
+    }
+}
+
 /// An alert's `handset` and `person`, as told: one of them null.
 fn raised_json(r: &SosFrom) -> (Value, Value) {
     match r {
@@ -138,7 +169,10 @@ impl Hub {
     /// An SOS from a handset (its radio's button) or a person: to every session with the
     /// dispatch permission (and those that connect later) until it is acknowledged, the
     /// audit, the log and MQTT `events`. Presses within the site's `sos_merge_s` of the last are the
-    /// same alert; later ones, still unacknowledged, send it again (`count`). Its number.
+    /// same alert; later ones, still unacknowledged, send it again (`count`). Dispatch is
+    /// told `sos_per_min` times a minute of one handset or person at most, none refused:
+    /// a press past it is in its open alert, or in one told once the minute has room. Its
+    /// number.
     /// Voice and messaging switched off don't touch it, nor its text: an alarm has no
     /// switch.
     pub fn sos(&self, sid: Sid, position: Option<Value>, text: &str) -> Result<u64, Refusal> {
@@ -171,8 +205,14 @@ impl Hub {
         let from = s.who.name.clone();
         let from_id = s.who.ident.clone();
         let now = now_ms();
-        let merge = Duration::from_secs(st.settings.sos_merge_s as u64);
-        let open = st.alerts.values_mut().find(|a| a.raised.is_same(&raised));
+        let state = &mut *st;
+        let merge = Duration::from_secs(state.settings.sos_merge_s as u64);
+        let limit = Some(state.settings.sos_per_min as usize);
+        let tellings = state.sos_told.entry(key_of(&raised)).or_default();
+        let open = state
+            .alerts
+            .values_mut()
+            .find(|a| a.raised.is_same(&raised));
         let id = if let Some(a) = open {
             let quiet = a.last.elapsed() < merge;
             a.last = Instant::now();
@@ -183,30 +223,36 @@ impl Hub {
                 a.text = text;
             }
             // Each press counts and moves the latest time (§V.13.7: first and latest);
-            // one merged into the last within `sos_merge_s` doesn't alert dispatch again.
-            a.count += 1;
+            // one merged into the last within `sos_merge_s` doesn't alert dispatch again,
+            // nor does one past `sos_per_min`.
+            a.count = a.count.saturating_add(1);
             a.time_ms = now;
-            if quiet {
-                let (id, rec) = (a.id, a.record(None));
+            if quiet || !a.told || !tellings.allow(limit) {
+                let (id, rec) = (a.id, a.write_due());
                 drop(st);
-                self.store.put_sos(&rec);
+                if let Some(rec) = rec {
+                    self.store.put_sos(&rec);
+                }
                 return Ok(id);
             }
             a.raised = raised;
-            a.from = from.clone();
+            a.from = from;
             a.from_id = from_id;
-            a.sent = Instant::now();
             a.id
         } else {
-            let id = st.next_alert;
-            st.next_alert += 1;
-            st.alerts.insert(
+            let id = state.next_alert;
+            state.next_alert += 1;
+            // (Past `sos_per_min` the alert is there, and told by the tick as soon as the
+            // minute has room: pressed and acknowledged in a loop, each round told every
+            // dispatcher, and a real one was lost among them.)
+            let told = tellings.allow(limit);
+            state.alerts.insert(
                 id,
                 Alert {
                     id,
                     log: self.store.next_sos(),
                     raised,
-                    from: from.clone(),
+                    from,
                     from_id,
                     first_ms: now,
                     time_ms: now,
@@ -215,12 +261,43 @@ impl Hub {
                     count: 1,
                     last: Instant::now(),
                     sent: Instant::now(),
+                    told,
+                    written: Instant::now(),
+                    unwritten: true,
                 },
             );
+            if !told {
+                // Written at once all the same: held back from dispatch for a minute, it
+                // is on disk if the hub stops meanwhile.
+                let rec = state.alerts.get_mut(&id).map(|a| {
+                    a.unwritten = false;
+                    a.record(None)
+                });
+                drop(st);
+                if let Some(rec) = rec {
+                    self.store.put_sos(&rec);
+                }
+                return Ok(id);
+            }
             id
         };
-        let rec = st.alerts[&id].record(None);
-        let a = st.alerts[&id].json();
+        let told = self.tell_sos_locked(&mut st, id);
+        drop(st);
+        if let Some((rec, a)) = told {
+            self.note_sos(&rec, a);
+        }
+        Ok(id)
+    }
+
+    /// Alert `id` to every dispatcher and MQTT `events` now; what is to be written of it
+    /// ([`Self::note_sos`]).
+    fn tell_sos_locked(&self, st: &mut State, id: u64) -> Option<(SosRecord, Value)> {
+        let a = st.alerts.get_mut(&id)?;
+        a.told = true;
+        a.sent = Instant::now();
+        a.written = Instant::now();
+        a.unwritten = false;
+        let (rec, a) = (a.record(None), a.json());
         for s in st
             .sessions
             .values()
@@ -228,21 +305,64 @@ impl Hub {
         {
             send(s, json!({"t": "sos", "sos": a}));
         }
-        drop(st);
-        self.store.put_sos(&rec);
+        // (Queued before the lock is let go: an acknowledgement's event never comes first,
+        // which left the alarm on at whoever follows the events.)
         let mut ev = a.clone();
         ev["event"] = json!("sos");
         self.host.publish("events", &ev, false);
-        self.host.audit(&from, "voice.sos", a);
+        Some((rec, a))
+    }
+
+    /// An alert just told, into the store, the audit and the log.
+    fn note_sos(&self, rec: &SosRecord, a: Value) {
+        self.store.put_sos(rec);
+        self.host.audit(&rec.from, "voice.sos", a);
         let on = match &rec.raised {
             SosFrom::Handset { handset, .. } => format!("handset {handset}"),
             SosFrom::Person { person_id, .. } => format!("person {person_id}"),
         };
         crate::log_as(
             self.log_name.as_deref(),
-            &format!("voice: SOS from {from} ({on}), alert {id}"),
+            &format!("voice: SOS from {} ({on}), alert {}", rec.from, rec.alert),
         );
-        Ok(id)
+    }
+
+    /// Alerts held back past `sos_per_min` told once their minute has room, and presses
+    /// merged since an alert was last written written down. From the tick.
+    pub(super) fn sos_follow_locked(&self, st: &mut State) {
+        let limit = Some(st.settings.sos_per_min as usize);
+        let mut due = Vec::new();
+        for a in st.alerts.values_mut() {
+            if a.unwritten
+                && let Some(rec) = a.write_due()
+            {
+                self.store.put_sos(&rec);
+            }
+            if !a.told
+                && st
+                    .sos_told
+                    .entry(key_of(&a.raised))
+                    .or_default()
+                    .allow(limit)
+            {
+                due.push(a.id);
+            }
+        }
+        for id in due {
+            if let Some((rec, a)) = self.tell_sos_locked(st, id) {
+                self.note_sos(&rec, a);
+            }
+        }
+        st.sos_told.retain(|_, w| !w.is_idle());
+    }
+
+    /// Every alert as it is now written down (Voice stops): one held back too, open again
+    /// at the next start.
+    pub(super) fn write_sos_locked(&self, st: &mut State) {
+        for a in st.alerts.values_mut().filter(|a| a.unwritten) {
+            a.unwritten = false;
+            self.store.put_sos(&a.record(None));
+        }
     }
 
     /// SOS alert `id` acknowledged by `by` (a dispatcher's session `from`, else the API):
@@ -266,15 +386,21 @@ impl Hub {
             .ok_or_else(|| Code::NotFound.why("no such SOS (acknowledged already?)"))?;
         let now = now_ms();
         let m = json!({"t": "sos_ack", "id": id, "by": by, "time_ms": now});
+        // (Cleared by the one who pressed it before dispatch was told: nobody else is.)
+        let own = from
+            .and_then(|sid| st.sessions.get(&sid))
+            .is_some_and(|s| a.is_of(&s.who));
+        let unheard = own && !a.told;
         for s in st
             .sessions
             .values()
-            .filter(|s| is_dispatch(&s.who, &st.settings) || a.is_of(&s.who))
+            .filter(|s| (is_dispatch(&s.who, &st.settings) && !unheard) || a.is_of(&s.who))
         {
             send(s, m.clone());
         }
-        drop(st);
-        self.store.put_sos(&a.record(Some((now, by))));
+        if unheard {
+            return Ok(());
+        }
         let (handset, person) = raised_json(&a.raised);
         let detail = json!({
             "id": id, "handset": handset, "person": person, "from": a.from,
@@ -283,6 +409,8 @@ impl Hub {
         let mut ev = detail.clone();
         ev["event"] = json!("sos_ack");
         self.host.publish("events", &ev, false);
+        drop(st);
+        self.store.put_sos(&a.record(Some((now, by))));
         self.host.audit(by, "voice.sos.ack", detail);
         Ok(())
     }
@@ -298,7 +426,7 @@ impl Hub {
         let due: Vec<Value> = st
             .alerts
             .values_mut()
-            .filter(|a| a.sent.elapsed() >= every)
+            .filter(|a| a.told && a.sent.elapsed() >= every)
             .map(|a| {
                 a.sent = Instant::now();
                 a.json()
@@ -321,5 +449,195 @@ impl Hub {
     /// The SOS alerts not yet acknowledged.
     pub fn sos_list(&self) -> Vec<Value> {
         self.st.lock_ok().alerts.values().map(Alert::json).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::Out;
+    use crate::store::Store;
+    use crate::{Host, LoginRefused, User};
+    use std::sync::{Arc, Mutex};
+
+    fn ann() -> User {
+        User::with_role("ann", "admin", true)
+    }
+
+    /// A host that keeps the events Voice publishes.
+    #[derive(Default)]
+    struct Events(Mutex<Vec<Value>>);
+
+    impl Host for Events {
+        fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
+            None
+        }
+        fn login(&self, _: &str, _: &str, _: std::net::IpAddr) -> Result<User, LoginRefused> {
+            Err(LoginRefused::Wrong)
+        }
+        fn users(&self) -> Vec<User> {
+            vec![ann()]
+        }
+        fn audit(&self, _: &str, _: &str, _: Value) {}
+        fn publish(&self, topic: &str, body: &Value, _: bool) {
+            if topic == "events" {
+                self.0.lock_ok().push(body.clone());
+            }
+        }
+    }
+
+    type Told = tokio::sync::mpsc::UnboundedReceiver<Out>;
+    /// A session and what it is told.
+    type Signed = (Sid, Told);
+
+    /// A hub that merges no presses, a handset on it and a dispatcher.
+    fn hub(d: &std::path::Path) -> (Arc<Hub>, Arc<Events>, Signed, Signed) {
+        let events = Arc::new(Events::default());
+        let store = Store::open(d, None).unwrap();
+        let h = Hub::new(store, d.to_path_buf(), events.clone(), None).unwrap();
+        h.st.lock_ok().settings.sos_merge_s = 0;
+        h.st.lock_ok().settings.sos_per_min = 10_000;
+        h.handset_add("Truck 1").unwrap();
+        let (truck, _) = h.handset_issue("Truck 1").unwrap();
+        let connect = |who: Who| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (h.connect(who, tx).unwrap().0, rx)
+        };
+        let truck = connect(h.handset_who(&truck));
+        let ann = connect(crate::http::who_of(&ann()));
+        (h, events, truck, ann)
+    }
+
+    /// The alerts told since the last look: each one's count, and whether it was sent again
+    /// by itself.
+    fn alerts(rx: &mut Told) -> Vec<(u64, bool)> {
+        let mut out = Vec::new();
+        while let Ok(o) = rx.try_recv() {
+            if let Out::Json(v) = o
+                && v["t"] == "sos"
+            {
+                let count = v["sos"]["count"].as_u64().unwrap();
+                out.push((count, v["realert"] == true));
+            }
+        }
+        out
+    }
+
+    /// An SOS nobody acknowledges is sent to dispatch again every `sos_realert_s`, and at
+    /// each press past `sos_merge_s`; not once it is acknowledged, nor with 0.
+    #[test]
+    fn an_sos_is_sent_again_until_acknowledged() {
+        let d = idn_common::testing::TempDir::new("voice-sos-again");
+        let (h, events, (truck, _truck_rx), (ann, mut rx)) = hub(d.path());
+        h.st.lock_ok().settings.sos_realert_s = 30;
+        let id = h.sos(truck, None, "help").unwrap();
+        assert_eq!(alerts(&mut rx), [(1, false)]);
+        h.tick();
+        assert!(alerts(&mut rx).is_empty(), "too soon");
+        // Sent last 31 s ago.
+        let long_ago = || {
+            let mut st = h.st.lock_ok();
+            let a = st.alerts.get_mut(&id).unwrap();
+            a.sent = Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
+        };
+        long_ago();
+        h.tick();
+        assert_eq!(alerts(&mut rx), [(1, true)]);
+        h.tick();
+        assert!(alerts(&mut rx).is_empty(), "its time starts again");
+        idn_common::testing::wait_for("the event", Duration::from_secs(10), || {
+            let all = events.0.lock_ok();
+            all.iter()
+                .any(|e| e["event"] == "sos_realert" && e["id"].as_u64() == Some(id))
+        });
+        // Pressed again: the same alert, told at once.
+        assert_eq!(h.sos(truck, None, "").unwrap(), id);
+        assert_eq!(alerts(&mut rx), [(2, false)]);
+        // 0: never by itself.
+        h.st.lock_ok().settings.sos_realert_s = 0;
+        long_ago();
+        h.tick();
+        assert!(alerts(&mut rx).is_empty());
+        h.st.lock_ok().settings.sos_realert_s = 30;
+        h.sos_ack(id, "ann", Some(ann)).unwrap();
+        h.tick();
+        assert!(alerts(&mut rx).is_empty());
+        assert!(h.sos_list().is_empty());
+    }
+
+    /// Pressed and acknowledged in a loop, dispatch is told so many times a minute and no
+    /// more; the last press, not acknowledged, is told once the minute has room, and
+    /// another's comes at once.
+    #[test]
+    fn an_sos_in_a_loop_does_not_flood_dispatch() {
+        let d = idn_common::testing::TempDir::new("voice-sos-loop");
+        let (h, _events, (truck, _truck_rx), (ann, mut rx)) = hub(d.path());
+        h.st.lock_ok().settings.sos_per_min = 10;
+        let mut last = 0;
+        for i in 0..100 {
+            last = h.sos(truck, None, "").unwrap();
+            if i < 99 {
+                h.sos_ack(last, "ann", Some(ann)).unwrap();
+            }
+        }
+        assert_eq!(alerts(&mut rx).len(), 10);
+        h.tick();
+        assert!(alerts(&mut rx).is_empty());
+        assert_eq!(h.sos_list().len(), 1, "it is there all the same");
+        // Another handset's first press.
+        h.handset_add("Truck 2").unwrap();
+        let (two, _) = h.handset_issue("Truck 2").unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let two = h.connect(h.handset_who(&two), tx).unwrap().0;
+        h.sos(two, None, "").unwrap();
+        assert_eq!(alerts(&mut rx), [(1, false)]);
+        // The minute over.
+        h.st.lock_ok().sos_told.clear();
+        h.tick();
+        assert_eq!(alerts(&mut rx), [(1, false)]);
+        // Pressed again and again while it is open: told, then counted alone.
+        for _ in 0..50 {
+            assert_eq!(h.sos(truck, None, "").unwrap(), last);
+        }
+        assert_eq!(alerts(&mut rx).len(), 9);
+        h.finish_recordings();
+        let (kept, _) = h.store.open_sos(0).unwrap();
+        assert_eq!(kept.iter().map(|r| r.count).max(), Some(51));
+    }
+
+    /// A press and an acknowledgement at the same moment: whoever follows the events is
+    /// never told of the alert after it was acknowledged, and none opens again at the next
+    /// start.
+    #[test]
+    fn no_event_of_an_alert_comes_after_its_acknowledgement() {
+        let d = idn_common::testing::TempDir::new("voice-sos-order");
+        let (h, events, (truck, _truck_rx), (_ann, _rx)) = hub(d.path());
+        for _ in 0..100 {
+            let id = h.sos(truck, None, "").unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| h.sos(truck, None, "").unwrap());
+                s.spawn(|| h.sos_ack(id, "ann", None).unwrap());
+            });
+            // (The press came second: an alert of its own.)
+            for a in h.sos_list() {
+                h.sos_ack(a["id"].as_u64().unwrap(), "ann", None).unwrap();
+            }
+        }
+        let last = h.sos(truck, None, "").unwrap();
+        h.sos_ack(last, "ann", None).unwrap();
+        let acknowledged = |all: &[Value], id: u64| {
+            all.iter()
+                .position(|e| e["event"] == "sos_ack" && e["id"].as_u64() == Some(id))
+        };
+        idn_common::testing::wait_for("the last event", Duration::from_secs(10), || {
+            acknowledged(&events.0.lock_ok(), last).is_some()
+        });
+        let all = events.0.lock_ok();
+        for (i, e) in all.iter().enumerate().filter(|(_, e)| e["event"] == "sos") {
+            let ack = acknowledged(&all, e["id"].as_u64().unwrap());
+            assert!(ack.is_none_or(|a| a > i), "{e} after its acknowledgement");
+        }
+        h.store.flush().unwrap();
+        assert!(h.store.open_sos(0).unwrap().0.is_empty());
     }
 }

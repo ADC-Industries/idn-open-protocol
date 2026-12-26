@@ -55,12 +55,7 @@ pub(super) async fn stream(
                 // Stopping meanwhile: told so, then closed.
                 let mut socket = socket;
                 let _ = socket
-                    .send(Message::Text(
-                        serde_json::json!({ "msg": "closing",
-                            "reason": "the Site Manager is stopping" })
-                        .to_string()
-                        .into(),
-                    ))
+                    .send(Message::Text(app.sm.stream_closing().to_string().into()))
                     .await;
                 let _ = socket.send(Message::Close(None)).await;
                 return;
@@ -119,9 +114,7 @@ async fn stream_socket(
         }
         tokio::select! {
             _ = &mut replaced => {
-                let _ = send(&mut tx, &serde_json::json!({ "msg": "closing",
-                    "reason": "another stream took over, or the Site Manager is stopping" }))
-                    .await;
+                let _ = send(&mut tx, &app.sm.stream_closing()).await;
                 let _ = tx.close().await;
                 return Ok(());
             }

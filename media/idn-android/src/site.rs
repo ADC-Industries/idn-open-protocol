@@ -48,6 +48,12 @@ const HEALTH_EVERY: Duration = Duration::from_secs(60);
 /// A trust connection down this long while the link is up: the device counts as off its
 /// site's network.
 const LAN_GONE: Duration = Duration::from_secs(20);
+/// A trust connection down this long while the link is up: its site is looked for on the
+/// LAN again, at another address.
+const LAN_LOST: Duration = Duration::from_secs(60);
+/// The files the site sent are looked over this often: one that isn't in the media cache
+/// is put there.
+const FILES_EVERY: Duration = Duration::from_secs(60);
 /// Events kept for the app at most.
 const MAX_EVENTS: usize = 64;
 
@@ -60,6 +66,8 @@ pub struct Site {
     link: LinkClient,
     store: Arc<Store>,
     enrollment: Mutex<Option<Arc<Enrollment>>>,
+    /// The Discovery Server it goes to (`address:port`).
+    server: Mutex<String>,
     /// The site held from the slot's files alone (no trust connection: off site), for
     /// `link/1` with the site's certificates on a direct path (idn-link.md §L.4.6). Never
     /// the device's membership for tokens or the LAN port: its options aren't kept.
@@ -75,6 +83,9 @@ pub struct Site {
     /// The display's own part of the report (its state and figures).
     display: Box<dyn Fn() -> Option<Element> + Send + Sync>,
     stop: AtomicBool,
+    /// The site revoked this device, and it let go of it ([`Site::let_go`]): what the state
+    /// says until it joins again or leaves.
+    revoked: AtomicBool,
     /// One trust connection started at a time (the agent's LAN adoption and the app's
     /// join could both start one).
     starting: Mutex<()>,
@@ -96,6 +107,7 @@ impl Site {
         let store = Arc::new(Store {
             slot: Standalone::open(state)?,
             on_crl: Mutex::new(None),
+            revoked: AtomicBool::new(false),
         });
         let link = LinkClient::start(LinkConfig {
             state_dir: state.to_owned(),
@@ -118,6 +130,7 @@ impl Site {
             link,
             store,
             enrollment: Mutex::new(None),
+            server: Mutex::new(String::new()),
             files_member: Mutex::new(None),
             on_lan: AtomicBool::new(false),
             lan_down_since: Mutex::new(None),
@@ -126,6 +139,7 @@ impl Site {
             health: Mutex::new(Vec::new()),
             display,
             stop: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
             starting: Mutex::new(()),
             thread: Mutex::new(None),
         });
@@ -271,7 +285,7 @@ impl Site {
     /// The files-only membership started or closed as the device's site is held: only
     /// while there's a slot and no trust connection.
     fn follow_files_member(&self, lan: bool) {
-        let want = !lan && self.slot().join("device.crt").exists() && self.slot_ca().is_some();
+        let want = !lan && self.holds_site();
         let mut m = self.files_member.lock_ok();
         if !want {
             if let Some(e) = m.take() {
@@ -284,11 +298,11 @@ impl Site {
         if m.is_some() {
             return;
         }
-        let slot = self.slot();
-        let key = slot.join("device.key");
-        if !key.exists() && std::fs::copy(self.state.join("device.key"), &key).is_err() {
+        if let Err(e) = self.slot_key() {
+            idn_open_protocol::log::log(&format!("site: the slot's key: {e}"));
             return;
         }
+        let slot = self.slot();
         // (No server: the membership is its files, no connection to an authority.)
         match Enrollment::start(EnrollmentConfig {
             discovery_server: String::new(),
@@ -341,6 +355,7 @@ impl Site {
     /// approval).
     pub fn join_token(&self, token: &str) -> io::Result<()> {
         let st = self.link.enrol(token.trim())?;
+        self.revoked.store(false, Ordering::Relaxed);
         self.event(SiteEvent::JoinedByToken { link: json!(st) });
         Ok(())
     }
@@ -359,13 +374,61 @@ impl Site {
         }
         let r = self.link.leave();
         let _ = std::fs::remove_dir_all(self.slot());
+        self.revoked.store(false, Ordering::Relaxed);
         self.event(SiteEvent::Left);
         r
     }
 
+    /// The site revoked this device, as its link or its trust connection was told or the
+    /// site's revocation list says: the device holds no site from now on (a restart
+    /// doesn't join it again), and the app is told once. (It went on asking the site for
+    /// ever.)
+    fn let_go(&self, st: &mut RunState) {
+        let _one = self.starting.lock_ok();
+        // (Started again for a site joined since: [`Self::follow_files_member`].)
+        if let Some(e) = self.files_member.lock_ok().take() {
+            e.close();
+        }
+        // (Joined again meanwhile: that membership stays.)
+        if self.holds_site() {
+            return;
+        }
+        let mut told = false;
+        if let Some(e) = self.enrollment.lock_ok().take() {
+            // (Told on the LAN too, and the app with it.)
+            told = e.state() == TrustState::Revoked && st.last_trust == Some(TrustState::Revoked);
+            e.close();
+        }
+        if let Err(e) = self.store.slot.clear_without_certificate() {
+            idn_open_protocol::log::log(&format!("site: what is left of the last site: {e}"));
+        }
+        st.last_trust = None;
+        self.revoked.store(true, Ordering::Relaxed);
+        if !told {
+            self.event(SiteEvent::Trust(trust_json(&TrustState::Revoked)));
+        }
+    }
+
+    /// Whether the site revoked this device, as told since the last look.
+    fn was_revoked(&self) -> bool {
+        let by_list = self
+            .files_member()
+            .is_some_and(|e| e.state() == TrustState::Revoked);
+        self.store.revoked.swap(false, Ordering::Relaxed) || by_list
+    }
+
+    /// Whether the slot holds a site: its CA and this device's certificate from it.
+    fn holds_site(&self) -> bool {
+        self.slot().join("device.crt").exists() && self.slot_ca().is_some()
+    }
+
     /// Where the device stands: its trust state, the link's status.
     pub fn state(&self) -> Json {
-        let trust = self.enrollment().map(|e| e.state());
+        let let_go = self.revoked.load(Ordering::Relaxed);
+        let trust = self
+            .enrollment()
+            .map(|e| e.state())
+            .or_else(|| let_go.then_some(TrustState::Revoked));
         json!({
             "trust": trust.as_ref().map(trust_json).unwrap_or(json!({"state": "none"})),
             "link": self.link.status(),
@@ -451,23 +514,85 @@ impl Site {
                 })?
             }
         };
-        // The slot shares the device's one key (the link's).
-        let slot = self.slot();
-        std::fs::create_dir_all(&slot)?;
-        let key = slot.join("device.key");
-        if !key.exists() {
-            std::fs::copy(self.state.join("device.key"), &key)?;
-        }
+        self.enrol_at(server)
+    }
+
+    /// The trust connection to `server` started and held as the device's. (Called with
+    /// `starting` held and none there.)
+    fn enrol_at(&self, server: String) -> io::Result<Arc<Enrollment>> {
+        self.slot_key()?;
         let e = Enrollment::start(EnrollmentConfig {
-            discovery_server: server,
-            state_dir: slot,
+            discovery_server: server.clone(),
+            state_dir: self.slot(),
             name: format!("{} (Display)", self.name),
             role: DeviceRole::Input,
             passphrase: None,
         })?;
         idn_web::lan::use_membership(&e);
+        *self.server.lock_ok() = server;
         *self.enrollment.lock_ok() = Some(e.clone());
+        self.revoked.store(false, Ordering::Relaxed);
         Ok(e)
+    }
+
+    /// The device's one key (the link's) put in the slot, whole: one that differs there is
+    /// what a copy cut short left (a full disk, the power gone), and the membership never
+    /// started with it.
+    fn slot_key(&self) -> io::Result<()> {
+        let slot = self.slot();
+        std::fs::create_dir_all(&slot)?;
+        let key = std::fs::read(self.state.join("device.key"))?;
+        let to = slot.join("device.key");
+        if std::fs::read(&to).ok().as_deref() != Some(key.as_slice()) {
+            idn_common::fsutil::write_private(&to, &key)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the site is to be looked for at another address: member `e`'s connection
+    /// down for [`LAN_LOST`] with the link up, and the address not the app's own choice.
+    /// Never while a join waits for a code or an approval (that isn't `enrolled`).
+    fn lan_lost(&self, e: &Enrollment, now: Instant) -> bool {
+        self.discovery.is_none()
+            && matches!(e.state(), TrustState::Enrolled { connected: false })
+            && self
+                .lan_down_since
+                .lock_ok()
+                .is_some_and(|t| now.duration_since(t) >= LAN_LOST)
+            && self.link.status().connected
+    }
+
+    /// The device's site looked for on the LAN: at another address than `old` goes to, the
+    /// trust connection is made there, in place of `old`. (It went on asking the old
+    /// address until the app was started again.)
+    fn follow_server(&self, old: &Arc<Enrollment>) -> io::Result<()> {
+        let Some(mine) = self.slot_ca() else {
+            return Ok(());
+        };
+        let sites = find_sites(FIND_FOR);
+        let Some(server) = moved_to(
+            sites.iter().map(|s| (s.ca.as_str(), s.server())),
+            &mine,
+            &self.server.lock_ok(),
+        ) else {
+            return Ok(());
+        };
+        let _one = self.starting.lock_ok();
+        // (As it was before the search: not left, joined again or stopped meanwhile.)
+        let same = self.enrollment().is_some_and(|e| Arc::ptr_eq(&e, old));
+        if !same
+            || self.stop.load(Ordering::Relaxed)
+            || self.slot_ca().as_ref() != Some(&mine)
+            || !matches!(old.state(), TrustState::Enrolled { connected: false })
+        {
+            return Ok(());
+        }
+        idn_open_protocol::log::log(&format!("site: its Site Manager is at {server} now"));
+        *self.enrollment.lock_ok() = None;
+        old.close();
+        self.enrol_at(server)?;
+        *self.lan_down_since.lock_ok() = None;
+        Ok(())
     }
 
     /// The site CA's id of the slot, if the device holds a site.
@@ -475,24 +600,46 @@ impl Site {
         ca_id(&std::fs::read(self.slot().join("ca.crt")).ok()?)
     }
 
-    /// One turn of the agent: the trust connection taken up, its state told, node
-    /// settings answered, the report, health, files.
+    /// One turn of the agent: files, the trust connection taken up, its state told, node
+    /// settings answered, the report, health.
     fn step(&self, st: &mut RunState) {
         let now = Instant::now();
+        // (Before the search for the site, which takes seconds.)
+        self.take_files(&mut st.files, now);
+        if self.was_revoked() {
+            self.let_go(st);
+        }
         let e = self.enrollment();
         // A site held without its trust connection: looked for on the LAN (off-site, or
-        // the Site Manager not on this network: the link only).
-        if e.is_none() && self.slot_ca().is_some() && now >= st.adopt_at {
+        // the Site Manager not on this network: the link only). (Never one without its
+        // certificate: that site revoked this device, and it asked to join it again.)
+        if e.is_none() && self.holds_site() && now >= st.adopt_at {
             st.adopt_at = now + ADOPT_EVERY;
             let _ = self.start_lan_as(None, true);
         }
         self.follow_lan(e.as_ref(), now);
+        if let Some(e) = &e
+            && now >= st.adopt_at
+            && self.lan_lost(e, now)
+        {
+            st.adopt_at = now + ADOPT_EVERY;
+            if let Err(e) = self.follow_server(e) {
+                idn_open_protocol::log::log(&format!("site: its new address: {e}"));
+            }
+            // (The next turn goes on with the connection there is now.)
+            return;
+        }
         self.follow_files_member(self.on_lan());
         if let Some(e) = &e {
             let ts = e.state();
             if st.last_trust.as_ref() != Some(&ts) {
                 self.event(SiteEvent::Trust(trust_json(&ts)));
                 st.last_trust = Some(ts.clone());
+            }
+            // (Told so on the LAN: the same.)
+            if ts == TrustState::Revoked {
+                self.let_go(st);
+                return;
             }
             if matches!(ts, TrustState::Enrolled { connected: true }) {
                 while let Some(m) = e.next_node_set(Duration::ZERO) {
@@ -540,54 +687,78 @@ impl Site {
             }
             *self.health.lock_ok() = h;
         }
-        let files = st.files.get_or_insert_with(|| self.link.files().events());
-        let mut got = Vec::new();
+    }
+
+    /// The files the Site Manager sent put in the media cache: each as it arrives, and at
+    /// the start and every [`FILES_EVERY`] those that aren't there. (One that came before
+    /// this listened, or with the disk full, or just before the app was ended, never got
+    /// there, though the site had been told it arrived.)
+    fn take_files(&self, st: &mut Files, now: Instant) {
+        let Some(cache) = &self.cache else { return };
+        let events = st.events.get_or_insert_with(|| self.link.files().events());
         let mut lagged = false;
         loop {
-            match files.try_recv() {
-                Ok(f) => got.push(f),
+            match events.try_recv() {
+                Ok(f) => self.take_file(cache, &f, &mut st.failed),
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => lagged = true,
                 Err(_) => break,
             }
         }
-        if lagged {
-            // Events missed: every file held, those not in the cache yet.
-            got = self.link.files().list();
+        // (Events missed: looked over at once.)
+        if !lagged
+            && st
+                .looked
+                .is_some_and(|t| now.duration_since(t) < FILES_EVERY)
+        {
+            return;
         }
-        for f in got {
-            if st.taken.insert(f.id.clone()) || !lagged {
-                self.take_file(&f.id, &f.name);
+        st.looked = Some(now);
+        // The newest of each name (the list is oldest first).
+        let newest: std::collections::BTreeMap<_, _> = self
+            .link
+            .files()
+            .list()
+            .into_iter()
+            .filter_map(|f| Some((cache_name(&f.name)?, f)))
+            .collect();
+        for (name, f) in newest {
+            let Some((path, _)) = self.link.files().get(&f.id) else {
+                continue;
+            };
+            if missing(&path, f.time_ms, &cache.join(name)) {
+                self.take_file(cache, &f, &mut st.failed);
             }
         }
     }
 
     /// A file the Site Manager sent: put in the media cache under its name (the newest
-    /// of a name wins), where the display's logo and slideshow are found.
-    fn take_file(&self, id: &str, name: &str) {
-        let (Some(cache), Some((path, _))) = (&self.cache, self.link.files().get(id)) else {
+    /// of a name wins), where the display's logo and slideshow are found. One that can't be
+    /// is tried again when the files are next looked over; the app is told once (`failed`:
+    /// those it was told of).
+    fn take_file(
+        &self,
+        cache: &Path,
+        f: &idn_link::files::FileInfo,
+        failed: &mut std::collections::HashSet<String>,
+    ) {
+        let (Some(file), Some((path, _))) = (cache_name(&f.name), self.link.files().get(&f.id))
+        else {
             return;
         };
-        let name = Path::new(name);
-        let Some(file) = name.file_name().filter(|_| {
-            name.components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-        }) else {
-            return;
-        };
-        let to = cache.join(file);
-        let tmp = cache.join(format!(".{id}.part"));
-        let r = std::fs::hard_link(&path, &tmp)
-            .or_else(|_| std::fs::copy(&path, &tmp).map(|_| ()))
-            .and_then(|()| std::fs::rename(&tmp, &to));
-        match r {
-            Ok(()) => self.event(SiteEvent::File {
-                id: id.to_owned(),
-                name: file.to_string_lossy().into_owned(),
-                path: to,
-            }),
+        let to = cache.join(&file);
+        match put_in(&path, &cache.join(format!(".{}.part", f.id)), &to) {
+            Ok(()) => {
+                failed.remove(&f.id);
+                self.event(SiteEvent::File {
+                    id: f.id.clone(),
+                    name: file,
+                    path: to,
+                });
+            }
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                self.event(SiteEvent::FileError(format!("{}: {e}", to.display())));
+                if failed.insert(f.id.clone()) {
+                    self.event(SiteEvent::FileError(format!("{}: {e}", to.display())));
+                }
             }
         }
     }
@@ -672,6 +843,9 @@ struct Store {
     slot: Standalone,
     /// Called after a newer revocation list is written.
     on_crl: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// The site revoked this device: its slot is gone, and the rest follows at the agent's
+    /// next turn ([`Site::let_go`]).
+    revoked: AtomicBool,
 }
 
 impl SiteStore for Store {
@@ -704,6 +878,14 @@ impl SiteStore for Store {
         self.slot.keep_urls(slot, urls);
     }
 
+    fn revoked(&self, site: &LinkSite) {
+        self.slot.revoked(site);
+        // (Not said of a certificate from before a new join.)
+        if matches!(self.slot.active_checked(), Ok(None)) {
+            self.revoked.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn set_on_leave(&self, f: OnLeave) {
         self.slot.set_on_leave(f);
     }
@@ -711,6 +893,91 @@ impl SiteStore for Store {
     fn leave(&self) -> io::Result<()> {
         self.slot.leave()
     }
+}
+
+/// The address of the site with the CA `mine` among `sites` (each its CA and its address),
+/// when none of them is at `now`: it moved there.
+fn moved_to<'a>(
+    sites: impl Iterator<Item = (&'a str, String)>,
+    mine: &str,
+    now: &str,
+) -> Option<String> {
+    let at: Vec<String> = sites
+        .filter(|(ca, _)| *ca == mine)
+        .map(|(_, server)| server)
+        .collect();
+    if at.iter().any(|s| s == now) {
+        return None;
+    }
+    at.into_iter().next()
+}
+
+/// The name a file sent as `name` has in the media cache: none for one with a path that
+/// leads anywhere else.
+fn cache_name(name: &str) -> Option<String> {
+    let name = Path::new(name);
+    let file = name.file_name().filter(|_| {
+        name.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    })?;
+    Some(file.to_string_lossy().into_owned())
+}
+
+/// Whether the file received at `from` (whole at `time_ms`, Unix ms) is still to be put at
+/// `to`: nothing is there, or an older file. A newer one is this file's copy, or one the app
+/// put there since, which stays.
+fn missing(from: &Path, time_ms: i64, to: &Path) -> bool {
+    let Ok(there) = std::fs::metadata(to) else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // (The same file under two names: a hard link has the time it was received.)
+        if std::fs::metadata(from).is_ok_and(|f| f.ino() == there.ino() && f.dev() == there.dev()) {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = from;
+    there
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|t| (t.as_millis() as i64) < time_ms)
+}
+
+/// The file at `from` put at `to` in one step, by way of `tmp`: linked, or copied where
+/// links aren't possible.
+fn put_in(from: &Path, tmp: &Path, to: &Path) -> io::Result<()> {
+    // (Android empties an app's cache folder when it needs the room.)
+    if let Some(folder) = to.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    // (One left by a run cut short may be a link to `from`: copied over, that emptied the
+    // file received.)
+    match std::fs::remove_file(tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let r = std::fs::hard_link(from, tmp)
+        .or_else(|_| std::fs::copy(from, tmp).map(|_| ()))
+        .and_then(|()| std::fs::rename(tmp, to));
+    if r.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    r
+}
+
+/// The files the site sent, as the agent follows them.
+#[derive(Default)]
+struct Files {
+    /// Each as it arrives.
+    events: Option<tokio::sync::broadcast::Receiver<idn_link::files::FileInfo>>,
+    /// When they were last looked over.
+    looked: Option<Instant>,
+    /// Those the app was told can't be stored (by id).
+    failed: std::collections::HashSet<String>,
 }
 
 /// What the agent keeps between turns.
@@ -721,9 +988,7 @@ struct RunState {
     last_report: String,
     health_at: Option<Instant>,
     cpu: idn_common::machine::CpuUse,
-    files: Option<tokio::sync::broadcast::Receiver<idn_link::files::FileInfo>>,
-    /// The files put in the cache (by id).
-    taken: std::collections::HashSet<String>,
+    files: Files,
 }
 
 /// The app's values from JSON, `[{"name", "value", "time_ms", "quality"}]` (a Node's
@@ -764,8 +1029,7 @@ fn run(site: std::sync::Weak<Site>) {
         last_report: String::new(),
         health_at: None,
         cpu: idn_common::machine::CpuUse::new(),
-        files: None,
-        taken: Default::default(),
+        files: Files::default(),
     };
     loop {
         {
@@ -844,6 +1108,57 @@ mod tests {
             r.child("service").and_then(|x| x.attr("id")),
             Some("display")
         );
+        s.stop();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A site that revoked the device is let go of: the app is told once, the state says so,
+    /// and a restart doesn't take the site up again. (It was asked for ever.)
+    #[test]
+    fn a_site_that_revoked_the_device_is_let_go() {
+        use idn_open_protocol::trust::pki::{Ca, KeyFile};
+        let d = std::env::temp_dir().join(format!("idn-site-revoked-{}", std::process::id()));
+        let s = site(&d);
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let (cert, _) = ca.issue(&s.store.key().spki(), "Lobby", "input").unwrap();
+        s.store
+            .join(&Joined {
+                ca: ca.cert_der(),
+                cert,
+                crl: Vec::new(),
+                urls: vec!["ws://127.0.0.1:1/l".into()],
+                name: "Lobby".into(),
+                name_given: true,
+                site_name: None,
+                tags: Default::default(),
+            })
+            .unwrap();
+        let held = s.store.active().expect("the site");
+        // (The agent takes the site up on the LAN too.)
+        let until = |what: &str, ok: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < end, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until("a trust connection", &|| s.enrollment().is_some());
+        s.store.revoked(&held);
+        until("let go", &|| s.state()["trust"]["state"] == "revoked");
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(s.enrollment().is_none() && s.files_member().is_none());
+        assert!(!s.slot().exists());
+        let told = std::iter::from_fn(|| s.next_event())
+            .filter(|e| e["trust"]["state"] == "revoked")
+            .count();
+        assert_eq!(told, 1);
+        s.stop();
+        s.link.close_outbox();
+        drop(s);
+        let s = site(&d);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(s.enrollment().is_none());
+        assert_eq!(s.state()["trust"]["state"], "none");
         s.stop();
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -973,6 +1288,68 @@ mod tests {
         assert_ne!(steady(&a), steady(&report("63", "5", "60", "stopped")));
         // (Only for comparing: the report sent keeps them.)
         assert_eq!(a.attr("uptime_s"), Some("61"));
+    }
+
+    /// The site's address is another one only when it answers there and not where it was.
+    #[test]
+    fn a_site_moved_is_the_one_with_its_ca() {
+        let sites = |list: &[(&'static str, &str)]| {
+            let own: Vec<_> = list.iter().map(|(ca, at)| (*ca, at.to_string())).collect();
+            moved_to(own.into_iter(), "aa", "10.0.0.5:5959")
+        };
+        assert_eq!(sites(&[]), None);
+        assert_eq!(sites(&[("bb", "10.0.0.9:5959")]), None);
+        assert_eq!(
+            sites(&[("bb", "10.0.0.9:5959"), ("aa", "10.0.0.8:5959")]).as_deref(),
+            Some("10.0.0.8:5959")
+        );
+        let both = [("aa", "10.0.0.8:5959"), ("aa", "10.0.0.5:5959")];
+        assert_eq!(sites(&both), None);
+    }
+
+    /// A file goes into the cache whole, also over what a run cut short left there: a link
+    /// to the file received, which stays as it is.
+    #[test]
+    fn a_leftover_part_doesnt_empty_the_file_received() {
+        let d = idn_common::testing::TempDir::new("android-part");
+        let (from, tmp, to) = (d.join("in"), d.join(".1.part"), d.join("logo.png"));
+        std::fs::write(&from, b"picture").unwrap();
+        std::fs::hard_link(&from, &tmp).unwrap();
+        put_in(&from, &tmp, &to).unwrap();
+        assert_eq!(std::fs::read(&from).unwrap(), b"picture");
+        assert_eq!(std::fs::read(&to).unwrap(), b"picture");
+        assert!(!tmp.exists());
+    }
+
+    /// A file received is missing from the cache while nothing, or an older file, is there;
+    /// a newer one is the app's own.
+    #[test]
+    fn a_file_not_in_the_cache_is_missing() {
+        let d = idn_common::testing::TempDir::new("android-missing");
+        let (from, to) = (d.join("in"), d.join("logo.png"));
+        std::fs::write(&from, b"picture").unwrap();
+        let now = idn_link::wire::now_ms();
+        assert!(missing(&from, now, &to));
+        std::fs::write(&to, b"another").unwrap();
+        assert!(!missing(&from, now - 60_000, &to), "put there since");
+        assert!(missing(&from, now + 60_000, &to), "the one before it");
+        assert_eq!(cache_name("logo.png").as_deref(), Some("logo.png"));
+        assert_eq!(cache_name("../logo.png"), None);
+    }
+
+    /// A key cut short in the slot is the device's again.
+    #[test]
+    fn a_short_key_in_the_slot_is_written_again() {
+        let d = idn_common::testing::TempDir::new("android-key");
+        let s = site(&d);
+        let key = std::fs::read(d.join("device.key")).unwrap();
+        s.slot_key().unwrap();
+        let in_slot = s.slot().join("device.key");
+        assert_eq!(std::fs::read(&in_slot).unwrap(), key);
+        std::fs::write(&in_slot, &key[..key.len() / 2]).unwrap();
+        s.slot_key().unwrap();
+        assert_eq!(std::fs::read(&in_slot).unwrap(), key);
+        s.stop();
     }
 
     #[test]

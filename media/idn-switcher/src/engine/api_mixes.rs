@@ -56,10 +56,9 @@ impl Switcher {
         if sh.state.lock_ok().mixes.len() >= MIXES {
             return Err(bad(&format!("at most {MIXES} mixes")));
         }
-        let out = Output::new(
-            &sh.outs.publisher,
-            fed_output_config(name, &sh.cfg.out_codec),
-        )?;
+        // (Held until it is in the list.)
+        let publisher = sh.outs.publisher.lock_ok();
+        let out = Output::new(&publisher, fed_output_config(name, &sh.cfg.out_codec))?;
         out.set_frame_rate(sh.cfg.fps);
         let mut s = sh.state.lock_ok();
         // Checked again: another mix may have been added while the output started.
@@ -74,6 +73,7 @@ impl Switcher {
             .find(|k| !s.mixes.values().any(|m| m.slot == *k))
             .unwrap_or(0);
         sh.outs.mix_outs.lock_ok().insert(id, Arc::new(out));
+        drop(publisher);
         let (program, preview) = (s.program, s.preview);
         s.mixes.insert(
             id,
@@ -89,6 +89,7 @@ impl Switcher {
                 position: 0.0,
                 running: false,
                 follow,
+                dropped: Default::default(),
             },
         );
         bump(&mut s, &sh.changed);

@@ -6,6 +6,8 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use idn_open_protocol::audio::{LaneConfig, Mixer};
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 pub use idn_open_protocol::audio::Lane;
 /// Counters and the drift correction, from [`Playback::stats`] and [`Lane::stats`].
@@ -136,6 +138,7 @@ impl Playback {
     /// Opens the device and starts; sound starts once [`push`](Self::push) has filled the
     /// buffer to its target.
     pub fn start(cfg: &PlaybackConfig) -> io::Result<Playback> {
+        crate::said::ready();
         let device = crate::find_device(cfg.device.as_deref(), false)?;
         let default = device.default_output_config().map_err(crate::cpal_err)?;
         let (dev_rate, dev_ch) =
@@ -175,6 +178,13 @@ impl Playback {
                         .as_deref(),
                     mixer.clone(),
                     want,
+                    {
+                        let (mixer, health) = (mixer.clone(), health.clone());
+                        move |why| {
+                            mixer.note_error();
+                            health.error(why);
+                        }
+                    },
                 )
             });
             match low {
@@ -209,30 +219,35 @@ impl Playback {
                 sample_rate: dev_rate,
                 buffer_size: size,
             };
-            let err_mixer = mixer.clone();
-            let err_health = health.clone();
+            let timing = Arc::new(Timing::default());
             let frames = match size {
                 cpal::BufferSize::Fixed(n) => Some(n),
                 cpal::BufferSize::Default => None,
             };
-            // The first error said, then at most one line every 10 s with the count: a
-            // device that can't keep its buffer (snd-aloop at 128 frames: about 30 a
-            // second) would otherwise fill the log.
-            let mut said =
-                idn_open_protocol::log::Throttle::new(std::time::Duration::from_secs(10));
+            // Counted here, on the stream's own thread; its words into the health and the
+            // log on another ([`crate::said`]).
+            let hint = frames.map_or(String::new(), |n| {
+                format!(
+                    " (a {n}-frame device buffer: if these keep coming, a larger --device-buffer)"
+                )
+            });
+            let (err_mixer, err_health) = (mixer.clone(), health.clone());
+            let faults = crate::said::Faults::new(
+                "audio playback",
+                (frames, dev_rate),
+                hint,
+                timing.clone(),
+                move |e| err_health.error_of(e),
+            );
             let on_err = move |e: cpal::Error| {
                 err_mixer.note_error();
-                err_health.error_of(&e);
-                let hint = frames.map_or(String::new(), |n| {
-                    format!(" (a {n}-frame device buffer: if these keep coming, a larger --device-buffer)")
-                });
-                said.log(&format!("audio playback: {e}{hint}"), "errors");
+                faults.tell(e);
             };
             let r = match fmt {
-                cpal::SampleFormat::I16 => build::<i16>(&device, config, &mixer, on_err),
-                cpal::SampleFormat::I32 => build::<i32>(&device, config, &mixer, on_err),
-                cpal::SampleFormat::U16 => build::<u16>(&device, config, &mixer, on_err),
-                _ => build::<f32>(&device, config, &mixer, on_err),
+                cpal::SampleFormat::I16 => build::<i16>(&device, config, &mixer, &timing, on_err),
+                cpal::SampleFormat::I32 => build::<i32>(&device, config, &mixer, &timing, on_err),
+                cpal::SampleFormat::U16 => build::<u16>(&device, config, &mixer, &timing, on_err),
+                _ => build::<f32>(&device, config, &mixer, &timing, on_err),
             };
             match r {
                 Ok(s) => {
@@ -248,6 +263,8 @@ impl Playback {
             }
         }
         let stream = stream.expect("built or returned");
+        // (An attempt given up on that ended later isn't this stream's end.)
+        health.clear_ended();
         stream.play().map_err(crate::cpal_err)?;
         let lane_cfg = cfg.lane();
         let main = mixer.lane(&lane_cfg);
@@ -333,14 +350,94 @@ impl Playback {
     }
 }
 
+/// The callbacks' timing since the last device error: the longest wait between two and
+/// the longest one took, for the error's line. A buffer that ran empty after a long wait
+/// had its thread kept from running; after a long callback, the mixing held it; after
+/// neither, the device ran out by itself.
+#[derive(Default)]
+pub(crate) struct Timing {
+    /// The longest time from one callback's start to the next's, µs.
+    gap_us: AtomicU64,
+    /// The longest a callback took, µs.
+    took_us: AtomicU64,
+}
+
+impl Timing {
+    /// A callback that began at `began` and ends now, the one before it at `before`.
+    fn note(&self, before: Option<Instant>, began: Instant) {
+        if let Some(b) = before {
+            let gap = began.duration_since(b).as_micros() as u64;
+            self.gap_us.fetch_max(gap, Ordering::Relaxed);
+        }
+        self.took_us
+            .fetch_max(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// The longest wait and the longest callback (µs) since the last error (or the start);
+    /// counted anew from here.
+    pub(crate) fn take(&self) -> (u64, u64) {
+        (
+            self.gap_us.swap(0, Ordering::Relaxed),
+            self.took_us.swap(0, Ordering::Relaxed),
+        )
+    }
+
+    /// For an error's line: what [`take`](Self::take) gave, beside the device buffer's
+    /// length.
+    pub(crate) fn words((gap, took): (u64, u64), frames: Option<u32>, rate: u32) -> String {
+        let (gap, took) = (gap as f64 / 1000.0, took as f64 / 1000.0);
+        let buffer = frames.map_or(String::new(), |n| {
+            format!(
+                ", the device buffer {:.1} ms",
+                n as f64 * 1000.0 / rate.max(1) as f64
+            )
+        });
+        format!(
+            " [since the last: longest wait between callbacks {gap:.1} ms, longest callback {took:.1} ms{buffer}]"
+        )
+    }
+}
+
+/// A device stream's callbacks, on the device's own thread: their [`Timing`] kept, and
+/// the thread asked to be real-time at the first (`IDN_CARD_REALTIME`): late by a few
+/// ms, a card's buffer runs empty (playing) or over (capturing).
+pub(crate) struct Called {
+    timing: Arc<Timing>,
+    last: Option<Instant>,
+}
+
+impl Called {
+    pub(crate) fn new(timing: &Arc<Timing>) -> Self {
+        Called {
+            timing: timing.clone(),
+            last: None,
+        }
+    }
+
+    /// At a callback's start; gives what [`end`](Self::end) takes.
+    pub(crate) fn begin(&mut self) -> Instant {
+        if self.last.is_none() && idn_common::switches::on("IDN_CARD_REALTIME") {
+            idn_common::rt::audio_this_thread_from_callback();
+        }
+        Instant::now()
+    }
+
+    /// At a callback's end.
+    pub(crate) fn end(&mut self, began: Instant) {
+        self.timing.note(self.last.replace(began), began);
+    }
+}
+
 /// The output stream, its callback pulling from the mixer in the device's sample format.
 fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mixer: &Arc<Mixer>,
+    timing: &Arc<Timing>,
     on_err: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error> {
     let mixer = mixer.clone();
+    let mut called = Called::new(timing);
     // The callback's own mixing buffer, so it doesn't allocate after the first block.
     let mut mix: Vec<f32> = Vec::new();
     device.build_output_stream::<T, _, _>(
@@ -348,6 +445,7 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             // How long after this callback its block is heard: lanes playing by time
             // count it in (spec/extensions/idn-clock.md §C.4).
+            let began = called.begin();
             let ts = info.timestamp();
             mixer.set_output_delay(ts.playback.duration_since(ts.callback));
             mix.resize(data.len(), 0.0);
@@ -355,6 +453,7 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
             for (d, s) in data.iter_mut().zip(&mix) {
                 *d = T::from_sample(*s);
             }
+            called.end(began);
         },
         on_err,
         None,

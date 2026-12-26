@@ -5,7 +5,8 @@
 
 use crate::receive::{Kind, Picture};
 use crate::view::{Placement, View};
-use idn_open_protocol::gpu::{self, Bind};
+use idn_common::sync::LockOk as _;
+use idn_open_protocol::gpu::{self, Bind, ErrorSlot};
 
 /// The view's part of the turned picture over the viewport (`area`: left, top, width,
 /// height of it, 0 to 1) and its turn (`turn.x`: 0, 1, 2 or 3 quarter turns clockwise),
@@ -213,6 +214,39 @@ pub struct Renderer {
     /// It is a software one (llvmpipe, WARP: wgpu's `DeviceType::Cpu`), drawing on the
     /// CPU's cores.
     pub software: bool,
+    /// The device's errors (out of memory, lost) as the drawing and as the receiver see
+    /// them: each takes its own.
+    errors: ErrorSlot,
+    errors_in: ErrorSlot,
+}
+
+/// `device`'s uncaptured errors kept, the first until taken, once for the drawing and once
+/// for the receiver, whose work is on the same device. (wgpu's own handler panics: in the
+/// receiver's thread that left the last picture standing, said to be playing.)
+fn keep_errors(device: &wgpu::Device) -> (ErrorSlot, ErrorSlot) {
+    let slots = (ErrorSlot::default(), ErrorSlot::default());
+    let (draw, input) = slots.clone();
+    device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+        for s in [&draw, &input] {
+            s.lock_ok().get_or_insert_with(|| e.to_string());
+        }
+    }));
+    slots
+}
+
+/// Why a draw didn't reach the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotDrawn {
+    pub why: String,
+    /// The window can't be seen now (covered, minimised, the screen asleep): the GPU is not
+    /// at fault, and a new process would draw no more.
+    pub unseen: bool,
+}
+
+impl NotDrawn {
+    fn failed(why: String) -> NotDrawn {
+        NotDrawn { why, unseen: false }
+    }
 }
 
 /// A texture of `size` and `format` to draw from.
@@ -284,6 +318,7 @@ impl Renderer {
                 ..Default::default()
             },
         )?;
+        let (errors, errors_in) = keep_errors(&device);
         let caps = surface.get_capabilities(&adapter);
         // Not an sRGB format: the picture's samples are already gamma-coded, and go to the
         // screen as they are.
@@ -343,6 +378,10 @@ impl Renderer {
             ..Default::default()
         });
         let nearest = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        // (Set up on a GPU that already fails: not a screen.)
+        if let Some(e) = errors.lock_ok().take() {
+            return Err(format!("the GPU: {e}"));
+        }
         Ok(Renderer {
             device,
             queue,
@@ -361,7 +400,14 @@ impl Renderer {
             view: View::default(),
             adapter: name,
             software,
+            errors,
+            errors_in,
         })
+    }
+
+    /// The GPU's errors for the receiver working on it ([`Renderer::hand_in`]).
+    pub fn errors_in(&self) -> ErrorSlot {
+        self.errors_in.clone()
     }
 
     /// This renderer's GPU, for pictures handed over GPU to GPU (§E.27).
@@ -729,8 +775,17 @@ impl Renderer {
         enc.finish()
     }
 
-    /// Draws: black, the picture (if there is one yet) placed on it, the overlay.
-    pub fn draw(&mut self) -> Result<(), String> {
+    /// Draws: black, the picture (if there is one yet) placed on it, the overlay. An error
+    /// the GPU reported since the last draw (the upload before this one, too) fails it.
+    pub fn draw(&mut self) -> Result<(), NotDrawn> {
+        let drawn = self.draw_frame();
+        match self.errors.lock_ok().take() {
+            Some(e) if drawn.is_ok() => Err(NotDrawn::failed(format!("the GPU: {e}"))),
+            _ => drawn,
+        }
+    }
+
+    fn draw_frame(&mut self) -> Result<(), NotDrawn> {
         // Outdated or lost: configured again and drawn on that at once, not left undrawn
         // (a still, the logo or the test pattern asks for no other draw,
         // and the screen stayed black).
@@ -739,14 +794,23 @@ impl Renderer {
             match self.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(f)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(f) => break f,
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                lost @ (wgpu::CurrentSurfaceTexture::Outdated
+                | wgpu::CurrentSurfaceTexture::Lost) => {
                     self.surface.configure(&self.device, &self.config);
+                    // (Twice in a row counted as drawn, and nobody tried again.)
                     if !again {
-                        return Ok(());
+                        return Err(NotDrawn::failed(format!("the screen: {lost:?}")));
                     }
                     again = false;
                 }
-                other => return Err(format!("the screen: {other:?}")),
+                unseen @ (wgpu::CurrentSurfaceTexture::Timeout
+                | wgpu::CurrentSurfaceTexture::Occluded) => {
+                    return Err(NotDrawn {
+                        why: format!("the screen: {unseen:?}"),
+                        unseen: true,
+                    });
+                }
+                other => return Err(NotDrawn::failed(format!("the screen: {other:?}"))),
             }
         };
         let view = frame.texture.create_view(&Default::default());
@@ -877,12 +941,21 @@ pub struct ThumbRead {
 
 /// How often draws that fail are logged, at most.
 const DRAW_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a screen's draws may all fail before its program ends (whoever runs it then
+/// starts it again); one that fails now and then is only tried again.
+pub const DRAW_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(10);
+/// Failures further apart than this aren't one stretch of them (no draw was asked for
+/// between, or the window couldn't be seen).
+const DRAW_GAP: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A screen's draws that fail: the first logged at once, then one line a minute with how
 /// many more (a lost GPU fails every picture's), and how long none has worked.
 pub struct DrawErrors {
     log: idn_open_protocol::log::Throttle,
     since: Option<std::time::Instant>,
+    /// The GPU's own failures (not [`NotDrawn::unseen`]) with no draw that worked between:
+    /// the first and the last.
+    failing: Option<(std::time::Instant, std::time::Instant)>,
 }
 
 impl Default for DrawErrors {
@@ -890,6 +963,7 @@ impl Default for DrawErrors {
         DrawErrors {
             log: idn_open_protocol::log::Throttle::new(DRAW_LOG_EVERY),
             since: None,
+            failing: None,
         }
     }
 }
@@ -898,15 +972,35 @@ impl DrawErrors {
     /// A draw at `now` and what came of it: `None` when it worked, else how long none has.
     pub fn drawn(
         &mut self,
-        r: &Result<(), String>,
+        r: &Result<(), NotDrawn>,
         now: std::time::Instant,
     ) -> Option<std::time::Duration> {
         let Err(e) = r else {
             self.since = None;
+            self.failing = None;
             return None;
         };
-        self.say(e);
+        self.say(&e.why);
+        if !e.unseen {
+            let first = self
+                .failing
+                .filter(|(_, last)| now.saturating_duration_since(*last) <= DRAW_GAP)
+                .map_or(now, |(first, _)| first);
+            self.failing = Some((first, now));
+        }
         Some(now.saturating_duration_since(*self.since.get_or_insert(now)))
+    }
+
+    /// The last draw didn't work: to be tried again.
+    pub fn owed(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// The GPU has drawn nothing for [`DRAW_GIVE_UP`], asked again and again: a new process
+    /// is needed (a lost device doesn't come back to this one).
+    pub fn give_up(&self) -> bool {
+        self.failing
+            .is_some_and(|(first, last)| last.saturating_duration_since(first) >= DRAW_GIVE_UP)
     }
 
     /// Whether the line was logged, not held back.
@@ -918,13 +1012,16 @@ impl DrawErrors {
 
 #[cfg(test)]
 mod tests {
-    use super::{DrawErrors, Renderer};
+    use super::{DRAW_GIVE_UP, DrawErrors, NotDrawn, Renderer};
 
     #[test]
     fn failed_draws_are_logged_once_and_timed() {
         use std::time::{Duration, Instant};
         let (mut d, t) = (DrawErrors::default(), Instant::now());
-        let bad = Err("the screen: Timeout".to_owned());
+        let bad = Err(NotDrawn {
+            why: "the screen: Timeout".into(),
+            unseen: true,
+        });
         assert_eq!(d.drawn(&bad, t), Some(Duration::ZERO));
         for k in 1..=60 {
             let at = Duration::from_millis(16) * k;
@@ -938,6 +1035,39 @@ mod tests {
             Some(Duration::ZERO)
         );
         assert!(DrawErrors::default().say("the first"));
+    }
+
+    /// A GPU that draws nothing for 10 s ends the screen's process; a window nobody sees, or
+    /// failures far apart, don't.
+    #[test]
+    fn only_a_gpu_that_keeps_failing_is_given_up() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let lost = || Err(NotDrawn::failed("the screen: Lost".into()));
+        let unseen = Err(NotDrawn {
+            why: "the screen: Occluded".into(),
+            unseen: true,
+        });
+        let give_up = DRAW_GIVE_UP.as_millis() as u64;
+        let mut d = DrawErrors::default();
+        for ms in (0..give_up).step_by(250) {
+            d.drawn(&lost(), at(ms));
+            assert!(d.owed() && !d.give_up(), "{ms} ms");
+        }
+        d.drawn(&lost(), at(give_up));
+        assert!(d.give_up());
+        // One that works: from the start again.
+        d.drawn(&Ok(()), at(give_up + 1));
+        assert!(!d.owed() && !d.give_up());
+        // Covered for a minute, a failure at each end.
+        let mut d = DrawErrors::default();
+        d.drawn(&lost(), t);
+        for s in 1..60 {
+            d.drawn(&unseen, at(s * 1000));
+        }
+        d.drawn(&lost(), at(60_000));
+        assert!(d.owed() && !d.give_up());
     }
 
     /// The shader's sums, done here, against the library's conversion (to RGBA on the

@@ -66,14 +66,14 @@ pub fn server_config(creds: &Arc<DeviceCreds>, ca_der: &[u8]) -> io::Result<rust
         .map_err(err)?
         .with_client_cert_verifier(t.clients.expect("the link asks for a certificate"))
         .with_cert_resolver(t.certs);
-    c.alpn_protocols = t.alpns;
+    c.alpn_protocols = vec![ALPN_LINK.to_vec(), ALPN_JOIN.to_vec()];
     // QUIC (quinn) wants either no early data or all of it allowed; none here.
     c.max_early_data_size = 0;
     Ok(c)
 }
 
-/// The same as the machine link's service on the site's door (idn-nat.md §NAT.6): its
-/// ALPNs, certificate and client check.
+/// The machine link's service on the site's door (idn-nat.md §NAT.6): its ALPN, and
+/// [`server_config`]'s certificate and client check.
 pub fn door_tls(creds: &Arc<DeviceCreds>, ca_der: &[u8]) -> io::Result<idn_nat::door::ServiceTls> {
     let p = provider();
     let chain = vec![
@@ -81,12 +81,22 @@ pub fn door_tls(creds: &Arc<DeviceCreds>, ca_der: &[u8]) -> io::Result<idn_nat::
         CertificateDer::from(ca_der.to_vec()),
     ];
     Ok(idn_nat::door::ServiceTls {
-        alpns: vec![ALPN_LINK.to_vec(), ALPN_JOIN.to_vec()],
+        alpns: vec![ALPN_LINK.to_vec()],
         certs: creds.key.certified(chain, &p)?,
         clients: Some(Arc::new(OptionalDevice {
             anchor: creds.anchor.clone(),
             algs: p.signature_verification_algorithms,
         })),
+    })
+}
+
+/// The joins' service on the site's door: the link's certificate, and none asked of the
+/// client (its token says who it is, inside).
+pub fn join_tls(creds: &Arc<DeviceCreds>, ca_der: &[u8]) -> io::Result<idn_nat::door::ServiceTls> {
+    Ok(idn_nat::door::ServiceTls {
+        alpns: vec![ALPN_JOIN.to_vec()],
+        clients: None,
+        ..door_tls(creds, ca_der)?
     })
 }
 
@@ -124,6 +134,15 @@ pub fn peer(anchor: &Anchor, certs: Option<&[CertificateDer<'_>]>) -> io::Result
         None => Ok(None),
         Some(c) => anchor.verify_with(c.as_ref(), true).map(Some),
     }
+}
+
+/// Whether [`peer`] refuses these certificates only because the site revoked the machine: it
+/// is told so in its hello's answer (idn-link.md §L.4), and gets nothing else.
+pub fn revoked(anchor: &Anchor, certs: Option<&[CertificateDer<'_>]>) -> bool {
+    certs.and_then(|c| c.first()).is_some_and(|c| {
+        anchor.verify_with(c.as_ref(), true).is_err()
+            && anchor.verify_with(c.as_ref(), false).is_ok()
+    })
 }
 
 /// A machine's key, stored with its certificate and the site's CA (idn-site-manager.md §SM.4.4).
@@ -166,8 +185,10 @@ impl ClientCertVerifier for OptionalDevice {
         _: &[CertificateDer<'_>],
         _: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
+        // (A revoked machine's too: [`peer`] refuses it, and it is told why. Refused in the
+        // handshake, it only saw a connection that failed, and kept its membership.)
         self.anchor
-            .verify_with(end_entity.as_ref(), true)
+            .verify_with(end_entity.as_ref(), false)
             .map(|_| ClientCertVerified::assertion())
             .map_err(|e| rustls::Error::General(e.to_string()))
     }
@@ -246,5 +267,110 @@ mod tests {
         assert_eq!(name, format!("{}.site.idn", &ca.fingerprint()[..32]));
         let other = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
         assert_ne!(site_name_of(&other.cert_der()).unwrap(), name);
+    }
+
+    /// A handshake in memory: whether `client` takes `server`.
+    fn takes(client: rustls::ClientConfig, server: rustls::ServerConfig) -> Result<(), String> {
+        let name = ServerName::try_from(SERVER_NAME).unwrap();
+        let mut c = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+        let mut s = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+        while c.is_handshaking() || s.is_handshaking() {
+            let mut to_server = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut to_server).unwrap();
+            }
+            let mut from = to_server.as_slice();
+            while !from.is_empty() {
+                s.read_tls(&mut from).unwrap();
+                s.process_new_packets()
+                    .map_err(|e| format!("server: {e}"))?;
+            }
+            let mut to_client = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut to_client).unwrap();
+            }
+            let mut from = to_client.as_slice();
+            while !from.is_empty() {
+                c.read_tls(&mut from).unwrap();
+                c.process_new_packets()
+                    .map_err(|e| format!("client: {e}"))?;
+            }
+            if to_server.is_empty() && to_client.is_empty() {
+                return Err("the handshake stands still".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// A revoked machine's handshake goes through, so it can be told; [`peer`] refuses it
+    /// all the same. Another site's machine isn't taken for one.
+    #[test]
+    fn a_revoked_machine_connects_only_to_be_told() {
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let issue = |ca: &Ca, kind: &str| {
+            let key = KeyFile::generate().unwrap();
+            let (cert, info) = ca.issue(&key.spki(), "Booth", kind).unwrap();
+            (creds(key, cert, ca.cert_der(), None).unwrap(), info.serial)
+        };
+        let (site, _) = issue(&ca, "authority");
+        let (machine, serial) = issue(&ca, "app");
+        let certs = [CertificateDer::from(machine.cert_der.clone())];
+        assert!(!revoked(&site.anchor, Some(&certs)));
+        assert!(matches!(peer(&site.anchor, Some(&certs)), Ok(Some(_))));
+        site.anchor
+            .accept_crl(&ca.crl(1, &[serial]).unwrap())
+            .unwrap();
+        assert!(revoked(&site.anchor, Some(&certs)));
+        assert!(peer(&site.anchor, Some(&certs)).is_err());
+        let door = server_config(&site, &ca.cert_der()).unwrap();
+        takes(client_config(&machine).unwrap(), door).unwrap();
+        let other = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let (stranger, _) = issue(&other, "app");
+        let certs = [CertificateDer::from(stranger.cert_der.clone())];
+        assert!(!revoked(&site.anchor, Some(&certs)));
+        assert!(!revoked(&site.anchor, None));
+    }
+
+    /// Any member of the site has a certificate from its CA. Answering at the Site Manager's
+    /// address with it, it gets neither a joining machine nor an enrolled one: only a
+    /// certificate of the authority's kind does.
+    #[test]
+    fn a_member_cannot_pose_as_the_site_manager() {
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let fingerprint: [u8; 32] = idn_common::hex::unhex(&ca.fingerprint())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let member = |kind: &str| {
+            let key = KeyFile::generate().unwrap();
+            let (cert, _) = ca.issue(&key.spki(), "Booth", kind).unwrap();
+            creds(key, cert, ca.cert_der(), None).unwrap()
+        };
+        let machine = member("app");
+        for (kind, taken) in [
+            ("app", false),
+            ("output", false),
+            ("input", false),
+            ("authority", true),
+        ] {
+            let server = member(kind);
+            let door = || server_config(&server, &ca.cert_der()).unwrap();
+            let seen = Arc::new(Mutex::new(None));
+            let r = takes(join_config(fingerprint, seen.clone()).unwrap(), door());
+            assert_eq!(r.is_ok(), taken, "joining, {kind}: {r:?}");
+            assert_eq!(
+                seen.lock_ok().is_some(),
+                taken,
+                "joining, {kind}: the CA kept"
+            );
+            if let Err(e) = r {
+                assert!(e.contains("isn't the site's authority"), "{e}");
+            }
+            let r = takes(client_config(&machine).unwrap(), door());
+            assert_eq!(r.is_ok(), taken, "enrolled, {kind}: {r:?}");
+            if let Err(e) = r {
+                assert!(e.contains("not the site authority"), "{e}");
+            }
+        }
     }
 }

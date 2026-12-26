@@ -49,7 +49,7 @@ it. (You can still bring audio in by publishing an IDN output and routing it, or
 card, instead.)
 
 **Plugins** run in the `idn-plugin-host` helper (`ConsoleConfig::plugin_host`, else the one
-beside your program, or `IDN_PLUGIN_HOST`); `plugin_list`, `insert`, `plugin_params`,
+`IDN_PLUGIN_HOST` names, else the helper beside your program); `plugin_list`, `insert`, `plugin_params`,
 `plugin_set`, `plugin_editor` and `plugin_window` drive them.
 
 ## In and out
@@ -86,7 +86,8 @@ total_ms, threshold_ms}` says how often and how far the desk fell behind real ti
 block is behind when its processing starts more than the desk's `behind_ms` (`desk
 {"behind_ms": 5}`, 0.5 to 50 ms, kept with the desk) after the moment the followed clock
 reached its first frame; blocks behind one after another count once. The event `behind`
-says it, once a second at most.
+says when the desk starts being behind (`now: true`) and when it has kept up for a second
+again (`now: false`).
 
 **Who listens.** The state's `listeners` lists, for the desk's own output (`desk`) and each
 output endpoint (by id), every receiver connected as `{name, kind, transport}`; `kind` is
@@ -118,6 +119,12 @@ idn-mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N] [--
           [--network-audio DEVICE [--network-audio-first CH] [--network-audio-outputs N]]
           [--osc PORT] [--osc-allow IP,IP…] [--recordings DIR]
 ```
+
+The desk's encryption is the machine's IDN Node's. The program waits up to 10 s for a Node
+that doesn't answer yet; without one after that it runs, with its sound cards and its API,
+but its IDN outputs take no receiver (nothing is sent unencrypted) and the state says
+`waiting_for_node`. Start it again once the Node runs (it says so when the Node answers).
+On a machine without a Node, `--no-node` (or `IDN_NODE=off`) sends unencrypted.
 
 The API is on `http://127.0.0.1:29214/api/v1/` (the push channel `GET /api/v1/events`:
 the desk pings it every 15 s, so a client that only listens need send nothing but the
@@ -175,7 +182,9 @@ protocol on UDP 10023, from public documentation only.
   phones (crate `idn-iem`: the wire format and coding, spec idn-iem.md) as UDP multicast
   (29253) and unicast (29224; `ConsoleConfig::iem`, `--iem-port`, `--no-iem-net`), coded
   only while a phone listens. `GET /api/v1/iem` / `Console::iem_description()` describes
-  it.
+  it; with `?client=<id>` / `Console::iem_join()` it gives a phone the keys its packets and
+  the flow's are tagged with (a desk served by a program of your own must pass `client`
+  on).
 - Mixes kept with the desk (`settings.iem_mixes`): `iem_mix_add` (answers the id),
   `iem_mix` (partial), `iem_mix_delete`; an `iem:<mix>` token changes that mix alone and
   sees the IEM channels and its mix. Snapshots hold them with `include_iem`.
@@ -222,7 +231,7 @@ A plugin's own window opens on the mixer's computer with `plugin_window` (`chann
 `parent` the window is its own; with `parent`, as `x11:ID` or `hwnd:ID`, it is shown
 inside that window of the embedding application. Its knobs move the plugin as the
 panel's do, and the strip's saved state follows. Applications built on the engine call
-`Engine::plugin_editor` with the same fields.
+`Console::plugin_editor` with the same fields.
 
 ## Groups, matrix mixes, talkback, sound cards, control surfaces
 
@@ -242,17 +251,24 @@ panel's do, and the strip's saved state follows. Applications built on the engin
   channel faders, the master fader, mute, solo, select, V-pots for pan, bank and channel
   buttons, the scribble strips (names and levels) and meters. Motor faders follow the
   desk, except one being touched.
-- **OSC** (`--osc PORT`, UDP; `--osc-allow IP,IP…` to listen to those senders only —
-  OSC has no password): tablet apps such as TouchOSC or Open Stage Control, show
+- **OSC** (`--osc PORT`, UDP; `--osc-allow IP,IP…` to listen to those senders only).
+  **OSC has no password and no encryption**: without the list every machine on the network
+  can move the desk (the state's `osc.open` is then true, and the program says it at its
+  start), and with it a sender's address can still be forged. What keeps others out is a
+  separate network for control. For tablet apps such as TouchOSC or Open Stage Control, show
   controllers and scripts. The addresses follow the desk's settings, numbered from 1:
   `/ch/3/fader -6.0` (dB), `/ch/3/fader/travel 0.75` (0…1, the desk's fader law),
   `/ch/3/mute 1`, `/ch/5/eq/2/gain 3.0`, `/ch/5/sends/2/level -10`, `/aux/1/mute`,
   `/main/fader`, `/group/N`, `/matrix/N`, `/fx/N`, `/dca/N`, `/mutegroup/N/on`,
   `/headphones`, `/talkback`, `/desk/automix`; `/snapshot/recall "Sunday"`, `/snapshot/save "Sunday"`,
   `/button/N/press`, `/clear_solo`, `/record/start`, `/record/stop`, and
-  `/cmd "command" "{json}"` for any API command. An address with no arguments is a
+  `/cmd "command" "{json}"` for an operator's commands (the crate's `OSC_COMMANDS`; every
+  other one is refused). An address with no arguments is a
   query (the reply holds every value under it); `/subscribe` (renewed within 10 s)
-  sends back every change made anywhere, `/subscribe "meters"` the meters too. A locked
+  sends back every change made anywhere, `/subscribe "meters"` the meters too (16
+  subscribers, at most 4 of them from one address; one more is answered `/error`). One
+  packet has at most 256 messages done, for half a second at most (`/error` says how many
+  were). A locked
   desk refuses changes and sends the control back where the desk is.
   Who is on the port (spec §M.38): `osc_clients {}` lists each sender the desk listens
   to (`{"port", "clients": [{address, port, first_heard, last_heard, ago_s, messages,
@@ -261,7 +277,7 @@ panel's do, and the strip's saved state follows. Applications built on the engin
   arguments; `refused` the 16 senders heard last whose messages were not taken), from
   its first message until `osc_client_keep_s` after its last (`desk
   {"osc_client_keep_s": 300}`, 10 to 86400 s) or while it subscribes, 64 at most. The
-  state's `osc {port, clients, subscribers}` counts them (changed only as one comes or
+  state's `osc {port, open, clients, subscribers}` counts them (changed only as one comes or
   goes or a subscription starts or ends); event `osc_client {what: joined | left |
   subscribed | unsubscribed, …the client}`. With OSC off: `{"port": null, "clients": [],
   "refused": []}`. Hosted: `Console::osc_clients()`.
@@ -425,14 +441,14 @@ one):
 | `soundcheck` | `{"name": "Sunday" \| null}`; `soundcheck_transport {"action": "play" \| "pause" \| "locate" \| "loop", "seconds": 90, "on": true}`; `soundcheck_live {"n": 3, "live": true}` (a track the recording's `session.json` names whose file isn't there plays silence: the state's `soundcheck.missing`) |
 | `soundcheck_loop` | `{"from": 30.0 \| {"marker": 2}, "to": 45.5 \| {"marker": 3}, "speed": 0.75, "on": true}` (a section of the soundcheck's recording looped at 0.5–1.5× with the pitch kept, every track on one timeline; sample-exact turns with a 5 ms crossfade; the same section again changes the speed; `{"on": false}` lets it go, on at 1×; the state's `soundcheck.section`, and `position` in recording time; §M.13) |
 | `recording_desk`, `snapshot_from_recording` | `{"recording": "Sunday", "end": false}` (answers `{"desk": …}`, the settings as it started; `end`: as it stopped); `{"recording": "Sunday", "name": "As Sunday", "end": true, "include_iem": false}` saves them as a snapshot (§M.34) |
-| `peaks_make` | `{"recording": "Sunday"}` (its tracks' waveform data, in the background; `GET /api/v1/peaks?recording=Sunday&track=1&level=4096` reads it) |
+| `peaks_make` | `{"recording": "Sunday"}` (its tracks' waveform data, in the background; `GET /api/v1/peaks?recording=Sunday&track=1&level=4096` reads it, 16384 pairs at most an answer, `truncated` when there was more) |
 | `recording_move` | `{"recording": "Sunday", "to": "library" \| "folder"}` (a finished recording, in the background; it is in the new place whole or not at all, and one cut short by a crash can be moved again) |
 | `recording_rename`, `recording_delete` | `{"recording": "Sunday", "name": "Sunday early"}`; `{"recording": "Sunday"}` (a finished recording of the desk's own folder; deleted for good). These and `recording_move` are refused while an export of the recording runs or waits |
 | `moves`, `moves_set` | `{"recording": "Sunday", "from": 60.0, "to": 90.0, "channel": 3, "control": "fader"}` (answers `{"rate", "base", "moves": [{"at", "at_s", "set"}], "truncated"}`: the desk's changes while it recorded, from its `moves.jsonl`; works while locked); `{"recording": "Sunday", "changes": [{"at_s": 61.5, "set": {"channels": {"2": {"fader": -6.0}}}}], "replace": {"from": 60.0, "to": 90.0, "channel": 3, "control": "fader"}}` (answers `{"count"}`; refused while it records; §M.35) |
 | `moves_play`, `moves_record`, `moves_ignore` | an offline desk's: `{"on": true}` plays the loaded recording's moves as the soundcheck plays and in exports (on when one is loaded); `{"on": true}` writes changes made by hand while it plays into them ("touch"; `false` writes them now); `{"channel": 3, "control": "fader", "on": true}` leaves a channel or a control to the hand (`{"on": false}`: all played again); the state's `moves` (§M.35) |
 | `mix_open`, `mix_store`, `mix_delete` | an offline desk's: `{"name": "podcast"}` opens a mix version of the loaded recording (a file `mix.podcast.jsonl` played over its recorded moves, and where the touch is written; `{}`: the recorded moves again). A version is kept **local** (on this machine only, in the desk's state folder `versions/<recording's id>/`: where a new one starts, never sent to the library) or **library** (with the recording, in its folder: the library's copy for a recording of the media library); one that exists opens where it is, a new one takes `"store": "library"` to start there. `{"recording": "Sunday", "name": "podcast", "to": "library"}` moves one (`mix_store`; refused over another of that name there unless `"replace": true`; the version open goes on in its new place; event `mix_stored`); `{"recording": "Sunday", "name": "podcast"}` deletes one wherever it is. `moves` and `moves_set` take `"version": "podcast"`; a version's change may be `{"at_s": 90.0, "release": ["channels.2.fader"]}`; the state's `moves.store` and the recordings' `mixes` (`{"name", "store"}`) say where each is (§M.36) |
 | `edit`, `edit_open`, `edit_get`, `edit_undo`, `edit_redo`, `edit_history`, `edit_copy`, `edit_rename`, `edit_delete`, `edit_store` | an offline desk's edit list of the loaded recording (cuts, moves and fades, its files never changed): `{"name": "podcast"}` opens one the recording has; `{"name": "podcast", "store": "local"}` makes `edit.podcast.json` on this machine when the recording has none (`"library"`: with the recording; answered `{"made": true}`); `{}`: none, as recorded; `{"ops": [{"op": "split", "at_s": 754.0, "lanes": "all"}], "rev": 41}` is one step (answers `{"rev", "changed", "removed", "added", "markers", "places", "description"}`); `{"steps": 1}` undoes or redoes; `{"name"?, "lanes"?, "from_s"?, "to_s"?}` reads a list or a span of it; `{"from": "podcast", "to": "clip"}` copies or renames; `{"name": "clip"}` deletes one (not the one open); `{"name": "podcast", "to": "library"}` moves one with its history between this machine and the recording (`edit_store`; event `edit_stored`). See "Clip editing" below (§M.37) |
-| `render`, `render_cancel` | `{"recording": "Sunday", "from": {"marker": 1}, "to": 1800.0, "what": ["main", {"bus": 3}, "stems", "tracks"], "format": "wav" \| "mp3" \| "opus" \| "flac", "loudness": {"lufs": -16, "true_peak": -1}, "fades": {"in_s": 0.5, "out_s": 2}, "name": "Sunday sermon", "tags": {"title": "…"}, "chapters": true, "store": "local" \| "library"}` (a mixdown, faster than real time, into a new folder; `GET /api/v1/render` tells its progress; events `render_done` / `render_failed`; `store`: `"local"` (default), the desk's exports folder on this machine (refused when that folder is in the media library), or `"library"`, a new folder of the media library's `Exports/`, written there once (hidden until done) with its `export.json`, where the files stay on this campus, the end's `library` saying where (`folder`, `items`), refused without a library and nothing made; a track whose file isn't there is left out, the end's `missing` naming it; a `"library"` field is refused: `store` says where; every file is the range to the sample, whatever the desk's plugins and noise suppression delay; while it runs, changes of the desk and of the recording's edit lists are refused, 409; one a crash cut short is told at the desk's next start, `render_failed` with `interrupted: true` and the `folder` of what was written); `render_cancel {"id": 3}` (§M.33) |
+| `render`, `render_cancel` | `{"recording": "Sunday", "from": {"marker": 1}, "to": 1800.0, "what": ["main", {"bus": 3}, "stems", "tracks"], "format": "wav" \| "mp3" \| "opus" \| "flac", "loudness": {"lufs": -16, "true_peak": -1}, "fades": {"in_s": 0.5, "out_s": 2}, "name": "Sunday sermon", "tags": {"title": "…"}, "chapters": true, "store": "local" \| "library"}` (a mixdown, faster than real time, into a new folder; `GET /api/v1/render` tells its progress, its `running.cancelling` true once it is given up, until it has ended; events `render_done` / `render_failed`; `store`: `"local"` (default), the desk's exports folder on this machine (refused when that folder is in the media library), or `"library"`, a new folder of the media library's `Exports/`, written there once (hidden until done) with its `export.json`, where the files stay on this campus, the end's `library` saying where (`folder`, `items`), refused without a library and nothing made; a track whose file isn't there is left out, the end's `missing` naming it; a `"library"` field is refused: `store` says where; every file is the range to the sample, whatever the desk's plugins and noise suppression delay; while it runs, changes of the desk and of the recording's edit lists are refused, 409; one a crash cut short is told at the desk's next start, `render_failed` with `interrupted: true` and the `folder` of what was written); `render_cancel {"id": 3}` (§M.33) |
 | `endpoint_add` on a mix | `{"name": "Remix", "bus": "main" \| 3}` (an IDN source of the main mix or a mix bus; how an offline desk is given an output on the network) |
 | `desk` (recordings) | `{"record_format": "float32" \| "pcm24", "recordings_place": "library" \| "folder", "record_gap_max_s": 60}` (`record_gap_max_s`: the most silence written for one gap, 1 to 3600 s; a longer gap ends the recording) (§M.34) |
 | `player_load` | `{"tracks": ["Song A", "Song B"]}` (track folders in the tracks folder, `--tracks DIR`; `[]` unloads); `GET /api/v1/tracks` lists them; refused while a soundcheck is loaded (§M.32) |
@@ -561,8 +577,9 @@ overlap is a crossfade); `ripple: true` closes or opens the gap on the same lane
 `"all"` on every lane. A region of the cut lane given to `trim`, `move`, `delete` or
 `duplicate` means its span on every lane.
 
-`GET /api/v1/plugins[?rescan=1]` lists the plugins on this machine (`key`, `name`,
-`vendor`, `format`); `GET /api/v1/plugin_params?channel=N&index=I` (or `bus=B`) a
+`GET /api/v1/plugins` lists the plugins on this machine (`key`, `name`, `vendor`,
+`format`), and `POST /api/v1/plugins_scan` looks for them again and answers with the list
+(not while the desk is locked); `GET /api/v1/plugin_params?channel=N&index=I` (or `bus=B`) a
 plugin's parameters (`id`, `name`, `min`, `max`, `default`, `value`, `text`).
 
 ## Performance

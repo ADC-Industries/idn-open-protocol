@@ -59,8 +59,22 @@ pub struct FileView {
     pub error: Option<String>,
 }
 
+/// The file at `path` as the API gives it; `None` when it isn't there. One that can't be
+/// read is given with why. (It was left out, and a backup said nothing of it.)
 fn view(name: String, local: bool, path: &Path) -> Option<FileView> {
-    let mut toml = std::fs::read_to_string(path).ok()?;
+    let mut toml = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(FileView {
+                name,
+                local,
+                json: Json::Null,
+                toml: String::new(),
+                error: Some(format!("can't be read: {e}")),
+            });
+        }
+    };
     let (json, error) = match toml::from_str::<toml::Table>(&toml) {
         Ok(mut t) => {
             // The settings document's secrets: never shown (left out, they stay as they
@@ -180,11 +194,17 @@ pub fn node_settings(state: &Path) -> io::Result<Json> {
 pub use idn_link::config::to_toml;
 
 /// Checks a file's text as settings (the same reading the Node does): the modules'
-/// settings, and the Node's in the settings document.
+/// settings, and the Node's in the settings document. An `[mqtt] loopback` that isn't this
+/// machine's alone is refused here, not only as the endpoint starts.
 pub fn check(text: &str) -> io::Result<crate::link::modules::Settings> {
     let t: toml::Table = toml::from_str(text).map_err(|e| invalid(format!("not valid: {e}")))?;
     crate::server::Settings::check_document(&t).map_err(|e| invalid(format!("not valid: {e}")))?;
-    toml::from_str(text).map_err(|e| invalid(format!("not valid: {e}")))
+    let s: crate::link::modules::Settings =
+        toml::from_str(text).map_err(|e| invalid(format!("not valid: {e}")))?;
+    if let Some(at) = s.mqtt.as_ref().and_then(|m| m.loopback.as_deref()) {
+        crate::link::bridge::check_loopback(at)?;
+    }
+    Ok(s)
 }
 
 /// Checks file `name`'s keys: as [`check`], and a module file holds no Node setting (they
@@ -338,7 +358,7 @@ pub fn set_node(state: &Path, json: &Json, node: Option<&dyn SiteStore>) -> io::
     if let Some(k) = o.keys().find(|k| !is_node_key(k)) {
         return Err(invalid(format!(
             "{k} isn't one of the Node's settings here: tables such as [files], [streams], \
-             [[service]] and [[forward]] are set with PUT /settings/files/node (the whole document)"
+             [[service]] and [[forward]] are set with the whole document (the settings file `node`)"
         )));
     }
     let t = json_table("node", json)?;
@@ -439,8 +459,9 @@ fn remove_file(state: &Path, name: &str) -> io::Result<bool> {
 /// values (`own.toml`, §N.43.1; a state folder without one: the document's), not the
 /// settings in effect, which hold the active site's pushed values; without what a restore
 /// can't set (the site, its passphrase key, the lock, the panels' ports, the server: a
-/// site is joined, not restored) nor the password and PIN hashes. A settings document
-/// that doesn't read is left out, and `left_out` says why.
+/// site is joined, not restored) nor the password and PIN hashes. A file that can't be read,
+/// or that a restore would refuse, is left out, and `left_out` says why (its name → why):
+/// [`restore`] leaves that file alone.
 pub fn backup(state: &Path) -> Json {
     let mut files = Map::new();
     let mut left_out = Map::new();
@@ -458,7 +479,10 @@ pub fn backup(state: &Path) -> Json {
         .into_iter()
         .filter(|f| f.local && f.name != "node")
     {
-        files.insert(f.name, Json::String(f.toml));
+        match why_left_out(&f) {
+            None => files.insert(f.name, Json::String(f.toml)),
+            Some(why) => left_out.insert(f.name, Json::String(why)),
+        };
     }
     serde_json::json!({
         "idn_settings": 1,
@@ -466,6 +490,21 @@ pub fn backup(state: &Path) -> Json {
         "left_out": left_out,
         "secrets_needed": secret_names(state),
     })
+}
+
+/// Why module file `f` can't be in a backup, if it can't: it can't be read, or a restore
+/// would refuse it, and the whole backup with it. Says where, never what: a parser's error
+/// quotes the line, perhaps a password's.
+fn why_left_out(f: &FileView) -> Option<String> {
+    let file = format!("{}.toml", f.name);
+    let t = match toml::from_str::<toml::Table>(&f.toml) {
+        // (No text: it wasn't read.)
+        Ok(_) if f.error.is_some() => return f.error.clone(),
+        Ok(t) => t,
+        Err(e) => return Some(unreadable(&file, &f.toml, &e)),
+    };
+    let refused = check_file(&f.name, &t).is_err();
+    refused.then(|| format!("{file} isn't a module's settings"))
 }
 
 /// The settings document as a backup holds it: its modules' keys, and the Node's from the
@@ -490,7 +529,8 @@ fn node_backup(state: &Path) -> io::Result<String> {
 }
 
 /// Restores a backup: each file checked first (nothing is written if one is wrong);
-/// `replace` also removes the machine's own files the backup doesn't have. The settings
+/// `replace` then removes the machine's own files the backup doesn't have, but those it
+/// says it left out. The settings
 /// document's Node keys go through `node` (the Node's core), first: one it refuses stops
 /// the restore before any file is written. Returns the secrets the backup's files name
 /// that this machine lacks.
@@ -524,11 +564,15 @@ pub fn restore(
     if let Some((name, t, text)) = checked.next_if(|(name, _, _)| name == "node") {
         put(state, &name, t, Some(&text), node, false)?;
     }
-    if replace {
-        remove_others(state, files)?;
-    }
     for (name, t, text) in checked {
         put(state, &name, t, Some(&text), node, false)?;
+    }
+    // (Last: removed first, a write that then failed left the machine with neither.)
+    if replace {
+        let left_out = doc.get("left_out").and_then(|v| v.as_object());
+        remove_others(state, |name| {
+            files.contains_key(name) || left_out.is_some_and(|l| l.contains_key(name))
+        })?;
     }
     let have = secret_names(state);
     let mut missing: Vec<String> = files
@@ -542,11 +586,11 @@ pub fn restore(
     Ok(missing)
 }
 
-/// The machine's own files a backup restored with `replace` doesn't have: removed (the
-/// settings document's Node keys stay).
-fn remove_others(state: &Path, files: &Map<String, Json>) -> io::Result<()> {
+/// The machine's own files a backup restored with `replace` doesn't name (`named`): removed
+/// (the settings document's Node keys stay).
+fn remove_others(state: &Path, named: impl Fn(&str) -> bool) -> io::Result<()> {
     for f in list(state).into_iter().filter(|f| f.local) {
-        if !files.contains_key(&f.name) {
+        if !named(&f.name) {
             remove_file(state, &f.name)?;
         }
     }
@@ -576,25 +620,32 @@ fn secrets_path(state: &Path) -> PathBuf {
 
 /// The secrets (`secrets.toml`; none yet: empty). A file that is there but damaged is set
 /// aside as `secrets.toml.bad-SECS-PID-N` and `Err` says so: a secret set next can't write over
-/// the others (it was read as none, and the next one set saved over all of them).
+/// the others (it was read as none, and the next one set saved over all of them). One that
+/// can't be read now is an `Err` too, and stays where it is.
 pub(crate) fn read_secrets(state: &Path) -> io::Result<BTreeMap<String, String>> {
-    idn_common::fsutil::load_saved(&secrets_path(state), |b| {
+    idn_common::fsutil::load_saved_in_place(&secrets_path(state), |b| {
         toml::from_str(std::str::from_utf8(b).ok()?).ok()
     })
     .map(Option::unwrap_or_default)
     .map_err(idn_common::err::invalid_data)
 }
 
-/// The secrets' names (their values are never shown); none, logged, if the file is
-/// damaged.
+/// The secrets' names (their values are never shown); none if the file is damaged or can't be
+/// read, said once until it reads again.
 pub fn secret_names(state: &Path) -> Vec<String> {
-    read_secrets(state)
-        .unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("node: {e}"));
-            BTreeMap::new()
-        })
-        .into_keys()
-        .collect()
+    let file = secrets_path(state);
+    match read_secrets(state) {
+        Ok(s) => {
+            idn_common::log::file_trouble(&file, None);
+            s.into_keys().collect()
+        }
+        Err(e) => {
+            if idn_common::log::file_trouble(&file, Some(&e.to_string())) {
+                idn_open_protocol::log::log(&format!("node: {e}"));
+            }
+            Vec::new()
+        }
+    }
 }
 
 /// Whether `name` is a secret's name: 1 to 64 letters, digits, `-`, `_` and `.` (`sql.password`),

@@ -257,6 +257,19 @@ fn plugins_recorder_x32_cards_and_load() {
     l.record = None;
     assert!(w.round(&l, at(6)).is_empty());
     assert!(w.problems().is_empty());
+    // A recording refused, its folder's disk not there: a problem until it is back.
+    l.record_away = Some(("/rec".into(), "its disk isn't there".into()));
+    let e = w.round(&l, at(6));
+    assert_eq!((e[0].0, e[0].1), ("recorder_failed", "error"));
+    assert_eq!(
+        (&e[0].3["path"], &e[0].3["folder"]),
+        (&json!("/rec"), &json!(""))
+    );
+    assert!(w.round(&l, at(6)).is_empty());
+    assert_eq!(w.problems().len(), 1);
+    l.record_away = None;
+    assert!(w.round(&l, at(6)).is_empty());
+    assert!(w.problems().is_empty());
     // The X32: not answering for 3 s, then answering.
     l.x32 = Some(X32Look {
         address: "10.0.0.9".into(),

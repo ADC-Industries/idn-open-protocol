@@ -28,6 +28,7 @@ pub use net::{Interfaces, asking_socket, socket};
 pub use schedule::{BURST_EVERY, Schedule};
 
 use crate::discovery::dns::{self, Message, Name, Record};
+use crate::discovery::ifaces::Watch;
 use idn_common::sync::LockOk as _;
 use net::Net;
 use std::collections::HashMap;
@@ -55,9 +56,6 @@ pub struct Config {
     /// Everything announced again this often (none: only when something changes): the
     /// DNS-SD services every minute; the others none.
     pub reannounce: Option<Duration>,
-    /// How often the interfaces are looked at again (with [`Interfaces::All`]): the NDI
-    /// sources 5 s, the DNS-SD services a minute (the device has one interface).
-    pub rescan: Duration,
     /// How it answers ([`Rules::DEVICE`], [`Rules::SOURCES`]).
     pub rules: Rules,
     /// Only the mDNS groups this socket joined, on its interfaces, are heard (Linux
@@ -161,13 +159,19 @@ impl Engine {
     /// once (and again as [`Config::repeats`] says).
     pub fn start(config: Config, host: String, entries: Vec<Entry>) -> io::Result<Engine> {
         let main = config.interfaces.main();
-        let sock = socket(main.unwrap_or(Ipv4Addr::UNSPECIFIED), config.own_groups_only)?;
+        // (One interface given: nothing to follow.)
+        let watch = matches!(config.interfaces, Interfaces::All { .. }).then(Watch::start);
+        let sock = socket(
+            main.unwrap_or(Ipv4Addr::UNSPECIFIED),
+            config.own_groups_only,
+        )?;
         let net = Net::new(sock, config.interfaces);
         if net.rescan().is_empty()
             && let Some(a) = main
         {
             // Not even the main interface could be joined: report why.
-            net.sock.join_multicast_v4(&crate::discovery::MDNS_GROUP, &a)?;
+            net.sock
+                .join_multicast_v4(&crate::discovery::MDNS_GROUP, &a)?;
         }
         let mut schedule = Schedule::new(config.repeats);
         schedule.add(entries.iter().map(Entry::key));
@@ -195,7 +199,7 @@ impl Engine {
             let inner = inner.clone();
             std::thread::Builder::new()
                 .name(inner.config.thread_name.clone())
-                .spawn(move || inner.run())?
+                .spawn(move || inner.run(watch))?
         };
         Ok(Engine {
             inner,
@@ -258,7 +262,11 @@ impl Engine {
     pub fn hold(&self, rec: Record, extra: Vec<Record>) {
         let i = &self.inner;
         let mut c = i.content.lock_ok();
-        if !c.held.iter().any(|g| g.records.iter().any(|r| same_record(r, &rec))) {
+        if !c
+            .held
+            .iter()
+            .any(|g| g.records.iter().any(|r| same_record(r, &rec)))
+        {
             c.held.push(Group {
                 records: vec![rec.clone()],
                 extra,
@@ -266,8 +274,7 @@ impl Engine {
             });
             c.refresh_names();
         }
-        i.net
-            .multicast_all(&dns::encode_response(0, &[rec], &[]));
+        i.net.multicast_all(&dns::encode_response(0, &[rec], &[]));
     }
 
     /// Lets a held record go: `rec` (its name and type) no longer answered, and its goodbye
@@ -279,8 +286,7 @@ impl Engine {
             .retain(|g| !g.records.iter().any(|r| same_record(r, &rec)));
         c.refresh_names();
         let bye = Record { ttl: 0, ..rec };
-        i.net
-            .multicast_all(&dns::encode_response(0, &[bye], &[]));
+        i.net.multicast_all(&dns::encode_response(0, &[bye], &[]));
     }
 
     /// The responses heard on its socket, from now on, and the socket.
@@ -326,8 +332,7 @@ impl Drop for Engine {
             })
             .collect();
         if !held.is_empty() {
-            i.net
-                .multicast_all(&dns::encode_response(0, &held, &[]));
+            i.net.multicast_all(&dns::encode_response(0, &held, &[]));
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -346,7 +351,8 @@ struct State {
     sent: Sent,
     /// Whether an address is on this host's networks, and when that was looked up.
     on_link: HashMap<Ipv4Addr, (Instant, bool)>,
-    next_scan: Instant,
+    /// Follows the interfaces ([`Interfaces::All`]).
+    watch: Option<Watch>,
     /// When everything is announced again (with [`Config::reannounce`]).
     next_all: Option<Instant>,
     /// Interfaces that came up later, and when they get their second announcement.
@@ -368,8 +374,10 @@ impl Inner {
             } else {
                 None
             };
-            self.net
-                .multicast(iface, announcement(&groups, h.as_ref(), self.config.rules.host));
+            self.net.multicast(
+                iface,
+                announcement(&groups, h.as_ref(), self.config.rules.host),
+            );
         }
     }
 
@@ -398,21 +406,23 @@ impl Inner {
             .filter(|a| only.is_none_or(|o| o.contains(a)))
         {
             let h = c.host.record(iface, false);
-            self.net
-                .multicast(iface, announcement(&groups, h.as_ref(), self.config.rules.host));
+            self.net.multicast(
+                iface,
+                announcement(&groups, h.as_ref(), self.config.rules.host),
+            );
         }
     }
 
     /// The thread: announces, follows the interfaces and answers until stopped. It must
     /// outlive any one packet: an internal error on one is logged and it goes on (a dead
     /// responder makes everything it publishes unfindable).
-    fn run(&self) {
+    fn run(&self, watch: Option<Watch>) {
         let now = Instant::now();
         let mut st = State {
             buf: vec![0u8; 9000],
             sent: Sent::default(),
             on_link: HashMap::new(),
-            next_scan: now + self.config.rescan,
+            watch,
             next_all: self.config.reannounce.map(|d| now + d),
             late: Vec::new(),
         };
@@ -448,8 +458,7 @@ impl Inner {
             st.next_all = self.config.reannounce.map(|d| now + d);
             self.announce(&self.content.lock_ok(), None, None);
         }
-        if now >= st.next_scan {
-            st.next_scan = now + self.config.rescan;
+        if st.watch.as_mut().is_some_and(Watch::due) {
             let added = self.net.rescan();
             if !added.is_empty() && self.config.refresh_all {
                 // Everything again, on every interface.

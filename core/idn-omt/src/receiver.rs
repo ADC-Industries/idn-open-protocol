@@ -108,26 +108,25 @@ struct Shared {
 
 /// Decoded pictures that may wait at once (more are dropped: the program is behind).
 const PICTURES_WAITING: usize = 2;
-/// The largest picture taken, in pixels (8192 × 4320, as IDN's own SpeedHQ).
-const MAX_PIXELS: usize = 8192 * 4320;
+/// The largest picture taken, in pixels (as IDN's own SpeedHQ).
+const MAX_PIXELS: usize = idn_open_protocol::shq::Limits::MAX_PIXELS as usize;
 /// TCP keepalive on the receiver's connections: the first probe after this long without
 /// traffic, then one every [`KEEPALIVE_INTERVAL`], `KEEPALIVE_PROBES` unanswered ending
 /// the connection (a source gone without closing: noticed within about 25 s).
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 const KEEPALIVE_PROBES: u32 = 3;
 
 /// Turns on TCP keepalive ([`KEEPALIVE_IDLE`]): OMT has no keepalive message and a quiet
 /// connection is no failure, so a source that vanished (power loss, cable pull) is noticed
 /// only this way.
 fn keepalive(s: &TcpStream) {
-    let ka = socket2::TcpKeepalive::new()
-        .with_time(KEEPALIVE_IDLE)
-        .with_interval(KEEPALIVE_INTERVAL);
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    let ka = ka.with_retries(KEEPALIVE_PROBES);
-    let _ = socket2::SockRef::from(s).set_tcp_keepalive(&ka);
+    idn_open_protocol::transport::keepalive_every(
+        socket2::SockRef::from(s),
+        KEEPALIVE_IDLE,
+        KEEPALIVE_INTERVAL,
+        KEEPALIVE_PROBES,
+    );
 }
 
 /// How long a connection's thread waits for a fresh lookup when it has an address found
@@ -471,6 +470,7 @@ fn run(sh: &Arc<Shared>, video: bool) {
     // the wait grows, 1 s doubling to 16 s (refused receivers kept trying).
     let mut quick = 0u32;
     let mut lookup = Lookup::new(&sh.source, resolve);
+    let mut too_large = idn_open_protocol::log::Throttle::new(Duration::from_secs(30));
     while !sh.stop.load(Ordering::Relaxed) {
         // From the connection, not before the lookup: a named source's lookup takes its
         // 2 s whatever happens (such receivers never backed off), and a
@@ -553,6 +553,13 @@ fn run(sh: &Arc<Shared>, video: bool) {
                         }
                         let (w_, h_) = (v.width.max(0) as usize, v.height.max(0) as usize);
                         if w_.saturating_mul(h_) > MAX_PIXELS {
+                            too_large.log(
+                                &format!(
+                                    "OMT {}: a picture of {w_}x{h_} is larger than this receiver takes",
+                                    sh.source
+                                ),
+                                "pictures refused",
+                            );
                             continue;
                         }
                         if codec.as_ref().is_none_or(|c| c.size() != (w_, h_)) {

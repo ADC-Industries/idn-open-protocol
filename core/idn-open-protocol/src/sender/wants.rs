@@ -33,6 +33,20 @@ impl ClientSlot {
             && self.shared.active.load(Ordering::Relaxed)
             && self.shared.video.load(Ordering::Relaxed)
     }
+
+    /// As [`takes_video`](Self::takes_video), from the moment it asked for them: before its
+    /// first frame, which sets `video`.
+    fn asked_pictures(&self) -> bool {
+        !self.tx.is_closed()
+            && self.shared.active.load(Ordering::Relaxed)
+            && self.shared.asked_video.load(Ordering::Relaxed)
+    }
+
+    /// A connection still negotiating: it may yet ask for pictures, and the ones sent
+    /// meanwhile wait in its queue.
+    fn starting(&self) -> bool {
+        !self.tx.is_closed() && !self.shared.active.load(Ordering::Relaxed)
+    }
 }
 
 impl Sender {
@@ -87,7 +101,9 @@ impl Sender {
     }
 
     pub(super) fn samples_wanted_but(&self, ring: bool) -> bool {
-        if self.multicast.is_some() {
+        // (Its receivers aren't left to the list below: one whose SpeedHQ the GPU can
+        // encode wants no samples there, and the stream has no picture without them.)
+        if self.multicast_taken() {
             return true;
         }
         // (Taps on the GPU take theirs there.)
@@ -132,6 +148,36 @@ impl Sender {
             let ready = gpu_shq || (gpu_made && !sh.ext.lock_ok().has("machine"));
             !(ready && sh.gpu_shq.load(Ordering::Relaxed))
         })
+    }
+
+    /// A receiver is on the multicast stream. (Counted as its session serves its first
+    /// frame, of sound or a picture's sizes too.)
+    pub(super) fn multicast_taken(&self) -> bool {
+        let (full, proxy) = *self.mc_demand.lock_ok();
+        full + proxy > 0
+    }
+
+    /// Whether anything takes this output's pictures now: a tap that wants some, a receiver
+    /// that asked for them, or multicast with a receiver on it. Unlike
+    /// [`needs_pictures`](Self::needs_pictures) and [`samples_wanted`](Self::samples_wanted)
+    /// it counts a receiver before its first picture: a source that makes none while nothing
+    /// takes them asks this one (those two stay false until the receiver has had a frame, so
+    /// it would never get any).
+    pub fn pictures_taken(&self) -> bool {
+        self.multicast_taken()
+            || self.tap_wants_but(|_| false)
+            || self
+                .clients
+                .lock_ok()
+                .iter()
+                .any(ClientSlot::asked_pictures)
+    }
+
+    /// [`pictures_taken`](Self::pictures_taken), or a connection is still negotiating: the
+    /// one picture of a source that sends it once must not be missed by a receiver just
+    /// coming.
+    pub(crate) fn pictures_awaited(&self) -> bool {
+        self.clients.lock_ok().iter().any(ClientSlot::starting) || self.pictures_taken()
     }
 
     /// Whether a tap wants pictures now, those `skip` names left out: one that doesn't say

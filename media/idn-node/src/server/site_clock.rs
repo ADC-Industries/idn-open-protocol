@@ -2,6 +2,7 @@
 
 use super::*;
 use idn_open_protocol::discovery::ifaces::{Interface, ipv4_multicast_interfaces};
+use idn_open_protocol::ptp::{State, Status};
 use std::net::Ipv4Addr;
 
 /// Where the site clock joined its multicast group. The system drops the membership with
@@ -38,6 +39,141 @@ impl JoinedAt {
     }
 }
 
+/// Lines about the clock's lock are at least this far apart, but one won.
+const SAID_EVERY: Duration = Duration::from_secs(30);
+
+/// How often the standard ports are looked at while another program holds them.
+const PORTS_LOOK_EVERY: Duration = Duration::from_secs(60);
+
+/// What this Node's log said last of its site clock: each thing is said as it changes. (Of
+/// two Nodes in one process, each its own: one's lines silenced the other's.)
+#[derive(Debug, Default)]
+pub(super) struct ClockSaid {
+    /// That `IDN_CLOCK_AUTO_BACK_S` can't be taken.
+    bad_back: bool,
+    /// That there are two time domains.
+    two_domains: bool,
+    /// The clock at the last look: usable, and its grandmaster.
+    last: Option<(bool, [u8; 8])>,
+    /// When the last spaced line went ([`SAID_EVERY`]).
+    at: Option<Instant>,
+    /// The leader at the last look: whether this machine, and its identity.
+    leader: Option<(bool, [u8; 8])>,
+    /// A change held back by the spacing: the state it's in is said once that is over (the
+    /// log's last word was "locked" while unlocked).
+    hidden: bool,
+}
+
+impl ClockSaid {
+    /// Whether a spaced line may go now; it counts as gone.
+    fn spaced(&mut self, now: Instant) -> bool {
+        let ok = self
+            .at
+            .is_none_or(|t| now.saturating_duration_since(t) >= SAID_EVERY);
+        if ok {
+            self.at = Some(now);
+        }
+        ok
+    }
+
+    /// The leader's change since the last look, the clock being as `st` says: its event's
+    /// text and fields. Looked at while there is a leader only (a clock starting again
+    /// listens first), the first one being no change. This machine leading is one leader
+    /// whatever identity it leads with (a bridge has another).
+    fn leader_change(&mut self, st: &Status) -> Option<(String, serde_json::Value)> {
+        let own = match st.state {
+            State::Master => true,
+            State::Slave { .. } => false,
+            State::Listening | State::Faulty => return None,
+        };
+        let now = (own, st.grandmaster);
+        let was = self.leader.replace(now)?;
+        if was == now || (was.0 && own) {
+            return None;
+        }
+        let id = |l: &(bool, [u8; 8])| idn_open_protocol::ptp::identity_str(&l.1);
+        let named = |l: &(bool, [u8; 8])| {
+            let this = if l.0 { " (this machine)" } else { "" };
+            format!("{}{this}", id(l))
+        };
+        Some((
+            format!(
+                "the site clock's leader changed from {} to {}",
+                named(&was),
+                named(&now)
+            ),
+            serde_json::json!({"from": id(&was), "to": id(&now), "leads": own}),
+        ))
+    }
+
+    /// The lines for the log at `now`, the clock being as `st` says: its lock won and lost,
+    /// a new leader, two time domains and one again.
+    fn lines(&mut self, st: &Status, now: Instant) -> Vec<String> {
+        let mut out = Vec::new();
+        if std::mem::replace(&mut self.two_domains, st.two_domains) != st.two_domains {
+            out.push(if st.two_domains {
+                "site clock: a PTP v1 leader won't follow the v2 grandmaster: the v1 equipment keeps its own time (two time domains); make one of them the leader for both".to_owned()
+            } else {
+                "site clock: one time domain again".to_owned()
+            });
+        }
+        let usable = st.state.usable();
+        let Some((was, gm)) = self.last.replace((usable, st.grandmaster)) else {
+            return out;
+        };
+        let leader = idn_open_protocol::ptp::identity_str(&st.grandmaster);
+        let off = format!("{:.0} µs", st.offset_ns / 1000.0);
+        let follows = matches!(st.state, State::Slave { .. });
+        let new_leader = gm != st.grandmaster;
+        let changed = was != usable;
+        // One line for a takeover (before, "following a new leader" and "following X now"
+        // both).
+        let takeover = changed && !usable && new_leader && follows;
+        if new_leader && !takeover && follows && self.spaced(now) {
+            out.push(format!("site clock: following a new leader, {leader}"));
+        }
+        // A lock won is always said (the line people look for); losses and takeovers
+        // spaced: a flapping pair is said once in a while, then the state it's in.
+        if changed {
+            self.hidden = !usable && !self.spaced(now);
+        } else if self.hidden && self.spaced(now) {
+            self.hidden = false;
+            out.push(if usable {
+                format!("site clock: locked to {leader} (offset {off})")
+            } else {
+                format!("site clock: not locked ({})", st.state.name())
+            });
+        }
+        if changed && !self.hidden {
+            out.push(match (usable, st.state) {
+                (true, State::Master) => "site clock: leading".to_owned(),
+                (true, _) => format!("site clock: locked to {leader} (offset {off})"),
+                // It led, and now another does (not a lost lock).
+                (false, State::Slave { .. }) if new_leader => {
+                    format!("site clock: following {leader} now (not locked yet)")
+                }
+                (false, State::Slave { .. }) => format!(
+                    "site clock: lost its lock to {leader} (offset {off}); programs on site time wait for it"
+                ),
+                (false, s) => format!("site clock: not usable ({})", s.name()),
+            });
+        }
+        out
+    }
+}
+
+/// The clocks a clock starting now may follow (`None`: any): those of the setting, else as
+/// the switch says (`by_switch`); none where the setting can't be read.
+fn leaders_of(c: &ClockSettings, by_switch: Option<Vec<[u8; 8]>>) -> Option<Vec<[u8; 8]>> {
+    if c.leaders_unread.is_some() {
+        Some(Vec::new())
+    } else if c.leaders.is_empty() {
+        by_switch
+    } else {
+        Some(c.leaders.clone())
+    }
+}
+
 /// The interface the settings name for the clock, if any.
 fn clock_interface(s: &Settings) -> Option<Ipv4Addr> {
     s.interface
@@ -54,6 +190,18 @@ fn joins_at(s: &Settings) -> (JoinedAt, Vec<Interface>) {
 }
 
 impl NodeCore {
+    /// Once a second: an event when the site clock's leader is another one.
+    pub(super) fn clock_leader_tick(&self) {
+        let Some(st) = self.clock.lock_ok().0.as_ref().map(|c| c.status()) else {
+            return;
+        };
+        let changed = self.clock_said.lock_ok().leader_change(&st);
+        if let Some((text, fields)) = changed {
+            self.problem_events
+                .emit("clock_leader_changed", "warning", &text, fields);
+        }
+    }
+
     /// Once a second: starts the clock again when the interface it joined its group on
     /// went and one is there again ([`JoinedAt`]).
     pub(super) fn clock_interface_tick(&self) {
@@ -73,6 +221,24 @@ impl NodeCore {
         self.restart_clock();
     }
 
+    /// Once a second: a clock that runs on 10319/10320 because another program held the
+    /// standard ports goes back to them once they are free, looked at once a minute since
+    /// `looked`. (It stayed off them until a restart, unheard by other equipment.)
+    pub(super) fn clock_ports_tick(&self, looked: &mut Instant) {
+        if looked.elapsed() < PORTS_LOOK_EVERY {
+            return;
+        }
+        *looked = Instant::now();
+        if !self.clock_ports_held.load(Ordering::Relaxed) {
+            return;
+        }
+        let free = |port: u16| std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok();
+        if free(319) && free(320) {
+            self.log("site clock: the standard ports are free again: starting again on them");
+            self.restart_clock();
+        }
+    }
+
     /// Starts the site clock as the settings say (again after a change of them): PTP on
     /// the standard ports, or 10319/10320 where those need privileges this Node doesn't
     /// have (user mode on Linux and macOS); `IDN_CLOCK_PORTS=EVENT,GENERAL` chooses
@@ -82,6 +248,12 @@ impl NodeCore {
         let mut c = self.clock.lock_ok();
         c.0 = None; // the old one stops (and frees its ports) first
         c.2 = None;
+        self.clock_ports_held.store(false, Ordering::Relaxed);
+        // (Looked at under the clock's lock, which the end takes after it says so: none is
+        // started once the Node has ended.)
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
         // IDN_CLOCK=off: none for this run (tests, which shouldn't join a real site's
         // clock).
         if !s.clock.on || idn_common::switches::off("IDN_CLOCK") {
@@ -100,6 +272,7 @@ impl NodeCore {
         // A priority set by hand: told to lead, also under v1 (idn-aoip-device.md §8.4).
         cfg.leads = s.clock.priority1.is_some();
         cfg.domain = s.clock.domain;
+        cfg.leaders = leaders_of(&s.clock, cfg.leaders.take());
         // Automatic (idn-clock.md §C.8): v2, or both where this Node chose to bridge.
         let bridging = {
             let mut a = self.clock_auto.lock_ok();
@@ -134,6 +307,8 @@ impl NodeCore {
                 None => vec![(319, 320), (10319, 10320)],
             };
         let mut why = String::new();
+        // Whether the ports tried first are another program's now.
+        let mut held = false;
         for (ev, general) in ports {
             cfg.event_port = ev;
             cfg.general_port = general;
@@ -162,10 +337,14 @@ impl NodeCore {
                             )
                         }
                     ));
+                    self.clock_ports_held.store(held, Ordering::Relaxed);
                     *c = (Some(clock), (ev, general), None);
                     return;
                 }
-                Err(e) => why = format!("ports {ev}/{general}: {e}"),
+                Err(e) => {
+                    held = e.kind() == io::ErrorKind::AddrInUse;
+                    why = format!("ports {ev}/{general}: {e}");
+                }
             }
         }
         self.log(&format!("site clock: can't start: {why}"));
@@ -205,9 +384,8 @@ impl NodeCore {
             Err(e) => {
                 // Said once; the default kept (0 went back and bridged
                 // again every second).
-                static SAID: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let said = std::mem::replace(&mut self.clock_said.lock_ok().bad_back, true);
+                if !said {
                     self.log(&format!("site clock: {e}; {} s used", AUTO_BACK.as_secs()));
                 }
                 AUTO_BACK
@@ -272,90 +450,9 @@ impl NodeCore {
         let e = match (&c.0, &c.2) {
             (Some(clock), _) => {
                 let st = clock.status();
-                // Said in the log once each way (it was a `log` line nothing
-                // showed).
-                static TWO: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if TWO.swap(st.two_domains, std::sync::atomic::Ordering::Relaxed) != st.two_domains
-                {
-                    self.log(if st.two_domains {
-                        "site clock: a PTP v1 leader won't follow the v2 grandmaster: the v1 equipment keeps its own time (two time domains); make one of them the leader for both"
-                    } else {
-                        "site clock: one time domain again"
-                    });
-                }
-                // Lock won and lost, and a new leader, said in the log (the lock
-                // went for 50 s with a Dante Via leader and the log said nothing).
-                static LAST: std::sync::Mutex<Option<(bool, [u8; 8])>> =
-                    std::sync::Mutex::new(None);
-                let now = (st.state.usable(), st.grandmaster);
-                let before = LAST.lock_ok().replace(now);
-                // Lines spaced: a flapping pair said once in 30 s, then the state it's in
-                static SAID: std::sync::Mutex<Option<std::time::Instant>> =
-                    std::sync::Mutex::new(None);
-                let spaced = || {
-                    let mut t = SAID.lock_ok();
-                    let ok = t.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-                    if ok {
-                        *t = Some(std::time::Instant::now());
-                    }
-                    ok
-                };
-                if let Some((was, gm)) = before {
-                    let leader = idn_open_protocol::ptp::identity_str(&now.1);
-                    let off = format!("{:.0} µs", st.offset_ns / 1000.0);
-                    // One line for a takeover (before, "following a new leader" and
-                    // "following X now" both).
-                    let takeover = was != now.0
-                        && !now.0
-                        && gm != now.1
-                        && matches!(st.state, idn_open_protocol::ptp::State::Slave { .. });
-                    if gm != now.1
-                        && !takeover
-                        && matches!(st.state, idn_open_protocol::ptp::State::Slave { .. })
-                        && spaced()
-                    {
-                        self.log(&format!("site clock: following a new leader, {leader}"));
-                    }
-                    // A lock won is always said (the line people look for); losses and
-                    // takeovers spaced.
-                    // A change held back by the spacing: the state it's in said once the
-                    // 30 s are up (the log's last word was "locked" while
-                    // unlocked).
-                    static HIDDEN: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    let changed = was != now.0;
-                    if changed && !now.0 && !spaced() {
-                        HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
-                    } else if changed {
-                        HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    if !changed && HIDDEN.load(std::sync::atomic::Ordering::Relaxed) && spaced() {
-                        HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
-                        self.log(&if now.0 {
-                            format!("site clock: locked to {leader} (offset {off})")
-                        } else {
-                            format!("site clock: not locked ({})", st.state.name())
-                        });
-                    }
-                    if changed && (now.0 || !HIDDEN.load(std::sync::atomic::Ordering::Relaxed)) {
-                        self.log(&match (now.0, st.state) {
-                            (true, idn_open_protocol::ptp::State::Master) => {
-                                "site clock: leading".to_owned()
-                            }
-                            (true, _) => format!("site clock: locked to {leader} (offset {off})"),
-                            // It led, and now another does (not a lost lock).
-                            (false, idn_open_protocol::ptp::State::Slave { .. })
-                                if gm != now.1 =>
-                            {
-                                format!("site clock: following {leader} now (not locked yet)")
-                            }
-                            (false, idn_open_protocol::ptp::State::Slave { .. }) => format!(
-                                "site clock: lost its lock to {leader} (offset {off}); programs on site time wait for it"
-                            ),
-                            (false, s) => format!("site clock: not usable ({})", s.name()),
-                        });
-                    }
+                let said = self.clock_said.lock_ok().lines(&st, Instant::now());
+                for line in said {
+                    self.log(&line);
                 }
                 let e =
                     idn_open_protocol::node::clock::ClockInfo::element(&st, s.clock.domain, c.1);
@@ -381,6 +478,7 @@ impl NodeCore {
         };
         let e = e
             .with_attr("protocol", s.clock.protocol.name())
+            .with_attr("leader", &s.clock.leaders_text())
             .with_attr("enabled", if s.clock.on { "true" } else { "false" });
         // The domain set, also with no PTP running (a form filled from a state without it
         // put the machine on domain 0).
@@ -490,6 +588,110 @@ pub(super) fn auto_step(
         AutoStep::Back
     } else {
         AutoStep::Stay
+    }
+}
+
+#[cfg(test)]
+mod said_tests {
+    use super::*;
+
+    fn status(state: State, leader: u8) -> Status {
+        Status {
+            state,
+            grandmaster: [leader; 8],
+            offset_ns: 0.0,
+            delay_ns: 0.0,
+            mapping: idn_open_protocol::ptp::Mapping {
+                mono_ns: 0,
+                site_ns: 0,
+                rate: 1.0,
+            },
+            two_domains: false,
+            grandmaster_priority1: 128,
+        }
+    }
+
+    /// Each Node says its own clock's changes: what one said doesn't silence another in the
+    /// same process.
+    #[test]
+    fn two_nodes_each_say_their_clocks_lock() {
+        let t = Instant::now();
+        let on = status(State::Slave { locked: true }, 1);
+        let off = status(State::Slave { locked: false }, 1);
+        let (mut a, mut b) = (ClockSaid::default(), ClockSaid::default());
+        for node in [&mut a, &mut b] {
+            assert!(node.lines(&off, t).is_empty(), "as it was found");
+            let won = node.lines(&on, t);
+            assert_eq!(won.len(), 1);
+            assert!(won[0].contains("locked to 01-01"), "{won:?}");
+            assert!(node.lines(&on, t).is_empty(), "said once");
+            let split = Status {
+                two_domains: true,
+                ..on.clone()
+            };
+            assert!(node.lines(&split, t)[0].contains("two time domains"));
+            assert!(node.lines(&split, t).is_empty());
+            assert!(node.lines(&on, t)[0].contains("one time domain again"));
+        }
+    }
+
+    /// Each change of the leader is told once, with both identities: another clock's, this
+    /// machine's own; not the first, nor a clock that listens or leads again.
+    #[test]
+    fn a_new_leader_is_told_with_the_old_one() {
+        let follows = |n| status(State::Slave { locked: true }, n);
+        let mut c = ClockSaid::default();
+        assert_eq!(c.leader_change(&status(State::Listening, 9)), None);
+        assert_eq!(c.leader_change(&follows(1)), None, "the first");
+        assert_eq!(c.leader_change(&follows(1)), None);
+        let (text, f) = c.leader_change(&follows(2)).unwrap();
+        assert!(text.contains("from 01-01-01-01-01-01-01-01 to 02-02"));
+        assert_eq!(f["from"], "01-01-01-01-01-01-01-01");
+        assert_eq!(f["to"], "02-02-02-02-02-02-02-02");
+        assert_eq!(f["leads"], false);
+        assert_eq!(c.leader_change(&follows(2)), None, "told once");
+        // Started again: it listens, and finds the same one.
+        assert_eq!(c.leader_change(&status(State::Listening, 9)), None);
+        assert_eq!(c.leader_change(&follows(2)), None);
+        let (text, f) = c.leader_change(&status(State::Master, 9)).unwrap();
+        assert!(text.ends_with("(this machine)"), "{text}");
+        assert_eq!(f["leads"], true);
+        assert_eq!(c.leader_change(&status(State::Master, 8)), None);
+    }
+
+    /// The leaders of the setting are followed only; none set: as the switch says.
+    #[test]
+    fn the_setting_names_the_leaders() {
+        let mut s = ClockSettings::default();
+        assert_eq!(leaders_of(&s, None), None);
+        assert_eq!(leaders_of(&s, Some(vec![[1; 8]])), Some(vec![[1; 8]]));
+        s.leaders = vec![[2; 8]];
+        assert_eq!(leaders_of(&s, None), Some(vec![[2; 8]]));
+        assert_eq!(leaders_of(&s, Some(vec![[1; 8]])), Some(vec![[2; 8]]));
+        s.leaders_unread = Some("desk".into());
+        assert_eq!(leaders_of(&s, None), Some(vec![]), "none, rather than any");
+    }
+
+    /// Losses are spaced; one held back is said, as the state it is in, once the time is
+    /// over. A new leader taken over from is one line.
+    #[test]
+    fn a_flapping_lock_is_said_now_and_then() {
+        let t = Instant::now();
+        let on = status(State::Slave { locked: true }, 1);
+        let off = status(State::Slave { locked: false }, 1);
+        let mut c = ClockSaid::default();
+        c.lines(&on, t);
+        assert!(c.lines(&off, t)[0].contains("lost its lock"));
+        assert!(c.lines(&on, t)[0].contains("locked to"));
+        assert!(c.lines(&off, t).is_empty(), "held back");
+        assert!(c.lines(&off, t + SAID_EVERY / 2).is_empty());
+        let later = c.lines(&off, t + SAID_EVERY);
+        assert_eq!(later, ["site clock: not locked (slave)"]);
+        let mut c = ClockSaid::default();
+        c.lines(&status(State::Master, 1), t);
+        let taken = c.lines(&status(State::Slave { locked: false }, 2), t);
+        assert_eq!(taken.len(), 1);
+        assert!(taken[0].contains("following 02-02"), "{taken:?}");
     }
 }
 

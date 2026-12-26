@@ -3,6 +3,7 @@
 //! leaving; and the active site reached over the link found on the LAN too.
 
 use super::*;
+use idn_common::fsutil::still_there;
 
 /// The link's side of the remembered sites. One key for the machine (`device.key` in the
 /// Node's state).
@@ -16,7 +17,23 @@ impl crate::link::sites::SiteStore for NodeCore {
     }
 
     fn active_checked(&self) -> io::Result<Option<crate::link::sites::LinkSite>> {
+        self.settings_known()?;
         let Some(slot) = self.settings().site else {
+            // (The settings gone, removed or set aside as damaged, while sites are
+            // remembered: which was active isn't known, also once they are saved anew. Taken
+            // for none, what was queued for it was deleted.)
+            let trial = self.trial_site().and_then(|t| t.slot);
+            if (self.site_unknown() || !still_there(&self.dir.join(SETTINGS_FILE)))
+                && self
+                    .slots()
+                    .iter()
+                    .any(|slot| Some(slot) != trial.as_ref() && self.slot_joined(slot))
+            {
+                return Err(io::Error::other(
+                    "this machine's settings are gone, and with them which of its remembered \
+                     sites is the active one: switch to it, or leave",
+                ));
+            }
             return Ok(None);
         };
         // The record says whether the site let this machine go and may hold the link's
@@ -65,6 +82,46 @@ impl crate::link::sites::SiteStore for NodeCore {
             {
                 e.reload_crl();
             }
+        }
+    }
+
+    fn revoked(&self, site: &crate::link::sites::LinkSite) {
+        let _one_at_a_time = self.changing.lock_ok();
+        let s = self.settings();
+        // Only a membership held over the link alone: one with a server on the LAN hears it
+        // there. And only of the certificate it was refused with: joined again since, the
+        // machine has a new one.
+        if !self.link_only_site(&s)
+            || s.site.as_ref() != Some(&site.slot)
+            || !matches!(self.active_checked(), Ok(Some(now)) if now.same_link(site))
+        {
+            return;
+        }
+        // (The answer is for the certificate this machine holds now: the wait after a join
+        // by token is for the one before it. Held to that wait, a machine revoked within
+        // a minute of its join, and started again, read as joined.)
+        {
+            let mut joined = self.joined_again.lock_ok();
+            if joined.as_ref().is_some_and(|(slot, _)| *slot == site.slot) {
+                *joined = None;
+            }
+        }
+        let member = self.member.read_ok().enrollment.clone();
+        if let Some(e) = &member {
+            self.log("link: the site revoked this machine");
+            e.told_revoked();
+        }
+        // Noted in the site's record now, not at the site loop's next round: the record is
+        // all that says so once the program starts again, or its membership is made anew
+        // (a change of the settings).
+        let mut r = self.stored_record(&site.slot);
+        if !r.revoked && !r.unread {
+            r.revoked = true;
+            if r.id.is_empty() {
+                r.id = member.and_then(|e| e.ca_id()).unwrap_or_default();
+            }
+            self.save_record(&site.slot, &r);
+            self.revoked_now(&site.slot, &r);
         }
     }
 
@@ -123,6 +180,10 @@ impl crate::link::sites::SiteStore for NodeCore {
         *self.link_status.lock_ok() = Some(f);
     }
 
+    fn set_site_ask(&self, f: crate::link::sites::SiteAsk) {
+        *self.site_ask.lock_ok() = Some(f);
+    }
+
     fn set_token_join(&self, f: crate::link::sites::TokenJoin) {
         *self.token_join.lock_ok() = Some(f);
     }
@@ -133,6 +194,10 @@ impl crate::link::sites::SiteStore for NodeCore {
 
     fn set_pushed_settings(&self, f: crate::link::sites::PushedSettings) {
         *self.pushed_settings.lock_ok() = Some(f);
+    }
+
+    fn set_on_settings_read(&self, f: crate::link::sites::SettingsRead) {
+        *self.on_settings_read.lock_ok() = Some(f);
     }
 
     fn node_status(&self) -> Option<serde_json::Value> {
@@ -239,7 +304,12 @@ impl NodeCore {
             .site
             .as_deref()
             .is_some_and(|s| self.record(s).given_name().is_some());
-        machine_name_of(if given { self.own_settings() } else { now })
+        machine_name_of(if given {
+            // (Not readable now: as with none set.)
+            self.own_settings().unwrap_or_else(|_| Settings::defaults())
+        } else {
+            now
+        })
     }
 
     /// The slot of the remembered site whose CA has the fingerprint `ca_hex` (its SPKI's
@@ -272,6 +342,7 @@ impl NodeCore {
     /// before its result is kept): not on a machine its site locked (its Site Manager
     /// lets it go), nor on one that runs its site's Site Manager.
     pub(crate) fn may_join_by_token(&self) -> Result<(), Refusal> {
+        self.settings_known()?;
         if self.site_locked() {
             return Err(Code::SiteLocked
                 .why("this machine is locked by its site: its Site Manager lets it go first"));
@@ -335,7 +406,8 @@ impl NodeCore {
                 }
                 None => {}
             }
-            let was_revoked = std::mem::take(&mut r.revoked);
+            let was_revoked =
+                std::mem::take(&mut r.revoked) | self.revoked_said.lock_ok().remove(&slot);
             r.last_active = idn_common::epoch::secs();
             *self.joined_again.lock_ok() = Some((slot.clone(), Instant::now()));
             self.save_record(&slot, &r);
@@ -384,7 +456,11 @@ impl NodeCore {
         };
         match self.set_held(c) {
             Ok(()) => {
-                self.keep_pushed(&Element::new("idn_node_set").with_attr("name", name));
+                if let Err(e) =
+                    self.keep_pushed(&Element::new("idn_node_set").with_attr("name", name))
+                {
+                    self.log(&format!("sites: the name the site gave, {name:?}: {e}"));
+                }
                 self.log(&format!("sites: this machine is {name:?} at its site"));
             }
             Err(e) => self.log(&format!("sites: the name the site gave, {name:?}: {e}")),
@@ -411,10 +487,36 @@ impl NodeCore {
         f.and_then(|f| f()).unwrap_or_default()
     }
 
+    /// Asks the Site Manager of the site in `slot` over the link: its answer's status and
+    /// payload.
+    pub(in crate::server) fn ask_site(
+        &self,
+        slot: &str,
+        kind: &str,
+        payload: Vec<u8>,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        // (Asked outside the lock: the answer may take seconds.)
+        let f = self.site_ask.lock_ok().clone();
+        let f = f.ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+        f(slot, kind, payload)
+    }
+
     /// How to read the SQL module's queries and their states, for the status's `<sql>`
     /// (§N.47.6.4): set once the link's modules started.
     pub(crate) fn set_sql_states(&self, f: crate::link::service::SqlStates) {
         *self.sql_states.lock_ok() = Some(f);
+    }
+
+    /// How to read what of the link isn't as it should be, for the problems (§N.41.3).
+    pub(crate) fn set_link_troubles(&self, f: crate::link::service::TroublesReader) {
+        *self.link_troubles.lock_ok() = Some(f);
+    }
+
+    /// What of the link isn't as it should be now; nothing without one.
+    pub(in crate::server) fn link_troubles(&self) -> crate::link::service::Troubles {
+        // (Read outside the lock: the link takes its own.)
+        let f = self.link_troubles.lock_ok().clone();
+        f.map(|f| f()).unwrap_or_default()
     }
 
     /// The SQL module's queries and their states now; empty while the module doesn't run.
@@ -474,7 +576,10 @@ impl NodeCore {
             self.log(&format!("sites: keeping {slot}'s address on the LAN: {e}"));
             return false;
         }
-        let s = self.compose(&now, Some(&slot));
+        // (The machine's own settings can't be read now: at a later look.)
+        let Ok(s) = self.compose(&now, Some(&slot)) else {
+            return false;
+        };
         if let Err(e) = self.commit(&now, s, Commit::default()) {
             self.log(&format!(
                 "sites: reaching {slot}'s site on the LAN too: {e}"

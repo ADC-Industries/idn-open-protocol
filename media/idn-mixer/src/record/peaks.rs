@@ -2,13 +2,13 @@
 //! track's lowest and highest sample of every 256, as 8-bit values (about 0.1% of the
 //! track), so a three-hour service is drawn at once without reading its sound.
 //!
-//! The file: `IDNPEAK1`, the rate (u32) and the samples a pair covers (u32, 256), the
-//! track's samples (u64; 0 while it is being written), all little-endian; then a pair of
+//! The file: its head ([`Head`]: the rate, the samples a pair covers, 256 here, and the
+//! track's samples, 0 while it is being written), then a pair of
 //! signed bytes (low, high: full scale is ±127) for every 256 samples, in order. It is
 //! written as the track is ([`PeaksWriter`]), or made from a track's files ([`make`]);
 //! [`read`] gives a range at any coarser level, worked out from the pairs.
 
-use idn_dsp::peaks::{Pairs, reduce};
+use idn_dsp::peaks::{Head, Pairs, reduce};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -23,22 +23,15 @@ pub const PAIRS_MAX: usize = 16_384;
 /// A peaks file's ending.
 pub const EXT: &str = "peaks";
 
-const MAGIC: &[u8; 8] = b"IDNPEAK1";
-const HEAD: u64 = 24;
-
 /// The peaks file of the track whose first file is `track` (`01 Kick.wav` →
 /// `01 Kick.peaks`).
 pub fn path_for(track: &Path) -> PathBuf {
     track.with_extension(EXT)
 }
 
-fn header(rate: u32, frames: u64) -> [u8; HEAD as usize] {
-    let mut h = [0u8; HEAD as usize];
-    h[..8].copy_from_slice(MAGIC);
-    h[8..12].copy_from_slice(&rate.to_le_bytes());
-    h[12..16].copy_from_slice(&BASE.to_le_bytes());
-    h[16..24].copy_from_slice(&frames.to_le_bytes());
-    h
+fn header(rate: u32, frames: u64) -> [u8; Head::LEN] {
+    let per = BASE;
+    Head { rate, per, frames }.bytes()
 }
 
 /// A track's peaks being written as its samples come (the pairs built by the builder the
@@ -141,6 +134,8 @@ pub struct Range {
     pub frames: u64,
     /// Whether the file is still being written.
     pub growing: bool,
+    /// Whether it ends before what was asked for ([`PAIRS_MAX`]).
+    pub truncated: bool,
     /// The lowest and the highest of each `level` samples, full scale ±127.
     pub min: Vec<i8>,
     pub max: Vec<i8>,
@@ -152,33 +147,27 @@ pub struct Range {
 pub fn read(path: &Path, level: u32, from: u64, to: Option<u64>) -> io::Result<Range> {
     let bad = |m: &str| idn_common::err::invalid_data(format!("{}: {m}", path.display()));
     let mut f = File::open(path)?;
-    let mut h = [0u8; HEAD as usize];
+    let mut h = [0u8; Head::LEN];
     f.read_exact(&mut h).map_err(|_| bad("not a peaks file"))?;
-    if &h[..8] != MAGIC {
-        return Err(bad("not a peaks file"));
-    }
-    let word = |at: usize| u32::from_le_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
-    let (rate, base) = (word(8), word(12));
-    if base != BASE {
+    let head = Head::parse(&h).ok_or_else(|| bad("not a peaks file"))?;
+    if head.per != BASE {
         return Err(bad("another kind of peaks file"));
     }
-    let said = u64::from_le_bytes([h[16], h[17], h[18], h[19], h[20], h[21], h[22], h[23]]);
-    let pairs = f.metadata()?.len().saturating_sub(HEAD) / 2;
+    let (rate, said) = (head.rate, head.frames);
+    let pairs = f.metadata()?.len().saturating_sub(Head::LEN as u64) / 2;
     let base = u64::from(BASE);
     let frames = if said > 0 { said } else { pairs * base };
     let group = u64::from(level.max(BASE).div_ceil(BASE));
     let level = group * base;
     let first = from / level;
     let end = to.map_or(frames, |t| t.min(frames));
-    let want = end
-        .div_ceil(level)
-        .saturating_sub(first)
-        .min(PAIRS_MAX as u64) as usize;
+    let all = end.div_ceil(level).saturating_sub(first);
+    let want = all.min(PAIRS_MAX as u64) as usize;
     let mut bytes = Vec::new();
     let at = first * group;
     if want > 0 && at < pairs {
         let n = (want as u64 * group).min(pairs - at);
-        f.seek(SeekFrom::Start(HEAD + at * 2))?;
+        f.seek(SeekFrom::Start(Head::LEN as u64 + at * 2))?;
         bytes.resize((n * 2) as usize, 0);
         f.read_exact(&mut bytes)?;
     }
@@ -190,6 +179,7 @@ pub fn read(path: &Path, level: u32, from: u64, to: Option<u64>) -> io::Result<R
         from: first * level,
         frames,
         growing: said == 0,
+        truncated: all > PAIRS_MAX as u64,
         min,
         max,
     })

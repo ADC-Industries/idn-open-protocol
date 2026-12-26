@@ -15,7 +15,7 @@ const TOO_OLD: &str = "0.0.1";
 fn report(fp: &str, xml: &str) -> NodeReport {
     NodeReport {
         fingerprint: fp.into(),
-        report: idn_open_protocol::xml::parse(xml).unwrap(),
+        report: idn_open_protocol::xml::parse(xml).unwrap().into(),
         age: std::time::Duration::ZERO,
         address: None,
     }

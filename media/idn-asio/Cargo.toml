@@ -24,7 +24,7 @@ idn-asio-abi = { path = "../../core/idn-asio-abi" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation", "Win32_System_Registry", "Win32_System_LibraryLoader",
-    "Win32_System_Threading", "Win32_System_Com", "Win32_Media",
+    "Win32_System_Com", "Win32_Media",
 ] }
 
 # Linux: cwASIO's entry points (its own path for the list, error numbers, the monotonic

@@ -59,16 +59,22 @@ pub struct InputConfig {
     /// matrix from `ndi_color_info`, e.g. BT.2020). The default matches NDI. The transfer
     /// function (PQ, HLG) is not converted; [`VideoIn::color`] reports it.
     pub color: ColorConfig,
-    /// How many media events may wait unread. When the application falls behind, the
-    /// oldest are dropped ([`InputStats::dropped`]); state events are never dropped.
+    /// How many pictures and compressed video frames may wait unread. When the application
+    /// falls behind, the oldest are dropped ([`InputStats::dropped`]); state events are
+    /// never dropped. Sound has a bound of its own ([`sound_queue`](Self::sound_queue)).
     /// Default: 8.
     pub queue: usize,
+    /// How much sound may wait unread, by the time it plays: a burst after a hold-up (on
+    /// the network, or of the application's thread) comes whole, and the application's
+    /// own buffer judges what of it is too old. Past this the oldest blocks are dropped
+    /// ([`InputStats::dropped`] less [`InputStats::video_dropped`]). Default: 500 ms.
+    pub sound_queue: Duration,
     /// For writing what comes to a file: sound and compressed media are never dropped
     /// when the application falls behind (the queue grows instead), and
     /// [`queue`](Self::queue) bounds only the decoded pictures waiting (past it the oldest
     /// picture is dropped, so a writer that stays behind can't fill the memory). A file
     /// keeps every block of sound, and with them its timing. Off (the default): live
-    /// consumers stay current, the oldest media of any kind dropped.
+    /// consumers stay current, the oldest pictures and sound dropped.
     pub keep_media: bool,
     /// Skip decoding a picture when a newer one has already arrived, so that on an
     /// overloaded machine the input shows current pictures at a lower rate instead of
@@ -205,7 +211,8 @@ pub struct InputConfig {
     /// The source's audio channels to receive, numbered from 0, in this order
     /// (`channels/1`, §E.21): IDN sources send only those, NDI sources everything, so
     /// see [`AudioIn::source_channels`] for what a block holds. `None` (the default):
-    /// every channel. Change it later with [`Input::set_audio_channels`].
+    /// every channel; an empty list: no sound. Change it later with
+    /// [`Input::set_audio_channels`].
     pub audio_channels: Option<Vec<u16>>,
     /// What kind of receiver this is (§A.16), told to IDN sources in this receiver's
     /// health reports so that an output can list who listens
@@ -321,7 +328,7 @@ impl InputConfig {
     }
 
     /// Defaults for receiving `source`: QUIC, full quality, reconnect on, planes only
-    /// (no RGBA), a queue of 8, no encryption.
+    /// (no RGBA), a queue of 8 pictures and 500 ms of sound, no encryption.
     pub fn new(source: &str) -> Self {
         InputConfig {
             source: source.into(),
@@ -336,6 +343,7 @@ impl InputConfig {
             rgba: None,
             color: ColorConfig::default(),
             queue: 8,
+            sound_queue: Duration::from_millis(500),
             keep_media: false,
             skip_late: true,
             picture_rate: None,
@@ -353,11 +361,7 @@ impl InputConfig {
             coefficients: false,
             monitoring: true,
             local: false,
-            max_picture: shq::Limits {
-                max_width: 4096,
-                max_height: 4096,
-                max_pixels: 4096 * 2160,
-            },
+            max_picture: shq::Limits::INPUT,
             link: None,
             frame_streams: false,
             sync: None,

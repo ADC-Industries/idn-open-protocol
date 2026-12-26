@@ -223,20 +223,29 @@ static REMEMBERED: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBu
 const REMEMBER_S: u64 = 90 * 24 * 3600;
 const ROUTES_FILE: &str = "pool-routes.json";
 
-/// (One that can't be read is set aside and said: read as none, the next sweep wrote it
-/// over and released the pool channels of machines briefly away.) Said after `log_name`
-/// when there is one.
-fn load_remembered(dir: &std::path::Path, log_name: Option<&str>) -> Remembered {
-    match idn_common::fsutil::load_saved(&dir.join(ROUTES_FILE), |b| {
-        serde_json::from_slice::<Remembered>(b).ok()
-    }) {
-        Ok(r) => r.unwrap_or_default(),
-        Err(why) => {
-            crate::link::server::log_as(log_name, &format!("network audio pools: {why}"));
-            Remembered::new()
-        }
-    }
+/// The routes remembered in `dir`; `None` while they can't be read, which is said (after
+/// `log_name` when there is one). (Read as none, the next sweep wrote them over and released
+/// the pool channels of machines briefly away.)
+fn load_remembered(dir: &std::path::Path, log_name: Option<&str>) -> Option<Remembered> {
+    let read = idn_common::fsutil::read_or_busy(
+        &dir.join(ROUTES_FILE),
+        |why| crate::link::server::log_as(log_name, &format!("network audio pools: {why}")),
+        |b| serde_json::from_slice::<Remembered>(b).ok(),
+    );
+    read.ok().map(Option::unwrap_or_default)
 }
+
+/// The routes remembered for the Site Manager in `dir` let go of, as it starts: they are read
+/// from its folder again. (One stopped, restored and started again in the same program went on
+/// with those of before, and wrote them over the restored ones.)
+pub(super) fn forget(dir: &std::path::Path) {
+    REMEMBERED.lock_ok().remove(dir);
+}
+
+/// What the log said last of each machine's sweep that failed, by the Site Manager's folder
+/// and the machine's fingerprint.
+static FAILING: idn_common::log::Troubles = idn_common::log::Troubles::new();
+
 /// No sweep sooner than this after the Site Manager starts (every machine reconnected).
 const SETTLE: Duration = Duration::from_secs(180);
 static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -281,8 +290,8 @@ pub(super) fn sweep_later(
 }
 
 /// Each pool's channels some IDN route still takes, told to its Node, which lets the
-/// others go (a minute after they were taken at the soonest). Its log lines after
-/// `log_name` when there is one.
+/// others go (a minute after they were taken at the soonest). None goes while the routes
+/// remembered can't be read. Its log lines after `log_name` when there is one.
 pub(super) fn sweep(
     a: &Authority,
     dir: &std::path::Path,
@@ -298,9 +307,13 @@ pub(super) fn sweep(
     // Every machine's routes now, and those of machines gone a short while.
     let routes = {
         let mut held = REMEMBERED.lock_ok();
-        let held = held
-            .entry(dir.to_owned())
-            .or_insert_with(|| load_remembered(dir, log_name));
+        if !held.contains_key(dir) {
+            let Some(kept) = load_remembered(dir, log_name) else {
+                return;
+            };
+            held.insert(dir.to_owned(), kept);
+        }
+        let held = held.entry(dir.to_owned()).or_default();
         let before = held.clone();
         let now = idn_common::epoch::secs();
         for r in &reports {
@@ -348,12 +361,21 @@ pub(super) fn sweep(
                     .collect::<Vec<_>>()
                     .join(","),
             );
-        // Said when it fails (otherwise a pool whose sweeps fail never lets a channel go).
-        if let Err(Failed(e, _)) = ask(a, &r.fingerprint, e) {
+        // Said when it fails (otherwise a pool whose sweeps fail never lets a channel go),
+        // once while it fails the same way.
+        let machine = format!("{} {}", dir.display(), r.fingerprint);
+        let failed = ask(a, &r.fingerprint, e)
+            .err()
+            .map(|Failed(e, _)| e.to_string());
+        let Some(why) = failed else {
+            FAILING.over(&machine);
+            continue;
+        };
+        if FAILING.is_new(&machine, &why) {
             crate::link::server::log_as(
                 log_name,
                 &format!(
-                    "site manager: network audio pool on {}: {e}",
+                    "site manager: network audio pool on {}: {why}",
                     crate::machines::name_of_report(a, r, linked)
                 ),
             );
@@ -391,7 +413,7 @@ mod tests {
     fn report(fp: &str, xml: &str) -> NodeReport {
         NodeReport {
             fingerprint: fp.into(),
-            report: idn_open_protocol::xml::parse(xml).unwrap(),
+            report: idn_open_protocol::xml::parse(xml).unwrap().into(),
             age: Duration::ZERO,
             address: None,
         }
@@ -419,6 +441,17 @@ mod tests {
         assert!(pool_machine(&rs, "Nothing", "").is_err());
         let routes: Vec<_> = rs.iter().flat_map(routes_of).collect();
         assert_eq!(in_use(&routes, "b (AoIP)"), vec![1, 5]);
+    }
+
+    /// Routes remembered in a file that can't be read (a folder where it is) are not none.
+    #[test]
+    fn remembered_routes_that_cant_be_read_are_not_none() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-pool-routes");
+        assert_eq!(load_remembered(&dir, None), Some(Remembered::new()));
+        let file = dir.join(ROUTES_FILE);
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(load_remembered(&dir, None), None);
+        assert!(file.is_dir());
     }
 
     /// A report's channel 65535 is left out, not wrapped to 0 (or a panic in the sweep).

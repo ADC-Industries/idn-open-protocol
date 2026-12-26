@@ -17,6 +17,12 @@ pub(super) struct Index {
     /// The Site Manager's name in its log lines ([`Config::log_name`]).
     pub(super) log_name: Option<String>,
     pub(super) names: HashMap<OsString, Entry>,
+    /// The names of the offers waiting, by the machine they are from; made from `names` at
+    /// the next ask for a machine's when `sorted` is false.
+    pub(super) offers: HashMap<String, Vec<OsString>>,
+    pub(super) sorted: bool,
+    /// An offer couldn't be read when last looked at: looked at again at each ask.
+    pub(super) unread: bool,
     /// The folder's modified time when it was last listed (none: no folder there).
     pub(super) stamp: Option<SystemTime>,
     /// List the folder again at the next ask, whatever its time says.
@@ -47,6 +53,9 @@ impl Index {
             s,
             log_name,
             names: HashMap::new(),
+            offers: HashMap::new(),
+            sorted: false,
+            unread: false,
             stamp: None,
             relist: true,
             walked: Instant::now(),
@@ -191,6 +200,7 @@ impl Index {
             }
         };
         self.list_failed = false;
+        self.sorted = false;
         let touched = std::mem::take(&mut self.touched);
         let heard = std::mem::take(&mut self.heard);
         for e in self.names.values_mut() {
@@ -264,6 +274,7 @@ impl Index {
             .chain(heard.iter().cloned());
         let mut unsure = false;
         for name in names {
+            self.sorted = false;
             match std::fs::symlink_metadata(dir.join(&name)) {
                 Ok(m) => {
                     let e = Entry::look(
@@ -323,18 +334,56 @@ impl Index {
             .names
             .values()
             .filter_map(|e| e.promise.as_deref())
-            .map(|p| p.offer.size.saturating_sub(self.part_len(dir, p)))
+            .map(|p| p.promised().saturating_sub(self.part_len(dir, p)))
             .sum();
         held + promised
     }
 
-    /// The offers waiting to be fetched: what [`all_pending_in`] finds.
-    pub(super) fn pending(&mut self, dir: &Path) -> Vec<Pending> {
-        self.look_live(dir);
-        self.names
-            .values()
-            .filter_map(|e| e.promise.as_deref().cloned())
+    /// Machine `fp`'s offers waiting to be fetched: those of [`all_pending_in`] from it.
+    /// (Every machine's task went through every machine's offers, each time it looked.)
+    pub(super) fn pending_from(&mut self, dir: &Path, fp: &str) -> Vec<Pending> {
+        if self.unread {
+            self.look_live(dir);
+            self.sorted = false;
+        }
+        if !self.sorted {
+            self.sort_offers();
+        }
+        self.offers
+            .get(fp)
+            .into_iter()
+            .flatten()
+            .filter_map(|name| self.names.get(name)?.promise.as_deref().cloned())
             .collect()
+    }
+
+    /// Every machine's offers waiting to be fetched: what [`all_pending_in`] finds.
+    pub(super) fn pending_all(&mut self, dir: &Path) -> Vec<Pending> {
+        if self.unread {
+            self.look_live(dir);
+            self.sorted = false;
+        }
+        if !self.sorted {
+            self.sort_offers();
+        }
+        let offers = self.names.values().filter_map(|e| e.promise.as_deref());
+        offers.cloned().collect()
+    }
+
+    /// The offers put under their machines, from the names as they are.
+    fn sort_offers(&mut self) {
+        self.offers.clear();
+        self.unread = false;
+        for (name, e) in &self.names {
+            if let Some(p) = e.promise.as_deref() {
+                self.offers
+                    .entry(p.fp.clone())
+                    .or_default()
+                    .push(name.clone());
+            }
+            self.unread |= e.live && offer_name(name);
+        }
+        self.sorted = true;
     }
 
     /// What the fetch of offer `p` holds now ([`part_len`]; nothing when the offer's id
@@ -452,9 +501,20 @@ impl FolderIndex {
             .unwrap_or_else(|| committed_in(&self.folder))
     }
 
-    /// The offers waiting in the folder: [`all_pending_in`]'s answer, from the index.
-    pub(super) fn pending(&self) -> Vec<Pending> {
-        self.with(|ix, dir| ix.pending(dir))
+    /// Machine `fp`'s offers waiting in the folder: those of [`all_pending_in`] from it, from
+    /// the index.
+    pub(super) fn pending_from(&self, fp: &str) -> Vec<Pending> {
+        self.with(|ix, dir| ix.pending_from(dir, fp))
+            .unwrap_or_else(|| {
+                let mut all = all_pending_in(&self.folder);
+                all.retain(|p| p.fp == fp);
+                all
+            })
+    }
+
+    /// Every machine's offers waiting in the folder: [`all_pending_in`]'s, from the index.
+    pub(super) fn pending_all(&self) -> Vec<Pending> {
+        self.with(|ix, dir| ix.pending_all(dir))
             .unwrap_or_else(|| all_pending_in(&self.folder))
     }
 

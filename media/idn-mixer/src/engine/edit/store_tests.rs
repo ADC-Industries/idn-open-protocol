@@ -2,29 +2,16 @@ use super::*;
 use crate::engine::OfflineConfig;
 use crate::record::Transport;
 use crate::record::moves::{MoveChange, Version, VersionLine};
-use idn_common::pcm::Pcm;
+use crate::testkit;
 use idn_common::testing::TempDir;
-use idn_common::wav::WavWriter;
 
 const RATE: u32 = 48_000;
 
 /// A recording `name` in `root` of two mono tracks, three seconds each.
 fn recording(root: &Path, name: &str) -> PathBuf {
-    let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
     let n = 3 * RATE as usize;
     let tone: Vec<f32> = (0..n).map(|k| 0.25 * (k as f32 * 0.05).sin()).collect();
-    for file in ["01 Pastor.wav", "02 Keys.wav"] {
-        let mut w = WavWriter::create(&dir.join(file), Pcm::F32, 1, RATE).unwrap();
-        w.write(&tone).unwrap();
-        w.sync().unwrap();
-    }
-    let session = json!({"rate": RATE, "started": "2026-01-01 10:00:00", "tracks": [
-        {"channel": 1, "name": "Pastor", "input": 1, "file": "01 Pastor.wav"},
-        {"channel": 2, "name": "Keys", "input": 2, "file": "02 Keys.wav"},
-    ]});
-    std::fs::write(dir.join("session.json"), session.to_string()).unwrap();
-    dir
+    testkit::recording(root, name, RATE, [&tone, &tone])
 }
 
 /// An offline desk on `dir`, its state in `state` of `root`, with list `edit` open (made

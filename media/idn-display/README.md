@@ -25,7 +25,9 @@ idn-display SOURCE --virtual-camera [--camera-size WxH] [--camera-fps N] [--came
 browsers, at one size (default 1920×1080 at 30), fitted, black while nothing arrives, in BT.709
 SDR colours whatever the source's (BT.601, full range and HDR converted).
 Linux: v4l2loopback (`sudo apt install v4l2loopback-dkms`, `sudo modprobe v4l2loopback
-exclusive_caps=1 card_label="IDN Camera"`). Windows 11: "IDN Camera" appears while it
+exclusive_caps=1 card_label="IDN Camera"`). The source is received only while an app reads
+the camera (and 5 s after), black written meanwhile; with a v4l2loopback before 0.13, which
+doesn't tell of its readers, or a pipe, all the time. Windows 11: "IDN Camera" appears while it
 runs (its part, `idn_camera.dll`, registered by the carrying application's installer:
 docs/WINDOWS-COMPONENTS.md section 8).
 
@@ -62,8 +64,8 @@ idn-display --service [--port N] [--lan-port N] [--no-lan] [--state-dir DIR] [--
   play); no volume can be set to a number. The screen's `cec` setting picks the adapter
   (`auto`, `off`, or `/dev/cec0`).
 - Each screen given a feed (or identify) runs its own `idn-display --commands --screen
-  NAME`, told what to show as JSON lines on its standard input; it starts again within
-  3 s if it stops. The feeds and settings are kept by screen name in `screens.json` in
+  NAME`, told what to show as JSON lines on its standard input; if it stops it starts again
+  after 3 s, then after longer waits, up to a minute, while it keeps ending. The feeds and settings are kept by screen name in `screens.json` in
   the state folder (`display` in IDN's state folder).
 - Not on a screen the switcher already drives (its Screens card): two windows would
   take the same screen. A computer with no desktop (`--kms`) isn't served yet.

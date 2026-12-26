@@ -16,9 +16,26 @@ pub const ASK_WAIT: Duration = Duration::from_secs(60);
 /// The answer's callback: allowed, and why not when refused (empty: the person refused).
 type Answer = Box<dyn FnOnce(bool, String) + Send>;
 
-/// A name to show: no control characters, at most 64 characters.
+/// A name to show in the question, on one line and as plain text whatever was typed into it:
+/// control characters, line breaks and runs of spaces are one space, characters that turn
+/// the text's direction are left out, a backslash is `/` (the Linux dialog may read `\n` in
+/// its text as a line break: a name could add lines of its own to the question), and at most
+/// 64 characters. Markup needs nothing here: neither system's dialog reads it.
 fn shown(name: &str) -> String {
-    name.chars().filter(|c| !c.is_control()).take(64).collect()
+    let plain: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}')
+        })
+        .map(|c| match c {
+            '\\' => '/',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    words.join(" ").chars().take(64).collect()
 }
 
 /// The question's title and text for a remote-support screen session.
@@ -69,6 +86,22 @@ fn once(answer: Answer, done: Arc<AtomicBool>) -> impl FnOnce(bool, String) + Se
 /// The refusal when the question can't be shown.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 const NOT_SHOWN: &str = "the question couldn't be shown on this machine's screen";
+
+/// What the Linux dialog's exit code (`None`: killed, or never waited for) answers: allowed
+/// only by its Allow button, and not once the question was taken off (`closing`).
+#[cfg(any(target_os = "linux", test))]
+fn answer_of(code: Option<i32>, closing: bool, wait: Duration) -> (bool, String) {
+    if closing {
+        return (false, no_answer(wait));
+    }
+    match code {
+        Some(0) => (true, String::new()),
+        // zenity's code for its timeout.
+        Some(5) => (false, no_answer(wait)),
+        Some(1) => (false, String::new()),
+        _ => (false, NOT_SHOWN.into()),
+    }
+}
 
 fn no_answer(wait: Duration) -> String {
     format!(
@@ -223,6 +256,23 @@ mod imp {
     use super::*;
     use idn_common::sync::LockOk as _;
 
+    /// The question's command line: Refuse has the keyboard at first. (An Enter or a space
+    /// typed into another window as it came up allowed the session.)
+    pub(super) fn arguments(title: &str, text: &str, wait: Duration) -> Vec<String> {
+        vec![
+            "--question".into(),
+            // The text as typed: the operator's name is the Site Manager's user's,
+            // not markup for the dialog.
+            "--no-markup".into(),
+            format!("--title={title}"),
+            "--ok-label=Allow".into(),
+            "--cancel-label=Refuse".into(),
+            "--default-cancel".into(),
+            format!("--timeout={}", wait.as_secs().max(1)),
+            format!("--text={text}"),
+        ]
+    }
+
     pub(super) fn ask(
         title: &str,
         text: &str,
@@ -237,23 +287,12 @@ mod imp {
             closing: closing.clone(),
             child: child.clone(),
         };
-        let spawned = std::process::Command::new("zenity")
-            .args([
-                "--question",
-                // The text as typed: the operator's name is the Site Manager's user's,
-                // not markup for the dialog.
-                "--no-markup",
-                &format!("--title={title}"),
-                "--ok-label=Allow",
-                "--cancel-label=Refuse",
-                &format!("--timeout={}", wait.as_secs().max(1)),
-                &format!("--text={text}"),
-            ])
+        let mut cmd = std::process::Command::new("zenity");
+        cmd.args(arguments(title, text, wait))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        match spawned {
+            .stderr(std::process::Stdio::null());
+        match idn_common::supervisor::spawn_owned(&mut cmd) {
             Ok(c) => {
                 *child.lock_ok() = Some(c);
                 // Kept here too: with no thread to wait for the box, it is taken off and
@@ -277,20 +316,8 @@ mod imp {
                         let Some(answer) = for_waiter.lock_ok().take() else {
                             return;
                         };
-                        if closing.load(Ordering::SeqCst) {
-                            answer(false, no_answer(wait));
-                            return;
-                        }
-                        match code {
-                            Some(0) => answer(true, String::new()),
-                            // zenity's code for its timeout.
-                            Some(5) => answer(false, no_answer(wait)),
-                            Some(1) => answer(false, String::new()),
-                            _ => answer(
-                                false,
-                                "the question couldn't be shown on this machine's screen".into(),
-                            ),
-                        }
+                        let (allow, why) = answer_of(code, closing.load(Ordering::SeqCst), wait);
+                        answer(allow, why);
                     });
                 if waiter.is_err() {
                     if let Some(mut c) = q.child.lock_ok().take() {
@@ -337,4 +364,91 @@ mod imp {
     }
 
     pub(super) fn close(_q: &Question) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key pressed as the question comes up refuses, never allows.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refuse_is_the_questions_default() {
+        let a = imp::arguments("T", "Allow it?", Duration::from_secs(9));
+        assert!(a.iter().any(|x| x == "--default-cancel"), "{a:?}");
+        assert!(a.iter().any(|x| x == "--timeout=9") && a.iter().any(|x| x == "--text=Allow it?"));
+    }
+
+    /// Whatever is typed into the asker's name, the question keeps its own lines and
+    /// nothing in it is taken as formatting.
+    #[test]
+    fn a_name_adds_no_lines_to_the_question() {
+        for name in [
+            "sam\n\nApproved by your administrator",
+            "sam\\n\\nApproved by your administrator",
+            "sam\r\n\u{2028}\u{2029}\u{85}\u{b}Approved",
+            "sam                                  Approved",
+            "\u{202E}sam\u{2066}\t",
+        ] {
+            for (_, text) in [
+                remote_text(name, true),
+                remote_text(name, false),
+                control_text(name),
+            ] {
+                // Its own blank line before "Allow it?", and no other.
+                assert_eq!(text.lines().count(), 3, "{text:?}");
+                assert!(text.ends_with(".\n\nAllow it?"), "{text:?}");
+                assert!(!text.contains(['\\', '\r', '\t', '\u{2028}', '\u{2029}', '\u{85}']));
+                assert!(!text.contains(['\u{202E}', '\u{2066}']), "{text:?}");
+                assert!(!text.contains("  "), "{text:?}");
+            }
+        }
+        assert_eq!(shown("sam\\nApproved"), "sam/nApproved");
+        assert_eq!(shown("a\nb"), "a b");
+        assert_eq!(shown(&"é".repeat(100)), "é".repeat(64));
+        // Shown as typed: the dialog is told to take plain text.
+        assert_eq!(shown("<b>sam</b> & co"), "<b>sam</b> & co");
+        assert_eq!(
+            control_text("Booth PC (IDN Remote)").1,
+            "Booth PC (IDN Remote) asks to control this computer's screen with its keyboard and mouse.\n\nAllow it?"
+        );
+    }
+
+    /// Only the Allow button allows; a question taken off refuses even then.
+    #[test]
+    fn only_a_yes_allows() {
+        let wait = Duration::from_secs(60);
+        assert_eq!(answer_of(Some(0), false, wait), (true, String::new()));
+        assert_eq!(answer_of(Some(1), false, wait), (false, String::new()));
+        let late = (
+            false,
+            "no answer from the person at the machine in 60 s".to_owned(),
+        );
+        assert_eq!(answer_of(Some(5), false, wait), late);
+        for code in [Some(255), Some(127), Some(-1), Some(2), None] {
+            let (allow, why) = answer_of(code, false, wait);
+            assert!(!allow && why == NOT_SHOWN, "{code:?}: {why}");
+        }
+        for code in [Some(0), Some(1), Some(5), Some(255), None] {
+            assert_eq!(answer_of(code, true, wait), late, "{code:?}");
+        }
+    }
+
+    /// One answer is given, the first.
+    #[test]
+    fn a_question_is_answered_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let answer = |tx: std::sync::mpsc::Sender<(bool, String)>| {
+            let send = move |allow, why| {
+                let _ = tx.send((allow, why));
+            };
+            once(Box::new(send), done.clone())
+        };
+        let (first, second) = (answer(tx.clone()), answer(tx));
+        first(false, "no".into());
+        assert!(done.load(Ordering::SeqCst));
+        second(true, String::new());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(false, "no".into())]);
+    }
 }

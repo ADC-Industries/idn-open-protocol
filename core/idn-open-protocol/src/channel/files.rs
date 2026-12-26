@@ -175,9 +175,7 @@ impl FileSink for PathSink {
         if info.size == 0 {
             self.open_part()?;
         }
-        if let Some(f) = self.part.take() {
-            f.sync_all()?;
-        }
+        self.part = None;
         let part = self.part_path();
         let got = sha256_file(&part, true)?;
         if got != info.version {
@@ -187,7 +185,7 @@ impl FileSink for PathSink {
                 format!("{}: SHA-256 mismatch", info.name),
             ));
         }
-        std::fs::rename(&part, &self.path)?;
+        idn_common::fsutil::put_in_place(&part, &self.path)?;
         let _ = std::fs::remove_file(self.version_path());
         Ok(())
     }

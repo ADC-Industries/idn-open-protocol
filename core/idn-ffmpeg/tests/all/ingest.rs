@@ -337,9 +337,17 @@ fn the_program_never_shows_the_streams_secrets() {
         "{said}"
     );
     assert!(said.contains(&format!("RTSP 127.0.0.1:{port}")), "{said}");
-    for secret in ["someone", "hidden1", "hidden3"] {
+    // (Why it waits is in there too, with the address again.)
+    assert!(said.contains("waiting: "), "{said}");
+    for secret in ["someone", "hidden1", "hidden2", "hidden3"] {
         assert!(!said.contains(secret), "{secret} in: {said}");
     }
+    let (_, said) = run(
+        Some(&format!("rtmp://127.0.0.1:{port}/app/hidden4")),
+        &quiet,
+    );
+    assert!(said.contains("waiting: "), "{said}");
+    assert!(!said.contains("hidden4"), "{said}");
     // On the command line it is refused, and not repeated.
     let (code, said) = run(None, &[&url[..], "--no-node", "--no-mdns"]);
     assert_eq!(code, Some(2), "{said}");

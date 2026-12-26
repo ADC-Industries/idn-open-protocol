@@ -109,21 +109,10 @@ fn ids_in(v: &Value) -> Vec<String> {
 fn started(d: &TempDir) -> crate::host::Handle {
     crate::host::start(
         crate::host::Config {
-            dir: d.join("site"),
-            passphrase: None,
             discovery_port: test_port(),
             api_port: Some(test_port()),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
-            link: None,
+            ..crate::host::Config::new(d.join("site"))
         },
         |_| {},
     )
@@ -429,7 +418,7 @@ fn orders_for_the_site_and_for_one_machine() {
     let d = TempDir::new("site-storage-orders");
     let f = d.join("orders.json");
     std::fs::write(&f, o.to_json().to_string()).unwrap();
-    let back = Orders::load(&f);
+    let back = Orders::load(&f).unwrap().unwrap();
     assert!(back.of("a").is_none());
     assert_eq!(back.of("b"), o.of("b"));
     o.give(None, None);
@@ -641,6 +630,42 @@ fn another_scope_leaves_no_machine_without_its_location() {
     site.stop();
 }
 
+/// The cloud copy goes to a machine's own folder: its limit and its name are changed all the
+/// same, and only what takes it to another place or another machine is refused.
+#[test]
+fn a_machines_location_in_use_takes_another_limit_and_name() {
+    let d = TempDir::new("site-storage-limit-in-use");
+    let (site, _, fps) = site(&d, &["Stage PC", "Booth PC"]);
+    let state = site.state_of_tests();
+    let run = |cmd: &str, v: Value| state.storage_command(cmd, &v);
+    run(
+        "storage.location_add",
+        json!({"id": "loc-a", "name": "Stage disk", "scope": "machine", "machine": fps[0],
+            "remote": {"kind": "folder", "path": d.join("copies")}}),
+    )
+    .unwrap();
+    state.cloud_backup(&json!({"location": "loc-a"})).unwrap();
+    let change = |mut v: Value| {
+        v["id"] = json!("loc-a");
+        run("storage.location_change", v)
+    };
+    let l = change(json!({"limit": "5M"})).unwrap();
+    assert_eq!(l["location"]["limit"], "5M", "{l}");
+    let l = change(json!({"name": "Stage disk 2"})).unwrap();
+    assert_eq!(l["location"]["name"], "Stage disk 2", "{l}");
+    for no in [
+        json!({"remote": {"path": d.join("elsewhere")}, "limit": "1M"}),
+        json!({"machine": fps[1], "force": true}),
+    ] {
+        let e = change(no).unwrap_err();
+        assert_eq!(e.code, Code::InUse, "{e}");
+        assert!(e.text.contains("cloud copy"), "{e}");
+    }
+    let all = state.storage_state();
+    assert_eq!(all["locations"][0]["limit"], "5M", "{all}");
+    site.stop();
+}
+
 /// A location refused here and on the machines gets the right key: the site's one sign says so
 /// at once, for a machine that is away too, and stays so with what the machines answer.
 #[test]
@@ -693,69 +718,6 @@ fn a_corrected_sign_in_is_no_longer_shown_as_refused() {
     site.stop();
 }
 
-/// Another place is told from a new sign-in to the same one.
-#[test]
-fn a_new_sign_in_is_no_other_place() {
-    let d = TempDir::new("site-storage-places");
-    let all = idn_storage::Locations::load(d.path());
-    let mut n = 0;
-    let mut moved = |remote: Value, change: Value| {
-        n += 1;
-        let v = json!({"name": format!("L{n}"), "remote": remote});
-        let l = Location::from_call(&v, SITE_MANAGER).unwrap();
-        let id = l.id.clone();
-        all.add(l).unwrap();
-        moves(&all.listed(&id).unwrap(), &json!({ "remote": change })).unwrap()
-    };
-    let s3 = json!({"kind": "s3", "endpoint": "http://nas:9000", "bucket": "a",
-        "access_key": "AKIDEXAMPLE1234", "secret_key": "s", "path": "idn"});
-    let smb = json!({"kind": "smb", "host": "nas", "user": "a", "pass": "p", "share": "media"});
-    let drive = json!({"kind": "drive", "token": "{}"});
-    let folder = json!({"kind": "folder", "path": "/srv/a"});
-    let sftp = json!({"kind": "rclone", "fs": ":sftp,host=nas,user=a,pass='x:,y':media/idn"});
-    for (r, same) in [
-        (
-            &s3,
-            json!({"access_key": "AKIDEXAMPLE5678", "secret_key": "t"}),
-        ),
-        (
-            &s3,
-            json!({"endpoint": "http://NAS:9000/", "path": "/idn/"}),
-        ),
-        (&s3, json!({"ca": "/etc/ca.pem", "region": "garage"})),
-        (&smb, json!({"user": "b", "pass": "q", "port": 445})),
-        (&drive, json!({"token": "{\"a\":1}"})),
-        (&folder, json!({"path": "/srv/a/", "create": true})),
-        (
-            &sftp,
-            json!({"fs": ":sftp,user=b,host=nas,pass=z:media/idn"}),
-        ),
-    ] {
-        assert!(!moved(r.clone(), same.clone()), "{same}");
-    }
-    for (r, other) in [
-        (&s3, json!({"bucket": "b"})),
-        (&s3, json!({"path": ""})),
-        (
-            &s3,
-            json!({"endpoint": "http://nas2:9000", "access_key": "AKIDEXAMPLE1234", "secret_key": "s"}),
-        ),
-        (&s3, smb.clone()),
-        (&smb, json!({"host": "nas2", "pass": "p"})),
-        (&smb, json!({"share": "other"})),
-        (&drive, json!({"folder": "Copies"})),
-        (&drive, json!({"shared_drive": "0AB"})),
-        (&folder, json!({"path": "/srv/b"})),
-        (
-            &sftp,
-            json!({"fs": ":sftp,host=nas2,user=a,pass=z:media/idn"}),
-        ),
-        (&sftp, json!({"fs": ":sftp,host=nas,user=a,pass=z:media"})),
-    ] {
-        assert!(moved(r.clone(), other.clone()), "{other}");
-    }
-}
-
 /// A pause holds for a Site Manager started again whose work folder is gone, and ends when it
 /// would have.
 #[test]
@@ -780,6 +742,23 @@ fn an_order_is_kept_without_the_work_folder() {
     std::fs::write(&file, v.to_string()).unwrap();
     let s = SiteStorage::new(d.path());
     assert!(s.running.lock_ok().orders.of("a").is_none());
+}
+
+/// While the orders, or what the machines use, can't be read (a folder where the file is)
+/// nothing is known, and the file stays; readable again, they hold.
+#[test]
+fn orders_that_cant_be_read_are_not_none() {
+    let d = TempDir::new("site-storage-unread");
+    for name in [ORDERS_FILE, MACHINES_FILE] {
+        let file = d.join(name);
+        std::fs::create_dir(&file).unwrap();
+        let s = SiteStorage::new(d.path());
+        assert_eq!(s.known().unwrap_err().code, Code::Busy, "{name}");
+        assert!(!s.known_now() && file.is_dir(), "{name}");
+        std::fs::remove_dir(&file).unwrap();
+        s.known().unwrap();
+        assert!(s.known_now(), "{name}");
+    }
 }
 
 /// A program that has no storage locations uses none; one known to use some that says so is

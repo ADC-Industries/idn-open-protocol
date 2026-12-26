@@ -31,24 +31,29 @@ pub(in crate::server) fn pushed_service_key(id: &str) -> String {
 }
 
 impl NodeCore {
-    /// The machine's own settings (without any site's pushed values).
-    pub(in crate::server) fn own_settings(&self) -> Settings {
-        let p = self.dir.join(OWN);
-        if p.exists() {
-            let mut s = Settings::load(&p);
+    /// The machine's own settings (without any site's pushed values). An error while they
+    /// are there and can't be read (taken for the defaults, the next change saved those).
+    pub(in crate::server) fn own_settings(&self) -> io::Result<Settings> {
+        if let Some(mut s) = Settings::read(&self.dir.join(OWN))? {
             s.server = None;
             s.site = None;
-            return s;
+            return Ok(s);
         }
-        // (`own.toml` is made at the start: gone only if removed while the Node runs.)
-        let mut s = self.settings();
-        if let Some(slot) = s.site.clone() {
-            s.psk = None;
-            without_given_name(&mut s, &self.record(&slot));
+        // (`own.toml` is made at the start: gone only if removed while the Node runs, or
+        // damaged and set aside.)
+        let s = self.settings();
+        let r = s.site.as_deref().map(|slot| self.record(slot));
+        Ok(own_part(&s, r.as_ref()))
+    }
+
+    /// The machine's own settings as they were, after a change that then failed.
+    pub(in crate::server) fn put_back_own(&self, own: &Settings) {
+        if let Err(e) = self.save_own(own) {
+            self.log(&format!(
+                "settings: the machine's own couldn't be put back as they were ({e}): the \
+                 change that failed is in them, in force from the next switch of sites"
+            ));
         }
-        s.server = None;
-        s.site = None;
-        s
     }
 
     pub(in crate::server) fn save_own(&self, s: &Settings) -> io::Result<()> {
@@ -61,8 +66,12 @@ impl NodeCore {
 
     /// The settings for `slot` active (or none): the machine's own with that site's
     /// pushed values over them; the ports and services switched for now as they are.
-    pub(in crate::server) fn compose(&self, now: &Settings, slot: Option<&str>) -> Settings {
-        let mut s = self.own_settings();
+    pub(in crate::server) fn compose(
+        &self,
+        now: &Settings,
+        slot: Option<&str>,
+    ) -> io::Result<Settings> {
+        let mut s = self.own_settings()?;
         s.panel_port = now.panel_port;
         s.lan_port = now.lan_port;
         s.saved_ports = now.saved_ports;
@@ -88,14 +97,15 @@ impl NodeCore {
                 }
             }
         }
-        s
+        Ok(s)
     }
 
     /// Keeps the settings a Site Manager pushed for its site (§N.43.1): laid over the
-    /// machine's own again whenever that site is active.
-    pub(in crate::server) fn keep_pushed(&self, m: &Element) {
+    /// machine's own again whenever that site is active. An error: they are in force, and
+    /// not kept past the next change of site or start of the Node.
+    pub(in crate::server) fn keep_pushed(&self, m: &Element) -> io::Result<()> {
         let Some(slot) = self.settings().site else {
-            return;
+            return Ok(());
         };
         let mut r = self.record(&slot);
         let before = r.pushed.clone();
@@ -114,9 +124,20 @@ impl NodeCore {
                 }
             }
         }
-        if r.pushed != before {
-            self.save_record(&slot, &r);
+        if r.pushed == before {
+            return Ok(());
         }
+        let kept = if r.unread {
+            Err(Code::Internal.io("the site's record can't be read now"))
+        } else {
+            self.keep_record(&slot, &r)
+        };
+        kept.map_err(|e| {
+            idn_common::code::said_as(
+                &e,
+                format!("the settings were applied, but couldn't be kept for the site: {e}"),
+            )
+        })
     }
 
     /// A change made on this machine: the active site's pushed values for those keys go
@@ -141,6 +162,11 @@ impl NodeCore {
     /// remembered site at that address, else a new slot to join it in.
     pub(in crate::server) fn take_server_without_slot(&self) {
         let _one_at_a_time = self.changing.lock_ok();
+        self.take_server_without_slot_held();
+    }
+
+    /// [`Self::take_server_without_slot`] with `changing` held by the caller.
+    pub(in crate::server) fn take_server_without_slot_held(&self) {
         let now = self.settings();
         let (Some(server), None) = (now.server.clone(), now.site.as_ref()) else {
             return;
@@ -194,13 +220,51 @@ pub(in crate::server) fn make_own_settings(dir: &Path, s: &Settings) -> io::Resu
     if dir.join(OWN).exists() {
         return Ok(());
     }
+    let r = s
+        .site
+        .as_ref()
+        .map(|slot| SiteRecord::load(&dir.join(SITES_DIR).join(slot)));
+    own_part(s, r.as_ref()).save(&dir.join(OWN))
+}
+
+/// What of the settings in force `s` is the machine's own, `r` the record of the active
+/// site: without that site's address, passphrase, lock, and the values it pushed (those
+/// back at their defaults: what the machine had before them isn't known).
+fn own_part(s: &Settings, r: Option<&SiteRecord>) -> Settings {
     let mut own = s.clone();
     // A passphrase with a site (or a server) set is that site's: it goes with it.
     if own.site.is_some() || own.server.is_some() {
         own.psk = None;
     }
-    if let Some(slot) = &s.site {
-        without_given_name(&mut own, &SiteRecord::load(&dir.join(SITES_DIR).join(slot)));
+    if let Some(r) = r {
+        without_given_name(&mut own, r);
+        let pushed = |k: &str| k != "name" && r.pushed.contains_key(k);
+        let defaults = Settings::defaults();
+        if pushed("lan_password") {
+            own.lan_password = defaults.lan_password.clone();
+        }
+        if pushed("panel_pin") {
+            own.panel_pin = defaults.panel_pin.clone();
+        }
+        let services = r.pushed_services().filter_map(|(id, _)| {
+            let on = defaults.services().into_iter().find(|x| x.id == id)?.on;
+            Some(Change {
+                service: Some((id, on)),
+                from_site: true,
+                ..Default::default()
+            })
+        });
+        let values = crate::server::setting::table::back_to(&own, &defaults, pushed);
+        for c in std::iter::once(values).chain(services) {
+            // (On a copy: a value refused leaves the others.)
+            let mut trial = own.clone();
+            if Prepared::new(c, &trial)
+                .and_then(|p| apply_to(&mut trial, &p))
+                .is_ok()
+            {
+                own = trial;
+            }
+        }
     }
     own.server = None;
     own.site = None;
@@ -209,5 +273,5 @@ pub(in crate::server) fn make_own_settings(dir: &Path, s: &Settings) -> io::Resu
     // every later site (§N.43.3).
     own.site_lock = false;
     own.panel_site_only = false;
-    own.save(&dir.join(OWN))
+    own
 }

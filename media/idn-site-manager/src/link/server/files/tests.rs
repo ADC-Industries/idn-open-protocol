@@ -24,6 +24,7 @@ fn pending_offers_count_against_the_cap() {
             size: 100 << 20,
             sha256: "cd".repeat(32),
         },
+        asleep: false,
     };
     let record = serde_json::to_vec(&p).unwrap();
     std::fs::write(st.offer_path(&p.offer.id), &record).unwrap();
@@ -105,6 +106,7 @@ async fn only_the_machines_final_answer_drops_an_offer() {
             size: 10,
             sha256: "cd".repeat(32),
         },
+        asleep: false,
     };
     std::fs::write(st.offer_path(&p.offer.id), serde_json::to_vec(&p).unwrap()).unwrap();
     sm.fetch_ended(&p, Err(io::Error::from(io::ErrorKind::PermissionDenied)));
@@ -118,6 +120,129 @@ async fn only_the_machines_final_answer_drops_an_offer() {
     assert!(st.pending(&p.offer.id).is_none(), "the offer is dropped");
     let (_, taken) = sm.next_down(&p.fp).unwrap().expect("the machine is told");
     assert_eq!(taken.kind, lf::TAKEN);
+}
+
+/// One machine's promises are so much of the store: past it its offers are to be made again
+/// later and another machine's still taken; one that never fits is refused. An offer's name is cut as it is kept. The offers waiting are
+/// listed, and gone with their machine: their room is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_machines_promises_leave_room_for_the_others() {
+    let d = idn_common::testing::TempDir::new("idn-sm-files-share");
+    let sm = SiteManager::start(Config {
+        data_dir: d.path().to_owned(),
+        off_site: OffSite {
+            stun: Vec::new(),
+            ..Default::default()
+        },
+        files: FileLimits {
+            max_gb: 1,
+            store_max_gb: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let offer = |fp: &str, id: &str, name: &str, size: u64| {
+        let o = Offer {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            size,
+            sha256: "cd".repeat(32),
+        };
+        let body = serde_json::to_vec(&o).unwrap();
+        sm.keep_offer(fp, &Item::new(wire::OP_FILE, lf::KIND, body))
+    };
+    let (_, room) = sm.file_limits();
+    // Half of 4 GiB: two of 1 GiB, not a third.
+    let gib = 1 << 30;
+    let long = "n".repeat(1 << 20);
+    assert_eq!(offer(&a, "a1", &long, gib), (wire::ST_OK, true));
+    assert_eq!(offer(&a, "a2", "x", gib), (wire::ST_OK, true));
+    assert_eq!(offer(&a, "a3", "x", gib), (wire::ST_LATER, false));
+    assert_eq!(offer(&a, "a3", "x", gib + 1), (wire::ST_REFUSED, false));
+    assert_eq!(sm.0.limits.over(&a), ["files_limit"]);
+    assert_eq!(offer(&a, "a1", "x", gib), (wire::ST_OK, false), "again");
+    assert_eq!(offer(&b, "b1", "x", gib), (wire::ST_OK, true));
+    let st = &sm.0.files;
+    assert!(std::fs::metadata(st.offer_path("a1")).unwrap().len() < 1024);
+    std::fs::write(st.folder.part("a1").unwrap(), b"some").unwrap();
+    let mut waiting: Vec<String> = sm.files_waiting().into_iter().map(|f| f.id).collect();
+    waiting.sort();
+    assert_eq!(waiting, ["a1", "a2", "b1"]);
+    sm.machine_revoked(&a);
+    assert_eq!(sm.files_waiting().len(), 1);
+    assert!(!st.folder.part("a1").unwrap().exists());
+    assert!(sm.file_limits().1 > room - gib - 4096, "the room is back");
+    sm.shutdown().await;
+}
+
+/// A machine's files here count against its share too, until they are deleted; and the room
+/// kept for a machine long away is let go, its offers kept, and asked for again when it is
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_share_counts_files_kept_and_a_promise_sleeps() {
+    let d = idn_common::testing::TempDir::new("idn-sm-files-asleep");
+    let sm = SiteManager::start(Config {
+        data_dir: d.path().to_owned(),
+        off_site: OffSite {
+            stun: Vec::new(),
+            ..Default::default()
+        },
+        files: FileLimits {
+            max_gb: 1,
+            store_max_gb: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let st = &sm.0.files;
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let gib = 1u64 << 30;
+    let offer = |fp: &str, id: &str| {
+        let mut p = an_offer(id, gib).offer;
+        p.name = "x".into();
+        let body = serde_json::to_vec(&p).unwrap();
+        sm.keep_offer(fp, &Item::new(wire::OP_FILE, lf::KIND, body))
+    };
+    // A file kept from it (its description says how large), and one offer: its half.
+    let from = d.path().join("came");
+    std::fs::create_dir_all(st.folder.dir()).unwrap();
+    std::fs::File::create(&from).unwrap().set_len(gib).unwrap();
+    let info = FileInfo {
+        id: "a0".into(),
+        name: "x".into(),
+        size: gib,
+        sha256: "cd".repeat(32),
+        from: Some(a.clone()),
+        time_ms: 1,
+    };
+    st.folder.put(&from, &info).unwrap();
+    st.index.touched("a0");
+    assert_eq!(offer(&a, "a1"), (wire::ST_OK, true));
+    assert_eq!(offer(&a, "a2"), (wire::ST_LATER, false));
+    assert!(sm.delete_file("a0").unwrap());
+    assert_eq!(offer(&a, "a2"), (wire::ST_OK, true));
+    // The other machine's: less than one more is left.
+    assert_eq!(offer(&b, "b1"), (wire::ST_OK, true));
+    let room = sm.file_limits().1;
+    assert!(room < gib, "{room}");
+    // Away for a day, then for long; the one online keeps its room.
+    let later = |days: u64| SystemTime::now() + Duration::from_secs(days * 86_400);
+    assert_eq!(st.let_sleep(later(1), |_| false), 0);
+    assert_eq!(st.let_sleep(later(8), |fp| fp == b), 2);
+    assert_eq!(st.let_sleep(later(8), |fp| fp == b), 0, "once");
+    assert_eq!(sm.files_waiting().len(), 3, "the offers stay");
+    assert!(sm.file_limits().1 > room + 2 * gib - 4096);
+    // Back: room for each again, while there is.
+    assert!(st.wake("a1").unwrap() && st.wake("a1").unwrap());
+    assert!(sm.file_limits().1 < room + gib + 4096);
+    assert!(!st.pending("a1").unwrap().asleep);
+    assert!(!st.wake("gone").unwrap());
+    sm.shutdown().await;
 }
 
 // ---- the folder's index
@@ -134,6 +259,7 @@ fn an_offer(id: &str, size: u64) -> Pending {
             size,
             sha256: "cd".repeat(32),
         },
+        asleep: false,
     }
 }
 
@@ -356,7 +482,7 @@ fn a_folder_with_too_many_names_is_walked() {
     std::fs::remove_file(folder.dir().join("t1")).unwrap();
     assert_eq!(ix.committed(), committed_in(&folder));
     // The offers waiting: walked too.
-    assert!(ix.pending().is_empty());
+    assert!(ix.pending_from(&"ab".repeat(32)).is_empty());
 }
 
 /// A listing of the folder that fails (the process out of descriptors) leaves the index
@@ -448,8 +574,19 @@ fn heard(st: &State, got: Vec<Heard>) {
 #[track_caller]
 fn same_offers(st: &State) -> usize {
     let key = |p: &Pending| serde_json::to_string(p).unwrap();
-    let mut walk: Vec<String> = all_pending_in(&st.folder).iter().map(key).collect();
-    let mut ix: Vec<String> = st.all_pending().iter().map(key).collect();
+    let all = all_pending_in(&st.folder);
+    let machines: HashSet<&str> = all.iter().map(|p| p.fp.as_str()).collect();
+    let mut walk: Vec<String> = all.iter().map(key).collect();
+    let mut ix: Vec<String> = machines
+        .iter()
+        .flat_map(|fp| {
+            let its = st.pending_from(fp);
+            assert!(its.iter().all(|p| p.fp == **fp), "only that machine's");
+            its
+        })
+        .map(|p| key(&p))
+        .collect();
+    assert!(st.pending_from("no such machine").is_empty());
     walk.sort();
     ix.sort();
     assert_eq!(ix, walk, "the index's offers are the walk's");
@@ -568,6 +705,48 @@ fn the_offers_waiting_come_from_the_index() {
         assert_eq!(same_offers(&st), 5);
         same(&st);
     }
+}
+
+/// Each machine's offers are its own, as offers come, go and change hands; one that can't be
+/// read is looked at again.
+#[test]
+fn offers_waiting_are_kept_by_machine() {
+    let d = idn_common::testing::TempDir::new("idn-sm-files-index-machines");
+    let st = State::new(&Config {
+        data_dir: d.path().to_owned(),
+        ..Default::default()
+    });
+    std::fs::create_dir_all(st.folder.dir()).unwrap();
+    let from = |fp: &str, id: &str| Pending {
+        fp: fp.into(),
+        ..an_offer(id, 10)
+    };
+    let ids = |fp: &str| {
+        let mut v: Vec<String> = st
+            .pending_from(fp)
+            .into_iter()
+            .map(|p| p.offer.id)
+            .collect();
+        v.sort();
+        v
+    };
+    keep(&st, &from("a", "o1"));
+    keep(&st, &from("b", "o2"));
+    keep(&st, &from("a", "o3"));
+    assert_eq!(ids("a"), ["o1", "o3"]);
+    assert_eq!(ids("b"), ["o2"]);
+    keep(&st, &from("b", "o3"));
+    std::fs::remove_file(st.offer_path("o1")).unwrap();
+    st.index.touched("o1");
+    assert_eq!((ids("a"), ids("b").len()), (Vec::<String>::new(), 2));
+    // (A folder under an offer's name: can't be read, then an offer again.)
+    std::fs::create_dir(st.offer_path("o4")).unwrap();
+    st.index.touched("o4");
+    assert_eq!(ids("a").len(), 0);
+    std::fs::remove_dir(st.offer_path("o4")).unwrap();
+    keep(&st, &from("a", "o4"));
+    assert_eq!(ids("a"), ["o4"]);
+    assert_eq!(same_offers(&st), 3);
 }
 
 /// Some of what the watch heard lost (its queue overflowed), or the watch ended (the

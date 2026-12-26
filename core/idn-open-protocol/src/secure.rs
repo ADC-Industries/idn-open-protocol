@@ -50,10 +50,10 @@ use std::sync::{Arc, Mutex};
 mod config;
 mod negotiate;
 mod tls;
-pub use config::{Creds, SecureConfig, StickyStore};
+pub use config::{Creds, SecureConfig, StickyStore, trusted_files, trusted_names};
 pub(crate) use negotiate::tell_refused;
 pub use negotiate::{
-    Negotiated, REFUSAL_HOLD, negotiate_receiver, negotiate_sender, remember_peer,
+    Negotiated, REFUSAL_HOLD, REQUIRES, WAITS, negotiate_receiver, negotiate_sender, remember_peer,
 };
 use tls::SiteVerifier;
 pub(crate) use tls::loopback_pair;
@@ -85,6 +85,22 @@ impl std::fmt::Debug for SiteKey {
     }
 }
 
+/// The least length of a passphrase, in characters: anyone on the network can try words
+/// against a site that takes joins by passphrase, or against what its devices say in plain
+/// text, and one word is stretched once for every site (the stretch has a fixed salt). Eight
+/// characters is the least taken, not a good length: a phrase of several words is.
+pub const MIN_PASSPHRASE: usize = 8;
+
+/// Refuses a passphrase shorter than [`MIN_PASSPHRASE`].
+pub fn check_passphrase(passphrase: &str) -> io::Result<()> {
+    if passphrase.chars().count() < MIN_PASSPHRASE {
+        return Err(idn_common::err::invalid_input(format_args!(
+            "the passphrase is too short: at least {MIN_PASSPHRASE} characters"
+        )));
+    }
+    Ok(())
+}
+
 fn hkdf32(psk: &[u8; 32], info: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     hkdf::Hkdf::<sha2::Sha256>::new(None, psk)
@@ -109,14 +125,16 @@ pub fn ed25519_public_key(cert_der: &[u8]) -> Option<[u8; 32]> {
 impl SiteKey {
     /// Derives the site key from the passphrase. Deliberately slow and memory-hard
     /// (Argon2id, 64 MiB), so a stolen key id can't be used to guess the passphrase
-    /// quickly: do it once at start-up, not per connection. Any passphrase is accepted;
-    /// longer is stronger.
+    /// quickly: do it once at start-up, not per connection. Longer is stronger; one shorter
+    /// than [`MIN_PASSPHRASE`] is refused.
     pub fn from_passphrase(passphrase: &str) -> io::Result<Arc<Self>> {
+        check_passphrase(passphrase)?;
         Self::from_psk(&Self::psk(passphrase)?)
     }
 
     /// The Argon2id stretch of the passphrase that every site key is derived from. The
-    /// IDN Node keeps this instead of the passphrase itself.
+    /// IDN Node keeps this instead of the passphrase itself. (Any passphrase: whoever sets
+    /// one checks it first, [`check_passphrase`].)
     #[doc(hidden)]
     pub fn psk(passphrase: &str) -> io::Result<[u8; 32]> {
         let params = argon2::Params::new(64 * 1024, 3, 1, Some(32))

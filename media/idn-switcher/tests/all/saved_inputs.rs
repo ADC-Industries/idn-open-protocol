@@ -12,6 +12,7 @@ use std::time::Duration;
 
 fn start(dir: &Path, inputs: &[&str]) -> Arc<Service> {
     Service::start(ServiceConfig {
+        no_node: true,
         switcher: SwitcherConfig {
             name: "SavedInputs".into(),
             width: 320,
@@ -32,8 +33,7 @@ fn start(dir: &Path, inputs: &[&str]) -> Arc<Service> {
 }
 
 fn stop(svc: Arc<Service>) {
-    svc.close(Duration::from_secs(1));
-    drop(svc);
+    assert!(svc.stop(Duration::from_secs(1)), "it ended");
 }
 
 fn cmd(svc: &Service, c: &str, v: Value) -> Value {
@@ -82,6 +82,44 @@ fn near(shown: &Value, asked: &str) -> bool {
 /// Whether `ok` comes to hold (the settings' threads save and give back a moment after).
 fn soon(ok: impl FnMut() -> bool) -> bool {
     wait_until(Duration::from_secs(12), ok)
+}
+
+/// A stream input's channel count is shown, saved with it when it isn't the usual two, and
+/// had again after a restart; one out of range is refused and adds nothing.
+#[test]
+fn a_streams_channels_are_kept() {
+    let dir = TempDir::new("idn-switcher-stream-channels");
+    let svc = start(&dir, &[]);
+    // (Nobody answers at port 9.)
+    let url = "http://127.0.0.1:9/live.m3u8";
+    let add = |v: Value| cmd(&svc, "add_input", v)["id"].clone();
+    let two = add(json!({"stream": url, "label": "Two"}));
+    let six = add(json!({"stream": url, "label": "Six", "channels": 6}));
+    let shown = |svc: &Service, id: &Value| {
+        svc.state()["media"][id.to_string()]["stream"]["channels"].clone()
+    };
+    assert_eq!(shown(&svc, &two), 2);
+    assert_eq!(shown(&svc, &six), 6);
+    for bad in [json!(0), json!(9), json!("6"), json!(2.5)] {
+        let e = svc
+            .command("add_input", &json!({"stream": url, "channels": bad}))
+            .unwrap_err();
+        assert!(e.contains("channels: "), "{bad}: {e}");
+    }
+    assert_eq!(inputs(&svc).len(), 2);
+    let saved = file(&dir, "sources.json");
+    assert_eq!(saved[0]["channels"], Value::Null, "{saved}");
+    assert_eq!(saved[1]["channels"], 6, "{saved}");
+    stop(svc);
+    let svc = start(&dir, &[]);
+    let six = || {
+        inputs(&svc)
+            .into_iter()
+            .find(|i| i["label"] == "Six")
+            .map(|i| shown(&svc, &i["id"]))
+    };
+    assert!(soon(|| six() == Some(json!(6))), "{:?}", inputs(&svc));
+    stop(svc);
 }
 
 /// The two inputs labelled "Cam" and the two scenes labelled "Scene", as they should be:

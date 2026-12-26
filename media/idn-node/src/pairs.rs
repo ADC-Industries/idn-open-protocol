@@ -5,14 +5,17 @@
 //! accept or reject; and asking another computer.
 
 use crate::refused::{Code, Refusal};
+use idn_common::backoff::Backoff;
+use idn_common::fsutil::{Unread, read_or_busy};
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::access::limits::ConnSlots;
 use idn_open_protocol::discovery::service::{Found, ServiceAnnouncer};
 use idn_open_protocol::trust::pair::{self, Linked, Peer};
 use idn_open_protocol::xml::Element;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -74,6 +77,11 @@ const ONCE_GRACE: Duration = Duration::from_secs(15);
 /// A one-time link never used lapses after this.
 const ONCE_UNUSED: Duration = Duration::from_secs(300);
 
+/// The wait before links that couldn't be saved are saved again, twice as long each time...
+const SAVE_AGAIN: Duration = Duration::from_secs(2);
+/// ...up to this.
+const SAVE_AGAIN_MOST: Duration = Duration::from_secs(120);
+
 /// The port a computer takes requests to link on, so that one can be asked by its address
 /// alone (another port only when this one is taken: then mDNS says which).
 pub const LINK_PORT: u16 = idn_common::ports::PAIR_LINK;
@@ -84,6 +92,11 @@ const STOP_WAIT: Duration = Duration::from_secs(5);
 pub struct Pairs {
     path: PathBuf,
     list: Mutex<Vec<Linked>>,
+    /// Whether `path` couldn't be read: the links kept there aren't known, and none is made
+    /// or removed until they are. Locked after `list`.
+    unread: Mutex<Unread>,
+    /// The links couldn't be saved: when they are saved again. Locked after `list`.
+    unsaved: Mutex<Option<(Backoff, Instant)>>,
     incoming: Mutex<Option<Incoming>>,
     answered: Condvar,
     outgoing: Mutex<Option<Outgoing>>,
@@ -109,35 +122,18 @@ pub struct Pairs {
     listening: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
-/// Whether one more connection to the link port is heard: `all` open now, `here` of them
-/// from its address.
-fn may_hear(all: usize, here: usize) -> bool {
-    all < 64 && here < 2
-}
+/// The connections to the link port heard at once: in all, and from one address.
+const HEARD: (usize, usize) = (64, 2);
 
 impl Pairs {
     /// The links kept at `path`.
     pub fn load(path: PathBuf) -> Arc<Pairs> {
-        // (Unreadable or unparsable: set aside and said, not saved over.)
-        let list = match idn_common::fsutil::load_saved(&path, |b| {
-            idn_open_protocol::xml::parse(std::str::from_utf8(b).ok()?)
-        }) {
-            Ok(e) => e
-                .map(|e| {
-                    e.children_named("pair")
-                        .filter_map(Linked::from_element)
-                        .filter(|l| !l.once)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            Err(why) => {
-                idn_open_protocol::log::log(&format!("links: {why}"));
-                Vec::new()
-            }
-        };
+        let (list, unread) = Unread::start(Pairs::read(&path));
         Arc::new(Pairs {
             path,
             list: Mutex::new(list),
+            unread: Mutex::new(unread),
+            unsaved: Mutex::new(None),
             incoming: Mutex::new(None),
             answered: Condvar::new(),
             outgoing: Mutex::new(None),
@@ -153,25 +149,92 @@ impl Pairs {
         })
     }
 
+    /// The links kept in `path`; `None` when there are none (or the file was damaged and set
+    /// aside). `Err` ([`Code::Busy`]): it can't be read now, and stays.
+    fn read(path: &Path) -> Result<Option<Vec<Linked>>, Refusal> {
+        let e = read_or_busy(
+            path,
+            |why| idn_open_protocol::log::log(&format!("links: {why}")),
+            |b| idn_open_protocol::xml::parse(std::str::from_utf8(b).ok()?),
+        )?;
+        Ok(e.map(|e| {
+            e.children_named("pair")
+                .filter_map(Linked::from_element)
+                .filter(|l| !l.once)
+                .collect()
+        }))
+    }
+
+    /// Before a link is made or removed: a file that couldn't be read tried again, and its
+    /// links taken up. Refused ([`Code::Busy`]) while it can't be: the change would be saved
+    /// over every link kept.
+    fn known(&self) -> Result<(), Refusal> {
+        let mut list = self.list.lock_ok();
+        let kept = self.unread.lock_ok().again(|| Pairs::read(&self.path))?;
+        Pairs::take_up(&mut list, kept);
+        Ok(())
+    }
+
+    /// The links `kept` in the file put in `list`, before those for this time only.
+    fn take_up(list: &mut Vec<Linked>, kept: Option<Vec<Linked>>) -> bool {
+        let Some(kept) = kept else { return false };
+        for l in std::mem::replace(list, kept) {
+            if !list.iter().any(|k| k.fp == l.fp) {
+                list.push(l);
+            }
+        }
+        true
+    }
+
     pub fn list(&self) -> Vec<Linked> {
         self.list.lock_ok().clone()
     }
 
-    /// Remembered links only: one-time ones are never saved.
-    fn save(&self, list: &[Linked]) {
+    /// Remembered links only: one-time ones are never saved. A save that fails is logged
+    /// (once until one works) and made again by [`tick`](Self::tick).
+    fn save(&self, list: &[Linked]) -> io::Result<()> {
         let e = list
             .iter()
             .filter(|l| !l.once)
             .fold(Element::new("pairs"), |e, l| e.with_child(l.to_element()));
         // Whole or not at all (written in place, a power cut mid-write lost every link at
         // the next start). Kept under the list's lock: saves in order.
-        if let Err(x) = idn_common::fsutil::write_atomic(&self.path, e.to_xml().as_bytes()) {
-            idn_common::log::log_or_stderr(&format!("idn-node: {}: {x}", self.path.display()));
+        let saved = idn_common::fsutil::write_atomic(&self.path, e.to_xml().as_bytes());
+        let mut unsaved = self.unsaved.lock_ok();
+        match &saved {
+            Ok(()) => *unsaved = None,
+            Err(x) => {
+                if unsaved.is_none() {
+                    idn_common::log::log_or_stderr(&format!(
+                        "idn-node: {}: {x}; saved again later",
+                        self.path.display()
+                    ));
+                }
+                let (waits, again) = unsaved.get_or_insert_with(|| {
+                    let waits = Backoff::new(SAVE_AGAIN, SAVE_AGAIN_MOST);
+                    (waits, Instant::now())
+                });
+                *again = Instant::now() + waits.next();
+            }
         }
+        saved
     }
 
-    /// Keeps `peer` (again, with its new name, if it was linked before).
-    fn add(&self, peer: &Peer, once: bool) -> Linked {
+    /// Keeps `peer` and says so: also that it isn't saved yet, if it isn't. (It stays linked
+    /// then: the other computer keeps its side already.)
+    fn link_with(&self, peer: &Peer, once: bool) {
+        let (l, saved) = self.add(peer, once);
+        let how = if once { " (for this time)" } else { "" };
+        let unsaved = match saved {
+            Ok(()) => String::new(),
+            Err(e) => format!("; it couldn't be saved yet ({e}): tried again"),
+        };
+        self.said(true, format!("linked with {}{how}{unsaved}", l.name));
+    }
+
+    /// Keeps `peer` (again, with its new name, if it was linked before); whether that is
+    /// saved.
+    fn add(&self, peer: &Peer, once: bool) -> (Linked, io::Result<()>) {
         let l = Linked {
             fp: peer.fingerprint(),
             name: peer.name.clone(),
@@ -181,7 +244,7 @@ impl Pairs {
         let mut list = self.list.lock_ok();
         list.retain(|x| x.fp != l.fp);
         list.push(l.clone());
-        self.save(&list);
+        let saved = self.save(&list);
         drop(list);
         let mut o = self.once.lock_ok();
         if once {
@@ -189,20 +252,29 @@ impl Pairs {
         } else {
             o.remove(&l.fp);
         }
-        l
+        (l, saved)
     }
 
     /// Forgets the link with `fp` (whole, or its first 16 digits): whether there was one.
-    pub fn remove(&self, fp: &str) -> bool {
+    /// Refused ([`Code::Busy`]) while the links kept can't be read. One that can't be saved
+    /// ([`Code::Internal`]) is unlinked all the same, and saved later. (It was answered as
+    /// done, and the next start linked the computer again.)
+    pub fn remove(&self, fp: &str) -> Result<bool, Refusal> {
+        self.known()?;
         let fp = fp.to_ascii_lowercase();
         let mut list = self.list.lock_ok();
         let before = list.len();
         list.retain(|x| x.fp != fp && pair::short(&x.fp) != fp);
         let gone = list.len() != before;
         if gone {
-            self.save(&list);
+            self.save(&list).map_err(|e| {
+                Code::Internal.why(format!(
+                    "unlinked, but that couldn't be saved ({e}): it is tried again, and until \
+                     it is saved the computer is linked again when the Node starts anew"
+                ))
+            })?;
         }
-        gone
+        Ok(gone)
     }
 
     fn said(&self, ok: bool, text: String) {
@@ -258,7 +330,26 @@ impl Pairs {
     }
 
     /// One-time links whose last session ended (after the grace) or never used: forgotten.
+    /// And a file that couldn't be read, or saved, tried again now and then.
     fn tick(&self, changed: &Changed) {
+        let taken = {
+            let mut list = self.list.lock_ok();
+            let kept = self.unread.lock_ok().look(|| Pairs::read(&self.path));
+            let taken = Pairs::take_up(&mut list, kept);
+            let due = self
+                .unsaved
+                .lock_ok()
+                .as_ref()
+                .is_some_and(|(_, again)| Instant::now() >= *again);
+            // (Not saved again: said when it first failed.)
+            if due && self.save(&list).is_ok() {
+                self.note("link: the links are saved again".to_owned());
+            }
+            taken
+        };
+        if taken {
+            changed();
+        }
         let in_use: HashSet<String> = self
             .uses
             .lock_ok()
@@ -362,6 +453,7 @@ impl Pairs {
         std::thread::Builder::new()
             .name("idn-node-pair".into())
             .spawn(move || {
+                let places = ConnSlots::new(HEARD.0, HEARD.1);
                 let mut announced: Option<String> = None;
                 // (This machine as it answers (a copy of the settings, the key's SPKI) is
                 // looked at once a second for the announcement, and afresh for each
@@ -387,42 +479,20 @@ impl Pairs {
                             // all: 16 connections from one machine that said nothing
                             // kept every real request out for those 10 s, and for good
                             // if opened again.)
-                            static OPEN: Mutex<
-                                Option<std::collections::HashMap<std::net::IpAddr, usize>>,
-                            > = Mutex::new(None);
-                            let ip = from.ip();
-                            {
-                                let mut open = OPEN.lock_ok();
-                                let open = open.get_or_insert_with(Default::default);
-                                let all: usize = open.values().sum();
-                                let here = open.get(&ip).copied().unwrap_or(0);
-                                if !may_hear(all, here) {
-                                    continue;
-                                }
-                                *open.entry(ip).or_insert(0) += 1;
-                            }
-                            let closed = move || {
-                                if let Some(open) = OPEN.lock_ok().as_mut()
-                                    && let Some(n) = open.get_mut(&ip)
-                                {
-                                    *n = n.saturating_sub(1);
-                                    if *n == 0 {
-                                        open.remove(&ip);
-                                    }
-                                }
+                            let Some(place) = places.take(from.ip()) else {
+                                continue;
                             };
                             let (p, w, c) = (pairs.clone(), me(), changed.clone());
-                            let spawned = std::thread::Builder::new()
+                            // (The place goes with the thread, a panic in it or one that
+                            // can't be started included.)
+                            let _ = std::thread::Builder::new()
                                 .name("idn-node-pair-req".into())
                                 .spawn(move || {
+                                    let _place = place;
                                     if s.set_nonblocking(false).is_ok() {
                                         p.serve(s, from, w.as_ref(), &c);
                                     }
-                                    closed();
                                 });
-                            if spawned.is_err() {
-                                closed();
-                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(100));
@@ -455,6 +525,13 @@ impl Pairs {
         };
         if !requests {
             pair::refuse(&mut s, "this computer takes no requests to link");
+            return;
+        }
+        if self.known().is_err() {
+            pair::refuse(
+                &mut s,
+                "this computer can't read the links it keeps now: try again later",
+            );
             return;
         }
         // The request heard before the one place is taken: a connection that sends
@@ -541,9 +618,7 @@ impl Pairs {
                 // never confirmed).
                 Ok(()) => match pair::confirmed(&mut s) {
                     Ok(true) => {
-                        let l = self.add(&heard.peer, !remember);
-                        let how = if remember { "" } else { " (for this time)" };
-                        self.said(true, format!("linked with {}{how}", l.name));
+                        self.link_with(&heard.peer, !remember);
                     }
                     Ok(false) => self.said(false, format!("{by}: cancelled there")),
                     Err(_) => self.said(
@@ -624,6 +699,7 @@ impl Pairs {
         spki: &[u8],
         changed: Changed,
     ) -> io::Result<(String, String)> {
+        self.known()?;
         // Shown at once, and one ask at a time (the panel showed nothing
         // while the other computer answered, and a second click started a second ask).
         {
@@ -690,9 +766,7 @@ impl Pairs {
                         let told = asking.done(word == Some(true));
                         match (word, told) {
                             (Some(true), Ok(())) => {
-                                let l = me.add(&peer, once);
-                                let how = if once { " (for this time)" } else { "" };
-                                me.said(true, format!("linked with {}{how}", l.name));
+                                me.link_with(&peer, once);
                                 ("linked", String::new())
                             }
                             (Some(true), Err(e)) => {
@@ -897,6 +971,71 @@ mod tests {
         }
     }
 
+    /// While the links kept can't be read (a folder where the file is) none is made or
+    /// removed and the file stays; readable again, they are back.
+    #[test]
+    fn links_are_not_changed_while_their_file_cant_be_read() {
+        let dir = idn_common::testing::TempDir::new("idn-pairs-unread");
+        let path = dir.join("p.xml");
+        let key = || idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+        let fp = key().fingerprint();
+        let peer = Linked {
+            fp: fp.clone(),
+            name: "Bravo".into(),
+            since: 1,
+            once: false,
+        };
+        Pairs::load(path.clone()).save(&[peer]).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let p = Pairs::load(path.clone());
+        assert_eq!(p.remove(&fp).unwrap_err().code, Code::Busy);
+        let addr = "127.0.0.1:9".parse().unwrap();
+        let e = p
+            .ask(addr, "Alpha", &key().spki(), Arc::new(|| {}))
+            .unwrap_err();
+        assert_eq!(Refusal::from(e).code, Code::Busy);
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        p.unread.lock_ok().look_now();
+        p.tick(&(Arc::new(|| {}) as Changed));
+        assert_eq!(p.list().len(), 1);
+        assert_eq!(p.remove(&fp), Ok(true));
+    }
+
+    /// A computer unlinked while the links can't be saved (a folder where their file goes) is
+    /// unlinked now, the caller is told that it isn't saved, and it is once it can be.
+    #[test]
+    fn an_unlinking_that_cant_be_saved_is_told_and_saved_later() {
+        let dir = idn_common::testing::TempDir::new("idn-pairs-unsaved");
+        let path = dir.join("p.xml");
+        let peer = Peer {
+            name: "Bravo".into(),
+            spki: idn_open_protocol::trust::pki::KeyFile::generate()
+                .unwrap()
+                .spki(),
+        };
+        let p = Pairs::load(path.clone());
+        p.add(&peer, false).1.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(
+            p.remove(&peer.fingerprint()).unwrap_err().code,
+            Code::Internal
+        );
+        assert!(p.list().is_empty(), "unlinked now");
+        // The file as it was before, the computer in it.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, before).unwrap();
+        p.unsaved.lock_ok().as_mut().unwrap().1 = Instant::now();
+        p.tick(&(Arc::new(|| {}) as Changed));
+        assert!(p.unsaved.lock_ok().is_none());
+        assert!(Pairs::load(path).list().is_empty(), "saved");
+    }
+
     #[test]
     fn a_request_shows_the_same_code_on_both_and_the_answer_decides() {
         let dir = idn_common::testing::TempDir::new("idn-pairs");
@@ -959,7 +1098,8 @@ mod tests {
         assert_eq!(b.news(), ["link: linked with Alpha"]);
         assert!(a.news().is_empty());
         // Rejected: nothing kept, B told.
-        assert!(a.remove(pair::short(&kb.fingerprint())) && b.remove(&ka.fingerprint()));
+        assert_eq!(a.remove(pair::short(&kb.fingerprint())), Ok(true));
+        assert_eq!(b.remove(&ka.fingerprint()), Ok(true));
         std::thread::sleep(REQUEST_GAP);
         b.ask(addr, "Bravo", &kb.spki(), b_changed.clone()).unwrap();
         wait("the request at A", || {
@@ -1008,13 +1148,24 @@ mod tests {
     /// One address's silent connections don't keep another's request out.
     #[test]
     fn one_address_cant_take_every_place() {
-        assert!(may_hear(0, 0) && may_hear(1, 1));
+        let places = ConnSlots::new(HEARD.0, HEARD.1);
+        let take = |n: u8| places.take(std::net::IpAddr::from([192, 0, 2, n]));
+        let mut held = vec![take(0).unwrap(), take(0).unwrap()];
         // A third from the same address: no; another address beside those two: yes.
-        assert!(!may_hear(2, 2));
-        assert!(may_hear(2, 0));
-        // Thirty-one addresses with two each: still room; full at 64.
-        assert!(may_hear(62, 0));
-        assert!(!may_hear(64, 0));
+        assert!(take(0).is_none());
+        // Thirty-two addresses with two each: full.
+        for n in 1..32 {
+            held.extend([take(n).unwrap(), take(n).unwrap()]);
+        }
+        assert!(take(32).is_none());
+        // A request's thread that panics gives its place back.
+        let place = held.pop();
+        let died: std::thread::JoinHandle<()> = std::thread::spawn(move || {
+            let _place = place;
+            panic!("a request's thread dies (this test's)");
+        });
+        assert!(died.join().is_err());
+        assert!(take(32).is_some());
     }
 
     #[test]
@@ -1033,7 +1184,7 @@ mod tests {
         let changed: Changed = Arc::new(move || {
             t.fetch_add(1, Ordering::Relaxed);
         });
-        p.add(&peer, true);
+        let _ = p.add(&peer, true);
         // Never saved.
         assert!(Pairs::load(dir.join("p.xml")).list().is_empty());
         // In use by a program: kept.

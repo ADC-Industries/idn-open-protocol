@@ -36,7 +36,10 @@ impl Library {
     }
 
     /// Fetches item `id` to the file `to` (its folder made), resuming what an earlier
-    /// fetch left (`to.part`) and checking it whole. `progress` gets (bytes, total).
+    /// fetch left (`to.part`) and checking it whole. A connection that breaks while the bytes
+    /// come is tried once more, from there. `progress` gets (bytes, total). The library's
+    /// listened-to log names the user of the site token
+    /// ([`set_admin_token`](Self::set_admin_token)).
     pub fn fetch(&self, id: &str, to: &Path, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
         self.fetch_as(&format!("{FILE_PREFIX}{id}"), to, progress)
     }
@@ -68,21 +71,47 @@ impl Library {
         self.fetch_into(id, &mut PathSink::new(to), progress)
     }
 
+    /// The file behind `id` into `sink`. A way that breaks once the library has answered is
+    /// tried once more, after the bytes that came.
     fn fetch_into(
         &self,
         id: &str,
         sink: &mut dyn FileSink,
         progress: &mut dyn FnMut(u64, u64),
     ) -> io::Result<()> {
+        let mut sink = Watched {
+            inner: sink,
+            begun: false,
+            failed: false,
+        };
+        match self.fetch_once(id, &mut sink, progress) {
+            Err(e) if sink.broke_off(&e) => self.fetch_once(id, &mut sink, progress),
+            r => r,
+        }
+    }
+
+    fn fetch_once(
+        &self,
+        id: &str,
+        sink: &mut dyn FileSink,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> io::Result<()> {
+        let token = self.admin_token.lock_ok().clone();
+        let token = token.as_deref();
         match &self.way {
-            Way::Channel(c) => c.fetch(&self.host, id, sink, progress).map(|_| ()),
-            Way::Streams(s) => s.fetch(id, sink, progress),
+            Way::Channel(c) => c
+                .fetch_for(&self.host, id, token, sink, progress)
+                .map(|_| ()),
+            Way::Streams(s) => s.fetch(id, token, sink, progress),
         }
     }
 
     /// Fetches items `ids` into `dir` ahead of time (a playlist for today): each as its
-    /// file's name; one already there with the item's size is left as it is. Each
-    /// item's file, or why it couldn't be fetched. `progress` gets (item, bytes, total).
+    /// file's name; one already there with the item's bytes (its size and, once the library
+    /// has it, its SHA-256) is left as it is. Items of one name in different folders: the
+    /// first as that name, the others as `NAME (ID).EXT`. Each item's file, or why it
+    /// couldn't be fetched. `progress` gets (item, bytes, total). A program that keeps
+    /// what it fetched, and follows the library, uses a [`cache::Cache`].
     pub fn prefetch(
         &self,
         ids: &[String],
@@ -90,6 +119,9 @@ impl Library {
         progress: &mut dyn FnMut(&str, u64, u64),
     ) -> Vec<(String, io::Result<PathBuf>)> {
         let cat = self.catalog();
+        // (The names given in this call, and to which item: two items of one name once shared
+        // the file, the second's bytes under the first's answer.)
+        let mut named: BTreeMap<String, String> = BTreeMap::new();
         ids.iter()
             .map(|id| {
                 let r = (|| {
@@ -106,8 +138,19 @@ impl Library {
                             "the catalog names a file outside the library",
                         ));
                     }
-                    let to = dir.join(item.name());
-                    if std::fs::metadata(&to).is_ok_and(|m| m.len() == item.size) {
+                    let first = named
+                        .entry(item.name().to_lowercase())
+                        .or_insert_with(|| item.id.clone());
+                    let to = dir.join(if *first == item.id {
+                        item.name().to_owned()
+                    } else {
+                        name_with_id(item.name(), &item.id)
+                    });
+                    let same = std::fs::metadata(&to).is_ok_and(|m| m.len() == item.size)
+                        && item.sha256.as_ref().is_none_or(|sha| {
+                            index::sha256_of(&to, 0).is_ok_and(|s| s.eq_ignore_ascii_case(sha))
+                        });
+                    if same {
                         return Ok(to);
                     }
                     self.fetch(id, &to, &mut |n, t| progress(id, n, t))?;
@@ -119,9 +162,12 @@ impl Library {
     }
 
     /// A link to play item `id` straight off the library (any player opens it and seeks
-    /// in it), good for [`LINK_LIFE`].
+    /// in it), good for [`LINK_LIFE`]. The library's listened-to log names the user of the
+    /// site token ([`set_admin_token`](Self::set_admin_token)).
     pub fn link(&self, id: &str) -> io::Result<String> {
-        let v = self.ask_json(kinds::LINK, id.as_bytes())?;
+        // (As JSON: only that carries the token.)
+        let ask = json!({ "id": id }).to_string();
+        let v = self.ask_json(kinds::LINK, ask.as_bytes())?;
         v["url"]
             .as_str()
             .map(str::to_owned)
@@ -292,16 +338,66 @@ impl Library {
             Reply::Ok(b) => Ok(serde_json::from_slice::<Value>(&b)
                 .ok()
                 .and_then(|v| v["bytes"].as_u64().zip(v["mtime_ms"].as_u64()))),
-            Reply::Error(e) => Err(io::Error::other(e)),
-            Reply::Refused => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the library refused",
-            )),
-            Reply::Unknown => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "that machine has no library now",
-            )),
+            no => Self::answered(no).map(|_| None),
         }
+    }
+}
+
+/// File name `name` with `id` before its ending: `NAME (ID).EXT`.
+fn name_with_id(name: &str, id: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, end)) if !stem.is_empty() => format!("{stem} ({id}).{end}"),
+        _ => format!("{name} ({id})"),
+    }
+}
+
+/// A file being fetched, and how far that got ([`Library::fetch_into`]).
+struct Watched<'a> {
+    inner: &'a mut dyn FileSink,
+    /// The library answered: its bytes were to come.
+    begun: bool,
+    /// The file here failed (its disk, its check, a stop), not the way to the library.
+    failed: bool,
+}
+
+impl Watched<'_> {
+    fn noted<T>(&mut self, r: io::Result<T>) -> io::Result<T> {
+        self.failed |= r.is_err();
+        r
+    }
+
+    /// Whether the fetch that ended with `e` broke off on its way, and so may go on. (Not one
+    /// whose bytes were wrong.)
+    fn broke_off(&self, e: &io::Error) -> bool {
+        self.begun && !self.failed && e.kind() != io::ErrorKind::InvalidData
+    }
+}
+
+impl FileSink for Watched<'_> {
+    fn held(&mut self) -> io::Result<Option<(u64, String)>> {
+        let r = self.inner.held();
+        self.noted(r)
+    }
+
+    fn restart(&mut self) -> io::Result<()> {
+        let r = self.inner.restart();
+        self.noted(r)
+    }
+
+    fn begin(&mut self, info: &FileInfo) -> io::Result<()> {
+        self.begun = true;
+        let r = self.inner.begin(info);
+        self.noted(r)
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let r = self.inner.write(data);
+        self.noted(r)
+    }
+
+    fn finish(&mut self, info: &FileInfo) -> io::Result<()> {
+        let r = self.inner.finish(info);
+        self.noted(r)
     }
 }
 
@@ -315,6 +411,10 @@ struct Stoppable<'a> {
 
 impl FileSink for Stoppable<'_> {
     fn held(&mut self) -> io::Result<Option<(u64, String)>> {
+        // (Before a connection is made, each time.)
+        if (self.stop)() {
+            return Err(io::Error::other("the fetch was stopped"));
+        }
         self.inner.held()
     }
 

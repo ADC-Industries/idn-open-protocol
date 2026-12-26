@@ -14,12 +14,17 @@ use crate::users::{Role, Users};
 use axum::http::HeaderMap;
 use idn_authority::Authority;
 use idn_common::code::{Code, Refusal};
+use idn_common::sync::LockOk as _;
 use idn_voice::{Host, LoginRefused, User, Voice, VoiceConfig};
 use idn_web::{Logins, TrustedProxies};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
+mod keep;
+mod ports;
 mod rec_store;
+pub(crate) use keep::{Kept, Off, Told};
+use ports::{Doors, Ports};
 
 /// Who a request's bearer token is (the API key, a named key or an access token): its
 /// role and name.
@@ -28,7 +33,8 @@ pub(crate) type Caller = Arc<dyn Fn(&HeaderMap) -> Option<(Role, String)> + Send
 /// Into the site's audit: (who, action, detail).
 pub(crate) type Audit = Arc<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>;
 
-/// What Voice takes from the Site Manager it runs in.
+/// What Voice takes from the Site Manager it runs in. (Cloned for each try at a start.)
+#[derive(Clone)]
 pub(crate) struct Parts {
     /// The Site Manager's folder: the site's users and password; Voice's own in `voice/`.
     pub dir: PathBuf,
@@ -93,7 +99,13 @@ pub(crate) struct Parts {
     pub options: idn_voice::model::StartOptions,
     /// How transcripts of them are made ([`crate::link::server::VoiceTranscripts`]).
     pub transcripts: crate::link::server::VoiceTranscripts,
+    /// The site's event log, for what of Voice doesn't run ([`FAILED`]).
+    pub journal: Option<crate::journal::Journal>,
 }
+
+/// The event of a part of Voice that doesn't run (`part`: `start`, `https`, `link`), and with
+/// `over` that it does again.
+pub(crate) const FAILED: &str = "voice_failed";
 
 /// The site's public addresses now (`wss://hub.example.com/idn/link`, …).
 pub(crate) type PublicUrls = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -104,12 +116,12 @@ pub(crate) type Notices = Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
 
 /// Voice's view of the Site Manager. (The API's state only weakly: Voice's tasks never
 /// hold it up, or the last of it could go on Voice's own threads as Voice shut down.)
-struct SiteHost(Parts, std::sync::Mutex<Kept>);
+struct SiteHost(Parts, std::sync::Mutex<Remembered>);
 
 /// What [`SiteHost`] last read, given while it can't be read: a moment's failure ends
 /// nobody's login or session.
 #[derive(Default)]
-struct Kept {
+struct Remembered {
     /// Tokens a sign-in was last answered for, with who.
     tokens: std::collections::HashMap<String, User>,
     /// The site's users as last listed.
@@ -132,7 +144,6 @@ impl SiteHost {
 
     /// The stamp of `name`'s password hash as just read, kept (none: forgotten).
     fn keep_stamp(&self, name: &str, hash: Option<&str>) -> Option<u64> {
-        use idn_common::sync::LockOk as _;
         let stamp = hash.map(|h| idn_voice::password_stamp(h.as_bytes()));
         let mut kept = self.1.lock_ok();
         match stamp {
@@ -144,7 +155,6 @@ impl SiteHost {
 
     /// The site's users; as last listed while they can't be read.
     fn listed(&self) -> Vec<(String, Role)> {
-        use idn_common::sync::LockOk as _;
         match self.0.users.try_list() {
             Ok(list) => {
                 self.1.lock_ok().users = Some(list.clone());
@@ -183,7 +193,7 @@ pub(crate) fn voice_token_ok(a: &Authority, users: &Users, tok: &str) -> bool {
     matches!(token_user(a, users, tok), Ok(Some(_)))
 }
 
-/// The most [`Kept::tokens`]: they are kept so a moment the users can't be read
+/// The most [`Remembered::tokens`]: they are kept so a moment the users can't be read
 /// doesn't end every phone's session (the re-check asks again within seconds).
 const TOKENS_KEPT: usize = 4096;
 
@@ -224,8 +234,16 @@ impl Host for SiteHost {
         Some(user(&name, role))
     }
 
+    fn still_signed_in(&self, h: &HeaderMap) -> bool {
+        // (A person's own caller, no program: as it is asked at each request. The Site
+        // Manager's session by itself, not the user's role: the users may be unreadable for
+        // a moment.)
+        let id = idn_web::cookie(h, idn_web::guard::SITE.session());
+        let session = self.0.sessions.as_ref().and_then(|s| s.upgrade());
+        session.is_some_and(|s| s.sessions.user(id).is_some()) || self.caller(h).is_some()
+    }
+
     fn site_token(&self, token: &str) -> Option<User> {
-        use idn_common::sync::LockOk;
         let found = token_user(&self.0.authority, &self.0.users, token);
         let mut kept = self.1.lock_ok();
         match found {
@@ -291,7 +309,6 @@ impl Host for SiteHost {
     }
 
     fn password_stamp(&self, name: &str) -> Option<u64> {
-        use idn_common::sync::LockOk as _;
         // The built-in administrator's is the site password; anyone else's their own hash.
         let admin = name == crate::users::ADMIN;
         // (Asked at each sign-in: the users are listed from the first one on, so a later
@@ -327,17 +344,16 @@ impl Host for SiteHost {
     }
 }
 
-/// Voice running: its runtime, its link listener and its HTTPS port. Stops when dropped.
+/// Voice running: its runtime, its link listener and its HTTPS port (either of them tried
+/// again while it can't be had, [`Doors`]). Stops when dropped.
 pub(crate) struct Running {
     /// Its store kept for the site's backups while it runs.
     _kept: Option<crate::files::VoiceStoreKept>,
     voice: Option<Voice>,
-    /// Voice over IDN's link (§V.14) on the site's door: leaves it when dropped.
-    _link: Option<idn_voice::VoiceLink>,
+    /// Its HTTPS port and its link on the site's door (§V.14), or why it has them not.
+    ports: Arc<Ports>,
     /// Held: Voice's tasks run on it and end with it. (Dropped last.)
     _rt: idn_common::runtime::OwnedRuntime,
-    /// Its HTTPS port, when it serves one.
-    pub port: Option<u16>,
     /// What tells when its store (`voice.redb`, or its Postgres schema) has closed.
     pub store: Option<idn_store::Probe>,
 }
@@ -352,6 +368,7 @@ impl Drop for Running {
             v.clear_data_host();
             v.hub.finish_recordings();
         }
+        self.ports.stop();
     }
 }
 
@@ -389,7 +406,6 @@ pub(crate) fn set_features(
     data: Option<bool>,
     by: &str,
 ) -> Result<VoiceFeatures, Refusal> {
-    use idn_common::sync::LockOk as _;
     let v = v.ok_or_else(not_running)?;
     let hub = &v.hub;
     let now = {
@@ -422,6 +438,19 @@ pub(crate) fn set_features(
     // (Not waited for: a program stopped says goodbye first.)
     std::thread::spawn(move || v.sync_feeds());
     Ok(now)
+}
+
+/// Pages of `origins` may use the running Voice `v` from now on, in place of those it listed
+/// until now: until it stops, as its next start takes the options' (`IDN_VOICE_ORIGINS`).
+/// Audited (`voice.origins`, by `by`). `bad_request`: one of them isn't an origin, nothing
+/// changed; `not_running` without a Voice.
+pub(crate) fn set_origins(v: Option<Voice>, origins: &[String], by: &str) -> Result<(), Refusal> {
+    let v = v.ok_or_else(not_running)?;
+    v.set_origins(origins)
+        .map_err(|e| Code::BadRequest.why(e))?;
+    let told = serde_json::json!({ "origins": origins });
+    v.hub.host.audit(by, "voice.origins", told);
+    Ok(())
 }
 
 /// Why nothing can be asked of a Voice that isn't there.
@@ -467,19 +496,23 @@ pub(crate) fn sessions(v: Option<Voice>) -> Result<Vec<VoiceSession>, Refusal> {
 }
 
 impl Running {
-    /// The Voice that runs, for a change of it ([`set_features`]) or its app data.
+    /// Its HTTPS port, when it serves one now.
+    pub(crate) fn port(&self) -> Option<u16> {
+        self.ports.https().map(|(p, _)| p)
+    }
+
+    /// Why it has no HTTPS port, or isn't on the link, though asked to; `None`: nothing is
+    /// wrong now.
+    pub(crate) fn error(&self) -> Option<String> {
+        self.ports.error()
+    }
+
+    /// The Voice itself.
     pub(crate) fn voice(&self) -> Option<Voice> {
         self.voice.clone()
     }
 
-    /// App data handed to nobody from now on: Voice stops.
-    pub(crate) fn data_off(&self) {
-        if let Some(v) = &self.voice {
-            v.set_data_host(None);
-        }
-    }
-
-    /// Its routes (the API and the WebSocket), to mount at `/voice` on the HTTP port.
+    /// Its routes (the API and the WebSocket).
     pub(crate) fn router(&self) -> Option<axum::Router> {
         self.voice.as_ref().map(Voice::router)
     }
@@ -489,7 +522,7 @@ impl Running {
         let v = self.voice.as_ref()?;
         Some(Found {
             hub: Arc::downgrade(&v.hub),
-            https: self.port.map(|p| (p, v.cfg.cert_sha256.clone())),
+            ports: self.ports.clone(),
             urls: v.cfg.urls.clone(),
         })
     }
@@ -500,17 +533,33 @@ impl Running {
 #[derive(Clone)]
 pub(crate) struct Found {
     hub: Weak<idn_voice::hub::Hub>,
-    /// Its HTTPS port and that certificate's SHA-256, when it serves one.
-    https: Option<(u16, Option<String>)>,
+    /// Its HTTPS port and that certificate's SHA-256, while it serves one.
+    ports: Arc<Ports>,
     /// Its configured addresses (`IDN_VOICE_URLS`: `https://hub.example.com/voice`); the
     /// site's public ones are asked of the Site Manager each time (`Host::public_urls`).
     urls: Vec<String>,
 }
 
 impl Found {
+    /// What is wrong with the way to it now, as the health says it ([`trouble`]).
+    pub(crate) fn trouble(&self) -> Option<&'static str> {
+        // (Stopped: nothing is asked of it.)
+        self.hub.upgrade().and_then(|_| self.ports.trouble())
+    }
+
     /// The site's Voice settings now; `None`: Voice stopped.
     pub(crate) fn settings(&self) -> Option<idn_voice::model::Settings> {
         self.hub.upgrade().map(|h| h.settings())
+    }
+
+    /// Site user `name` was removed, or is about to be made: nothing of an earlier one of
+    /// that name is kept ([`idn_voice::hub::Hub::forget_user`]). `false`: Voice stopped,
+    /// nothing was done (it is owed: [`owe_forget`]). On a thread that may wait.
+    pub(crate) fn forget_user(&self, name: &str) -> std::io::Result<bool> {
+        match self.hub.upgrade() {
+            Some(h) => h.forget_user(name).map(|()| true),
+            None => Ok(false),
+        }
     }
 
     /// Where its recordings are kept and how sending them is going; `None`: Voice
@@ -574,6 +623,7 @@ impl Found {
                 h.set_aside(),
                 h.recordings_cut_short(),
                 h.recordings_disk_low(),
+                &h.guests_unrecorded_now(),
             )
         })
     }
@@ -608,8 +658,8 @@ pub(crate) fn info(
     if let Some(r) = reached.filter(|r| safe_origin(r)) {
         urls.push(format!("{}/voice", r.trim_end_matches('/')));
     }
-    if let Some((port, cert)) = &f.https {
-        let origin = format!("https://{}", with_port(&host, *port));
+    if let Some((port, cert)) = f.ports.https() {
+        let origin = format!("https://{}", with_port(&host, port));
         urls.push(format!("{origin}/voice"));
         out["https"] = json!(origin);
         if let Some(c) = cert {
@@ -724,25 +774,97 @@ fn with_port(host: &str, port: u16) -> String {
     }
 }
 
-/// Starts Voice; `None` if it can't (logged), or has neither voice nor messaging to run
-/// with ([`Parts::options`]).
-pub(crate) fn start(parts: Parts) -> Option<Running> {
-    if !parts.options.runs() {
-        return None;
+/// What is wrong with a Voice that was asked for, as the health says it: no text of an
+/// error, which may name the database (the log has it, and [`crate::host::Handle::voice_error`]).
+pub(crate) mod trouble {
+    /// It couldn't start ([`super::Off`] says when it is tried again).
+    pub(crate) const NOT_STARTED: &str = "not_started";
+    /// It runs, without the HTTPS port asked for.
+    pub(crate) const NO_HTTPS: &str = "https_off";
+    /// It runs, and isn't on IDN's link though the site has its door.
+    pub(crate) const NO_LINK: &str = "link_off";
+}
+
+/// The file in the Site Manager's folder that names the site users Voice has still to
+/// forget: those removed, or made anew, while it didn't run (a name a line).
+const FORGET_OWED: &str = "voice-forget";
+
+/// One writer of [`FORGET_OWED`] at a time.
+static FORGET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The names in [`FORGET_OWED`]; none where there is no such file.
+fn forgets_owed(dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read_to_string(dir.join(FORGET_OWED)) {
+        Ok(t) => Ok(t
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
     }
-    let name = parts.log_name.clone();
-    match start_inner(parts) {
-        Ok(r) => Some(r),
-        Err(e) => {
-            crate::link::server::log_as(name.as_deref(), &format!("site manager: Voice off: {e}"));
-            None
+}
+
+fn forgets_kept(dir: &std::path::Path, names: &[String]) -> std::io::Result<()> {
+    let path = dir.join(FORGET_OWED);
+    if names.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    idn_common::fsutil::write_private(&path, (names.join("\n") + "\n").as_bytes())
+}
+
+/// Site user `name` was removed, or is made anew, while Voice doesn't run: what Voice
+/// keeps under the name is forgotten at its next start, before anyone reaches it
+/// ([`pay_forgets`]). (Whoever was given the name next read the direct messages of the
+/// user removed.)
+pub(crate) fn owe_forget(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    let _g = FORGET_LOCK.lock_ok();
+    let mut names = forgets_owed(dir)?;
+    if names.iter().any(|n| n == name) {
+        return Ok(());
+    }
+    names.push(name.to_owned());
+    forgets_kept(dir, &names)
+}
+
+/// Voice forgot `name` itself: no longer owed. (Left owed, a later start took what a new
+/// user of the name had said since.)
+pub(crate) fn forget_done(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    let _g = FORGET_LOCK.lock_ok();
+    let mut names = forgets_owed(dir)?;
+    let had = names.len();
+    names.retain(|n| n != name);
+    if names.len() == had {
+        return Ok(());
+    }
+    forgets_kept(dir, &names)
+}
+
+/// At a start of Voice, before anyone reaches it: every name owed ([`owe_forget`])
+/// forgotten. An error (the list or the store can't be read or written): this start fails
+/// and is tried again, since Voice would show a new user what a removed one of the name
+/// kept.
+fn pay_forgets(dir: &std::path::Path, hub: &idn_voice::hub::Hub) -> std::io::Result<()> {
+    let _g = FORGET_LOCK.lock_ok();
+    let names = forgets_owed(dir)?;
+    for (i, name) in names.iter().enumerate() {
+        if let Err(e) = hub.forget_user(name) {
+            forgets_kept(dir, &names[i..])?;
+            return Err(std::io::Error::other(format!(
+                "what Voice kept of removed user {name} can't be removed now: {e}"
+            )));
         }
     }
+    forgets_kept(dir, &[])
 }
 
 /// Voice's runtime's worker threads (its latency was tuned on two of its own).
 const VOICE_WORKERS: usize = 2;
 
+/// One try at starting Voice ([`Kept`] makes them).
 fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     // (Taken: held by the link alone, never by Voice's host, so a stopped Voice keeps no
     // door open.)
@@ -751,6 +873,8 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     let sends = parts.recordings.location().is_some();
     let options = parts.options;
     let data = parts.data.take();
+    // (Taken too: it holds the site's store, which a stopped Voice's host keeps nothing of.)
+    let (log_name, journal) = (parts.log_name.clone(), parts.journal.take());
     // The name handsets send to Voice's QUIC: the site's (idn-link.md §L.4.1), told on a
     // door of its own too; on a shared door the one Voice's connections are picked by.
     let link_name = match (
@@ -782,27 +906,18 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     // reach them, `link_cert_sha256`, `link.cert_sha256`).
     let https = match parts.https {
         Some(given) => given,
-        None => crate::config::voice_https(parts.api_port)?,
+        // (A setting that is wrong: trying again won't help.)
+        None => crate::config::voice_https(parts.api_port)
+            .map_err(|e| idn_common::err::invalid_input(e.to_string()))?,
     };
-    let (tls, pin) = if https.is_some() || parts_door.is_some() {
-        match idn_web::self_signed(&cfg.dir, "IDN Site Manager (Voice)") {
-            Ok((tls, fp)) => (Some(tls), idn_voice::model::fingerprint_text(&fp)),
-            Err(e) => {
-                say(&format!(
-                    "site manager: Voice's HTTPS and link off (its certificate: {e})"
-                ));
-                (None, None)
-            }
-        }
-    } else {
-        (None, None)
-    };
+    // (One that can't be made now is tried again once Voice runs.)
+    let tls = (https.is_some() || parts_door.is_some()).then(|| ports::certificate(&cfg.dir));
     // The HTTPS port's pin, told to handsets for it (never where it isn't served: theirs
     // is then another's certificate, a tunnel's or the host program's).
     if https.is_some()
-        && let Some(p) = &pin
+        && let Some(Ok((_, pin))) = &tls
     {
-        cfg.cert_sha256 = Some(p.clone());
+        cfg.cert_sha256 = Some(pin.clone());
     }
     // Where its recordings go (a location is opened at the first one sent: one that can't be
     // reached holds up no start).
@@ -830,6 +945,8 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
         Voice::start_with_store(cfg, kv, Arc::new(SiteHost(parts, Default::default())))?
     };
     v.set_data_host(data);
+    // Before anyone reaches it: the users removed while it didn't run.
+    pay_forgets(&state_dir, &v.hub)?;
     // Before anyone reaches it. (Not kept: it runs on with the switches as they were.)
     if let Err(e) = v.start_options(options) {
         say(&format!(
@@ -856,41 +973,26 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
         crate::files::changed(&state_dir);
     }
     v.serve_local(local, rt.handle())?;
-    let mut port = None;
-    let tls_certs = tls.as_ref().map(|t| t.cert_resolver.clone());
-    if let (Some(addr), Some(tls)) = (https, tls) {
-        match bind_tcp(addr).and_then(|l| {
-            let p = l.local_addr()?.port();
-            v.serve_tls(l, tls, rt.handle()).map(|()| p)
-        }) {
-            Ok(p) => {
-                say(&format!(
-                    "site manager: Voice over HTTPS on {} (certificate SHA-256 {})",
-                    std::net::SocketAddr::new(addr.ip(), p),
-                    v.cfg.cert_sha256.as_deref().unwrap_or("?")
-                ));
-                port = Some(p);
-            }
-            Err(e) => say(&format!(
-                "site manager: Voice HTTPS off ({addr}: {e}); handsets need the HTTP port's \
-                 tunnel"
-            )),
-        }
+    // Its HTTPS port, and the link on the site's door with the same certificate (one pin),
+    // whether or not the HTTPS port is served.
+    let ports = Arc::<Ports>::default();
+    Doors {
+        voice: v.clone(),
+        https,
+        door: parts_door,
+        name: link_name,
+        tls: tls.and_then(Result::ok),
+        rt: rt.handle().clone(),
+        log_name,
+        journal,
+        ports: ports.clone(),
     }
-    // The link on the site's door, with the same certificate (one pin), whether or not
-    // the HTTPS port is served.
-    let link = match (&parts_door, &pin) {
-        (Some(door), Some(fp)) => {
-            serve_link(&v, door, tls_certs, fp, &link_name, rt.handle(), &say)
-        }
-        _ => None,
-    };
+    .open();
     Ok(Running {
         _kept: Some(kept),
         voice: Some(v),
-        _link: link,
+        ports,
         _rt: rt,
-        port,
         store: Some(store),
     })
 }
@@ -1028,43 +1130,6 @@ fn bind_tcp(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener
                 .map_err(|_| e)
         }),
         _ => std::net::TcpListener::bind(addr),
-    }
-}
-
-/// Voice over IDN's link (§V.14) on the site's door, presenting `certs` (Voice's
-/// certificate, its HTTPS port's too, SHA-256 `fp`), the server name handsets send as
-/// `name` says; `None` if it can't (logged: handsets then use the WebSocket).
-fn serve_link(
-    v: &Voice,
-    door: &Arc<idn_nat::door::Door>,
-    certs: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
-    fp: &str,
-    name: &idn_voice::LinkName,
-    rt: &tokio::runtime::Handle,
-    say: &dyn Fn(&str),
-) -> Option<idn_voice::VoiceLink> {
-    let r = certs
-        .ok_or_else(|| std::io::Error::other("no certificate"))
-        .and_then(|c| v.serve_link(door, c, fp, name, rt));
-    match r {
-        Ok(l) => {
-            let door = match name {
-                idn_voice::LinkName::Routed(site) => format!("the shared door as {site}"),
-                _ => "the door".to_owned(),
-            };
-            say(&format!(
-                "site manager: Voice over IDN's link on {door}, UDP {} (certificate SHA-256 {})",
-                l.port(),
-                l.cert_sha256()
-            ));
-            Some(l)
-        }
-        Err(e) => {
-            say(&format!(
-                "site manager: Voice's link off ({e}); handsets use the WebSocket"
-            ));
-            None
-        }
     }
 }
 

@@ -18,8 +18,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! - **Connecting** ([`Receiver::connect`]): the flow's description (`GET /api/v1/iem`),
-//!   a UDP session (SUBSCRIBE, unicast or multicast; KEEPALIVE every second; subscribed
+//! - **Connecting** ([`Receiver::connect`]): the flow's description and the
+//!   session's keys (`GET /api/v1/iem`: over a checked certificate, or on the desk's own
+//!   machine), a UDP session (SUBSCRIBE, unicast or multicast; KEEPALIVE every second; subscribed
 //!   again on UNKNOWN or when the desk stops answering), the push channel
 //!   (`GET /api/v1/events`) for the mix. A REPLY's refusal is a typed [`Error`].
 //! - **Receiving:** a jitter buffer by seq ([`jitter`]), one Opus decoder per channel the
@@ -61,9 +62,13 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// The longest a connect may take, for a [`Config::connect_timeout`] past what the clock
+/// can tell.
+const LONGEST_CONNECT: Duration = Duration::from_secs(3600);
 
 /// The flow's description (`GET /api/v1/iem`), as far as the phone needs it.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +80,9 @@ struct Description {
     multicast: Option<(Ipv4Addr, u16)>,
     unicast: Option<u16>,
     desk_ms: f32,
+    /// The session's key (this phone's alone) and the multicast copy's (every listener's).
+    key: wire::Key,
+    flow_key: wire::Key,
 }
 
 impl Description {
@@ -90,7 +98,15 @@ impl Description {
                 ),
             ));
         }
+        let key = |k: &str| {
+            v["session"][k]
+                .as_str()
+                .and_then(wire::Key::from_hex)
+                .ok_or_else(|| bad(k))
+        };
         Ok(Description {
+            key: key("key")?,
+            flow_key: key("flow_key")?,
             desk: v["desk"].as_str().unwrap_or_default().to_owned(),
             flow: v["flow"]
                 .as_u64()
@@ -151,6 +167,21 @@ struct Net {
     mcast: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     subscribes: u64,
     error: Option<String>,
+    /// What this phone's packets and the desk's to it alone are tagged with, and the
+    /// multicast copy (from the desk's API).
+    key: wire::Key,
+    flow_key: wire::Key,
+    /// The packets sent under `key`, and the newest REPLY's count.
+    sent: u64,
+    heard: u64,
+    /// The newest frame's number, as a REPLY or a frame taken said it: frames far from it
+    /// are old ones sent again. `None` until the desk's first REPLY under `key`.
+    seq: Option<u32>,
+    /// When an untagged "no such session" was last followed ([`Core::packet`]).
+    hinted: Option<Instant>,
+    /// A new token the desk hasn't been shown yet: no SUBSCRIBE until its API has taken
+    /// it with the description.
+    rejoin: bool,
 }
 
 /// A control the phone changed, not yet confirmed by the desk.
@@ -244,6 +275,23 @@ const OUTPUT_STALE: Duration = Duration::from_millis(300);
 /// … and is silent (−144 dB) after this long.
 const OUTPUT_GONE: Duration = Duration::from_secs(2);
 
+/// `render` not called for this long, with nothing said about it: the sound output takes
+/// no sound (longer than any card's buffer, whose callbacks come at least that often).
+const OUTPUT_SILENT: Duration = Duration::from_secs(1);
+
+/// Why nothing is heard ([`Receiver::output_stopped`]): `said`, the output's own reason,
+/// once `render` isn't being called; without one, only after longer.
+fn stopped_why(said: Option<String>, since_render: Duration) -> Option<String> {
+    match said {
+        Some(why) if since_render > OUTPUT_STALE => Some(why),
+        None if since_render > OUTPUT_SILENT => Some(format!(
+            "it has taken no sound for {:.0} s",
+            since_render.as_secs_f32()
+        )),
+        _ => None,
+    }
+}
+
 type Callback = Arc<dyn Fn(&Event) + Send + Sync>;
 
 /// The event callback, and its calls in flight counted by the setting they started under
@@ -280,6 +328,8 @@ pub(crate) struct Core {
     /// The mix compiled last, with its decoders, for the audio thread.
     handover: Mutex<Handover>,
     jitter: Mutex<Jitter>,
+    /// See [`Counters::held`].
+    held: AtomicU64,
     engine: Mutex<Engine>,
     events: Mutex<VecDeque<Event>>,
     events_cv: Condvar,
@@ -287,9 +337,15 @@ pub(crate) struct Core {
     callback_cv: Condvar,
     stop: AtomicBool,
     refetch: AtomicBool,
+    /// … at once, whatever became of the tries before (a new token).
+    refetch_now: AtomicBool,
     push_up: AtomicBool,
     /// The sound output's latency, µs.
     output_us: AtomicU64,
+    /// Why the sound output stopped ([`Receiver::set_output_error`]).
+    output_error: Mutex<Option<String>>,
+    /// See [`Status::output_errors`].
+    output_errors: AtomicU64,
     /// The desk's meters asked for ([`Receiver::set_meters`]), and the last that came.
     meters_on: AtomicBool,
     desk_meters: Mutex<DeskMeters>,
@@ -303,16 +359,39 @@ pub(crate) struct Core {
     meters_retry: AtomicBool,
 }
 
+impl Core {
+    /// How long ago [`Receiver::render`] last ran (`None`: never).
+    fn since_render(&self) -> Option<Duration> {
+        match self.rendered_us.load(Ordering::Relaxed) {
+            0 => None,
+            us => Some(
+                self.born
+                    .elapsed()
+                    .saturating_sub(Duration::from_micros(us)),
+            ),
+        }
+    }
+}
+
 /// A lock a panicked holder left is still taken. (`idn_common::sync::LockOk`'s shape: this
-/// crate depends on nothing of IDN's own but idn-pin, for the phone builds; so too its random id and
+/// crate depends on nothing of IDN's own but idn-pin, for the phone builds (idn-audio and idn-common only with `play`); so too its random id and
 /// its push channel's retry wait below.)
 pub(crate) trait LockOk<T> {
     fn lock_ok(&self) -> MutexGuard<'_, T>;
+    /// `None` only while another thread holds it.
+    fn try_lock_ok(&self) -> Option<MutexGuard<'_, T>>;
 }
 
 impl<T> LockOk<T> for Mutex<T> {
     fn lock_ok(&self) -> MutexGuard<'_, T> {
         self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn try_lock_ok(&self) -> Option<MutexGuard<'_, T>> {
+        match self.try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 }
 
@@ -417,8 +496,20 @@ impl Receiver {
         {
             return Err(Error::Config("buffer: min ≤ max, in ms".into()));
         }
-        let endpoint = http::Endpoint::new(&cfg.desk, cfg.trust.as_ref())?;
-        let desc = fetch_description(&endpoint, &cfg.token)?;
+        // One end for the whole call. (Each part had a limit of its own, and the app
+        // waited for their sum.)
+        let end = Instant::now()
+            .checked_add(cfg.connect_timeout)
+            .unwrap_or_else(|| Instant::now() + LONGEST_CONNECT);
+        let endpoint = http::Endpoint::new(
+            &cfg.desk,
+            cfg.trust.as_ref(),
+            cfg.machine.as_deref(),
+            cfg.plain,
+            end,
+        )?;
+        let client = random_client();
+        let desc = fetch_description(&endpoint, client, &cfg.token, end)?;
         let Some(uport) = cfg.udp_port.or(desc.unicast) else {
             return Err(Error::NoFlow);
         };
@@ -440,7 +531,7 @@ impl Receiver {
         let core = Arc::new(Core {
             token: Mutex::new(cfg.token.clone()),
             endpoint: endpoint.clone(),
-            client: random_client(),
+            client,
             socket: Arc::new(socket),
             net: Mutex::new(Net {
                 session: Session::Connecting,
@@ -465,6 +556,13 @@ impl Receiver {
                 mcast: None,
                 subscribes: 0,
                 error: None,
+                key: desc.key.clone(),
+                flow_key: desc.flow_key.clone(),
+                sent: 0,
+                heard: 0,
+                seq: None,
+                hinted: None,
+                rejoin: false,
             }),
             net_cv: Condvar::new(),
             ctl: Mutex::new(Ctl {
@@ -489,6 +587,7 @@ impl Receiver {
                 cfg.min_buffer_ms,
                 cfg.max_buffer_ms,
             )),
+            held: AtomicU64::new(0),
             engine: Mutex::new(Engine::new()),
             events: Mutex::default(),
             events_cv: Condvar::new(),
@@ -496,8 +595,11 @@ impl Receiver {
             callback_cv: Condvar::new(),
             stop: AtomicBool::new(false),
             refetch: AtomicBool::new(false),
+            refetch_now: AtomicBool::new(false),
             push_up: AtomicBool::new(false),
             output_us: AtomicU64::new(0),
+            output_error: Mutex::default(),
+            output_errors: AtomicU64::new(0),
             meters_on: AtomicBool::new(false),
             desk_meters: Mutex::default(),
             output_level: Default::default(),
@@ -526,9 +628,9 @@ impl Receiver {
             _life: life,
         };
         // The session: answered, or refused.
-        core.answered(Instant::now().checked_add(core.cfg.connect_timeout))?;
+        core.answered(Some(end))?;
         // The mix, briefly (the push channel's first state).
-        let end = Instant::now() + Duration::from_secs(1).min(core.cfg.connect_timeout);
+        let end = end.min(Instant::now() + Duration::from_secs(1));
         while Instant::now() < end && core.ctl.lock_ok().mix.is_none() {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -548,7 +650,17 @@ impl Receiver {
                 e.take(&mut h);
                 e.version = v;
             }
-            core.jitter.lock_ok().pop()
+            // Never waited for: held by a network thread (or a status being read), this
+            // frame is concealed as one that is late, the buffer a frame longer for it.
+            // (The sound card's thread waited until that thread ran again.)
+            match core.jitter.try_lock_ok() {
+                Some(mut j) => j.pop(),
+                None if e.silent => jitter::Pop::Silence,
+                None => {
+                    core.held.fetch_add(1, Ordering::Relaxed);
+                    jitter::Pop::Stall
+                }
+            }
         });
         // The output meter's, for `meters` (no lock for it).
         for (k, &(peak, ms)) in eng.level.iter().enumerate() {
@@ -675,10 +787,11 @@ impl Receiver {
     pub fn status(&self) -> Status {
         // (One lock at a time: the threads take them in their own orders.)
         let core = &self.core;
-        let (buffer_ms, target_ms, loss, counters) = {
+        let (buffer_ms, target_ms, loss, mut counters) = {
             let j = core.jitter.lock_ok();
             (j.level_ms(), j.target_ms(), j.loss(), j.counters)
         };
+        counters.held = core.held.load(Ordering::Relaxed);
         let mix = {
             let c = core.ctl.lock_ok();
             c.mix.as_ref().map(|m| m.id.clone()).or(c.mix_id.clone())
@@ -686,6 +799,7 @@ impl Receiver {
         let channels = core.compiled.lock_ok().chans.len();
         let desc = core.desc.lock_ok().clone();
         let output_ms = core.output_us.load(Ordering::Relaxed) as f32 / 1000.0;
+        let output_error = core.output_error.lock_ok().clone();
         let n = core.net.lock_ok();
         let session = n.session == Session::Ok;
         let fresh = n
@@ -708,7 +822,8 @@ impl Receiver {
             channels,
             counters,
             subscribes: n.subscribes,
-            error: n.error.clone(),
+            output_errors: core.output_errors.load(Ordering::Relaxed),
+            error: output_error.or_else(|| n.error.clone()),
             desk: desc.desk,
             mix,
         }
@@ -768,15 +883,7 @@ impl Receiver {
     pub fn meters(&self) -> Meters {
         let core = &self.core;
         let lvl = |k: usize| f32::from_bits(core.output_level[k].load(Ordering::Relaxed));
-        let since = match core.rendered_us.load(Ordering::Relaxed) {
-            0 => None,
-            us => Some(
-                core.born
-                    .elapsed()
-                    .saturating_sub(Duration::from_micros(us)),
-            ),
-        };
-        let output = output_levels([lvl(0), lvl(1), lvl(2), lvl(3)], since);
+        let output = output_levels([lvl(0), lvl(1), lvl(2), lvl(3)], core.since_render());
         let on = core.meters_on.load(Ordering::Relaxed);
         let d = core.desk_meters.lock_ok();
         Meters {
@@ -799,7 +906,40 @@ impl Receiver {
         self.core.output_us.store(us, Ordering::Relaxed);
     }
 
-    /// A new token (the old one expiring): used from now on, the session renewed with it.
+    /// The sound output stopped, and why (`None`: it plays again): in [`Status::error`]
+    /// until then, and an [`Error::Output`] event when it is news. (`play` says its own.)
+    pub fn set_output_error(&self, why: Option<String>) {
+        let news = {
+            let mut now = self.core.output_error.lock_ok();
+            let news = *now != why;
+            now.clone_from(&why);
+            news
+        };
+        if let Some(why) = why.filter(|_| news) {
+            let e = Error::Output(why);
+            self.core.event(Event::Error(e));
+        }
+    }
+
+    /// Whether the sound output takes no sound now, and why: [`render`](Self::render) isn't
+    /// being called, for the reason said with
+    /// [`set_output_error`](Self::set_output_error) or, with none said, for a second. The
+    /// desk's flow may be there all the same ([`Status::connected`]). An output that hasn't
+    /// begun a second after connecting counts too.
+    pub fn output_stopped(&self) -> Option<String> {
+        let core = &self.core;
+        let since = core.since_render().unwrap_or_else(|| core.born.elapsed());
+        stopped_why(core.output_error.lock_ok().clone(), since)
+    }
+
+    /// Counts an error of the sound output's, one it plays on after too (its buffer ran
+    /// empty): [`Status::output_errors`]. (`play` counts its own.)
+    pub fn note_output_error(&self) {
+        self.core.output_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A new token (the old one expiring): used from now on, the session renewed with it
+    /// (shown to the desk over its HTTPS API; the flow's packets carry none).
     pub fn set_token(&self, token: &str) {
         *self.core.token.lock_ok() = token.to_owned();
         self.core.meters_retry.store(true, Ordering::SeqCst);
@@ -807,6 +947,10 @@ impl Receiver {
         n.next_subscribe = Instant::now();
         n.session = Session::Connecting;
         n.subscribe_sent = false;
+        n.rejoin = true;
+        drop(n);
+        self.core.refetch.store(true, Ordering::SeqCst);
+        self.core.refetch_now.store(true, Ordering::SeqCst);
     }
 
     /// Unicast, multicast, or auto, from now on.
@@ -850,8 +994,14 @@ fn entry(m: &mut Mix, id: Option<u16>) -> &mut ChannelMix {
     m.channels.entry(id.unwrap_or_default()).or_default()
 }
 
-fn fetch_description(endpoint: &http::Endpoint, token: &str) -> Result<Description, Error> {
-    let (status, body) = endpoint.get("/api/v1/iem", token)?;
+/// The flow's description and, for session `client`, its keys.
+fn fetch_description(
+    endpoint: &http::Endpoint,
+    client: u64,
+    token: &str,
+    end: Instant,
+) -> Result<Description, Error> {
+    let (status, body) = endpoint.get(&format!("/api/v1/iem?client={client:016x}"), token, end)?;
     if status != 200 {
         return Err(http::status_error(status, &body, token));
     }

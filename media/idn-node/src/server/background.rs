@@ -1,5 +1,6 @@
 //! The Node's own threads: the Site Manager side (§N.11) and the once-a-second watch.
 
+use super::alerts::Way;
 use super::*;
 
 /// A report's text without what changes at every read with nothing having happened: the
@@ -63,14 +64,16 @@ impl NodeCore {
             .and_then(std::sync::Weak::upgrade);
         match remote {
             Some(r) => r.serve_trust(m, e.clone()),
-            None => e.send_to_authority(&crate::link::remote::trust_answer(
-                m.attr("id").unwrap_or("0"),
-                crate::link::wire::ST_ERROR,
-                &crate::refused::link_payload(
-                    crate::refused::Code::NotRunning
-                        .why("remote support isn't running in this machine's IDN Node"),
-                ),
-            )),
+            None => {
+                e.send_to_authority(&crate::link::remote::trust_answer(
+                    m.attr("id").unwrap_or("0"),
+                    crate::link::wire::ST_ERROR,
+                    &crate::refused::link_payload(
+                        crate::refused::Code::NotRunning
+                            .why("remote support isn't running in this machine's IDN Node"),
+                    ),
+                ));
+            }
         }
         true
     }
@@ -86,6 +89,9 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
     let mut crashes_sent: BTreeMap<String, Instant> = BTreeMap::new();
     let mut crashes_looked: Option<Instant> = None;
     let mut sent_mark_said = false;
+    // The alerts on their way to the Site Manager.
+    let mut alerts = super::alerts::Outgoing::default();
+    let mut alerts_link = super::alerts::OverLink::default();
     // Remembered sites (§N.43): the active one's record kept up to date every 2 s, and the
     // auto-switch's next look at the network and since when the active site is out of reach.
     // (Not a time before now: on a machine just started there is none, and the loop's
@@ -115,8 +121,14 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
         core.ensure_channel();
         if settled.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
             settled = Some(Instant::now());
-            core.settle_site();
-            core.auto_switch_turn(&mut next_switch_look, &mut unreachable);
+            core.take_up_settings();
+            core.take_up_routes();
+            // (Not while the settings can't be read: which site is the active one isn't
+            // known, and the slots of the others would be tidied by a guess.)
+            if core.settings_known().is_ok() {
+                core.settle_site();
+                core.auto_switch_turn(&mut next_switch_look, &mut unreachable);
+            }
         }
         // A site found on the network and asked: kept once it approves, else forgotten.
         core.follow_trial_site();
@@ -218,21 +230,34 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                     sent_at = Instant::now();
                 }
             }
-            // Alerts, as they come (idn-site-manager.md §SM.7.1).
-            if connected {
-                let pending: Vec<_> = core.alerts.lock_ok().drain(..).collect();
-                for a in pending {
-                    let mut m = Element::new("idn_node_alert")
-                        .with_attr("at", &a.at.to_string())
-                        .with_attr("app", &a.app)
-                        .with_attr("level", &a.level);
-                    // A typed event's name and fields (§N.41).
-                    if !a.event.is_empty() {
-                        m = m
-                            .with_attr("event", &a.event)
-                            .with_attr("detail", &a.detail);
+            // Alerts, as they come (idn-site-manager.md §SM.7.1), over the trust connection,
+            // or over the machine's link while there is none; on a new connection those sent
+            // just before the last one was lost go again first. (A machine reached over the
+            // link alone kept them all for ever.)
+            let s = core.settings();
+            let way = Way::now(connected, || core.link_connected(&s));
+            if alerts.goes(way, connected && !was_connected, Instant::now()) {
+                alerts_link = Default::default();
+            }
+            match way {
+                Way::None => {}
+                Way::Trust => {
+                    let site = e.site_options().map(|s| s.0).unwrap_or_default();
+                    let there = || matches!(e.state(), TrustState::Enrolled { connected: true });
+                    alerts.send(&core.alerts, &site, there, |m| e.send_to_authority(m));
+                }
+                // (No membership, a revoked one say: nobody to tell.)
+                Way::Link => {
+                    if let (Some((site, _)), Some(slot)) = (e.site_options(), &s.site)
+                        && alerts_link.may_try(Instant::now())
+                    {
+                        let there = || core.link_connected(&s);
+                        alerts.send(&core.alerts, &site, there, |m| {
+                            let kind = idn_link::alert::KIND;
+                            let answer = core.ask_site(slot, kind, m.to_xml().into_bytes());
+                            alerts_link.answered(answer, Instant::now(), |t| core.log(t))
+                        });
                     }
-                    e.send_to_authority(&m.with_text(&a.text));
                 }
             }
             // Crash reports, at the first chance (§N.16): the folder looked at on a new
@@ -288,7 +313,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
             // it is reached over the link only (§N.43.1), to reach it on the LAN too.
             let s = core.settings();
             if s.server.is_none()
-                && (s.auto_site || core.link_only_site(&s))
+                && (core.auto_site_on(&s) || core.link_only_site(&s))
                 && core.trial_site().is_none()
                 && (Instant::now() >= next_search || core.search_now.swap(false, Ordering::Relaxed))
             {
@@ -301,7 +326,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 if core.adopt_lan(&found) {
                     // The active site, reached over the link, found here: its certificate
                     // opens the trust connection; nothing asked (§N.43.1).
-                } else if remembers || !s.auto_site {
+                } else if remembers || !core.auto_site_on(&s) {
                     // (Listed for the panel all the same.)
                 } else if found.len() == 1 && core.remembers_ca(&found[0].ca) {
                     // A site with a slot here already (a token join just made): never
@@ -361,6 +386,7 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
     // The problems' watch (§N.41.3): since when the Site Manager hasn't been reached, and
     // whether the clock was ever locked (a lock lost is an event; one starting isn't).
     let mut unreachable_since: Option<Instant> = None;
+    let mut ports_looked = Instant::now();
     let (mut clock_was_locked, mut clock_said) = (false, false);
     loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -384,7 +410,9 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
         }
         // (The automatic protocol's choice, idn-clock.md §C.8.)
         core.clock_auto_tick();
+        core.clock_ports_tick(&mut ports_looked);
         core.clock_interface_tick();
+        core.clock_leader_tick();
         let id = core.identity();
         let state = format!(
             "{} {}",
@@ -458,9 +486,23 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
                 server_set: core.settings().server.is_some(),
                 clock_state: now.state.clone(),
                 clock_locked: now.locked,
+                settings_unread: core.settings_unread(),
+                settings_lost: core.settings_lost(),
+                settings_not_taken: core.settings().not_taken(),
+                link: core.link_troubles(),
             };
             core.watch_problems(&seen, clock_was_locked, &mut clock_said);
             clock_was_locked |= now.locked;
+        }
+        // The site's options may not allow a remote session any more that began without
+        // asking (its Site Manager reached over the LAN).
+        let remote = core
+            .remote_support
+            .lock_ok()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(r) = remote {
+            r.end_not_allowed();
         }
         // (Of the site in the identity just sent. Switched since it was read: at the next
         // look, the new identity first.)

@@ -96,7 +96,7 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
         low_latency,
         led,
         blink_ms,
-        secure,
+        mut secure,
     } = options(&mut args);
     // A speaker records what programs play into it; one program's sound is `send --app`.
     // (Both at once made two devices, the process aimed at the second.)
@@ -128,6 +128,7 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
     let (_tap, _tap_sink, _tap_remove) = tap_app(&mut cfg, speaker, made.as_deref());
     // Low latency (R.14 stage 2): 2 ms blocks, unless --block-ms says otherwise.
     cfg.block_ms = block_ms.unwrap_or(if low_latency { 2 } else { cfg.block_ms });
+    secure.sends = true;
     let secure_cfg = secure.config_with(
         &args,
         server.as_deref(),
@@ -372,8 +373,18 @@ fn say_capture(capture: &Capture, out: &Output, origin_kind: &str) {
     );
 }
 
+/// Whether the capture is to be opened again: its card lost, as its status says. But for
+/// `--loopback`: on Linux what records the desktop starts itself again; elsewhere a
+/// playback device that plays nothing gives no sound, and is lost only if it also reported
+/// an error.
+fn to_reopen(loopback: bool, st: &crate::DeviceStatus) -> bool {
+    st.state == crate::DeviceState::Lost
+        && (!loopback || (!cfg!(target_os = "linux") && st.errors > 0))
+}
+
 /// The capture sent as `out` until `seconds` are up (for ever at 0): made again while
-/// it can't be, a line every 10 s, identify requests acted on. Returns the capture and
+/// it can't be, its card opened again once lost (`crate::reopen`, as `recv`'s), a line
+/// every 10 s, identify requests acted on. Returns the capture and
 /// the identifier, held to the end.
 fn capture_and_send(
     cfg: &CaptureConfig,
@@ -431,6 +442,9 @@ fn capture_and_send(
     // 2 s, then every 3 s while it keeps failing.
     let mut retries = capture_retries();
     let mut retry = Instant::now() + retries.next();
+    // The card lost (a USB interface unplugged): `away` until its sound comes again.
+    let mut again = crate::reopen::Reopen::default();
+    let mut away = false;
     // Receivers asking this source to identify itself (it plays no sound: no tone).
     let identifier = crate::identify::Identifier::new(led, blink_ms);
     loop {
@@ -445,7 +459,41 @@ fn capture_and_send(
             identifier.act(&who, i, None);
         }
         let done = seconds > 0 && start.elapsed() >= Duration::from_secs(seconds);
-        if capture.is_none() && Instant::now() >= retry {
+        // The card lost, or away and not open: opened again, less and less often. (Nothing
+        // more was sent until the program was started again.)
+        let (lost, moved) = match &capture {
+            Some(c) => (
+                to_reopen(cfg.loopback, &c.status()),
+                c.stats().frames_in > 0,
+            ),
+            None => (away, true),
+        };
+        if let Some(c) = capture.as_ref().filter(|_| away && moved && !lost) {
+            // Its sound is back: the origin and the capture's line, as at the start.
+            away = false;
+            again.say("");
+            said(c);
+            say_tap();
+        }
+        if again.due(lost, moved) {
+            if !away {
+                println!("the sound card gives no sound any more: opened again when it is back");
+            }
+            away = true;
+            // The old one closed first (a driver may take one at a time).
+            capture = None;
+            match make() {
+                Ok(c) => capture = Some(c),
+                Err(e) => {
+                    let line = format!("the sound card: {e} (tried again later)");
+                    if again.say(&line) {
+                        println!("{line}");
+                    }
+                }
+            }
+            again.opened();
+        }
+        if capture.is_none() && !away && Instant::now() >= retry {
             if let Ok(c) = make() {
                 said(&c);
                 capture = Some(c);
@@ -453,10 +501,17 @@ fn capture_and_send(
             }
             retry = Instant::now() + retries.next();
         }
-        if let Some(capture) = &capture
-            && (Instant::now() >= next || done)
-        {
-            say_status(capture, out, start);
+        if Instant::now() >= next || done {
+            match &capture {
+                Some(capture) => say_status(capture, out, start),
+                None if away => println!(
+                    "{:4.0} s: the sound card away (opened again when it is back)",
+                    start.elapsed().as_secs_f64()
+                ),
+                // (Waiting for the program: said already.)
+                None => {}
+            }
+            // (Also with no capture: this loop then woke every millisecond.)
             next += Duration::from_secs(10);
         }
         if done {
@@ -466,6 +521,7 @@ fn capture_and_send(
         if let Some(why) = capture.as_ref().and_then(|c| c.stats().ended) {
             waiting(&why);
             capture = None;
+            away = false;
             retries.reset();
             retry = Instant::now() + retries.next();
         }
@@ -508,5 +564,23 @@ mod tests {
         assert_eq!(secs, [2, 3, 3, 3]);
         b.reset();
         assert_eq!(b.next(), Duration::from_secs(2));
+    }
+
+    /// A lost card is opened again; a playback device captured while nothing plays isn't
+    /// taken for one.
+    #[test]
+    fn a_lost_card_is_opened_again_a_quiet_loopback_isnt() {
+        use crate::DeviceState::{Failing, Lost, Running};
+        let st = |state, errors| crate::DeviceStatus {
+            state,
+            text: String::new(),
+            errors,
+            last_error: None,
+        };
+        assert!(to_reopen(false, &st(Lost, 0)));
+        assert!(!to_reopen(false, &st(Running, 0)));
+        assert!(!to_reopen(false, &st(Failing, 3)));
+        assert!(!to_reopen(true, &st(Lost, 0)));
+        assert_eq!(to_reopen(true, &st(Lost, 1)), !cfg!(target_os = "linux"));
     }
 }

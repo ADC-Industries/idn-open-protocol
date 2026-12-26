@@ -10,12 +10,32 @@ pub mod udp;
 /// stays "open" forever).
 #[doc(hidden)]
 pub fn keepalive(s: &std::net::TcpStream, idle: std::time::Duration) {
+    keepalive_every(
+        socket2::SockRef::from(s),
+        idle,
+        std::time::Duration::from_secs(1),
+        3,
+    );
+}
+
+/// [`keepalive`] with times of the caller's: probes after `idle` without traffic, then
+/// `every` so often; a peer that answers none of `probes` in a row is gone. (Left to the
+/// system, the count is 9 on Linux.)
+#[doc(hidden)]
+pub fn keepalive_every(
+    s: socket2::SockRef<'_>,
+    idle: std::time::Duration,
+    every: std::time::Duration,
+    probes: u32,
+) {
     let ka = socket2::TcpKeepalive::new()
         .with_time(idle)
-        .with_interval(std::time::Duration::from_secs(1));
+        .with_interval(every);
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    let ka = ka.with_retries(3);
-    let _ = socket2::SockRef::from(s).set_tcp_keepalive(&ka);
+    let ka = ka.with_retries(probes);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let _ = probes;
+    let _ = s.set_tcp_keepalive(&ka);
 }
 
 /// Gives a connection up once data sent on it has stayed unacknowledged for `t` (Linux
@@ -170,5 +190,46 @@ pub(crate) fn send_pieces<'a, P, const N: usize>(
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::fd::AsRawFd as _;
+    use std::time::Duration;
+
+    /// Keepalive has its times and its count, all three.
+    #[test]
+    fn keepalive_sets_the_count_of_probes_too() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let get = |option| {
+            let mut v: libc::c_int = 0;
+            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `v` and `len` are an int and its size, and live past the call.
+            let r = unsafe {
+                libc::getsockopt(
+                    s.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    option,
+                    (&raw mut v).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(r, 0);
+            v
+        };
+        let all = || {
+            [
+                get(libc::TCP_KEEPIDLE),
+                get(libc::TCP_KEEPINTVL),
+                get(libc::TCP_KEEPCNT),
+            ]
+        };
+        super::keepalive(&s, Duration::from_secs(5));
+        assert_eq!(all(), [5, 1, 3]);
+        let secs = Duration::from_secs;
+        super::keepalive_every(socket2::SockRef::from(&s), secs(30), secs(10), 4);
+        assert_eq!(all(), [30, 10, 4]);
     }
 }

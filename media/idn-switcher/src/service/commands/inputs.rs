@@ -34,7 +34,7 @@ impl Service {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| stream_label(url));
-        let (addr, ingest) = self.media.open_stream(url, &label)?;
+        let (addr, ingest) = self.media.open_stream(url, &label, &v["channels"])?;
         let i = sw
             .add_input_as(&label, Source::Network(addr), &c.uid())
             .map_err(|e| e.to_string())?;
@@ -88,9 +88,14 @@ impl Service {
         let Some(was) = self.media.lists.lock_ok().get(&i).map(|(m, _)| m.clone()) else {
             return Err("not a list".into());
         };
-        // (Items sent back as the state shows them: their addresses whole again.)
+        // (Items sent back as the state shows them: their addresses whole again, each by its
+        // `id` first. Two shown alike were told apart by their order alone: with the first
+        // one removed, the second got its password.)
         let mut v = c.v.clone();
-        whole_addresses(&mut v, &was);
+        if let Some(items) = v.get_mut("items") {
+            crate::address::whole_items(items, &was["items"]);
+        }
+        whole_addresses(&mut v, &was)?;
         self.set_list_items(i, &v).map_err(|e| hide_in_text(&e, &v))
     }
 
@@ -313,7 +318,7 @@ impl Service {
         let (sw, id) = (c.sw, c.id("id")?);
         // (Those sent back as the state shows them: a mask's address whole again.)
         let mut v = c.v["filters"].clone();
-        whole_addresses(&mut v, &Value::Array(sw.filters_to_keep(id)));
+        whole_addresses(&mut v, &Value::Array(sw.filters_to_keep(id)))?;
         let f = crate::filter::items_from_json(&v)?;
         self.set_kept("filters", id, || sw.set_filters(id, f))
             .map_err(|e| hide_in_text(&e, &v))
@@ -399,11 +404,12 @@ impl Service {
             self.media.lists.lock_ok().remove(&i),
         );
         let stream = self.media.streams_in.lock_ok().remove(&i);
+        // (Saved first: a player that reads a share that hangs takes a while to stop.)
+        self.save_scenes();
+        self.save_sources();
         #[cfg(feature = "ffmpeg")]
         drop(gone);
         drop(stream);
-        self.save_scenes();
-        self.save_sources();
         done(r)
     }
 

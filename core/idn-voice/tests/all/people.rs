@@ -359,6 +359,25 @@ async fn direct_rules_keep_drivers_to_dispatch() {
         assert_eq!(r["handset"]["driver"]["direct"], rules);
         trucks.push(handset(addr, &cred, "").await);
     }
+    // A field that isn't one of a driver's or a person's is refused, not passed over.
+    for (path, body) in [
+        (
+            "driver",
+            json!({"handset": "Truck 1", "driver": {"id": "D1", "name": "A", "dispatch": true}}),
+        ),
+        (
+            "person",
+            json!({"person": {"id": "P9", "name": "Desk", "rolls": ["driver"]}}),
+        ),
+    ] {
+        let to = format!("/voice/api/{path}");
+        let (st, r) = as_admin(addr, &ann, "POST", &to, body).await;
+        assert_eq!(st, 422, "{r}");
+        assert!(
+            r["error"].as_str().unwrap().contains("unknown field"),
+            "{r}"
+        );
+    }
     // A misspelt rule is refused, not ignored.
     let (st, _) = as_admin(
         addr,
@@ -727,4 +746,41 @@ async fn a_person_raises_an_sos_and_clears_it() {
     assert_eq!(left.as_array().unwrap().len(), 1);
     a.send(json!({"t": "sos_ack", "id": left[0]["id"]})).await;
     assert_eq!(other.wait("sos_ack").await["by"], "ann");
+}
+
+/// With plain HTTP not allowed for them, a person's and a handset's credentials are neither
+/// given nor taken over it, the WebSocket's first message included.
+#[tokio::test(flavor = "multi_thread")]
+async fn credentials_never_cross_plain_http() {
+    let (addr, v, _told) = server().await;
+    let ann = login(addr, "ann").await;
+    let give = json!({"person": {"id": "K1", "name": "Kim"}});
+    let (st, r) = as_admin(addr, &ann, "POST", "/voice/api/person", give.clone()).await;
+    assert_eq!(st, 200, "{r}");
+    let kim = r["credential"].as_str().unwrap().to_owned();
+    let (truck, truck_cred) = provision(addr, &ann, "Truck 1").await;
+    let plain = |on: bool| {
+        let mut s = v.hub.settings();
+        s.plain_handsets = on;
+        v.hub.put_settings(s).unwrap();
+    };
+    plain(false);
+    let (st, r) = as_admin(addr, &ann, "POST", "/voice/api/person", give).await;
+    assert_eq!((st, &r["credential"]), (403, &Value::Null), "{r}");
+    let path = format!("/voice/api/handsets/{truck}/credential");
+    let (st, r) = as_admin(addr, &ann, "POST", &path, json!({})).await;
+    assert_eq!((st, &r["credential"]), (403, &Value::Null), "{r}");
+    for credential in [&kim, &truck_cred] {
+        let a = refused(addr, json!({"t": "auth", "credential": credential})).await;
+        assert_eq!(
+            (&a["t"], &a["code"]),
+            (&json!("error"), &json!("not_allowed"))
+        );
+        assert!(a["error"].as_str().unwrap().contains("HTTPS"), "{a}");
+    }
+    // Neither was replaced by what was refused.
+    plain(true);
+    for credential in [&kim, &truck_cred] {
+        person(addr, credential).await;
+    }
 }

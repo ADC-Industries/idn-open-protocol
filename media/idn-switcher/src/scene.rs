@@ -7,6 +7,7 @@
 
 use crate::compose;
 use crate::frame::{Frame, Sampling, Ycc, mean_up};
+use crate::json_num::{self, Rgb, four};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -132,32 +133,9 @@ impl Default for Item {
 
 /// `#rrggbb` as Y′CbCr (BT.709).
 pub fn parse_colour(s: &str) -> Option<Ycc> {
-    let h = s.strip_prefix('#')?;
-    // (ASCII first: the pairs are cut by bytes.)
-    if h.len() != 6 || !h.is_ascii() {
-        return None;
-    }
-    let b = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
-    Some(Ycc::from_rgb(b(0)?, b(2)?, b(4)?))
-}
-
-fn four(
-    v: &Value,
-    what: &str,
-    default: (f32, f32, f32, f32),
-) -> Result<(f32, f32, f32, f32), String> {
-    match v {
-        Value::Null => Ok(default),
-        Value::Array(a) if a.len() == 4 => {
-            let n = |i: usize| {
-                a[i].as_f64()
-                    .filter(|x| x.is_finite())
-                    .map(|x| x as f32)
-                    .ok_or(format!("{what}: four numbers"))
-            };
-            Ok((n(0)?, n(1)?, n(2)?, n(3)?))
-        }
-        _ => Err(format!("{what}: four numbers")),
+    match json_num::hex(s)? {
+        (Rgb(r, g, b), None) => Some(Ycc::from_rgb(r, g, b)),
+        _ => None,
     }
 }
 
@@ -203,10 +181,8 @@ impl Item {
             b => Blend::from_name(b.as_str().unwrap_or(""))
                 .ok_or("blend: normal, add, multiply or screen")?,
         };
-        let border_colour = match &v["border_colour"] {
-            Value::Null => d.border_colour,
-            c => parse_colour(c.as_str().unwrap_or("")).ok_or("border_colour: #rrggbb")?,
-        };
+        let border_colour =
+            json_num::colour(&v["border_colour"], "border_colour", d.border_colour)?;
         let keyed = match &v["key"] {
             Value::Null => d.keyed,
             k => match k.as_str() {

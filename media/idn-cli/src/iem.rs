@@ -6,7 +6,7 @@ use idn_iem::receiver::{Config, Receiver, Transport, Trust};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: idn iem listen --desk HOST[:PORT] [--token TOKEN | --token - | env IDN_TOKEN]\n\
-\x20                      [--mix ID] [--multicast | --unicast] [--ca FILE | --fingerprint SHA256]\n\
+\x20                      [--mix ID] [--multicast | --unicast] [--ca FILE [--machine FP] | --fingerprint SHA256 | --plain]\n\
 \x20                      [--buffer MS] [--device NAME] [--no-sound] [--seconds N]\n\
 A desk's IEM mix (spec/extensions/idn-iem.md) on this computer, as a phone takes it.\n\
 \x20\x20--desk HOST[:PORT]   the desk (no port: 29214 on its own machine, 29215 with --ca/--fingerprint)\n\
@@ -15,7 +15,12 @@ A desk's IEM mix (spec/extensions/idn-iem.md) on this computer, as a phone takes
 \x20\x20--mix ID             the mix to follow (an iem:<mix> token names its own)\n\
 \x20\x20--multicast/--unicast  how the flow comes (default: multicast when it arrives, else unicast)\n\
 \x20\x20--ca FILE            the desk's certificate or the site CA (DER or PEM): HTTPS, pinned\n\
+\x20\x20--machine FP         with the site CA: the desk's machine, by its fingerprint in the site's\n\
+\x20\x20                     list (without it any machine of the site is taken for the desk)\n\
 \x20\x20--fingerprint FP     the desk's certificate's SHA-256 (as the desk prints it): HTTPS\n\
+\x20\x20--plain              UNSAFE: a desk on another machine without its certificate pinned, over\n\
+\x20\x20                     plain HTTP; the token and the session's keys cross the network in\n\
+\x20\x20                     clear. For a network of your own you trust\n\
 \x20\x20--buffer MS          the jitter buffer's start (default 15)\n\
 \x20\x20--device NAME        the sound output (a part of its name)\n\
 \x20\x20--no-sound           no sound card: the mix rendered and dropped (status only)\n\
@@ -45,6 +50,8 @@ pub fn main() -> std::io::Result<()> {
                 );
             }
             "--fingerprint" => cfg.trust = Some(Trust::Sha256(args.value("--fingerprint"))),
+            "--machine" => cfg.machine = Some(args.value("--machine")),
+            "--plain" => cfg.plain = true,
             "--buffer" => cfg.buffer_ms = args.value("--buffer"),
             "--device" => device = Some(args.value("--device")),
             "--no-sound" => no_sound = true,
@@ -58,6 +65,10 @@ pub fn main() -> std::io::Result<()> {
     }
     if cfg.desk.is_empty() {
         args.fail("--desk is required");
+    }
+    // (With a certificate pinned it is HTTPS: one of the two was meant.)
+    if cfg.plain && cfg.trust.is_some() {
+        args.fail("--plain, or --ca/--fingerprint: not both");
     }
     if token.as_deref() == Some("-") {
         let mut line = String::new();
@@ -104,10 +115,11 @@ pub fn main() -> std::io::Result<()> {
             println!("event: {}", e.to_json());
         }
         let s = rx.status();
+        let stopped = rx.output_stopped();
         println!(
             "{} {:<9} buffer {:>5.1} ms (target {:>4.1})  loss {:>4.1}%  rtt {}  latency ~{:.0} ms  \
-             concealed {}  late {}",
-            if s.connected { "OK  " } else { "WAIT" },
+             concealed {}  late {}  held {}  output errors {}{}",
+            word(s.connected, stopped.is_some()),
             s.transport.name(),
             s.buffer_ms,
             s.target_ms,
@@ -116,10 +128,39 @@ pub fn main() -> std::io::Result<()> {
             s.latency_ms,
             s.counters.concealed,
             s.counters.late,
+            s.counters.held,
+            s.output_errors,
+            stopped.map_or(String::new(), |why| {
+                format!("  NOTHING HEARD, the sound output stopped: {why}")
+            }),
         );
         if seconds.is_some_and(|n| start.elapsed() >= Duration::from_secs(n)) {
             rx.close();
             return Ok(());
         }
+    }
+}
+
+/// The status line's first word: `OK` only while the desk's sound comes and the sound
+/// output takes it.
+fn word(connected: bool, stopped: bool) -> &'static str {
+    match (connected, stopped) {
+        (false, _) => "WAIT",
+        (true, true) => "STOP",
+        (true, false) => "OK  ",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word;
+
+    /// Never `OK` with a sound output that takes nothing.
+    #[test]
+    fn the_status_says_a_stopped_output() {
+        assert_eq!(word(true, false), "OK  ");
+        assert_eq!(word(true, true), "STOP");
+        assert_eq!(word(false, false), "WAIT");
+        assert_eq!(word(false, true), "WAIT");
     }
 }

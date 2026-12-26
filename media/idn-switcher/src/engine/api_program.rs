@@ -484,8 +484,10 @@ impl Switcher {
         if on && sh.mv.multiview_out.lock_ok().is_none() {
             // Made (its network set-up) outside the lock, which the frame clock takes
             // every frame; one made by a call at the same time is kept.
+            // (The publisher held until the output is in its place.)
+            let publisher = sh.outs.publisher.lock_ok();
             let o = Output::new(
-                &sh.outs.publisher,
+                &publisher,
                 OutputConfig::new(&extra_source_name(&sh.cfg.name, MULTIVIEW_OUTPUT)),
             )
             .map_err(|e| format!("the multiview's output: {e}"))?;
@@ -578,9 +580,10 @@ impl Switcher {
     pub fn own_names(&self) -> Vec<String> {
         let sh = &self.shared;
         let own = &sh.cfg.name;
+        let publisher = sh.outs.publisher.lock_ok().clone();
         std::iter::once(own.clone())
             .chain(EXTRA_OUTPUTS.iter().map(|o| extra_source_name(own, o)))
-            .map(|n| sh.outs.publisher.full_name(&n))
+            .map(|n| publisher.full_name(&n))
             .chain(
                 sh.outs
                     .mix_outs

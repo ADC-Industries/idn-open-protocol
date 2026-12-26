@@ -10,8 +10,10 @@
 use crate::backup::{LIBRARY_JOB, READABLE_INDEX};
 use crate::folders::{Part, SITE_JOB};
 use crate::restore::{self, days, list_files, with_place};
+use crate::site_names::{SUFFIX as SITE_BACKUP, made, stamp_secs};
 use crate::verify::{Only, find_copies};
 use crate::{Location, Plan, Remote, Rules, Storage};
+use idn_common::code::{Code, Refusal};
 use idn_rclone::path::{join, under};
 use idn_rclone::place::{Place, stopped, wait_unless_stopped};
 use idn_storage::{Allowed, Scope, THIS_MACHINE, recovery};
@@ -20,9 +22,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// What a site's backup file's name ends in.
-const SITE_BACKUP: &str = ".idnsite";
 
 /// Where copies are, given with a call.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,10 +52,10 @@ impl std::fmt::Debug for Recovery {
 impl Recovery {
     /// Its locations put into `storage`'s list, each under its own id (in the place of one
     /// with that id), so that the settings naming them find them.
-    pub fn keep(&self, storage: &Storage) -> Result<(), String> {
+    pub fn keep(&self, storage: &Storage) -> Result<(), Refusal> {
         for l in &self.locations {
             let kept = storage.locations().put(l.clone());
-            kept.map_err(|e| format!("{}: {e}", l.name))?;
+            kept.map_err(|e| idn_storage::code_of(&e).why(format!("{}: {e}", l.name)))?;
         }
         Ok(())
     }
@@ -83,20 +82,20 @@ impl Where {
     ///   locations are put into the list ([`Recovery::keep`]).
     ///
     /// No sign-in and no passphrase is in any error.
-    pub fn parse(v: &Value, storage: &Storage) -> Result<Where, String> {
+    pub fn parse(v: &Value, storage: &Storage) -> Result<Where, Refusal> {
         Where::parse_allowed(v, storage, &Allowed::ANY)
     }
 
     /// [`Where::parse`] for a caller that may name only the places `by` allows, typed in or
     /// in a recovery file (with `keep`, all in it). A location of the list is one that was let
     /// into it.
-    pub fn parse_allowed(v: &Value, storage: &Storage, by: &Allowed<'_>) -> Result<Where, String> {
+    pub fn parse_allowed(v: &Value, storage: &Storage, by: &Allowed<'_>) -> Result<Where, Refusal> {
         Where::given_allowed(v, storage, by)?
             .ok_or_else(|| "location: where the copies are (location, remote or recovery)".into())
     }
 
     /// [`Where::parse`]; `None` when none is given.
-    pub fn given(v: &Value, storage: &Storage) -> Result<Option<Where>, String> {
+    pub fn given(v: &Value, storage: &Storage) -> Result<Option<Where>, Refusal> {
         Where::given_allowed(v, storage, &Allowed::ANY)
     }
 
@@ -105,7 +104,7 @@ impl Where {
         v: &Value,
         storage: &Storage,
         by: &Allowed<'_>,
-    ) -> Result<Option<Where>, String> {
+    ) -> Result<Option<Where>, Refusal> {
         let keep = v["keep"] == true;
         let given = ["location", "remote", "recovery"]
             .iter()
@@ -118,19 +117,23 @@ impl Where {
         let mut location = if !v["location"].is_null() {
             let id = v["location"].as_str().ok_or("location: its id")?;
             let found = storage.locations().get(id);
-            found.map_err(|e| format!("location: {e}"))?
+            found.map_err(|e| idn_storage::code_of(&e).why(format!("location: {e}")))?
         } else if !v["recovery"].is_null() {
             let r = Recovery::read(v)?;
             let l = r.pick(v)?;
             for one in r.locations.iter().filter(|o| keep || o.id == l.id) {
                 let allowed = one.remote.allowed(by);
-                allowed.map_err(|e| format!("recovery: {}: {e}", one.name))?;
+                allowed.map_err(|e| {
+                    let why = format!("recovery: {}: {e}", one.name);
+                    idn_storage::code_of(&e).why(why)
+                })?;
             }
             opened = Some(r);
             l
         } else if !v["remote"].is_null() {
-            let remote =
-                Remote::from_json_allowed(&v["remote"], by).map_err(|e| format!("remote: {e}"))?;
+            let remote = Remote::from_json(&v["remote"]).map_err(|e| format!("remote: {e}"))?;
+            let allowed = remote.allowed(by);
+            allowed.map_err(|e| idn_storage::code_of(&e).why(format!("remote: {e}")))?;
             if let Remote::Folder { path, .. } = &remote
                 && !Path::new(path).is_absolute()
             {
@@ -168,7 +171,7 @@ impl Where {
 
 impl Recovery {
     /// The one `v` gives, opened.
-    fn read(v: &Value) -> Result<Recovery, String> {
+    fn read(v: &Value) -> Result<Recovery, Refusal> {
         let passphrase = v["passphrase"].as_str().unwrap_or("");
         if passphrase.is_empty() {
             return Err("passphrase: the recovery file's".into());
@@ -177,8 +180,14 @@ impl Recovery {
         let sealed = idn_common::text::unbase64(sealed)
             .filter(|b| !b.is_empty())
             .ok_or("recovery: a recovery file's content, as base64")?;
-        let locations =
-            recovery::open(&sealed, passphrase).map_err(|e| format!("recovery: {e}"))?;
+        let locations = recovery::open(&sealed, passphrase).map_err(|e| {
+            // (What is wrong with it otherwise is the file given.)
+            let code = match idn_storage::code_of(&e) {
+                Code::CodeWrong => Code::CodeWrong,
+                _ => Code::BadRequest,
+            };
+            code.why(format!("recovery: {e}"))
+        })?;
         Ok(Recovery {
             locations,
             passphrase: passphrase.to_owned(),
@@ -254,22 +263,28 @@ pub fn list(
     stop: &Arc<AtomicBool>,
     found: &mut dyn FnMut(usize, usize, &str),
 ) -> io::Result<Vec<SourceCopy>> {
-    with_place(storage, &at.location, stop, |place, _| {
-        // (One that isn't there is an error, not a destination with no copies.)
-        place.reach("")?;
-        let copies = match find_copies(place, at.rules.folder.trim_matches('/'), only, stop) {
-            // (The folder isn't there: no copies.)
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            other => other?,
-        };
-        let mut out = Vec::with_capacity(copies.len());
-        for (n, c) in copies.iter().enumerate() {
-            found(n, copies.len(), &c.folder);
-            out.push(look(place, &c.folder, &c.job, &c.machine, stop)?);
-        }
-        out.sort_by(|a, b| (&a.job, &a.machine).cmp(&(&b.job, &b.machine)));
-        Ok(out)
-    })
+    with_place(
+        storage,
+        &at.location,
+        stop,
+        |_| None,
+        |place, _| {
+            // (One that isn't there is an error, not a destination with no copies.)
+            place.reach("")?;
+            let copies = match find_copies(place, at.rules.folder.trim_matches('/'), only, stop) {
+                // (The folder isn't there: no copies.)
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                other => other?,
+            };
+            let mut out = Vec::with_capacity(copies.len());
+            for (n, c) in copies.iter().enumerate() {
+                found(n, copies.len(), &c.folder);
+                out.push(look(place, &c.folder, &c.job, &c.machine, stop)?);
+            }
+            out.sort_by(|a, b| (&a.job, &a.machine).cmp(&(&b.job, &b.machine)));
+            Ok(out)
+        },
+    )
 }
 
 /// The copy in `folder`.
@@ -314,47 +329,17 @@ fn look(
     Ok(c)
 }
 
-/// When the site backup named `name` was made, as its name says (`…-YYYYMMDD-HHMMSS`, then
-/// a counter for a second one within the second): in the order they were made.
-fn made(name: &str) -> (String, u32) {
-    let stem = name.strip_suffix(SITE_BACKUP).unwrap_or(name);
-    let is_stamp = |s: &str| {
-        let b = s.as_bytes();
-        b.len() == 15
-            && b[8] == b'-'
-            && b.iter()
-                .enumerate()
-                .all(|(i, c)| i == 8 || c.is_ascii_digit())
-    };
-    let last = |s: &str| {
-        s.len()
-            .checked_sub(15)
-            .and_then(|at| s.get(at..))
-            .filter(|s| is_stamp(s))
-            .map(str::to_owned)
-    };
-    if let Some(stamp) = last(stem) {
-        return (stamp, 1);
-    }
-    stem.rsplit_once('-')
-        .and_then(|(s, n)| Some((last(s)?, n.parse().ok()?)))
-        .unwrap_or_default()
-}
-
 /// Whether a backup's name says it was made further ahead of now (`now_s`, seconds from
 /// 1970) than any local time can be: the clock of the machine that made it was wrong then.
 /// Such a one is taken only when there is no other. (The name's time is the maker's local
 /// time: up to 14 h ahead of this clock's, and a day and two hours allowed on top, as the
 /// Site Manager allows when it names and removes its backups.)
 fn far_ahead(stamp: &str, now_s: i64) -> bool {
-    let n = |at: std::ops::Range<usize>| {
-        let part = stamp.get(at).and_then(|s| s.parse::<i64>().ok());
-        part.unwrap_or(0)
-    };
-    let days = idn_common::epoch::days_from_civil(n(0..4), n(4..6), n(6..8));
-    let made_s = days * 86_400 + n(9..11) * 3600 + n(11..13) * 60 + n(13..15);
-    made_s - now_s > 40 * 3600
+    stamp_secs(stamp) - now_s > 40 * 3600
 }
+
+/// The room left free on the disk of the folder a site's backup is fetched into (bytes).
+const BACKUP_KEEPS_FREE: u64 = 256 << 20;
 
 /// The newest backup of a site in the copy of the Site Manager whose folder is `machine`
 /// (as of the end of the day `as_of`; `None`: now) fetched into the folder `into`: its
@@ -373,45 +358,58 @@ pub fn site_backup(
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    with_place(storage, &at.location, stop, |place, limit| {
-        let newest = restore::copy_as_of(place, &base, as_of, &halted)?
-            .into_iter()
-            .filter(|(p, _)| !p.contains('/') && p.ends_with(SITE_BACKUP))
-            .max_by_key(|(p, v)| {
-                let made = made(p);
-                (!far_ahead(&made.0, now_s), made, v.modified, p.clone())
-            });
-        let Some((name, v)) = newest else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no site backup at {base}"),
-            ));
-        };
-        idn_rclone::path::check_here(&name)?;
-        std::fs::create_dir_all(into)?;
-        let mut to = under(into, &name);
-        if let Ok(m) = std::fs::metadata(&to) {
-            if m.len() == v.size {
-                return Ok(to);
-            }
-            to = under(into, &restore::beside(into, &name));
-        }
-        restore::fetch(
-            place,
-            &join(&base, &v.at),
-            &to,
-            v.size,
-            v.modified,
-            &mut |n| {
-                if wait_unless_stopped(limit.owe(n as u64), stop) {
-                    Ok(())
-                } else {
-                    Err(stopped())
+    with_place(
+        storage,
+        &at.location,
+        stop,
+        |_| None,
+        |place, limit| {
+            let newest = restore::copy_as_of(place, &base, as_of, &halted)?
+                .into_iter()
+                .filter(|(p, _)| !p.contains('/') && p.ends_with(SITE_BACKUP))
+                .max_by_key(|(p, v)| {
+                    let made = made(p);
+                    (!far_ahead(&made.0, now_s), made, v.modified, p.clone())
+                });
+            let Some((name, v)) = newest else {
+                return Err(Code::NotFound.io(format_args!("no site backup at {base}")));
+            };
+            idn_rclone::path::check_here(&name)?;
+            std::fs::create_dir_all(into)?;
+            let mut to = under(into, &name);
+            if let Ok(m) = std::fs::metadata(&to) {
+                if m.len() == v.size {
+                    return Ok(to);
                 }
-            },
-        )?;
-        Ok(to)
-    })
+                to = under(into, &restore::beside(into, &name));
+            }
+            let room = |need: u64| {
+                restore::room_for(into, need, BACKUP_KEEPS_FREE)
+                    .map_err(|e| io::Error::new(io::ErrorKind::StorageFull, e))
+            };
+            room(v.size)?;
+            let mut beyond = restore::Beyond::new(v.size);
+            let mut here = 0;
+            restore::fetch(
+                place,
+                &join(&base, &v.at),
+                into,
+                &to,
+                v.size,
+                v.modified,
+                &mut |n| {
+                    here += n as u64;
+                    beyond.came(here, &room)?;
+                    if wait_unless_stopped(limit.owe(n as u64), stop) {
+                        Ok(())
+                    } else {
+                        Err(stopped())
+                    }
+                },
+            )?;
+            Ok(to)
+        },
+    )
 }
 
 /// Whether what a restore brings fits here.
@@ -456,9 +454,7 @@ mod tests {
     use idn_common::testing::TempDir;
 
     fn put(dir: &Path, rel: &str, body: &[u8]) {
-        let p = under(dir, rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, body).unwrap();
+        idn_common::testing::put_file(dir, rel, body, None);
     }
 
     fn at(dest: &Path, storage: &Storage) -> Where {
@@ -593,12 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn a_backups_name_says_when_it_was_made() {
-        let m = |s: &str| made(&format!("site-backup-a-b-{s}.idnsite"));
-        assert!(m("20300102-030405") < m("20300102-030405-2"));
-        assert!(m("20300102-030405-9") < m("20300103-000000"));
-        assert_eq!(made("mine.idnsite"), (String::new(), 0));
-        // One from a clock far ahead is not the newest.
+    fn a_backup_from_a_clock_far_ahead_is_not_the_newest() {
         let now_s = 20_000 * 86_400;
         assert!(!far_ahead("20241004-000000", now_s));
         assert!(
@@ -633,11 +624,17 @@ mod tests {
         assert!(
             Where::parse(&json!({}), &storage)
                 .unwrap_err()
+                .text
                 .starts_with("location:")
         );
         let mut bad = v.clone();
         bad["folder"] = json!("../x");
-        assert!(!Where::parse(&bad, &storage).unwrap_err().contains("secret"));
+        assert!(
+            !Where::parse(&bad, &storage)
+                .unwrap_err()
+                .text
+                .contains("secret")
+        );
     }
 
     /// A location of the list by its id; a recovery file's, kept only when asked.
@@ -662,13 +659,14 @@ mod tests {
         old.locations().add(b.clone()).unwrap();
         let w = Where::parse(&json!({"location": a.id, "folder": "Copies"}), &old).unwrap();
         assert_eq!((&w.location, w.rules.folder.as_str()), (&a, "Copies"));
-        assert!(Where::parse(&json!({"location": a.id}), &new).is_err());
+        let unknown = Where::parse(&json!({"location": a.id}), &new);
+        assert_eq!(unknown.unwrap_err().code, Code::NotFound);
         let file = recovery::export(old.locations(), "a long passphrase").unwrap();
         let mut v = json!({"recovery": idn_common::text::base64(&file),
             "passphrase": "a long passphrase"});
         // Which one must be said; then it is the one, with its id.
         let e = Where::parse(&v, &new).unwrap_err();
-        assert!(e.contains("Store") && e.contains("Other"), "{e}");
+        assert!(e.text.contains("Store") && e.text.contains("Other"), "{e}");
         v["name"] = json!("store");
         let w = Where::parse(&v, &new).unwrap();
         assert_eq!(w.location, a);
@@ -680,7 +678,8 @@ mod tests {
         assert_eq!(new.locations().get(&b.id).unwrap(), b);
         v["passphrase"] = json!("another passphrase");
         let e = Where::parse(&v, &new).unwrap_err();
-        assert!(!e.contains("another passphrase"), "{e}");
+        assert!(!e.text.contains("another passphrase"), "{e}");
+        assert_eq!(e.code, Code::CodeWrong);
         assert!(Where::parse(&json!({"location": a.id, "remote": {}}), &new).is_err());
     }
 
@@ -695,7 +694,11 @@ mod tests {
         let folder = json!({"kind": "folder", "path": d.join("dest").to_string_lossy()});
         let at = |v: &Value| Where::parse_allowed(v, &new, &Allowed::NO_RAW);
         let e = at(&json!({ "remote": raw })).unwrap_err();
-        assert!(e.starts_with("remote:") && !e.contains("raw-pass-1"), "{e}");
+        assert!(
+            e.text.starts_with("remote:") && !e.text.contains("raw-pass-1"),
+            "{e}"
+        );
+        assert_eq!(e.code, Code::NotAllowed);
         assert!(Where::parse(&json!({ "remote": raw }), &new).is_ok());
         at(&json!({ "remote": folder })).unwrap();
         for (name, r) in [("Raw", raw), ("Disk", folder)] {

@@ -215,6 +215,8 @@ impl SiteManager {
                 l.transport, l.remote
             ));
         }
+        // (After their links: nothing more of theirs comes.)
+        self.drop_left_by(fps);
         // Audited and told one by one for the machines this Site Manager knows; the
         // fingerprints it has never seen (listed so they can't be recovered later) in one
         // audit record: a list of thousands isn't thousands of commits.

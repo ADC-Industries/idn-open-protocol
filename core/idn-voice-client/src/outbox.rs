@@ -39,6 +39,7 @@
 //!   dropped (the session puts its channels right after a reconnect). Each one dropped is
 //!   kept for [`Outbox::take_dropped_cmds`]: the app is told with an `Error` event.
 
+use crate::uplink::Ping;
 use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -199,9 +200,8 @@ pub(crate) struct Outbox {
     queue: VecDeque<Item>,
     /// Sent, numbered, not yet confirmed.
     unconfirmed: VecDeque<(u64, Item)>,
-    /// Each `ping` not yet answered, oldest first: the count sent then, when it went and
-    /// the bytes written up to it (for how long its answer may take, session's `drive`).
-    marks: VecDeque<(u64, Instant, u64)>,
+    /// Each `ping` not yet answered, oldest first, with the count sent then.
+    marks: VecDeque<(u64, Ping)>,
     /// The count sent at the last `ping` (answered or not).
     pinged_at: Option<u64>,
     sent: u64,
@@ -452,9 +452,8 @@ impl Outbox {
         let (id, n) = self.started?;
         // (The counted tests first: the queues are scanned only when they can't say. Called
         // for every microphone packet, under the outbox's lock.)
-        let clear = || {
-            self.waiting_sounds == 0 && self.queue.iter().all(|i| matches!(i, Item::Cmd(_)))
-        };
+        let clear =
+            || self.waiting_sounds == 0 && self.queue.iter().all(|i| matches!(i, Item::Cmd(_)));
         // (A datagram never overtakes this talk's packets still on the stream: they're
         // confirmed first, so the server takes them in order.)
         (self.confirmed && id == talk && clear() && !self.sound_unconfirmed(talk))
@@ -534,21 +533,21 @@ impl Outbox {
         }
     }
 
-    /// A `ping` goes now (`at`), `bytes` written up to it.
-    pub fn ping(&mut self, at: Instant, bytes: u64) {
-        self.marks.push_back((self.sent, at, bytes));
+    /// `ping` goes now.
+    pub fn ping(&mut self, ping: Ping) {
+        self.marks.push_back((self.sent, ping));
         self.pinged_at = Some(self.sent);
     }
 
-    /// The oldest `ping` not yet answered: when it went, and the bytes written up to it.
-    pub fn oldest_ping(&self) -> Option<(Instant, u64)> {
-        self.marks.front().map(|(_, at, bytes)| (*at, *bytes))
+    /// The oldest `ping` not yet answered.
+    pub fn oldest_ping(&self) -> Option<Ping> {
+        self.marks.front().map(|(_, ping)| *ping)
     }
 
-    /// Its `pong` came: what was sent before that `ping` arrived. That ping's time and
-    /// bytes; `None` for a `pong` of no ping of ours.
-    pub fn pong(&mut self) -> Option<(Instant, u64)> {
-        let (m, at, bytes) = self.marks.pop_front()?;
+    /// Its `pong` came: what was sent before that `ping` arrived. That ping;
+    /// `None` for a `pong` of no ping of ours.
+    pub fn pong(&mut self) -> Option<Ping> {
+        let (m, ping) = self.marks.pop_front()?;
         while self.unconfirmed.front().is_some_and(|(n, _)| *n <= m) {
             if let Some((_, i)) = self.unconfirmed.pop_front()
                 && i.is_sound()
@@ -556,7 +555,7 @@ impl Outbox {
                 self.unconfirmed_sounds -= 1;
             }
         }
-        Some((at, bytes))
+        Some(ping)
     }
 
     /// `talking on` with the start's number `n`: the oldest start sent is the server's
@@ -749,9 +748,9 @@ impl Outbox {
 
 /// Where the oldest droppable command waiting is: an SOS (`sos`) or one of the others.
 fn oldest_cmd(queue: &VecDeque<Item>, sos: bool) -> Option<usize> {
-    queue.iter().position(|i| {
-        matches!(i, Item::Cmd(c) if c.droppable() && (c.kind == CmdKind::Sos) == sos)
-    })
+    queue
+        .iter()
+        .position(|i| matches!(i, Item::Cmd(c) if c.droppable() && (c.kind == CmdKind::Sos) == sos))
 }
 
 #[cfg(test)]

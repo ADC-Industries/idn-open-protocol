@@ -86,6 +86,15 @@ impl Backoff {
     }
 }
 
+/// The wait after `tries` tries in a row that failed (from 1; 0 as 1), for what keeps the
+/// count itself, in a file or for each of many things: `first`, doubled with each, at most
+/// `most`.
+pub fn after(first: Duration, most: Duration, tries: u32) -> Duration {
+    first
+        .saturating_mul(1 << tries.saturating_sub(1).min(20))
+        .min(most)
+}
+
 /// Whether a socket's receive error passes on its own, so the receive loop may try again
 /// at once: its read timeout, an interruption, or what Windows reports for one datagram
 /// on a UDP socket (a reset after an ICMP "port unreachable"; WSAEMSGSIZE for one larger
@@ -157,6 +166,18 @@ mod tests {
         assert_eq!(got, [MS(100), MS(300), MS(900), MS(1000)]);
     }
 
+    /// By the count of tries: the same waits, and no count too large.
+    #[test]
+    fn the_wait_after_so_many_tries() {
+        let got: Vec<_> = (0..6).map(|n| after(MS(500), MS(3000), n)).collect();
+        assert_eq!(
+            got,
+            [MS(500), MS(500), MS(1000), MS(2000), MS(3000), MS(3000)]
+        );
+        assert_eq!(after(MS(500), MS(3000), u32::MAX), MS(3000));
+        assert_eq!(after(Duration::MAX, Duration::MAX, 9), Duration::MAX);
+    }
+
     #[test]
     fn jitter_only_shortens() {
         let mut b = Backoff::new(MS(1000), MS(8000)).jitter(0.5);
@@ -164,5 +185,24 @@ mod tests {
             let w = b.next();
             assert!(w <= MS(plain) && w >= MS(plain / 2), "{w:?} of {plain}");
         }
+        // And differ: machines that failed together don't all come back together.
+        let first = b.next();
+        assert!((0..50).any(|_| b.next() != first), "always {first:?}");
+    }
+
+    /// A lower longest wait holds the very next one, and is never under the first; a
+    /// higher one lets the waits grow on.
+    #[test]
+    fn a_lower_limit_holds_the_next_wait() {
+        let mut b = Backoff::new(MS(500), MS(8000));
+        let got: Vec<_> = (0..5).map(|_| b.next()).collect();
+        assert_eq!(got.last(), Some(&MS(8000)));
+        b.set_max(MS(2000));
+        assert_eq!([b.next(), b.next()], [MS(2000), MS(2000)]);
+        b.set_max(MS(100));
+        assert_eq!([b.next(), b.next()], [MS(500), MS(500)]);
+        b.set_max(MS(4000));
+        let got: Vec<_> = (0..5).map(|_| b.next()).collect();
+        assert_eq!(got, [MS(500), MS(1000), MS(2000), MS(4000), MS(4000)]);
     }
 }

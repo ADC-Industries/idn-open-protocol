@@ -19,9 +19,16 @@
 //! it (this machine's network address when asked on the machine itself), for the page to
 //! build its link and QR code from — not a page served here.
 //!
+//! **Without a password** the viewer listens on this machine only (`127.0.0.1`) unless
+//! [`ViewerConfig::bind`] says otherwise, plays the sources its state lists and no other
+//! address, and shows none that requires encryption unless [`ViewerConfig::share_secured`]
+//! says so: it would pass them on to anyone. (One that encrypts only when the receiver can
+//! takes an unencrypted receiver, this one too.)
+//!
 //! **Pages on another origin**: with no password, `/whep/*`, `/api/v1/state` and
-//! `/api/v1/report` answer CORS (the preflight `OPTIONS`, the asking page's `Origin`
-//! allowed, `Location` exposed), so a host's page on its own server can watch and listen.
+//! `/api/v1/report` answer CORS (the preflight `OPTIONS`, `Location` exposed) to the
+//! origins in [`ViewerConfig::origins`], so a host's page on its own server can watch. A
+//! listening server with none given answers any page: its channels are an audience's.
 //! With a password: same-origin only (the login is a cookie of this server's).
 //!
 //! ```no_run
@@ -35,6 +42,7 @@ use crate::Ffmpeg;
 use crate::opus_feed::{OpusFeed, source_and_channel};
 use idn_common::backoff::retry_at_once;
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::access::limits::address_key;
 use idn_open_protocol::codec::{Codec, bitrate_for};
 use idn_open_protocol::discovery::{Browser, BrowserConfig};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
@@ -78,13 +86,25 @@ const MAX_PEER_ADDRS: usize = 8;
 /// The signed STUN requests one session remembers (their transaction ids), at most: a
 /// browser's checks, one every 2.5 to 5 s, for about three to six hours.
 const MAX_SEEN_REQUESTS: usize = 4096;
+/// The least time between two playback reports taken for one session (a page sends one
+/// every 5 s): each is a line in the log.
+const REPORT_EVERY: Duration = Duration::from_secs(4);
 /// Sources watched at once.
 const MAX_FEEDS: usize = 16;
+/// Of them, those one address started (this machine's own aren't counted).
+const MAX_FEEDS_EACH: usize = 4;
+/// Viewers from one address at once, unless [`ViewerConfig::per_address`] says.
+const VIEWERS_EACH: usize = 8;
+/// Listeners from one address at once: many phones may stand behind one router.
+const LISTENERS_EACH: usize = 64;
+/// Of one address's places, the part that may be held by sessions not connected yet: 1 in
+/// so many, at least 4.
+const UNCONNECTED_PART: usize = 4;
 
 /// How the viewing server runs.
 #[derive(Clone, Default)]
 pub struct ViewerConfig {
-    /// A password for the server (`None`: anyone on the network may watch).
+    /// A password for the server (`None`: whoever reaches it may watch).
     pub password: Option<String>,
     /// 1080p's bit rate, Mbit/s (default 4; scaled by picture area).
     pub mbps_1080p: Option<f64>,
@@ -98,6 +118,78 @@ pub struct ViewerConfig {
     pub title: Option<String>,
     /// The listening channels' Opus rate, kbit/s (default 64).
     pub listen_kbps: Option<u32>,
+    /// The address to listen on. `None`: all of them with a password or for listening
+    /// ([`listen`](Self::listen)), else this machine's own (`127.0.0.1`) only.
+    pub bind: Option<IpAddr>,
+    /// Without a password, show the sources that require encryption too, received with
+    /// [`secure`](Self::secure): whoever reaches the server then sees them, with no
+    /// credential. Listening channels are named one by one and need no such word.
+    pub share_secured: bool,
+    /// The pages on other origins that may use the server without a password
+    /// (`http://player.example:8080`).
+    pub origins: Vec<String>,
+    /// Viewers (or listeners) from one address at once (default 8; listeners 64). This
+    /// machine's own aren't counted.
+    pub per_address: Option<usize>,
+}
+
+impl ViewerConfig {
+    fn has_password(&self) -> bool {
+        self.password.as_deref().is_some_and(|p| !p.is_empty())
+    }
+
+    /// Whether anyone who reaches the server may ask it for a source of their choosing.
+    fn open_viewer(&self) -> bool {
+        !self.has_password() && self.listen.is_empty()
+    }
+
+    fn listens_on(&self) -> IpAddr {
+        self.bind.unwrap_or(if self.open_viewer() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv4Addr::UNSPECIFIED.into()
+        })
+    }
+
+    /// The identity sources are received with.
+    fn identity(&self) -> Option<idn_open_protocol::secure::SecureConfig> {
+        (!self.open_viewer() || self.share_secured)
+            .then(|| self.secure.clone())
+            .flatten()
+    }
+
+    /// Whether a page of `origin` gets answers it can read.
+    fn answers_origin(&self, origin: &str) -> bool {
+        !self.has_password()
+            && (self
+                .origins
+                .iter()
+                .any(|o| o.trim().trim_end_matches('/').eq_ignore_ascii_case(origin))
+                || (self.origins.is_empty() && !self.listen.is_empty()))
+    }
+
+    /// The places there are.
+    fn places(&self) -> Places {
+        let (all, each) = if self.listen.is_empty() {
+            (MAX_SESSIONS, VIEWERS_EACH)
+        } else {
+            (MAX_LISTENERS, LISTENERS_EACH)
+        };
+        let each = self.per_address.unwrap_or(each).max(1);
+        Places {
+            all,
+            each,
+            unconnected: (each / UNCONNECTED_PART).max(4),
+        }
+    }
+}
+
+/// How many sessions may run: in all, from one address, and of those not connected yet.
+#[derive(Clone, Copy)]
+struct Places {
+    all: usize,
+    each: usize,
+    unconnected: usize,
 }
 
 /// A listening channel: what listeners see, and the IDN source it plays.
@@ -424,6 +516,8 @@ struct Feed {
     keyframe: AtomicBool,
     stop: AtomicBool,
     last_viewer: Mutex<Instant>,
+    /// The address whose viewer started it.
+    by: IpAddr,
 }
 
 /// The browser-viewing server.
@@ -433,12 +527,27 @@ pub struct Viewer {
     state: Arc<State>,
 }
 
+/// A viewer's (or listener's) session, as the server's requests find it.
+struct Session {
+    /// Set to end it.
+    stop: Arc<AtomicBool>,
+    /// The address that asked for it.
+    peer: IpAddr,
+    /// Its browser has connected.
+    connected: Arc<AtomicBool>,
+    /// When a playback report was last taken for it.
+    reported: Option<Instant>,
+}
+
 struct State {
     cfg: ViewerConfig,
     ff: Arc<Ffmpeg>,
     feeds: Mutex<HashMap<String, Arc<Feed>>>,
-    sessions: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    sessions: Mutex<HashMap<String, Session>>,
     browser: Option<Arc<Browser>>,
+    /// Sources that refused this viewer because they require encryption, and when: not
+    /// listed and not given for [`KEPT_OUT`] (then asked again: the setting may change).
+    kept_out: Mutex<HashMap<String, Instant>>,
     gate: Option<PasswordGate>,
     /// Listeners dropped (their connection lost, not left; idn-node.md §N.41): numbered,
     /// the newest 200, and the count per channel.
@@ -474,10 +583,10 @@ fn log(m: &str) {
 }
 
 impl Viewer {
-    /// Serves WHEP and the state on TCP `port` (0: any), all interfaces.
+    /// Serves WHEP and the state on TCP `port` (0: any), at [`ViewerConfig::bind`].
     pub fn start(port: u16, cfg: ViewerConfig, ff: Arc<Ffmpeg>) -> io::Result<Viewer> {
         install_crypto();
-        let listener = std::net::TcpListener::bind(("0.0.0.0", port))?;
+        let listener = std::net::TcpListener::bind((cfg.listens_on(), port))?;
         let port = listener.local_addr()?.port();
         let gate = cfg
             .password
@@ -504,6 +613,7 @@ impl Viewer {
             feeds: Default::default(),
             sessions: Default::default(),
             browser,
+            kept_out: Mutex::default(),
             gate,
             drops: Mutex::default(),
             stop: stop.clone(),
@@ -579,7 +689,7 @@ impl Drop for Viewer {
             f.stop.store(true, Ordering::Relaxed);
         }
         for s in self.state.sessions.lock_ok().values() {
-            s.store(true, Ordering::Relaxed);
+            s.stop.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -603,9 +713,10 @@ fn cross_origin_path(path: &str) -> bool {
     path == "/api/v1/state" || path == "/api/v1/report" || path.starts_with("/whep/")
 }
 
-/// CORS for a page on another origin: with no password the server is open to
-/// anyone on the network anyway, so the asking page's origin is allowed (its `Origin`
-/// echoed; the preflight `OPTIONS` answered). With a password the login's cookie is the
+/// CORS for a page on another origin that may use the server
+/// ([`ViewerConfig::answers_origin`]): its `Origin` echoed, the preflight `OPTIONS`
+/// answered. (Every origin was: any web site open in a browser on the network could list
+/// the sources and send their pictures out.) With a password the login's cookie is the
 /// gate: same-origin only (no CORS), the page served from this server's address.
 fn with_cors(resp: Response, origin: &str) -> Response {
     resp.with("Access-Control-Allow-Origin", origin)
@@ -619,7 +730,8 @@ fn with_cors(resp: Response, origin: &str) -> Response {
 fn handle(st: &Arc<State>, r: Request) -> Response {
     let origin = (st.gate.is_none() && cross_origin_path(&r.path))
         .then(|| r.header("origin").map(str::to_owned))
-        .flatten();
+        .flatten()
+        .filter(|o| st.cfg.answers_origin(o));
     if r.method == "OPTIONS" && origin.is_some() && idn_web::lan_host_ok(r.header("host")) {
         return with_cors(
             Response::new("204 No Content", "text/plain", ""),
@@ -673,11 +785,13 @@ fn handle_request(st: &Arc<State>, r: Request) -> Response {
                 .as_ref()
                 .map(|b| b.sources().into_iter().map(|s| s.name).collect())
                 .unwrap_or_default();
+            names.retain(|n| !st.keeps_out(n));
             names.sort();
             let watching: HashMap<String, usize> = st
                 .feeds
                 .lock_ok()
                 .iter()
+                .filter(|(_, f)| !f.stop.load(Ordering::Relaxed))
                 .map(|(n, f)| (n.clone(), f.viewers.lock_ok().len()))
                 .collect();
             Response::json(
@@ -700,14 +814,34 @@ fn handle_request(st: &Arc<State>, r: Request) -> Response {
             let Ok(sdp) = std::str::from_utf8(&r.body) else {
                 return err("400 Bad Request", "the offer isn't text");
             };
+            // Without a password only what the state lists: `HOST:PORT` reached what this
+            // machine keeps to itself.
+            if st.cfg.open_viewer() {
+                let (name, _) = source_and_channel(&source);
+                let known = st
+                    .browser
+                    .as_ref()
+                    .is_some_and(|b| b.sources().iter().any(|s| s.name == name));
+                if !known || st.keeps_out(name) {
+                    return err("404 Not Found", "no such source");
+                }
+            }
             match start_session(st, &source, sdp, r.peer) {
                 Ok((id, answer)) => Response::new("201 Created", "application/sdp", answer)
                     .with("Location", &format!("/whep/session/{id}")),
                 Err(e) => err("400 Bad Request", &e.to_string()),
             }
         }
-        // A viewer's playback, for the log.
+        // A viewer's playback, for the log: of a session that runs, from the address that
+        // asked for it, so often. (Anyone could fill the log.)
         ("POST", "/api/v1/report") => {
+            match may_report(&mut st.sessions.lock_ok(), r.peer, Instant::now()) {
+                Some(true) => {}
+                Some(false) => {
+                    return err("429 Too Many Requests", "a report was taken just now");
+                }
+                None => return err("404 Not Found", "no session from this address"),
+            }
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&r.body) {
                 let n = |k: &str| v[k].as_f64().unwrap_or(0.0);
                 log(&format!(
@@ -727,7 +861,7 @@ fn handle_request(st: &Arc<State>, r: Request) -> Response {
         }
         ("DELETE", p) if p.starts_with("/whep/session/") => {
             if let Some(s) = st.sessions.lock_ok().remove(&p["/whep/session/".len()..]) {
-                s.store(true, Ordering::Relaxed);
+                s.stop.store(true, Ordering::Relaxed);
             }
             Response::new("200 OK", "application/json", "{}")
         }
@@ -826,21 +960,16 @@ fn start_session(
     // Each viewer is a thread, each source watched a receiver and an encoder: only so
     // many, whoever asks (without a password, anyone on the network).
     let listening = !st.cfg.listen.is_empty();
-    let most = if listening {
-        MAX_LISTENERS
-    } else {
-        MAX_SESSIONS
-    };
     // Unguessable: the id is all it takes to end a viewer's session.
     let id = idn_open_protocol::random::token_hex(16);
     let stop = Arc::new(AtomicBool::new(false));
-    if !take_place(&st.sessions, most, &id, &stop) {
+    let Some(connected) = take_place(&st.sessions, st.cfg.places(), &id, &stop, peer) else {
         return Err(io::Error::other(if listening {
             "too many listeners"
         } else {
             "too many viewers"
         }));
-    }
+    };
     // Given back if the session doesn't start.
     let mut place = Place {
         st,
@@ -897,14 +1026,14 @@ fn start_session(
     }
     // Off the shared socket when the session ends, however it ends.
     let on_socket = OnSocket { udp, ufrag };
-    let feed = feed_for(st, source, tx)?;
+    let feed = feed_for(st, source, tx, peer)?;
     feed.keyframe.store(true, Ordering::Relaxed);
     let (st2, id2, name) = (st.clone(), id.clone(), source.to_owned());
     std::thread::Builder::new()
         .name("idn-whep".into())
         .spawn(move || {
             log(&format!("{peer} watching {name}"));
-            let why = match run_session(rtc, &on_socket.udp, local, rx, &feed, &stop) {
+            let why = match run_session(rtc, &on_socket.udp, local, rx, &feed, &stop, &connected) {
                 Ok(()) => "left".to_owned(),
                 Err(e) => e.to_string(),
             };
@@ -944,21 +1073,60 @@ fn start_session(
     Ok((id, answer))
 }
 
-/// A session's place (`id`, ended by `stop`) taken among `sessions` if fewer than `most`
-/// run: counted and taken under one lock, so offers that come together can't all pass the
-/// count (counted, then added later under another).
+/// Whether a playback report from `peer` is taken at `now`, and counted: one of its
+/// sessions hasn't had one for [`REPORT_EVERY`]. `None`: no session of its runs.
+fn may_report(sessions: &mut HashMap<String, Session>, peer: IpAddr, now: Instant) -> Option<bool> {
+    let mut any = None;
+    for s in sessions
+        .values_mut()
+        .filter(|s| s.peer == peer && !s.stop.load(Ordering::Relaxed))
+    {
+        if s.reported
+            .is_none_or(|t| now.saturating_duration_since(t) >= REPORT_EVERY)
+        {
+            s.reported = Some(now);
+            return Some(true);
+        }
+        any = Some(false);
+    }
+    any
+}
+
+/// A session's place (`id`, ended by `stop`, asked for by `peer`) taken among `sessions` if
+/// one of `places` is free (this machine's own count among all only: a proxy here brings
+/// everyone's): the flag to set once it is connected. Counted and taken under one lock, so offers that come together
+/// can't all pass the count (counted, then added later under another).
 fn take_place(
-    sessions: &Mutex<HashMap<String, Arc<AtomicBool>>>,
-    most: usize,
+    sessions: &Mutex<HashMap<String, Session>>,
+    places: Places,
     id: &str,
     stop: &Arc<AtomicBool>,
-) -> bool {
+    peer: IpAddr,
+) -> Option<Arc<AtomicBool>> {
     let mut s = sessions.lock_ok();
-    if s.len() >= most {
-        return false;
+    if s.len() >= places.all {
+        return None;
     }
-    s.insert(id.to_owned(), stop.clone());
-    true
+    if !peer.to_canonical().is_loopback() {
+        let key = address_key(peer);
+        let (mut its, mut unconnected) = (0, 0);
+        for x in s.values().filter(|x| address_key(x.peer) == key) {
+            its += 1;
+            unconnected += usize::from(!x.connected.load(Ordering::Relaxed));
+        }
+        if its >= places.each || unconnected >= places.unconnected {
+            return None;
+        }
+    }
+    let connected = Arc::new(AtomicBool::new(false));
+    let session = Session {
+        stop: stop.clone(),
+        peer,
+        connected: connected.clone(),
+        reported: None,
+    };
+    s.insert(id.to_owned(), session);
+    Some(connected)
 }
 
 /// A session's place taken ([`take_place`]), given back when dropped unless the session
@@ -993,7 +1161,8 @@ impl Drop for OnSocket {
 /// the browser goes. It sleeps until something wakes it: a packet of its source to send
 /// (sent at once), a datagram from the viewer (from the shared socket's reader,
 /// [`read_shared`]), or str0m's next timeout; and at least every [`SESSION_LOOK`], to see
-/// whether it was ended. It sends from `udp`, whose address on this side is `local`.
+/// whether it was ended. It sends from `udp`, whose address on this side is `local`, and
+/// sets `is_connected` once the browser is.
 fn run_session(
     mut rtc: Rtc,
     udp: &SharedUdp,
@@ -1001,6 +1170,7 @@ fn run_session(
     rx: Receiver<Wake>,
     feed: &Feed,
     stop: &AtomicBool,
+    is_connected: &AtomicBool,
 ) -> io::Result<()> {
     let e = |x: str0m::RtcError| io::Error::other(x.to_string());
     type Track = Option<(Mid, str0m::format::PayloadParams)>;
@@ -1020,7 +1190,10 @@ fn run_session(
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                         return Ok(());
                     }
-                    Event::Connected => connected = true,
+                    Event::Connected => {
+                        connected = true;
+                        is_connected.store(true, Ordering::Relaxed);
+                    }
                     Event::MediaAdded(m) => mids.push((m.mid, m.kind)),
                     Event::KeyframeRequest(_) => feed.keyframe.store(true, Ordering::Relaxed),
                     _ => {}
@@ -1119,8 +1292,13 @@ fn run_session(
 /// it, so it can't stop the feed between the two (a viewer given a feed
 /// just let go got its answer and then nothing). A new one over [`MAX_FEEDS`]: refused.
 /// Its thread can't be started: an error, and no feed is left behind.
-fn feed_for(st: &Arc<State>, source: &str, viewer: SyncSender<Wake>) -> io::Result<Arc<Feed>> {
-    feed_in(&mut st.feeds.lock_ok(), source, viewer, |f| {
+fn feed_for(
+    st: &Arc<State>,
+    source: &str,
+    viewer: SyncSender<Wake>,
+    peer: IpAddr,
+) -> io::Result<Arc<Feed>> {
+    feed_in(&mut st.feeds.lock_ok(), source, viewer, peer, |f| {
         let (st, f, name) = (st.clone(), f.clone(), source.to_owned());
         std::thread::Builder::new()
             .name("idn-whep-feed".into())
@@ -1135,12 +1313,13 @@ fn feed_for(st: &Arc<State>, source: &str, viewer: SyncSender<Wake>) -> io::Resu
 }
 
 /// [`feed_for`] among `feeds` (locked by the caller), a new feed's thread started by
-/// `start`: one that didn't start isn't added. (It was added first, and the failure was a
+/// `start` for the viewer at `peer`: one that didn't start isn't added. (It was added first, and the failure was a
 /// panic with the feeds locked.)
 fn feed_in(
     feeds: &mut HashMap<String, Arc<Feed>>,
     source: &str,
     viewer: SyncSender<Wake>,
+    peer: IpAddr,
     start: impl FnOnce(&Arc<Feed>) -> io::Result<()>,
 ) -> io::Result<Arc<Feed>> {
     if let Some(f) = feeds
@@ -1157,7 +1336,12 @@ fn feed_in(
         .values()
         .filter(|f| !f.stop.load(Ordering::Relaxed))
         .count();
-    if live >= MAX_FEEDS {
+    let by = address_key(peer);
+    let its = feeds
+        .values()
+        .filter(|f| f.by == by && !f.stop.load(Ordering::Relaxed))
+        .count();
+    if live >= MAX_FEEDS || (its >= MAX_FEEDS_EACH && !by.is_loopback()) {
         return Err(io::Error::other("too many sources watched at once"));
     }
     let f = Arc::new(Feed {
@@ -1165,6 +1349,7 @@ fn feed_in(
         keyframe: AtomicBool::new(true),
         stop: AtomicBool::new(false),
         last_viewer: Mutex::new(Instant::now()),
+        by,
     });
     start(&f)?;
     feeds.insert(source.to_owned(), f.clone());
@@ -1181,6 +1366,29 @@ fn fan_out(f: &Feed, m: Media) {
     });
 }
 
+/// Whether `ev` is a picture or sound of the source.
+fn is_media(ev: &InputEvent) -> bool {
+    matches!(
+        ev,
+        InputEvent::Video(_)
+            | InputEvent::Compressed(_)
+            | InputEvent::Audio(_)
+            | InputEvent::CompressedAudio(_)
+    )
+}
+
+/// How long a source that required encryption is left out before it is asked again.
+const KEPT_OUT: Duration = Duration::from_secs(600);
+
+impl State {
+    /// Whether `name` refused this viewer for want of encryption, not long ago.
+    fn keeps_out(&self, name: &str) -> bool {
+        let mut k = self.kept_out.lock_ok();
+        k.retain(|_, at| at.elapsed() < KEPT_OUT);
+        k.contains_key(name)
+    }
+}
+
 /// Receives `name` and feeds its viewers until no one watches.
 fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
     // A listening channel may name its channels (`|ch=N`); each such choice is a feed.
@@ -1194,7 +1402,7 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
     let open = |pass_through: bool| {
         Input::open(InputConfig {
             discovery_server: st.cfg.discovery_server.clone(),
-            secure: st.cfg.secure.clone(),
+            secure: st.cfg.identity(),
             receiver_name: if listening {
                 "listening on phones".into()
             } else {
@@ -1227,7 +1435,7 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
     // The source's own H.264 passed on; off once its pictures turn out to be in colours a
     // browser doesn't show right.
     let mut passing = true;
-    log(&format!("{name}: receiving"));
+    let mut receiving = false;
     let t0 = Instant::now();
     let since = |w: Instant| w.duration_since(t0);
     let mut enc = crate::live::LiveEncoder::new(Codec::H264, &format!("view: {name}"));
@@ -1240,7 +1448,25 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
         let Some(ev) = input.recv(Duration::from_millis(200)) else {
             continue;
         };
+        if !receiving && is_media(&ev) {
+            receiving = true;
+            log(&format!("{name}: receiving"));
+        }
         match ev {
+            // A source that requires encryption, and no identity to receive it with: it
+            // isn't shown (it was listed, and a watcher was answered as if it came).
+            InputEvent::Error(e)
+                if st.cfg.identity().is_none()
+                    && e.contains(idn_open_protocol::secure::REQUIRES) =>
+            {
+                st.kept_out
+                    .lock_ok()
+                    .insert(name.to_owned(), Instant::now());
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "it requires encryption: not shown (--password, or --share-secured)",
+                ));
+            }
             InputEvent::Video(v) => {
                 let p = &v.picture;
                 let wall = Instant::now();

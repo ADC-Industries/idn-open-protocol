@@ -15,6 +15,27 @@ pub const UNREACHABLE_AFTER: Duration = Duration::from_secs(15);
 /// (`NodeCore::say_revoked`), not from here.
 pub const SITE_REVOKED: &str = "site_revoked";
 
+/// The Node started without its settings, which are there and can't be read; over once they
+/// are read.
+pub const SETTINGS_UNREAD: &str = "settings_unread";
+
+/// The Node's settings were damaged, or gone, at its start; over once a site is chosen or
+/// left, or at the next start.
+pub const SETTINGS_LOST: &str = "settings_lost";
+
+/// Settings in `node.toml` that say who may do something can't be read: they allow nobody
+/// until they are set again.
+pub const SETTINGS_NOT_TAKEN: &str = "settings_not_taken";
+
+/// The machine link couldn't start; over once it has.
+pub const LINK_NOT_STARTED: &str = "link_not_started";
+
+/// The outbox was damaged at the start and set aside; for as long as the Node runs.
+pub const OUTBOX_DAMAGED: &str = "outbox_damaged";
+
+/// The local MQTT endpoint couldn't start; over once it has.
+pub const MQTT_NOT_STARTED: &str = "mqtt_not_started";
+
 /// What the watch knows of the machine each second.
 #[derive(Debug, Clone, Default)]
 pub struct Seen {
@@ -33,6 +54,14 @@ pub struct Seen {
     /// The site clock's state and lock.
     pub clock_state: String,
     pub clock_locked: bool,
+    /// Why the Node's settings (`node.toml`) can't be read, since its start.
+    pub settings_unread: Option<String>,
+    /// What became of them, when they were damaged or gone at its start.
+    pub settings_lost: Option<String>,
+    /// The settings that can't be read as `node.toml` has them, each with why.
+    pub settings_not_taken: Vec<(&'static str, String)>,
+    /// What of the machine link couldn't start.
+    pub link: crate::link::service::Troubles,
 }
 
 /// The problems in `s`, by name.
@@ -41,6 +70,73 @@ pub fn problems_of(s: &Seen) -> BTreeMap<String, Value> {
     let mut put = |name: &str, level: &str, text: String, f: Value| {
         out.insert(name.to_owned(), problem(name, level, &text, f));
     };
+    if let Some(why) = &s.settings_unread {
+        put(
+            SETTINGS_UNREAD,
+            "error",
+            format!(
+                "this machine's settings can't be read: it runs on the defaults, joins no site \
+                 and changes no setting until they can: {why}"
+            ),
+            json!({"error": why}),
+        );
+    }
+    if let Some(why) = &s.settings_lost {
+        put(
+            SETTINGS_LOST,
+            "error",
+            format!(
+                "this machine's settings were lost, and its modules' with them: put a good copy \
+                 back, or set them again (and choose its site, if it is in none): {why}"
+            ),
+            json!({"error": why}),
+        );
+    }
+    if !s.settings_not_taken.is_empty() {
+        let names: Vec<_> = s.settings_not_taken.iter().map(|(k, _)| *k).collect();
+        let why = s
+            .settings_not_taken
+            .iter()
+            .map(|(k, why)| format!("{k}: {}", why.trim_start_matches(&format!("{k} "))))
+            .collect::<Vec<_>>()
+            .join("; ");
+        put(
+            SETTINGS_NOT_TAKEN,
+            "warning",
+            format!("settings that can't be read allow nobody until they are set again: {why}"),
+            json!({"settings": names, "error": why}),
+        );
+    }
+    if let Some(why) = &s.link.not_started {
+        put(
+            LINK_NOT_STARTED,
+            "error",
+            format!(
+                "the machine link, its modules and the local API couldn't start; tried again \
+                 until they do: {why}"
+            ),
+            json!({"error": why}),
+        );
+    }
+    if let Some((file, why)) = &s.link.outbox_damaged {
+        put(
+            OUTBOX_DAMAGED,
+            "error",
+            format!(
+                "the outbox was damaged: what was waiting in it isn't sent (kept in {file}), and \
+                 a new one is in use: {why}"
+            ),
+            json!({"file": file, "error": why}),
+        );
+    }
+    if let Some(why) = &s.link.mqtt_down {
+        put(
+            MQTT_NOT_STARTED,
+            "warning",
+            format!("the local MQTT endpoint couldn't start; tried again until it does: {why}"),
+            json!({"error": why}),
+        );
+    }
     match s.state.as_str() {
         // (Refused once it was a member: removed, by another word. Its event is the sites'
         // own: `transitions`.)
@@ -94,7 +190,13 @@ pub fn problems_of(s: &Seen) -> BTreeMap<String, Value> {
         put(
             "site_manager_unreachable",
             "warning",
-            format!("the Site Manager hasn't answered for {} s", d.as_secs()),
+            match s.error.as_str() {
+                "" => format!("the Site Manager hasn't answered for {} s", d.as_secs()),
+                why => format!(
+                    "the Site Manager hasn't been reached for {} s: {why}",
+                    d.as_secs()
+                ),
+            },
             json!({"for_s": d.as_secs()}),
         );
     }
@@ -109,11 +211,7 @@ pub fn problems_of(s: &Seen) -> BTreeMap<String, Value> {
             json!({"sites": s.sites_found}),
         );
     }
-    if !matches!(
-        s.clock_state.as_str(),
-        "" | "off" | "error" | "machine" | "master"
-    ) && !s.clock_locked
-    {
+    if idn_open_protocol::node::clock::runs_unlocked(&s.clock_state, s.clock_locked) {
         put(
             "clock_unlocked",
             "warning",
@@ -167,6 +265,11 @@ pub fn transitions(
         let text = match k.as_str() {
             "clock_unlocked" => "the site clock is locked again".to_owned(),
             "site_manager_unreachable" => "the Site Manager answers again".to_owned(),
+            SETTINGS_UNREAD => "this machine's settings are read, and in force".to_owned(),
+            SETTINGS_LOST => "this machine's site is known again".to_owned(),
+            SETTINGS_NOT_TAKEN => "every setting of this machine can be read again".to_owned(),
+            LINK_NOT_STARTED => "the machine link has started".to_owned(),
+            MQTT_NOT_STARTED => "the local MQTT endpoint has started, or is off".to_owned(),
             k => format!("{k}: over"),
         };
         out.push((k.clone(), "ok".into(), text, json!({"over": true})));
@@ -299,6 +402,100 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(two["two_sites"]["sites"], 2);
+    }
+
+    /// The Node's settings not readable: one problem that says why, its event once, and one
+    /// more when they are read.
+    #[test]
+    fn unreadable_settings_are_a_problem_said_once() {
+        let (mut said, none) = (false, BTreeMap::new());
+        let p = problems_of(&Seen {
+            settings_unread: Some("node.toml: no access".into()),
+            ..Default::default()
+        });
+        assert_eq!(p.keys().collect::<Vec<_>>(), [SETTINGS_UNREAD]);
+        assert_eq!(p[SETTINGS_UNREAD]["level"], "error");
+        assert_eq!(p[SETTINGS_UNREAD]["error"], "node.toml: no access");
+        assert_eq!(transitions(&none, &p, false, &mut said).len(), 1);
+        assert!(transitions(&p, &p, false, &mut said).is_empty());
+        let over = transitions(&p, &none, false, &mut said);
+        assert_eq!((over.len(), over[0].1.as_str()), (1, "ok"));
+    }
+
+    /// Lists of who may do something that can't be read: one problem naming each, over once
+    /// they are set.
+    #[test]
+    fn unreadable_lists_are_a_problem() {
+        let (mut said, none) = (false, BTreeMap::new());
+        let p = problems_of(&Seen {
+            settings_not_taken: vec![
+                ("clock.leader", "\"desk\" is not a clock identity".into()),
+                (
+                    "netaudio.controllers",
+                    "netaudio.controllers \"x\": no".into(),
+                ),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(p.keys().collect::<Vec<_>>(), [SETTINGS_NOT_TAKEN]);
+        let f = &p[SETTINGS_NOT_TAKEN];
+        assert_eq!(
+            f["settings"],
+            json!(["clock.leader", "netaudio.controllers"])
+        );
+        assert_eq!(
+            f["error"],
+            "clock.leader: \"desk\" is not a clock identity; netaudio.controllers: \"x\": no"
+        );
+        assert_eq!(transitions(&none, &p, false, &mut said).len(), 1);
+        assert!(transitions(&p, &p, false, &mut said).is_empty());
+        assert_eq!(transitions(&p, &none, false, &mut said)[0].1, "ok");
+    }
+
+    /// What of the link couldn't start, and settings that were lost: each a problem that says
+    /// why, over once it is right again.
+    #[test]
+    fn what_could_not_start_is_a_problem_until_it_does() {
+        let (mut said, none) = (false, BTreeMap::new());
+        let p = problems_of(&Seen {
+            settings_lost: Some("node.toml: damaged".into()),
+            link: crate::link::service::Troubles {
+                not_started: Some("no space".into()),
+                outbox_damaged: Some(("/s/outbox.redb.bad-1".into(), "not a database".into())),
+                mqtt_down: Some("127.0.0.1:1883: in use".into()),
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            p.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                LINK_NOT_STARTED,
+                MQTT_NOT_STARTED,
+                OUTBOX_DAMAGED,
+                SETTINGS_LOST
+            ]
+        );
+        assert_eq!(p[LINK_NOT_STARTED]["error"], "no space");
+        assert_eq!(p[OUTBOX_DAMAGED]["file"], "/s/outbox.redb.bad-1");
+        assert_eq!(p[MQTT_NOT_STARTED]["level"], "warning");
+        assert_eq!(transitions(&none, &p, false, &mut said).len(), 4);
+        let over = transitions(&p, &none, false, &mut said);
+        assert!(over.iter().all(|e| e.1 == "ok" && e.3["over"] == true));
+        assert_eq!(over.len(), 4);
+    }
+
+    /// The Site Manager's name can't be looked up: said with the outage.
+    #[test]
+    fn an_outage_says_why() {
+        let p = problems_of(&Seen {
+            state: "enrolled".into(),
+            error: "no such name".into(),
+            unreachable_for: Some(Duration::from_secs(20)),
+            ..Default::default()
+        });
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["site_manager_unreachable"]);
+        let text = p["site_manager_unreachable"]["text"].as_str().unwrap();
+        assert!(text.contains("no such name"), "{text}");
     }
 
     /// A wrong join code (§N.11.8): an event with the tries left at each wrong try, the code

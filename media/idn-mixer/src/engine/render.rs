@@ -9,7 +9,8 @@
 //! While a pass runs it has the desk: the clock thread stands by ([`Renders::parks_clock`])
 //! and the pass reads each block from the recording's files itself, so a slow disk or a
 //! slow plugin makes the pass slower, never the export wrong (no block is ever silence
-//! for want of time).
+//! for want of time, nor without its plugins). A plugin that crashes or hangs, and a mix
+//! that can't be read, end the export as failed.
 //!
 //! An export is made as edited (§M.37): through the edit list open on the recording, or
 //! another named, as it was when the export was asked for (a later edit doesn't change
@@ -28,8 +29,8 @@ use super::{Console, Shared};
 use crate::record::Session;
 use crate::record::edit::{Lane as EditLane, Lengths};
 use crate::record::markers::{Marker, MarkerList};
-use crate::render::finish::{self, Chapter, Plan, RawWriter, Stream};
-use crate::render::{Pos, Spec, Store, What, plain_name, to_plain_name};
+use crate::render::finish::{self, Chapter, Plan, RawWriter, Stream, Watch};
+use crate::render::{Format, Pos, Spec, Store, What, plain_name, to_plain_name};
 use idn_common::ffmpeg::{Program, with_code};
 use idn_common::sync::LockOk as _;
 use idn_library::index::EXPORTS;
@@ -43,11 +44,17 @@ use std::time::{Duration, Instant};
 
 /// Exports waiting, at most.
 const QUEUE_MAX: usize = 32;
-/// The longest a pass waits for a plugin's block (the clock waits a fraction of a block).
-const PLUGIN_WAIT: Duration = Duration::from_secs(10);
+/// The longest the plugin host waits for a plugin's block in a pass (the clock waits a
+/// fraction of a block): one later than that hangs, and the export fails.
+const PLUGIN_WAIT: Duration = Duration::from_secs(30);
+/// The longest a pass waits for the host's answer: that, and time for it to come.
+const HOST_WAIT: Duration = Duration::from_secs(35);
 /// Sound run through the desk before the range, seconds: its dynamics and tails are
 /// where they would be had it played up to there.
 const PRE_ROLL_S: u64 = 2;
+/// How long the desk's stop waits for the export under way to give up: one held by a disk
+/// that doesn't answer is left behind.
+const STOP_WAIT: Duration = Duration::from_secs(15);
 /// What an export's folder says of it, beside its files (`render_done`'s fields).
 const ABOUT: &str = "export.json";
 /// A hidden folder of an export in the library this long untouched was left by a desk
@@ -219,8 +226,12 @@ impl Renders {
             g.queue.clear();
             g.thread.take()
         };
-        if let Some(t) = t {
-            let _ = t.join();
+        if let Some(t) = t
+            && !idn_common::worker::join_within(t, STOP_WAIT)
+        {
+            idn_open_protocol::log::log(
+                "mixer: the export under way doesn't end (its disk doesn't answer): left",
+            );
         }
     }
 
@@ -229,6 +240,7 @@ impl Renders {
         let running = g.running.clone().map(|mut r| {
             r["done"] = json!(f64::from(self.done.load(Ordering::Relaxed)) / 1000.0);
             r["speed"] = json!(f64::from(self.speed.load(Ordering::Relaxed)) / 100.0);
+            r["cancelling"] = json!(self.cancel.load(Ordering::Relaxed));
             r
         });
         json!({"running": running,
@@ -361,7 +373,7 @@ impl Console {
             return Err(busy);
         }
         // (No recording starts between this look and the export's place in the queue.)
-        let _no_start = super::recording::STARTING.lock_ok();
+        let _no_start = sh.starting.lock_ok();
         if sh.recorder.lock_ok().is_some() {
             return Err(RECORDING.into());
         }
@@ -390,9 +402,14 @@ impl Console {
             let sh = sh.clone();
             let t = std::thread::Builder::new()
                 .name("idn-mixer-export".into())
-                .spawn(move || work(&sh))
-                .map_err(|e| e.to_string())?;
-            g.thread = Some(t);
+                .spawn(move || work(&sh));
+            match t {
+                Ok(t) => g.thread = Some(t),
+                Err(e) => {
+                    g.queue.pop_back();
+                    return Err(e.to_string());
+                }
+            }
         }
         drop(g);
         keep(sh);
@@ -410,6 +427,8 @@ impl Console {
                 return Err("no export is under way".into());
             }
             r.cancel.store(true, Ordering::Relaxed);
+            drop(g);
+            self.bump();
             return Ok(());
         }
         let n = g.queue.len();
@@ -423,9 +442,10 @@ impl Console {
         Ok(())
     }
 
-    /// The exports: `{"running": {id, recording, what, format, done, speed} | null,
-    /// "queued": [...], "last": {id, ok, …} | null}`; `done` 0 to 1, `speed` in times
-    /// real time. One that failed has its `error`, and a `code` when FFmpeg's program was
+    /// The exports: `{"running": {id, recording, what, format, done, speed, cancelling} |
+    /// null, "queued": [...], "last": {id, ok, …} | null}`; `done` 0 to 1, `speed` in times
+    /// real time, `cancelling` true once it is given up, until it has ended (a disk that
+    /// doesn't answer can hold that up). One that failed has its `error`, and a `code` when FFmpeg's program was
     /// missing ([`idn_common::ffmpeg::NOT_FOUND`]). Done, `store` says where it went; one stored in the library has
     /// `library`: `{"folder", "items": [{"what", "file", "path"}]}` (library paths). One
     /// the desk stopped in the middle of (a crash) is the next start's `last`, with
@@ -438,10 +458,10 @@ impl Console {
     /// when it is in the media library (its files would be items there, made as they
     /// are written); the library's `Exports/`, refused when the desk has no library.
     /// Nothing is made here: a folder not there yet is compared as it will be
-    /// ([`real_path`]).
+    /// ([`real_path`]). Refused while its disk isn't there.
     fn export_root(&self, store: Store) -> Result<PathBuf, String> {
         let library = self.library_root();
-        match store {
+        let root = match store {
             Store::Local => {
                 let root = self.exports_dir();
                 if let Some(lib) = &library
@@ -453,14 +473,16 @@ impl Console {
                         root.display()
                     ));
                 }
-                Ok(root)
+                root
             }
             Store::Library => library.map(|l| l.join(EXPORTS)).ok_or_else(|| {
                 "store: this desk has no media library to publish in (an offline desk is \
                  started with one: --library)"
                     .to_owned()
-            }),
-        }
+            })?,
+        };
+        self.shared.places.disks().there(&root)?;
+        Ok(root)
     }
 }
 
@@ -509,6 +531,9 @@ fn work(sh: &Arc<Shared>) {
                 return;
             }
             let Some(job) = g.queue.pop_front() else {
+                // (With the queue held: an export asked for from here on starts a thread. It
+                // saw this one not quite ended, and stayed in the queue.)
+                g.thread = None;
                 return;
             };
             g.running = Some(job.json());
@@ -523,7 +548,10 @@ fn work(sh: &Arc<Shared>) {
         r.done.store(0, Ordering::Relaxed);
         r.speed.store(0, Ordering::Relaxed);
         sh.version.bump();
-        let result = pass(sh, &job);
+        // (A panic in it ends this export only: "an export is running" stayed for good.)
+        let run = std::panic::AssertUnwindSafe(|| pass(sh, &job));
+        let result = std::panic::catch_unwind(run)
+            .unwrap_or_else(|_| Err("a fault in the program ended it (the log says where)".into()));
         // (Before its end is told: who waited for it may change the desk at once.)
         drop(running);
         let last = match result {
@@ -606,9 +634,10 @@ pub(super) fn keep(sh: &Shared) {
 /// `interrupted: true` and, when some of it was written, its `folder` (left as it is); the
 /// one that was under way is the state's `last`. Their ids are not given again.
 pub(super) fn tell_left(sh: &Shared) {
-    let kept: Value = super::load_state(sh.cfg.state_dir.as_deref(), KEPT, |b| {
-        serde_json::from_slice(b).ok()
-    });
+    let dir = sh.cfg.state_dir.as_deref();
+    let kept = super::load_state(dir, KEPT, |b| serde_json::from_slice::<Value>(b).ok());
+    // (One that can't be read now is left as it is, to be told at a next start.)
+    let Ok(kept) = kept else { return };
     let waiting = kept["queued"].as_array().into_iter().flatten();
     let running = Some(&kept["running"]).filter(|v| v.is_object());
     let mut last = None;
@@ -685,17 +714,37 @@ struct Lane {
     out: Out,
     /// The next frame of the recording (or the timeline) it writes.
     next: u64,
+    /// Its part of the block, copied from the desk: the frames of silence before it, its
+    /// frames, and its sound (a mono one's in the first).
+    part: (u64, usize),
+    sound: [Vec<f32>; 2],
 }
 
 impl Lane {
-    /// `n` frames of `ch` written.
-    fn write(&mut self, ch: &[&[f32]], n: usize) -> Result<(), String> {
-        match &mut self.out {
-            Out::Stream(s) => s.write(ch, n)?,
-            Out::Raw(w) => w.write(ch, n).map_err(|e| e.to_string())?,
+    /// Its part of the block written.
+    fn write(&mut self, silent: &[f32]) -> Result<(), String> {
+        let sides = self.src.channels();
+        let (mut gap, n) = self.part;
+        while gap > 0 {
+            let n = gap.min(silent.len() as u64) as usize;
+            put(&mut self.out, &[&silent[..n]; 2][..sides], n)?;
+            gap -= n as u64;
         }
-        self.next += n as u64;
+        if n > 0 {
+            let [a, b] = &self.sound;
+            put(&mut self.out, &[&a[..], &b[..]][..sides], n)?;
+        }
+        self.next += self.part.0 + n as u64;
+        self.part = (0, 0);
         Ok(())
+    }
+}
+
+/// `n` frames of `ch` written to `out`.
+fn put(out: &mut Out, ch: &[&[f32]], n: usize) -> Result<(), String> {
+    match out {
+        Out::Stream(s) => s.write(ch, n),
+        Out::Raw(w) => w.write(ch, n).map_err(|e| e.to_string()),
     }
 }
 
@@ -874,9 +923,10 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
         session.set_plan(Some(t.plan.clone()));
     }
     let rate = session.rate;
+    // (None saved is none; some that can't be read would be missing from it unsaid.)
     let markers = MarkerList::load(&job.dir, rate)
-        .map(|l| l.markers)
-        .unwrap_or_default();
+        .map_err(|e| format!("the markers of {}: {e}", job.recording))?
+        .markers;
     let shown = placed(&markers, job.edit.as_ref(), &session.ground());
     let (a, b) = range(spec, session.frames, rate, &markers, &shown, &job.recording)?;
     let frames = b - a;
@@ -910,6 +960,9 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
         }
     });
     let library = spec.store == Store::Library;
+    // (Looked at again: it may have waited long, and its disk gone since.)
+    let disks = sh.places.disks();
+    disks.there(&job.root)?;
     let dir = if library {
         let part = part_dir(&job.root, &name);
         make_part(&part)?;
@@ -923,6 +976,7 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
     let r = fill(sh, job, &mut session, (a, b), &chapters, &dir).and_then(|files| {
         // The folder it ends in (in the library, kept for it now: its name is known).
         let at = if library {
+            disks.there(&job.root)?;
             fresh_dir(&job.root, &name)?
         } else {
             dir.clone()
@@ -973,21 +1027,87 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
         }
         placed.map(|()| v)
     });
-    if r.is_err() {
+    if r.is_ok() {
+        // (The exports folder looked at with one in it: told by when its disk goes.)
+        let _ = disks.there(&job.root);
+    } else {
         // (Made by this pass a moment ago: nothing of anyone else's is in it.)
         let _ = std::fs::remove_dir_all(&dir);
     }
     r
 }
 
-/// The files of one export made in `dir`: each as `{"what", "file", …}`.
+/// What a file of `frames` frames takes at the least while it is made, bytes: a mix
+/// `measured` first as raw 32-bit samples, a WAV as its samples; a coded one nothing (how
+/// far its sound codes down isn't known before).
+fn least_bytes(format: Format, measured: bool, frames: u64, channels: usize) -> u64 {
+    let sample = match format {
+        _ if measured => 4,
+        Format::Wav { float: true } => 4,
+        Format::Wav { float: false } => 3,
+        Format::Mp3 { .. } | Format::Opus { .. } | Format::Flac => 0,
+    };
+    frames * channels as u64 * sample
+}
+
+/// Refused when a chain has no result in `f`, what the plugin host answered the block
+/// before with: its strip would be without its plugins there. The `first` block's are the
+/// live desk's last, where one may have been too late or, with a host that has just
+/// started, never asked for: it is not judged.
+fn answered(d: &crate::desk::Desk, f: &crate::desk::Fetched, first: bool) -> Result<(), String> {
+    let secs = PLUGIN_WAIT.as_secs();
+    if first {
+        return Ok(());
+    }
+    match d.unanswered(f) {
+        Some(chain) => Err(format!(
+            "{}: a plugin didn't answer within {secs} s: the export would be without it",
+            crate::plugins::strip_name(chain)
+        )),
+        _ if !f.came() => Err(format!("the plugin host didn't answer within {secs} s")),
+        _ => Ok(()),
+    }
+}
+
+/// The files of one export made in `dir`: each as `{"what", "file", …}`. Its encoders are
+/// watched meanwhile: a cancel or the desk's stop ends one that hangs.
 fn fill(
+    sh: &Shared,
+    job: &Job,
+    session: &mut Session,
+    range: (u64, u64),
+    chapters: &[Chapter],
+    dir: &Path,
+) -> Result<Vec<Value>, String> {
+    let watch = Watch::default();
+    let cancel = &sh.render.cancel;
+    let made = std::thread::scope(|s| {
+        // (Dropped however this ends: the scope waits for the watch's thread.)
+        let _end = watch.ending();
+        std::thread::Builder::new()
+            .name("idn-mixer-export-watch".into())
+            .spawn_scoped(s, || watch.run(cancel))
+            .map_err(|e| e.to_string())?;
+        fill_watched(sh, job, session, range, chapters, dir, &watch)
+    });
+    // (An encoder stopped by the cancel fails with an error of its own.)
+    made.map_err(|e| {
+        if cancel.load(Ordering::Relaxed) {
+            "cancelled".to_owned()
+        } else {
+            e
+        }
+    })
+}
+
+fn fill_watched(
     sh: &Shared,
     job: &Job,
     session: &mut Session,
     (a, b): (u64, u64),
     chapters: &[Chapter],
     dir: &Path,
+    watch: &Watch,
 ) -> Result<Vec<Value>, String> {
     let spec = &job.spec;
     let r = &sh.render;
@@ -1058,6 +1178,15 @@ fn fill(
             std::fs::create_dir_all(dir.join(sub)).map_err(|e| e.to_string())?;
         }
     }
+    // (Refused before the pass, not after hours of it.)
+    let needed = plan
+        .iter()
+        .map(|(w, _, src)| {
+            let measured = w.is_mix() && spec.loudness.is_some();
+            least_bytes(spec.format, measured, frames, src.channels())
+        })
+        .sum();
+    crate::record::moving::room(dir, needed).map_err(|e| e.to_string())?;
     let mut lanes = Vec::with_capacity(plan.len());
     for (what, file, src) in plan {
         let channels = src.channels();
@@ -1080,7 +1209,7 @@ fn fill(
                 chapters: if what.is_mix() { chapters } else { &[] },
                 ffmpeg: ffmpeg.as_deref(),
             };
-            Out::Stream(Stream::open(&dst, rate, channels, frames, &j)?)
+            Out::Stream(Stream::open(&dst, rate, channels, frames, &j, watch)?)
         };
         lanes.push(Lane {
             what,
@@ -1088,11 +1217,15 @@ fn fill(
             src,
             out,
             next: a,
+            part: (0, 0),
+            sound: [Vec::new(), Vec::new()],
         });
     }
     // The desk's pass, the clock standing by.
     {
         let _hold = Hold::take(r, &r.cancel)?;
+        // (Let go of before the desk is: the live desk's plugins answer in time again.)
+        let plugins = sh.plugins.patient(PLUGIN_WAIT);
         let pre = a.min(PRE_ROLL_S * u64::from(rate));
         let mut pos = a - pre;
         session.seek(pos).map_err(|e| e.to_string())?;
@@ -1104,14 +1237,15 @@ fn fill(
         // list the export is made through (§M.37); its settings given back when the pass
         // ends.
         let list = job.edit.as_ref().map(|t| (&t.list, &t.lengths));
-        let mut moves = super::moves::ExportMoves::start(sh, &job.dir, pos, list);
+        let mut moves = super::moves::ExportMoves::start(sh, &job.dir, pos, list)?;
+        let mut first = true;
         // (Past the range's end by the desk's delay: until every file has all of it.)
         while lanes.iter().any(|l| l.next < b) {
             if r.cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
             if let Some(m) = &mut moves {
-                m.before_block(pos);
+                m.before_block(pos)?;
             }
             for p in &mut planar {
                 p.fill(0.0);
@@ -1125,15 +1259,27 @@ fn fill(
             }
             // The plugins' block waited for as long as it takes, the desk let go.
             let ask = sh.desk.lock_ok().plugin_ask();
-            let fetched = ask.map(|a| a.patient(PLUGIN_WAIT).wait());
+            let stop = || r.cancel.load(Ordering::Relaxed) || plugins.check().is_err();
+            let fetched = ask.map(|a| a.patient(HOST_WAIT).wait_unless(stop));
+            if r.cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            plugins.check()?;
             let mut d = sh.desk.lock_ok();
             let fetched = fetched.map(|(f, host)| {
                 d.give_back(host);
                 f
             });
+            if let Some(f) = &fetched {
+                answered(&d, f, first)?;
+            }
+            first = false;
+            // (No clock runs it: its plugins are waited for.)
+            d.next_due(None);
             d.process_fetched(&planar, &mut out, fetched);
             // Each lane's part of this block in the range: what comes out now went in as
-            // much before as the desk delays it there.
+            // much before as the desk delays it there. (Copied, and written with the desk
+            // let go: a disk that hangs held every thread that wanted the desk.)
             let (stems_late, buses_late) = d.export_latency();
             for l in lanes.iter_mut().filter(|l| l.next < b) {
                 let late = match l.src {
@@ -1141,34 +1287,22 @@ fn fill(
                     Src::Stem(_) => stems_late,
                     Src::Track(_) => 0,
                 };
-                let (mut gap, skip, end) = due(l.next, b, pos as i64 - late as i64, bs);
-                while gap > 0 {
-                    let n = gap.min(bs as u64) as usize;
-                    l.write(&[&silent[..n]; 2][..l.src.channels()], n)?;
-                    gap -= n as u64;
-                }
-                if end <= skip {
-                    continue;
-                }
-                let cut = |s| cut(s, &silent, skip, end);
-                let (one, two);
-                let ch: &[&[f32]] = match l.src {
-                    Src::Buses(j) => {
-                        two = [cut(d.export_bus(j)), cut(d.export_bus(j + 1))];
-                        &two
-                    }
-                    Src::Stem(i) => {
-                        one = [cut(d.export_stem(i))];
-                        &one
-                    }
-                    Src::Track(i) => {
-                        one = [cut(planar.get(i).map(Vec::as_slice))];
-                        &one
-                    }
+                let (gap, skip, end) = due(l.next, b, pos as i64 - late as i64, bs);
+                l.part = (gap, end - skip);
+                let (one, two) = match l.src {
+                    Src::Buses(j) => (d.export_bus(j), d.export_bus(j + 1)),
+                    Src::Stem(i) => (d.export_stem(i), None),
+                    Src::Track(i) => (planar.get(i).map(Vec::as_slice), None),
                 };
-                l.write(ch, end - skip)?;
+                for (to, from) in l.sound.iter_mut().zip([one, two]) {
+                    to.clear();
+                    to.extend_from_slice(cut(from, &silent, skip, end));
+                }
             }
             drop(d);
+            for l in &mut lanes {
+                l.write(&silent)?;
+            }
             pos += bs as u64;
             // The pass is the first nine tenths; the finishing the rest.
             let part = (pos.saturating_sub(a)) as f64 / frames as f64;
@@ -1179,6 +1313,7 @@ fn fill(
             r.speed
                 .store((played / took * 100.0) as u32, Ordering::Relaxed);
         }
+        plugins.check()?;
     }
     // The files finished: those written as they came closed, the measured mixes made.
     let count = lanes.len().max(1) as f32;

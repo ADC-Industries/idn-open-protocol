@@ -9,6 +9,7 @@ use super::{
     db_err, message_key, meta_u64,
 };
 use idn_common::backoff::Backoff;
+use idn_common::fsutil;
 use idn_common::sync::LockOk as _;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -40,6 +41,9 @@ pub struct WriteSettings {
     /// How long a stop goes on trying before it leaves what waits to
     /// [`WAITING_FILE`] (2 s).
     pub stop_wait: Duration,
+    /// How long what needs everything handed in before written waits for that (15 s); a
+    /// read goes on without it then, a change answers that it can't be made now.
+    pub flush_wait: Duration,
 }
 
 impl Default for WriteSettings {
@@ -49,6 +53,7 @@ impl Default for WriteSettings {
             retry_max: Duration::from_secs(15),
             waiting_max: 32 << 20,
             stop_wait: Duration::from_secs(2),
+            flush_wait: Duration::from_secs(15),
         }
     }
 }
@@ -75,6 +80,11 @@ pub(super) struct Shared {
     lost: AtomicU64,
     /// Since when writing fails, and why.
     failing: Mutex<Option<(i64, String)>>,
+    /// Recordings that ended and whose files aren't closed yet.
+    files: AtomicU64,
+    /// Since when the recordings' disk doesn't answer (a file took longer to close than a
+    /// flush waits).
+    disk_away: Mutex<Option<i64>>,
     /// A test's store that takes no write.
     #[cfg(test)]
     pub(super) refuse: std::sync::atomic::AtomicBool,
@@ -83,6 +93,8 @@ pub(super) struct Shared {
 impl Shared {
     pub(super) fn status(&self) -> WriteStatus {
         let failing = self.failing.lock_ok().clone();
+        let away = *self.disk_away.lock_ok();
+        let failing = failing.or_else(|| Some((away?, DISK_AWAY.to_owned())));
         WriteStatus {
             waiting: self.waiting.load(Ordering::Relaxed),
             failing_since_ms: failing.as_ref().map(|f| f.0),
@@ -105,8 +117,42 @@ impl Shared {
         took
     }
 
+    /// A recording ended: its file is to be waited for.
+    pub(super) fn file_ends(&self) {
+        self.files.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// One of them is closed: the disk answers.
+    pub(super) fn file_closed(&self) {
+        // (Under the lock: what finds it open can't say the disk is away after this.)
+        let mut away = self.disk_away.lock_ok();
+        self.files.fetch_sub(1, Ordering::SeqCst);
+        *away = None;
+    }
+
+    /// Whether files are still to be closed.
+    pub(super) fn files_open(&self) -> bool {
+        self.files.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether the recordings' disk doesn't answer, as last seen.
+    pub(super) fn disk_away(&self) -> bool {
+        self.disk_away.lock_ok().is_some()
+    }
+
+    /// The recordings' disk doesn't answer now; whether that is news.
+    pub(super) fn disk_is_away(&self) -> bool {
+        let mut away = self.disk_away.lock_ok();
+        // (Closed after all, just now.)
+        if !self.files_open() || away.is_some() {
+            return false;
+        }
+        *away = Some(crate::hub::now_ms());
+        true
+    }
+
     /// One of `size` bytes no longer waits.
-    fn done(&self, size: u64) {
+    pub(super) fn done(&self, size: u64) {
         self.bytes.fetch_sub(size, Ordering::Relaxed);
         self.waiting.fetch_sub(1, Ordering::Relaxed);
     }
@@ -116,6 +162,9 @@ impl Shared {
         self.lost.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
+
+/// What the status says while the recordings' disk doesn't answer.
+pub(super) const DISK_AWAY: &str = "the recordings' disk doesn't answer";
 
 /// What is told of each recording indexed: its id. Set once; while it is, each recording
 /// is also marked to be sent to the bucket (`CLIP_UPLOADS`) in the write that indexes it.
@@ -164,13 +213,6 @@ struct Item {
 pub(super) enum Job {
     /// An entry, with its size as counted.
     Entry(Entry, u64),
-    /// A transmission whose recording is still being written: run (outside the write)
-    /// to wait for it, the transmission to keep or none. With the size counted for it;
-    /// none: there was no room, it is waited for and left out.
-    Recorded(
-        Box<dyn FnOnce() -> Option<Transmission> + Send>,
-        Option<u64>,
-    ),
     /// What waited at the last stop, to be written now ([`Writer::held`]).
     TakeUp,
     /// Answered once everything handed in before is written, or with why it isn't.
@@ -188,29 +230,31 @@ pub(super) struct Waited {
 }
 
 /// What [`WAITING_FILE`] in `dir` holds. A file that can't be read is moved beside it under
-/// a name of its own (`waiting.unread-SECS-PID-N`), one with lines that can't be read is
-/// copied there; where neither can be done it is left alone ([`Waited::unread`]). Said
+/// a name of its own ([`fsutil::set_aside`]), one with lines that can't be read is copied
+/// there, on the disk before its other lines are taken up; every such copy is kept (it may
+/// hold SOS records). Where neither can be done it is left alone ([`Waited::unread`]). Said
 /// either way. (The copy of a file that couldn't be read failed for the same reason, and
 /// the file was then removed with all that waited in it.)
 pub(super) fn waiting_in(dir: &Path, log_name: Option<&str>) -> Waited {
     let file = dir.join(WAITING_FILE);
-    // Whether what can't be read is kept under `aside` now.
-    let said = |why: &str, aside: &Path, kept: io::Result<()>| {
-        let aside = aside.file_name().unwrap_or_default().to_string_lossy();
+    // Whether what can't be read is kept under a name of its own now.
+    let said = |why: &str, kept: io::Result<PathBuf>| {
         let then = match &kept {
-            Ok(()) => format!("kept as {aside}"),
-            Err(e) => format!("left as it is: it can't be kept as {aside}: {e}"),
+            Ok(aside) => format!(
+                "kept as {}",
+                aside.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            Err(e) => format!("left as it is: it can't be kept under another name: {e}"),
         };
         crate::log_as(log_name, &format!("voice: {WAITING_FILE}: {why} ({then})"));
         kept.is_ok()
     };
-    let text = match read_waiting(&file) {
+    let text = match fsutil::read_retrying(&file) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Waited::default(),
         Err(e) => {
             // (Moved, not copied: that needs no read.)
-            let aside = unread_name(dir);
-            let kept = said(&e.to_string(), &aside, std::fs::rename(&file, &aside));
+            let kept = said(&e.to_string(), fsutil::set_aside(&file));
             return Waited {
                 entries: Vec::new(),
                 unread: !kept,
@@ -225,37 +269,10 @@ pub(super) fn waiting_in(dir: &Path, log_name: Option<&str>) -> Waited {
         .collect();
     let mut unread = false;
     if bad > 0 {
-        let aside = unread_name(dir);
         let why = format!("{bad} lines can't be read");
-        unread = !said(&why, &aside, std::fs::write(&aside, &text));
+        unread = !said(&why, fsutil::copy_aside_keeping(&file, usize::MAX));
     }
     Waited { entries, unread }
-}
-
-/// `file` read, tried again twice on an error but "not found" (a passing one).
-fn read_waiting(file: &Path) -> io::Result<Vec<u8>> {
-    for pause_ms in [20, 80] {
-        match std::fs::read(file) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                std::thread::sleep(Duration::from_millis(pause_ms));
-            }
-            r => return r,
-        }
-    }
-    std::fs::read(file)
-}
-
-/// A name in `dir` no other file has, for what of [`WAITING_FILE`] can't be read.
-fn unread_name(dir: &Path) -> PathBuf {
-    let (secs, pid) = (idn_common::epoch::secs(), std::process::id());
-    let mut n = 0u32;
-    loop {
-        let p = dir.join(format!("waiting.unread-{secs}-{pid}-{n}"));
-        if std::fs::symlink_metadata(&p).is_err() {
-            return p;
-        }
-        n += 1;
-    }
 }
 
 /// The writer's thread.
@@ -391,12 +408,6 @@ impl Writer {
     fn take(&mut self, j: Job, answers: &mut Vec<SyncSender<Result<(), String>>>) {
         match j {
             Job::Entry(entry, size) => self.push(entry, size, false),
-            // (Waited for here, so no transaction stays open on it.)
-            Job::Recorded(wait, size) => match (wait(), size) {
-                (Some(t), Some(size)) => self.push(Entry::Recorded(Box::new(t)), size, false),
-                (None, Some(size)) => self.shared.done(size),
-                (_, None) => {}
-            },
             Job::TakeUp => {
                 self.ours = !self.unread;
                 for entry in std::mem::take(&mut self.held) {
@@ -498,7 +509,9 @@ impl Writer {
                                 .and_then(|v| serde_json::from_slice::<SosRecord>(&v).ok())
                                 .is_some_and(|x| x.ack_ms.is_some()))
                         };
-                        if i.again && acknowledged()? {
+                        // (Final: an open record handed over late, a press overtaken by
+                        // the acknowledgement, opened it again at the next start.)
+                        if acknowledged()? {
                             continue;
                         }
                         let v = serde_json::to_vec(r).map_err(db_err)?;
@@ -575,7 +588,7 @@ impl Writer {
         };
         if self.unread {
             // (What it holds that can't be read isn't written over: moved aside first.)
-            match std::fs::rename(dir.join(WAITING_FILE), unread_name(dir)) {
+            match fsutil::set_aside(&dir.join(WAITING_FILE)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => self.unread = false,
             }
@@ -590,10 +603,9 @@ impl Writer {
             serde_json::to_writer(&mut f, e)?;
             f.write_all(b"\n")?;
         }
-        f.into_inner()
-            .map_err(io::IntoInnerError::into_error)?
-            .sync_all()?;
-        std::fs::rename(&part, dir.join(WAITING_FILE))?;
+        f.flush()?;
+        drop(f);
+        fsutil::put_in_place(&part, &dir.join(WAITING_FILE))?;
         self.ours = true;
         self.changed = false;
         Ok(())
@@ -620,14 +632,7 @@ mod tests {
 
     /// The files kept beside [`WAITING_FILE`] for what couldn't be read of it.
     fn unread(d: &Path) -> Vec<PathBuf> {
-        std::fs::read_dir(d)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| {
-                let name = p.file_name().unwrap().to_string_lossy();
-                name.starts_with("waiting.unread-")
-            })
-            .collect()
+        fsutil::set_aside_copies(&d.join(WAITING_FILE))
     }
 
     /// The store opened, what waited taken up and written, and closed.
@@ -662,27 +667,27 @@ mod tests {
         assert_eq!(std::fs::read(kept[0].join("in it")).unwrap(), b"kept");
     }
 
-    /// Lines that can't be read are kept, those of a second such file beside the first's;
-    /// the others are written.
+    /// Lines that can't be read are kept, those of a second such file beside the first's,
+    /// however many there are; the others are written.
     #[test]
     fn lines_that_cant_be_read_are_kept_each_time() {
         let d = dir("bad-lines");
         let good = line("late");
-        for bad in ["first", "second"] {
+        let bad: Vec<String> = (0..fsutil::KEEP_SET_ASIDE + 2)
+            .map(|n| format!("bad {n}"))
+            .collect();
+        for bad in &bad {
             std::fs::write(d.join(WAITING_FILE), format!("{good}\n{bad}\n")).unwrap();
             let s = run(&d);
             assert_eq!(s.history("c:1", 10).unwrap()[0].text, "late");
             assert!(!d.join(WAITING_FILE).exists());
         }
-        let mut kept: Vec<String> = unread(&d)
+        let kept: Vec<String> = unread(&d)
             .iter()
             .map(|p| std::fs::read_to_string(p).unwrap())
             .collect();
-        kept.sort();
-        assert_eq!(
-            kept,
-            [format!("{good}\nfirst\n"), format!("{good}\nsecond\n")]
-        );
+        let want: Vec<String> = bad.iter().map(|b| format!("{good}\n{b}\n")).collect();
+        assert_eq!(kept, want);
     }
 
     /// A file whose unread lines could be kept nowhere else is neither removed once all is

@@ -14,3 +14,6 @@ repository's root (impl/):
 
 Both have the Site Manager's Postgres store built in (IDN_STORE). Then `docker compose up
 -d` beside each compose.yaml (or a Komodo stack of it).
+
+The Rust installer in the build stages is a named version, run only when its checksum is
+the one in scripts/install-rust.sh: the build stops while a checksum there isn't filled in.

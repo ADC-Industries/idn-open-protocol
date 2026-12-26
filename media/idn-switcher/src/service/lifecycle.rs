@@ -6,6 +6,8 @@ use super::*;
 struct Makings {
     /// The machine's Node, once there.
     node: NodeCell,
+    /// Told to do without the Node ([`ServiceConfig::no_node`]).
+    no_node: bool,
     /// The folders local files may be in (§S.17a).
     roots: Vec<std::path::PathBuf>,
     /// The switcher's own files' folder ([`files_dir_in`]).
@@ -30,10 +32,14 @@ impl Service {
             dir,
             inputs,
             node,
+            no_node,
             rate: own_rate,
             machine_rate,
             recordings,
         } = sc;
+        // (One given in the engine's own settings alone reached the engine, not the media,
+        // the streams nor the site's tokens.)
+        let node = node.or_else(|| cfg.node.clone());
         let dir = dir.unwrap_or_else(|| idn_common::paths::program_dir("switcher"));
         let recordings = recordings.map(|p| set_recordings(&p, &dir)).transpose()?;
         let recordings = recordings_dir(recordings);
@@ -54,6 +60,7 @@ impl Service {
         }
         let mk = Makings {
             node: cell.clone(),
+            no_node,
             roots,
             own_files: files_dir_in(&dir),
             recordings: recordings.clone(),
@@ -102,6 +109,12 @@ impl Service {
             unplaced_globals: Mutex::new(std::collections::BTreeMap::new()),
             unapplied: Mutex::default(),
             applying: Mutex::new(()),
+            loaded_settings: Mutex::default(),
+            half_loaded: Mutex::default(),
+            unmade_mixes: Mutex::default(),
+            shot_troubles: Default::default(),
+            monitor_card: Mutex::default(),
+            monitor_opening: Mutex::new(()),
             kept_program: Default::default(),
             streams,
             media,
@@ -116,33 +129,45 @@ impl Service {
             },
             node: cell,
             events,
+            threads: Default::default(),
             watcher: Mutex::default(),
+            stop_wait: cfg.stop_wait,
+            left_unfinished: Default::default(),
+            closing: Default::default(),
+            own_program: Default::default(),
+            _alive: sw.alive(),
         });
-        api.start_problem_watch();
+        // (Its threads hold the service only while they look: when one can't be started, the
+        // others end with it.)
+        api.start_problem_watch().map_err(no_thread)?;
         #[cfg(feature = "ffmpeg")]
         api.set_picture_loaders();
         api.restore_saved(cfg.restart_within);
-        api.start_show_follow();
-        api.keep_saved();
-        api.keep_retrying(retry_asked);
+        api.start_show_follow().map_err(no_thread)?;
+        api.keep_saved().map_err(no_thread)?;
+        api.keep_monitor_card().map_err(no_thread)?;
+        api.keep_retrying(retry_asked).map_err(no_thread)?;
         #[cfg(feature = "ffmpeg")]
-        api.start_stream_watch();
+        api.start_stream_watch().map_err(no_thread)?;
         Ok(api)
     }
 
     /// The failure watch (§S.37), each second, while the service is there.
-    fn start_problem_watch(self: &Arc<Self>) {
-        let api_w = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("idn-switcher-problems".into())
-            .spawn(move || {
-                while let Some(api) = api_w.upgrade() {
+    fn start_problem_watch(self: &Arc<Self>) -> std::io::Result<()> {
+        let what = "the switcher's failure watch";
+        self.keep_thread(
+            "idn-switcher-problems",
+            "problems",
+            what,
+            |service, rounds| {
+                while let Some(api) = service.upgrade() {
                     api.watch_problems();
+                    rounds.done();
                     drop(api);
                     std::thread::sleep(Duration::from_secs(1));
                 }
-            })
-            .expect("a thread");
+            },
+        )
     }
 
     /// Slideshows read their pictures with FFmpeg's decoders, their names as a file
@@ -180,18 +205,23 @@ impl Service {
         // (What can't be is said in the log, and what waits is a problem in the state.)
         let missing = &mut setups::Missing::default();
         let list = |file: &str| self.store.list(file).unwrap_or_default();
+        let half_loaded = self.find_half_loaded();
         self.restore_timers(list(TIMERS_FILE), missing);
         self.restore_monitor();
         self.restore_chroma();
         self.restore_clock();
+        self.restore_recordings();
+        self.streams.learn_library();
+        // (The first look at the own folder: what it holds now tells when its disk goes.)
+        let _ = self.streams.own_there();
         let inputs = self.restore_sources();
         self.restore_globals(list(GLOBALS_FILE), missing);
         let scenes = self.store.list(SCENES_FILE);
         let scenes_read = scenes.is_some();
         self.restore_scenes(scenes.unwrap_or_default(), missing);
         // (Only when both files were read: with one set aside as damaged, its inputs
-        // aren't gone.)
-        if inputs && scenes_read {
+        // aren't gone. Nor of two setups mixed.)
+        if inputs && scenes_read && !half_loaded {
             self.forget_gone_inputs();
         }
         self.restore_mixes(list(MIXES_FILE), missing);
@@ -207,39 +237,37 @@ impl Service {
     }
 
     /// Cues that follow on by themselves (§S.27), looked at every 100 ms.
-    fn start_show_follow(self: &Arc<Self>) {
-        let api = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("idn-switcher-show".into())
-            .spawn(move || {
-                while let Some(api) = api.upgrade() {
-                    // The cue it follows on to, fired only if it is still the next one:
-                    // a Go pressed meanwhile fired it already, and this fired the one
-                    // after at once.
-                    let due = {
-                        let r = api.show.lock_ok();
-                        r.follow_due().then_some(r.next).flatten()
-                    };
-                    if let Some(k) = due {
-                        let _ = api.command("cue_go", &json!({ "if_next": k }));
-                    }
-                    drop(api);
-                    std::thread::sleep(Duration::from_millis(100));
+    fn start_show_follow(self: &Arc<Self>) -> std::io::Result<()> {
+        let what = "the switcher's following of cues";
+        self.keep_thread("idn-switcher-show", "show", what, |service, rounds| {
+            while let Some(api) = service.upgrade() {
+                // The cue it follows on to, fired only if it is still the next one:
+                // a Go pressed meanwhile fired it already, and this fired the one
+                // after at once.
+                let due = {
+                    let r = api.show.lock_ok();
+                    r.follow_due().then_some(r.next).flatten()
+                };
+                if let Some(k) = due {
+                    let _ = api.command("cue_go", &json!({ "if_next": k }));
                 }
-            })
-            .expect("a thread");
+                rounds.done();
+                drop(api);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
     }
 
-    /// What is kept saved as it changes: the mixes, the program's settings, the shots waiting for their camera,
-    /// and each input's own settings.
-    fn keep_saved(self: &Arc<Self>) {
-        self.keep_mixes_saved();
-        self.keep_program_saved();
-        self.keep_pending_shots();
+    /// What is kept saved as it changes: the mixes, the program's settings, the shots waiting
+    /// for their camera, and each input's own settings.
+    fn keep_saved(self: &Arc<Self>) -> std::io::Result<()> {
+        self.keep_mixes_saved()?;
+        self.keep_program_saved()?;
+        self.keep_pending_shots()?;
         // Inputs' filters (§S.17) and cameras' control (§S.21).
         let filters = self.keep_by_input(FILTERS_FILE, "filters", Value::clone, |sw, id, v| {
             crate::filter::items_from_json(v).and_then(|f| sw.set_filters(id, f))
-        });
+        })?;
         let cameras = self.keep_by_input(
             CAMERAS_FILE,
             "camera",
@@ -251,14 +279,14 @@ impl Service {
                 };
                 sw.set_camera(id, control)
             },
-        );
+        )?;
         // Inputs kept receiving while not in use (§S.3).
         let active = self.keep_by_input(
             KEEP_ACTIVE_FILE,
             "keep_active",
             Value::clone,
             |sw, id, v| sw.keep_active(id, v.as_bool().unwrap_or(false)),
-        );
+        )?;
         // Scenes' desk snapshots recalled as they go live.
         let snapshots = self.keep_by_input(
             SCENE_SNAPSHOTS_FILE,
@@ -273,7 +301,7 @@ impl Service {
                         .map(|(d, s)| (d.to_owned(), s.to_owned())),
                 )
             },
-        );
+        )?;
         // Inputs' delays (§S.28).
         let delays = self.keep_by_input(
             AUDIO_OFFSETS_FILE,
@@ -283,16 +311,17 @@ impl Service {
                 let (picture, sound) = super::setups::delays_from(v);
                 sw.input_delays(id, picture, sound)
             },
-        );
+        )?;
         let _ = self
             .kept_settings
             .set(vec![filters, cameras, active, snapshots, delays]);
+        Ok(())
     }
 
     /// A stinger whose clip is a file input plays it from its start (§S.14); and the
     /// streams' and recordings' health (§S.30), every 2 s.
     #[cfg(feature = "ffmpeg")]
-    fn start_stream_watch(self: &Arc<Self>) {
+    fn start_stream_watch(self: &Arc<Self>) -> std::io::Result<()> {
         {
             let api_w = Arc::downgrade(self);
             self.sw.on_stinger(move |input| {
@@ -304,19 +333,22 @@ impl Service {
                 }
             });
         }
-        let api_w = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("idn-switcher-watch".into())
-            .spawn(move || {
-                while let Some(api) = api_w.upgrade() {
-                    api.streams.reattach_mixes(&api.sw);
-                    api.streams.watch();
-                    drop(api);
-                    std::thread::sleep(Duration::from_secs(2));
-                }
-            })
-            .expect("a thread");
+        let what = "the switcher's watch of its streams and recordings";
+        self.keep_thread("idn-switcher-watch", "streams", what, |service, rounds| {
+            while let Some(api) = service.upgrade() {
+                api.streams.reattach_mixes(&api.sw);
+                api.streams.watch();
+                rounds.done();
+                drop(api);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        })
     }
+}
+
+/// Why a start failed when one of its threads couldn't be started.
+fn no_thread(e: std::io::Error) -> String {
+    format!("the switcher's threads: {e}")
 }
 
 /// The engine's configuration completed from the service's: the Node's encryption, the
@@ -377,14 +409,17 @@ fn set_codecs(cfg: &mut SwitcherConfig, ff: &Arc<idn_ffmpeg::Ffmpeg>) {
 /// The media's outputs: unlisted, in a group of their own. The switcher takes these
 /// outputs by address, and nobody else should see them in their source lists (with the
 /// Node's identity they were registered with the site's server); on a site-mode Node,
-/// with the machine's site identity.
+/// with the machine's site identity. While the switcher waits for its Node (`secure`
+/// refuses) they are on this machine's own address only, unencrypted: the switcher plays
+/// its files, and nothing on the network can take them.
 #[cfg(feature = "ffmpeg")]
 fn media_publisher(
     secure: Option<idn_open_protocol::secure::SecureConfig>,
 ) -> Result<idn_open_protocol::api::Publisher, String> {
     idn_open_protocol::api::Publisher::new(idn_open_protocol::api::PublisherConfig {
         unlisted: true,
-        secure,
+        local_only: secure.as_ref().is_some_and(|s| s.is_refusing()),
+        secure: secure.filter(|s| !s.is_refusing()),
         groups: vec!["idn-switcher-media".into()],
         monitoring: false,
         ..Default::default()
@@ -407,31 +442,47 @@ fn start_displays(sw: &Arc<Switcher>) -> crate::displays::Displays {
     )
 }
 
-/// The show saved last (§S.27). Unreadable: set aside and said; an action this build
-/// can't read: left out and said, the file copied aside, not the whole show lost (bug
-/// round 2026-11-09).
+/// The show saved last (§S.27). Damaged: set aside and said; not readable: said, and not
+/// saved over ([`store::Store::read`]); an action this build can't read: left out and said,
+/// the file copied aside, not the whole show lost. Without that copy the file is left alone
+/// in this run. (The log named a copy that wasn't there, and the next change to the show
+/// went over the only whole one.)
 fn load_show(store: &store::Store) -> crate::show::Show {
     let show_path = store.path(SHOW_FILE);
-    match idn_common::fsutil::load_saved(&show_path, |b| serde_json::from_slice::<Value>(b).ok()) {
-        Ok(Some(v)) => {
+    match store.value(SHOW_FILE) {
+        Some(v) => {
             let (show, notes) = crate::show::Show::from_saved(&v);
             if !notes.is_empty() {
-                let copy = show_path.with_extension("json.bad");
-                let _ = std::fs::copy(&show_path, &copy);
+                let kept = match keep_copy(&show_path) {
+                    Ok(copy) => format!("kept as {}", copy.display()),
+                    Err(e) => {
+                        let why = format!(
+                            "what this build can't read of it was left out, and no copy of the file could be made: {e}"
+                        );
+                        store.leave_alone(SHOW_FILE, why);
+                        format!("not copied, {e}: it isn't written until the next start")
+                    }
+                };
                 idn_open_protocol::log::log(&format!(
-                    "switcher: the show: loaded with {} cue(s); what this build can't read was left out of it (the file as it was kept as {}): {}",
+                    "switcher: the show: loaded with {} cue(s); what this build can't read was left out of it (the file as it was {kept}): {}",
                     show.cues.len(),
-                    copy.display(),
                     notes.join("; ")
                 ));
             }
             show
         }
-        Ok(None) => Default::default(),
-        Err(why) => {
-            idn_open_protocol::log::log(&format!("switcher: the show: {why}"));
-            Default::default()
-        }
+        None => Default::default(),
+    }
+}
+
+/// A copy of the file at `path` set aside beside it, over no other (the second show left short
+/// went over the copy of the first): where it is. One just like the newest there is that one, so
+/// that starts with one file don't push the others' copies out.
+fn keep_copy(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let now = std::fs::read(path)?;
+    match idn_common::fsutil::set_aside_copies(path).pop() {
+        Some(last) if std::fs::read(&last).is_ok_and(|b| b == now) => Ok(last),
+        _ => idn_common::fsutil::copy_aside(path),
     }
 }
 
@@ -474,6 +525,10 @@ impl Streams {
             roots: mk.roots.clone(),
             own_files: mk.own_files.clone(),
             recordings: mk.recordings.clone(),
+            places: Mutex::default(),
+            recorded: Mutex::default(),
+            look: Default::default(),
+            marks: Default::default(),
         }
     }
 }
@@ -510,9 +565,11 @@ impl Media {
                 fetching: Arc::default(),
                 trying: Arc::default(),
                 asking: Arc::default(),
+                opening: Arc::default(),
             }),
             #[cfg(feature = "ffmpeg")]
             lists: Mutex::default(),
+            no_node: mk.no_node,
             streams_in: Mutex::default(),
             #[cfg(feature = "ffmpeg")]
             looping: Mutex::default(),
@@ -537,10 +594,12 @@ impl Service {
         let st = self.sw.state();
         let now = Instant::now();
         let listed = self.sw.listed_sources();
+        let media = self.media.state();
         let evs = {
             let mut w = self.watcher.lock_ok();
             let mut evs = problems::transitions(&w.before, &st);
             evs.extend(w.sources(&st, listed.as_deref(), now));
+            evs.extend(w.stream_inputs(&st, &media, now));
             evs.extend(w.load(&st, self.streams.skipping(), now));
             w.before = st;
             evs
@@ -578,9 +637,10 @@ impl Service {
     /// the desks' feeds), and the typed events and alerts go on to the Site Manager through
     /// it. From now on inputs, files and streams use it: the site's encryption, its tokens
     /// and library, the machine's media folder; saved inputs that couldn't be made without
-    /// it are tried again. What runs already is left alone; the outputs' encryption and the
-    /// machine's rate stay as they are until the next start. Once: false when the engine has
-    /// a Node already.
+    /// it are tried again. What runs already is left alone, and the machine's rate comes with
+    /// the next start; outputs that took no receiver without the Node take its encryption
+    /// and let them in. Once: false when the engine has a Node already, and only such outputs
+    /// that still wait ([`Switcher::waits_for_node`]) try again.
     pub fn attach_node(self: &Arc<Self>, node: Arc<idn_open_protocol::node::Node>) -> bool {
         if !self.sw.attach_node(node.clone()) {
             return false;
@@ -600,6 +660,7 @@ impl Service {
             .late
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.node.set(node.clone());
+        self.streams.learn_library();
         tell_folders(&node, self.store.dir(), self.streams.recordings.as_deref());
         self.events.log.to_node(node);
         // (The program's sound kept as the routed one: possible from now on.)
@@ -613,17 +674,88 @@ impl Service {
     /// the mixes' and those with extra tracks too, all within `within`: before the program
     /// ends. The mixes, the inputs' settings and the program's are saved as they are. Saved
     /// inputs that couldn't be made are no longer tried again (they stay in the saved
-    /// inputs).
+    /// inputs). Its push channels end, and a long poll is answered. The engine runs on, until
+    /// the service is dropped: a program that goes on after that, to start another or free
+    /// what this one uses, calls [`stop`](Self::stop).
     pub fn close(&self, within: Duration) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         *self.retry_now.lock_ok() = None;
         self.save_program();
         // (Their threads save them a moment after a change, and not once the service is
         // dropped: a change made just before was lost.)
         self.save_mixes();
         self.flush_settings();
+        self.save_unsaved();
         #[cfg(feature = "ffmpeg")]
-        self.streams.close(within);
+        {
+            let whole = self.streams.close(within);
+            self.left_unfinished
+                .store(!whole, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(not(feature = "ffmpeg"))]
         let _ = within;
+    }
+
+    /// Whether it is being closed.
+    pub(super) fn is_closing(&self) -> bool {
+        self.closing.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// This process is the switcher's own program: under a supervisor it ends to start again
+    /// with a new format ([`Service::set_format`]).
+    pub(crate) fn ends_for_a_format(&self) {
+        self.own_program
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Stops the switcher and waits until it has ended: closed as by
+    /// [`close`](Self::close) (`within`), let go of, and then its threads returned, its
+    /// outputs off the network, its players, ports and GPU free, so another may be started
+    /// in its folder at once. Whether it had ended within `within` and
+    /// [`SwitcherConfig::stop_wait`], every recording's file finished; if not, it goes on
+    /// ending by itself, which the log says. It ends only once the program has let go of its
+    /// own `Arc`s of the service and of the [engine](Self::switcher): they are let go before
+    /// this.
+    ///
+    /// Dropping the service instead doesn't wait: the engine ends a moment later (about
+    /// 250 ms) on another thread. That is for a thread that must not be held up, and for a
+    /// program that is ending anyway ([`close`](Self::close) is all it needs).
+    pub fn stop(self: Arc<Self>, within: Duration) -> bool {
+        let end = self.sw.end();
+        let limit = within.saturating_add(self.stop_wait);
+        // (On a thread of its own: a player or a look at a file that hangs holds up the end,
+        // not the caller past the limit.)
+        let (give, take) = std::sync::mpsc::channel::<Arc<Service>>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let left = |s: &Service| s.left_unfinished.load(std::sync::atomic::Ordering::Relaxed);
+        let mut unfinished = false;
+        let started = std::thread::Builder::new()
+            .name("idn-switcher-stop".into())
+            .spawn(move || {
+                if let Ok(service) = take.recv() {
+                    service.close(within);
+                    let _ = tell.send(left(&service));
+                }
+            });
+        match started {
+            Ok(_) => {
+                let _ = give.send(self);
+            }
+            Err(_) => {
+                self.close(within);
+                unfinished = left(&self);
+                drop(self);
+            }
+        }
+        let ended = end.wait(limit);
+        if !ended {
+            idn_open_protocol::log::log(&format!(
+                "switcher: stopped, but it hasn't ended after {} s: its outputs and ports may still be in use",
+                limit.as_secs()
+            ));
+        }
+        // (Said as it was closed; when it still is being, it hasn't ended either.)
+        ended && !unfinished && !told.try_recv().unwrap_or(false)
     }
 }

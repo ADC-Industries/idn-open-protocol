@@ -24,11 +24,15 @@
 use crate::index::{self, Entry, Index, MAX_MARKS, MAX_SET_ITEMS, MAX_TAGS, Replaced, Trashed};
 use crate::kinds;
 use crate::server::{Caller, LibraryServer, entry_item};
+use idn_common::code::{Code, LIBRARY_CLOSING, LIBRARY_VIEWER};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
-use std::path::Path;
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The revision of an item a change was made against: `rev` as the caller saw it (`None`:
 /// not said, the latest wins), and whether the change overwrites a newer one on purpose.
@@ -143,10 +147,11 @@ pub(crate) fn request(
                 )
             })
         }
-        // (A program on the library's machine: the site's own request is answered before
-        // it comes here.)
-        kinds::RESTORE => check(kind, v, &["id"]).and_then(|()| {
-            lib.restore_as(v["id"].as_str().unwrap_or(""), v["as"].as_str())
+        // (`how`, or `as`: how a copy merged into another comes back, `new` or `unmerge`. A
+        // program on the library's machine says with `as` who it acts for: `how` then.)
+        kinds::RESTORE => check(kind, v, &["id", "how"]).and_then(|()| {
+            let how = v["how"].as_str().or(v["as"].as_str());
+            lib.restore_as(v["id"].as_str().unwrap_or(""), how)
                 .map(|e| json!({"id": e.id, "path": e.path}))
         }),
         kinds::REPLACED => check(kind, v, &["of"]).map(|()| lib.replaced(who, v["of"].as_str())),
@@ -174,55 +179,328 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 /// The file name of library path `path`.
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// How a copy under way is named beside its place: hidden, so no look takes it in, then
+/// when it was begun (Unix seconds) and a random part.
+const COPY_PREFIX: &str = ".idn-copy-";
+/// A copy begun longer ago than this was left by a program that stopped.
+const COPY_LEFT_S: u64 = 7 * 86_400;
+
+/// A hidden name in the folder of `to` for what is to be put there once it is whole.
+pub(crate) fn beside(to: &Path) -> PathBuf {
+    to.with_file_name(format!(
+        "{COPY_PREFIX}{}-{}.part",
+        idn_common::epoch::secs(),
+        index::new_id()
+    ))
+}
+
+/// The hidden name the folder `from` gets while it is removed: as a [`beside`] begun long ago,
+/// so what can't be removed goes at the next look at its folder ([`left_copy`]).
+fn leaving(from: &Path) -> PathBuf {
+    from.with_file_name(format!("{COPY_PREFIX}0-{}.part", index::new_id()))
+}
+
+/// Whether the file or folder named `name` is a copy a program that stopped left part way
+/// ([`beside`]), or what is left of a folder being removed ([`leaving`]).
+pub(crate) fn left_copy(name: &str) -> bool {
+    begun_at(name).is_some_and(|at| at.saturating_add(COPY_LEFT_S) < idn_common::epoch::secs())
+}
+
+/// When the copy under way named `name` was begun (Unix seconds); `None`: not one's name.
+fn begun_at(name: &str) -> Option<u64> {
+    name.strip_prefix(COPY_PREFIX)?
+        .strip_suffix(".part")?
+        .split_once('-')?
+        .0
+        .parse()
+        .ok()
+}
+
+/// How long after a look for halves left in a folder ([`clear_left_soon`]) the next one is.
+const LEFT_LOOK_EVERY: Duration = Duration::from_secs(600);
+
+/// The files copies left part way in the folder of `to`, which is about to be written to,
+/// removed on a thread of their own ([`clear_left`]; the copy isn't held up): at most every
+/// [`LEFT_LOOK_EVERY`] for one folder.
+fn clear_left_soon(to: &Path) {
+    static LOOKED: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+    let Some(dir) = to.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    {
+        let mut looked = LOOKED.lock_ok();
+        looked.retain(|_, at| at.elapsed() < LEFT_LOOK_EVERY);
+        if looked.contains_key(&dir) {
+            return;
+        }
+        looked.insert(dir.clone(), Instant::now());
+    }
+    let _ = std::thread::Builder::new()
+        .name("idn-left-copies".into())
+        .spawn(move || clear_left(&dir, idn_common::fsutil::stale_temp_age()));
+}
+
+/// Removes from the folder `dir` itself the files a program that stopped left part way
+/// ([`beside`]): begun, by their name, and last written to more than `older_than` ago, so
+/// never one a slow copy still writes. A folder left part way stays for a look at the library
+/// ([`left_copy`]): its own time doesn't tell whether a file in it is being written.
+fn clear_left(dir: &Path, older_than: Duration) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let before = idn_common::epoch::secs().saturating_sub(older_than.as_secs());
+    for e in rd.flatten() {
+        if begun_at(&e.file_name().to_string_lossy()).is_none_or(|at| at >= before) {
+            continue;
+        }
+        let path = e.path();
+        // (Of the entry itself: a link is no file here.)
+        let old = std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.is_file() && last_written(&m).is_some_and(|at| at < before));
+        if old && let Err(e) = std::fs::remove_file(&path) {
+            idn_open_protocol::log::log(&format!(
+                "library: {}, left by a copy that was cut short, can't be removed: {e}",
+                path.display()
+            ));
+        }
+    }
+}
+
+/// When the file of `m` was last written to (Unix seconds). On Unix the later of its time and
+/// of its last change of any kind: a copy just done has the time of what it was copied from.
+fn last_written(m: &std::fs::Metadata) -> Option<u64> {
+    let at = m.modified().ok()?;
+    // (One from before 1970: old.)
+    let at = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    #[cfg(unix)]
+    let at = at.max(u64::try_from(std::os::unix::fs::MetadataExt::ctime(m)).unwrap_or(0));
+    Some(at)
+}
+
+/// Whether what couldn't be renamed from `from` to `to` (`e`) is copied instead: only where a
+/// rename can't be, on another disk. (Any refused rename was taken for one: a recording with
+/// a file open in another program was copied whole, on its own disk.)
+fn copied_instead(e: &io::Error, from: &Path, to: &Path) -> bool {
+    use io::ErrorKind as K;
+    matches!(e.kind(), K::CrossesDevices | K::Unsupported) || crate::copies::other_disk(from, to)
 }
 
 /// Moves the file `from` to `to`: renamed, or (another disk: an indexed share) copied with
 /// its time kept and the original removed then. A folder (a recording) the same, whole.
+/// A rename refused on one disk is the answer, with nothing changed.
+/// Refused when something is at `to` already. Its new place is on the disk when this returns:
+/// another copy of it may be deleted then. (An item back from the archive, its object deleted,
+/// could be left where it was fetched to by a power cut, with an index that said it was here.)
 pub(crate) fn move_file(from: &Path, to: &Path) -> io::Result<()> {
-    if std::fs::rename(from, to).is_ok() {
-        return Ok(());
+    move_file_until(from, to, &AtomicBool::new(false))
+}
+
+/// [`move_file`], a copy to another disk given up once `stop` is set (the library
+/// closes): the original stays, nothing is left at `to`.
+pub(crate) fn move_file_until(from: &Path, to: &Path, stop: &AtomicBool) -> io::Result<()> {
+    free_yet(to)?;
+    clear_left_soon(to);
+    match std::fs::rename(from, to) {
+        Ok(()) => {
+            sync_folder_of(to);
+            return Ok(());
+        }
+        Err(e) if !copied_instead(&e, from, to) => return Err(e),
+        Err(_) => {}
     }
     if std::fs::symlink_metadata(from)?.is_dir() {
-        if let Err(e) = copy_dir(from, to) {
+        let tmp = beside(to);
+        if let Err(e) = copy_dir(from, &tmp, stop).and_then(|()| put_in_place(&tmp, to)) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+        return remove_moved(from, to);
+    }
+    let at = std::fs::metadata(from)?.modified().ok();
+    copy_whole(from, to, at, stop)?;
+    remove_moved(from, to)
+}
+
+/// The original `from` of what was copied to `to` removed (gone already: as well). One that
+/// can't be stays whole, and its copy is removed again. A folder goes out of sight at once
+/// (one rename), then file by file; what can't be removed then goes at a later look. (Removed
+/// in its place, a recording with a file open lost the files before that one, and the copy
+/// stood in the way of every later try.)
+pub(crate) fn remove_moved(from: &Path, to: &Path) -> io::Result<()> {
+    if from.is_dir() {
+        let gone = leaving(from);
+        if let Err(e) = std::fs::rename(from, &gone) {
+            if e.kind() == io::ErrorKind::NotFound {
+                return Ok(());
+            }
             let _ = std::fs::remove_dir_all(to);
             return Err(e);
         }
-        return std::fs::remove_dir_all(from);
+        if let Err(e) = std::fs::remove_dir_all(&gone) {
+            idn_open_protocol::log::log(&format!(
+                "library: {} was moved, but not all of its old folder could be removed (tried \
+                 again later; it is in {}): {e}",
+                from.display(),
+                gone.display()
+            ));
+        }
+        return Ok(());
     }
-    let m = std::fs::metadata(from)?;
-    std::fs::copy(from, to)?;
-    if let Ok(t) = m.modified()
-        && let Ok(f) = std::fs::File::options().write(true).open(to)
+    if let Err(e) = std::fs::remove_file(from)
+        && e.kind() != io::ErrorKind::NotFound
     {
-        let _ = f.set_modified(t);
-    }
-    if let Err(e) = std::fs::remove_file(from) {
         let _ = std::fs::remove_file(to);
         return Err(e);
     }
     Ok(())
 }
 
-/// The folder `from` copied to `to` (made), its files' times kept; links not followed.
-fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+/// [`move_file_until`] into the trash at `to`, on the library's own disk for most items: a
+/// copy from another disk is refused when it would leave less than
+/// [`KEEP_FREE`](crate::server::KEEP_FREE) free there. (Deleting a share's big files filled
+/// the library's own disk.)
+pub(crate) fn move_to_trash_dir(from: &Path, to: &Path, stop: &AtomicBool) -> io::Result<()> {
+    free_yet(to)?;
+    match std::fs::rename(from, to) {
+        Ok(()) => return Ok(()),
+        Err(e) if !copied_instead(&e, from, to) => return Err(e),
+        Err(_) => {}
+    }
+    room_in_trash(from, to)?;
+    move_file_until(from, to, stop)
+}
+
+/// Refused when a copy of the file or folder `from` at `to`, on the trash's disk, would leave
+/// less than [`KEEP_FREE`](crate::server::KEEP_FREE) free there.
+pub(crate) fn room_in_trash(from: &Path, to: &Path) -> io::Result<()> {
+    use crate::server::KEEP_FREE;
+    let m = std::fs::metadata(from)?;
+    let size: u64 = if m.is_dir() {
+        crate::recording::files(from).iter().map(|(_, n)| n).sum()
+    } else {
+        m.len()
+    };
+    if let Some(free) = to
+        .parent()
+        .and_then(|d| idn_open_protocol::diag::short_of_room(d, size, KEEP_FREE))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "no room in the trash: {} MB free on its disk, {} MB needed (and {} GB kept free)",
+                free / 1_000_000,
+                size / 1_000_000,
+                KEEP_FREE / 1_000_000_000
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The file `from` copied to `to` with its permissions, given up once `stop` is set, with
+/// [`LIBRARY_CLOSING`]. Whole and on the disk before it is at `to`: on any error nothing is
+/// there. (Half a file stayed under its name when a disk filled up.) Refused when something
+/// is at `to` already.
+pub(crate) fn copy_until(from: &Path, to: &Path, stop: &AtomicBool) -> io::Result<()> {
+    copy_whole(from, to, None, stop)
+}
+
+/// [`copy_until`], the copy given the time `at`.
+pub(crate) fn copy_whole(
+    from: &Path,
+    to: &Path,
+    at: Option<SystemTime>,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    clear_left_soon(to);
+    let tmp = beside(to);
+    let done = copy_bytes(from, &tmp, at, stop).and_then(|()| put_in_place(&tmp, to));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+pub(crate) fn copy_bytes(
+    from: &Path,
+    to: &Path,
+    at: Option<SystemTime>,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    /// Copied between two looks at `stop`.
+    const PIECE: u64 = 8 << 20;
+    let mut r = std::fs::File::open(from)?;
+    let m = r.metadata()?;
+    let mut w = std::fs::File::create_new(to)?;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Code::NotRunning.io(LIBRARY_CLOSING));
+        }
+        if io::copy(&mut (&mut r).take(PIECE), &mut w)? == 0 {
+            break;
+        }
+    }
+    // (Not every share takes them.)
+    let _ = w.set_permissions(m.permissions());
+    w.sync_all()?;
+    // (Last: the flush of a large file may take minutes, and one with an old time would look
+    // left behind meanwhile.)
+    if let Some(at) = at {
+        let _ = w.set_modified(at);
+        w.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Refused when something is at `to`.
+fn free_yet(to: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{}: something is there already", to.display()),
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// What is whole at `tmp` ([`beside`]) put at `to`, and the folder synced: what it was copied
+/// from may be removed then.
+pub(crate) fn put_in_place(tmp: &Path, to: &Path) -> io::Result<()> {
+    free_yet(to)?;
+    std::fs::rename(tmp, to)?;
+    sync_folder_of(to);
+    Ok(())
+}
+
+/// The folder `path` is in synced, where it can be (not every share can sync a folder).
+fn sync_folder_of(path: &Path) {
+    if let Some(d) = path.parent() {
+        let _ = idn_common::fsutil::sync_dir(d);
+    }
+}
+
+/// The folder `from` copied to `to` (made), its files' times kept, each synced; links not
+/// followed.
+pub(crate) fn copy_dir(from: &Path, to: &Path, stop: &AtomicBool) -> io::Result<()> {
     std::fs::create_dir(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
         let (src, dst) = (e.path(), to.join(e.file_name()));
         let t = e.file_type()?;
         if t.is_dir() {
-            copy_dir(&src, &dst)?;
+            copy_dir(&src, &dst, stop)?;
         } else if t.is_file() {
-            std::fs::copy(&src, &dst)?;
-            if let Ok(at) = e.metadata().and_then(|m| m.modified())
-                && let Ok(f) = std::fs::File::options().write(true).open(&dst)
-            {
-                let _ = f.set_modified(at);
-            }
+            let at = e.metadata().and_then(|m| m.modified()).ok();
+            copy_bytes(&src, &dst, at, stop)?;
         }
     }
+    let _ = idn_common::fsutil::sync_dir(to);
     Ok(())
 }
 
@@ -249,8 +527,16 @@ impl LibraryServer {
         holder: Option<&str>,
         confirm: bool,
     ) -> Result<Value, String> {
+        self.may_change()?;
+        // (Those merged into it are each refused on their own.)
+        self.items_there(&[keep])?;
+        let copies = match who.role.as_str() {
+            "viewer" => Vec::new(),
+            _ => self.copied(|ix| ix.to_merge(keep, drop, holder, confirm)),
+        };
         let mut ix = self.index.lock_ok();
-        let (merged, refused) = ix.merge(who, keep, drop, by, holder, confirm)?;
+        let (merged, refused) =
+            ix.with_copies(copies, |ix| ix.merge(who, keep, drop, by, holder, confirm))?;
         if !merged.is_empty() {
             self.saved(&ix);
         }
@@ -299,6 +585,18 @@ impl LibraryServer {
         seen: Rev,
         holder: Option<&str>,
     ) -> Result<Value, String> {
+        self.may_change()?;
+        let of = {
+            let ix = self.index.lock_ok();
+            ix.replaced.get(id).map(|r| r.of.clone())
+        };
+        if let Some(of) = of {
+            self.items_there(&[&of])?;
+        }
+        let copies = match who.role.as_str() {
+            "viewer" => Vec::new(),
+            _ => self.copied(|ix| ix.to_put_file_back(id, seen)),
+        };
         // (The facts locked before the index, as everywhere.)
         let meta = self.meta();
         let facts = self.known.facts.lock_ok();
@@ -318,7 +616,7 @@ impl LibraryServer {
             ix.entry_put_back(who, &r, seen, holder, &by)?
         } else {
             if who.role == "viewer" {
-                return Err("a viewer can't change items".into());
+                return Err(LIBRARY_VIEWER.into());
             }
             let of = ix.resolve(&r.of).to_owned();
             if !ix.items.contains_key(&of) {
@@ -332,7 +630,11 @@ impl LibraryServer {
             // (An item's bytes as they were: given back as new bytes are, those of now
             // kept as a version in turn.)
             if r.file() {
-                ix.file_put_back(&of, &r, &by)?;
+                let before = ix.kept_now();
+                if let Err(e) = ix.with_copies(copies, |ix| ix.file_put_back(&of, &r, &by)) {
+                    self.saved_if_kept(&ix, before);
+                    return Err(e);
+                }
             } else {
                 ix.item_put_back(&of, &r.was, &by)?;
             }
@@ -534,7 +836,7 @@ impl Index {
     }
 
     /// Why item `drop` can't be merged into item `keep` now; `None`: it can.
-    fn merge_refusal(
+    pub(crate) fn merge_refusal(
         &self,
         keep: &str,
         drop: &str,
@@ -617,7 +919,7 @@ impl Index {
         let (mut merged, mut refused) = (Vec::new(), Vec::new());
         for d in drop {
             if who.role == "viewer" {
-                refused.push((d.clone(), "a viewer may not merge".into()));
+                refused.push((d.clone(), LIBRARY_VIEWER.into()));
                 continue;
             }
             if let Some(why) = self.merge_refusal(&keep, d, holder, confirm) {
@@ -643,9 +945,10 @@ impl Index {
         let from = self
             .full(&d.path)
             .ok_or("its indexed share is no longer indexed")?;
+        self.share_here(&d.path)?;
         let into = self.trash_dir_of(&d.path).join(drop);
-        std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
-        if let Err(e) = move_file(&from, &into.join(file_name(&d.path))) {
+        self.make_folder(&into).map_err(|x| x.to_string())?;
+        if let Err(e) = self.move_to_trash_dir(&from, &into.join(file_name(&d.path))) {
             let _ = std::fs::remove_dir(&into);
             return Err(e.to_string());
         }
@@ -667,26 +970,7 @@ impl Index {
         // the same role and SHA-256.
         let mut repointed = Vec::new();
         for (aid, role) in self.attachments_of(drop) {
-            let same = self
-                .items
-                .get(&aid)
-                .filter(|a| !a.unsettled)
-                .and_then(|a| a.sha256.clone())
-                .and_then(|sha| {
-                    self.attachments_of(keep)
-                        .into_iter()
-                        .find(|(kid, krole)| {
-                            *krole == role
-                                && self
-                                    .items
-                                    .get(kid)
-                                    .filter(|k| !k.unsettled)
-                                    .and_then(|k| k.sha256.as_ref())
-                                    == Some(&sha)
-                        })
-                        .map(|(kid, _)| kid)
-                });
-            if let Some(kid) = same
+            if let Some(kid) = self.twin_attachment(keep, &aid, &role)
                 && self
                     .items
                     .get(&aid)
@@ -724,6 +1008,19 @@ impl Index {
             },
         );
         Ok(())
+    }
+
+    /// The attachment of item `keep` with role `role` and the same SHA-256 as item `aid`.
+    pub(crate) fn twin_attachment(&self, keep: &str, aid: &str, role: &str) -> Option<String> {
+        let sha = |id: &str| {
+            let e = self.items.get(id).filter(|e| !e.unsettled)?;
+            e.sha256.clone()
+        };
+        let want = sha(aid)?;
+        self.attachments_of(keep)
+            .into_iter()
+            .find(|(kid, krole)| krole == role && sha(kid).as_ref() == Some(&want))
+            .map(|(kid, _)| kid)
     }
 
     /// What refers to item `drop` refers to item `keep` from now on: its places in sets,
@@ -833,10 +1130,22 @@ impl Index {
     /// only while the library may write there (refused while its write switch is off); one no
     /// longer indexed: into the library's own folder.
     pub(crate) fn put_back(&self, t: &Trashed) -> Result<String, String> {
+        let name = file_name(&t.entry.path);
+        let from = self.trashed_at(&t.entry.path, &t.entry.id).join(name);
+        let (at, folder) = self.back_to(t)?;
+        self.make_folder(&at).map_err(|x| x.to_string())?;
+        let to = self.free_path(&folder, &at, name);
+        self.move_file(&from, &at.join(file_name(&to)))
+            .map_err(|x| x.to_string())?;
+        let _ = std::fs::remove_dir(from.parent().unwrap_or(&from));
+        Ok(to)
+    }
+
+    /// The folder trashed item `t`'s file goes back into ([`put_back`](Self::put_back)): on
+    /// disk, and in the library.
+    pub(crate) fn back_to(&self, t: &Trashed) -> Result<(PathBuf, String), String> {
         let path = &t.entry.path;
-        let name = file_name(path);
         let folder = path.rsplit_once('/').map_or("", |(f, _)| f);
-        let from = self.trashed_at(path, &t.entry.id).join(name);
         let (base, prefix, folder) = match folder.strip_prefix('@') {
             Some(rest) => {
                 let (n, f) = rest.split_once('/').unwrap_or((rest, ""));
@@ -844,7 +1153,10 @@ impl Index {
                 // library's own folder behind the person's back. Its folder no longer
                 // indexed: the library's own folder is the one place left.)
                 match self.roots.get(n) {
-                    Some(r) if r.write => (r.path.clone(), format!("@{n}/"), f),
+                    Some(r) if r.write => {
+                        self.share_here(path)?;
+                        (r.path.clone(), format!("@{n}/"), f)
+                    }
                     Some(_) => {
                         return Err(index::READ_ONLY_SHARE.to_owned()
                             + ": turn it on to put the item back there");
@@ -854,13 +1166,10 @@ impl Index {
             }
             None => (self.dir.clone(), String::new(), folder),
         };
+        let lib = format!("{prefix}{folder}");
         let at = base.join(folder);
-        std::fs::create_dir_all(&at).map_err(|x| x.to_string())?;
-        let folder = format!("{prefix}{folder}");
-        let to = self.free_path(folder.trim_end_matches('/'), &at, name);
-        move_file(&from, &at.join(file_name(&to))).map_err(|x| x.to_string())?;
-        let _ = std::fs::remove_dir(from.parent().unwrap_or(&from));
-        Ok(to)
+        self.stays_in(&at).map_err(|e| e.to_string())?;
+        Ok((at, lib.trim_end_matches('/').to_owned()))
     }
 
     /// Entry `e` put back: attached to the item it was attached to, if that is still an

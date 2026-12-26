@@ -29,6 +29,7 @@ pub(super) fn worker(shared: Arc<Shared>, sender: Arc<Sender>, cfg: OutputConfig
         }));
         if r.is_err() {
             st.last = None;
+            st.last16 = None;
             crate::log::log(&format!(
                 "output {}: dropped a frame: conversion failed (internal error)",
                 cfg.name
@@ -84,15 +85,23 @@ pub(super) fn process(
     let (w, h) = (frame.width, frame.height);
     // 16-bit Y'CbCr: 4:2:2 (P216) or 4:2:0 (P016, sent as SHQ0).
     let precise16 = match &frame.pixels {
-        Pixels::P216(d) => Some((planes16(d, w, h, h), Fourcc::Shq2)),
-        Pixels::P016(d) => Some((planes16(d, w, h, h.div_ceil(2)), Fourcc::Shq0)),
+        Pixels::P216(d) => Some((d, Fourcc::Shq2)),
+        Pixels::P016(d) => Some((d, Fourcc::Shq0)),
         Pixels::Rgba { .. } => None,
     };
-    if let Some((precise, layout)) = precise16 {
+    if let Some((data, layout)) = precise16 {
         *shared.layout.lock_ok() = Some(layout);
-        let planes = Arc::new(precise.iter().map(crate::shq::Plane16::to_8bit).collect());
-        st.last = None;
-        st.content_id += 1;
+        if st.rests(sender, (w, h, layout)) && !st.is_last16(data, w, h, layout) {
+            shared.rested.fetch_add(1, Ordering::Relaxed);
+            let stamps = (timecode, frame.timestamp.unwrap_or_else(now_100ns));
+            sound_alone(sender, &format, frame.audio, stamps, clock);
+            return;
+        }
+        let (planes, precise, same) = st.precise_planes(data, w, h, layout);
+        st.made = Some((w, h, layout));
+        if same {
+            shared.repeated.fetch_add(1, Ordering::Relaxed);
+        }
         let (audio, sample_rate) = match frame.audio {
             Some(a) => (a.channels, a.sample_rate),
             None => (Vec::new(), 48_000),
@@ -109,7 +118,7 @@ pub(super) fn process(
             timestamp: frame.timestamp.unwrap_or_else(now_100ns),
             metadata: clock,
             content_id: Some(st.content_id),
-            precise: Some(Arc::new(precise)),
+            precise: Some(precise),
             ..Default::default()
         });
         return;
@@ -125,6 +134,7 @@ pub(super) fn process(
         unreachable!("16-bit pictures were sent above");
     };
     let (stride, alpha, bgr) = (*stride, *alpha, *bgr);
+    st.last16 = None;
     // Identical to the previous frame? Then reuse its planes and encoded payload.
     let same = st.last.as_ref().filter(|l| {
         l.width == w
@@ -138,6 +148,13 @@ pub(super) fn process(
     let planes = if let Some(l) = same {
         shared.repeated.fetch_add(1, Ordering::Relaxed);
         l.planes.clone()
+    } else if st.rests(sender, (w, h, fourcc)) {
+        // Nothing takes it: not converted (it was, every picture, for nobody).
+        *shared.layout.lock_ok() = Some(fourcc);
+        shared.rested.fetch_add(1, Ordering::Relaxed);
+        let stamps = (timecode, frame.timestamp.unwrap_or_else(now_100ns));
+        sound_alone(sender, &format, frame.audio, stamps, clock);
+        return;
     } else {
         st.content_id += 1;
         // (A screen's BGRx as it is: the converter's red and blue weights swapped.)
@@ -161,6 +178,7 @@ pub(super) fn process(
         if let Some(planes) = last.and_then(|l| Arc::try_unwrap(l.planes).ok()) {
             planes.into_iter().for_each(Plane::recycle);
         }
+        st.made = Some((w, h, fourcc));
         p
     };
     *shared.layout.lock_ok() = Some(fourcc);
@@ -182,6 +200,83 @@ pub(super) fn process(
         content_id: Some(st.content_id),
         ..Default::default()
     });
+}
+
+/// The sound of a picture that isn't sent, stamped as it (timecode, timestamp).
+fn sound_alone(
+    sender: &Sender,
+    format: &LiveFormat,
+    audio: Option<AudioBlock>,
+    (timecode, timestamp): (i64, i64),
+    clock: Option<String>,
+) {
+    if let Some(a) = audio {
+        sender.send(MediaFrame {
+            fourcc: format.fourcc(),
+            frame_rate: format.frame_rate,
+            audio: a.channels,
+            sample_rate: a.sample_rate,
+            timecode,
+            timestamp,
+            metadata: clock,
+            ..Default::default()
+        });
+    }
+}
+
+impl WorkerState {
+    /// Whether a new picture of this `shape` needn't be made planar: nothing takes pictures,
+    /// nor is a connection about to, and one of this shape was made (the first always is).
+    fn rests(&self, sender: &Sender, shape: (usize, usize, Fourcc)) -> bool {
+        self.made == Some(shape) && !sender.pictures_awaited()
+    }
+
+    /// Whether this 16-bit picture is the one last made planar.
+    fn is_last16(&self, data: &Arc<[u16]>, w: usize, h: usize, layout: Fourcc) -> bool {
+        self.last16.as_ref().is_some_and(|l| {
+            l.width == w
+                && l.height == h
+                && l.layout == layout
+                && (Arc::ptr_eq(&l.data, data) || *l.data == **data)
+        })
+    }
+
+    /// A 16-bit picture's planes at 8 bits and at 16, and whether it is the one sent
+    /// before: its planes and its content id then stay, so it isn't encoded again. (Every
+    /// one was taken as new, a still picture encoded at the full rate.)
+    #[allow(clippy::type_complexity)]
+    fn precise_planes(
+        &mut self,
+        data: &Arc<[u16]>,
+        w: usize,
+        h: usize,
+        layout: Fourcc,
+    ) -> (Arc<Vec<Plane>>, Arc<Vec<crate::shq::Plane16>>, bool) {
+        self.last = None;
+        if self.is_last16(data, w, h, layout)
+            && let Some(l) = &self.last16
+        {
+            return (l.planes.clone(), l.precise.clone(), true);
+        }
+        self.content_id += 1;
+        let chroma_rows = if layout == Fourcc::Shq0 {
+            h.div_ceil(2)
+        } else {
+            h
+        };
+        let precise = Arc::new(planes16(data, w, h, chroma_rows));
+        let planes: Arc<Vec<Plane>> =
+            Arc::new(precise.iter().map(crate::shq::Plane16::to_8bit).collect());
+        self.last16 = Some(Last16 {
+            data: data.clone(),
+            width: w,
+            height: h,
+            layout,
+            planes: planes.clone(),
+            precise: precise.clone(),
+        });
+        (planes, precise, false)
+    }
 }
 
 /// Updates an output's monitor properties once a second (§E.5.1) until it stops.
@@ -295,4 +390,34 @@ pub(super) fn check_audio(a: &AudioBlock) -> Result<(), SendError> {
         None
     };
     bad.map_or(Ok(()), |m| Err(SendError::BadAudio(m)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 16-bit picture sent again, as the same buffer or as an equal one, keeps its planes
+    /// and its content id; another picture, layout or size gets a new one.
+    #[test]
+    fn a_repeated_16_bit_picture_keeps_its_id() {
+        let mut st = WorkerState::default();
+        let picture = |v: u16| -> Arc<[u16]> { vec![v; 4 * 2 * 2].into() };
+        let a = picture(100 << 8);
+        let (planes, precise, same) = st.precise_planes(&a, 4, 2, Fourcc::Shq2);
+        assert!(!same);
+        assert_eq!((planes.len(), precise.len(), st.content_id), (3, 3, 1));
+        for again in [a.clone(), picture(100 << 8)] {
+            let (p8, p16, same) = st.precise_planes(&again, 4, 2, Fourcc::Shq2);
+            assert!(same);
+            assert!(Arc::ptr_eq(&p8, &planes) && Arc::ptr_eq(&p16, &precise));
+            assert_eq!(st.content_id, 1);
+        }
+        // (The low byte counts: it is sent.)
+        let b = picture((100 << 8) + 1);
+        assert!(!st.precise_planes(&b, 4, 2, Fourcc::Shq2).2);
+        assert_eq!(st.content_id, 2);
+        assert!(!st.precise_planes(&b, 4, 2, Fourcc::Shq0).2);
+        assert!(!st.precise_planes(&b, 2, 4, Fourcc::Shq0).2);
+        assert_eq!(st.content_id, 4);
+    }
 }

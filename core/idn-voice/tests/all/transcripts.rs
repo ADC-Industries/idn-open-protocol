@@ -1475,7 +1475,7 @@ async fn filters_are_read_as_strictly_as_each_call_does() {
     // The export: a channel's number as a number too, fields it doesn't know passed by.
     let export = format!("{recordings}/export");
     for (more, status) in [
-        (json!({"channel": 1, "other": 1}), 200),
+        (json!({"channel": 1, "other": 1}), 422),
         (json!({"channel": "1"}), 200),
         (json!({"channel": null}), 200),
         (json!({"channel": 2}), 404),

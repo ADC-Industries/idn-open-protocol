@@ -6,6 +6,9 @@
 //! - Its **inputs** are a routable receiver of the same name on this machine's IDN Node:
 //!   whatever the matrix routes to it plays there, each transmitter through its own lane
 //!   (buffer and drift correction), by site time where the site clock runs.
+//! - Both wait for the **Node**: while it doesn't answer the program runs, its inputs silent
+//!   and its outputs not on the network, never unencrypted. With `IDN_NODE=off` there is
+//!   none to wait for: outputs only, unencrypted.
 //! - Its **clock** is this machine's: a thread of its own calls the program's
 //!   `bufferSwitch` every buffer and sends the outputs the moment the program has written
 //!   them.
@@ -120,16 +123,146 @@ impl Config {
 /// samples since start, nanoseconds of this machine's clock).
 pub type Switch = unsafe extern "C" fn(*mut c_void, i32, u64, u64);
 
-/// The network side, made at `init`.
+/// The network side, made at `init`: joined there, or by the thread that waits for the
+/// Node ([`Driver::init_later`]), which shares it.
+#[derive(Clone)]
 struct Net {
-    _publisher: Publisher,
-    out: Option<Output>,
-    _router: Option<Router>,
+    /// The program's outputs, taken by the sender for each block: none until joined.
+    out: Arc<Mutex<Option<Output>>>,
+    /// The driver's `out_addr` and `target_ms`.
+    out_addr: Arc<Mutex<Option<(String, u16)>>>,
+    target_ms: Arc<AtomicU32>,
+    /// None until joined.
+    joined: Arc<Mutex<Option<Joined>>>,
     /// What the router feeds (at the rate chosen), shared with its callback.
     input: Arc<Mutex<Arc<Mixer>>>,
     lanes: Arc<Mutex<RoutedLanes>>,
     /// The desk on this machine the driver's clock follows (roadmap R.26).
     desk: Arc<DeskClock>,
+}
+
+/// What a joined driver keeps on the network besides its output.
+struct Joined {
+    _publisher: Publisher,
+    _router: Option<Router>,
+}
+
+impl Net {
+    /// The output and, with a Node, the routable receiver, for a driver set up as `c`; what
+    /// the program runs already takes them from then on. `Ok(false)`: `ends` was set
+    /// meanwhile (the driver closed), and nothing of it stays on the network.
+    fn join(
+        &self,
+        c: &Config,
+        node: Option<Arc<Node>>,
+        mdns: Option<bool>,
+        ends: &AtomicBool,
+    ) -> Result<bool, String> {
+        let publisher = Publisher::new(PublisherConfig {
+            secure: node.as_ref().map(|n| n.secure_config()),
+            mdns,
+            ..Default::default()
+        })
+        .map_err(|e| format!("IDN: {e}"))?;
+        let out = (c.outputs > 0)
+            .then(|| {
+                Output::new(
+                    &publisher,
+                    OutputConfig {
+                        audio_labels: (1..=c.outputs).map(|i| format!("Out {i}")).collect(),
+                        ..OutputConfig::new(&c.name)
+                    },
+                )
+            })
+            .transpose()
+            .map_err(|e| format!("IDN output: {e}"))?;
+        let (input, lanes, desk) = (&self.input, &self.lanes, &self.desk);
+        let router = match (&node, c.inputs) {
+            (Some(n), k) if k > 0 => {
+                let labels: Vec<String> = (1..=k).map(|i| format!("In {i}")).collect();
+                let rx = Arc::new(
+                    AudioReceiver::register_as(
+                        n,
+                        &c.name,
+                        k,
+                        &labels,
+                        idn_open_protocol::node::routing::ReceiverKind::AsioDriver,
+                    )
+                    .map_err(|e| format!("IDN inputs: {e}"))?,
+                );
+                // Each route's lane lock to the Node, for its status and the Site Manager's.
+                RoutedLanes::report_to(lanes, &rx);
+                let (input, lanes2, latency) = (input.clone(), lanes.clone(), c.latency_ms);
+                let (desk2, target2) = (desk.clone(), self.target_ms.clone());
+                Some(
+                    Router::start(n.clone(), rx, RouterConfig::default(), move |ev| {
+                        match ev {
+                            RouterEvent::Block(b) => {
+                                let mut l = lanes2.lock_ok();
+                                // Its own, unless the site sets the receiver's (§A.12).
+                                let want = b.latency_ms.unwrap_or(latency);
+                                // The desk on this machine shares the program's clock (R.26):
+                                // its sound needs only a buffer and a block of room.
+                                // (Made at the driver's own latency all the same: a lane's
+                                // first block is taken to the desk's right after.)
+                                let near = desk2.want_ms.load(Ordering::Relaxed);
+                                let held = if b.audio.via == "machine"
+                                    && near > 0
+                                    && b.latency_ms.is_none()
+                                {
+                                    want.min(near)
+                                } else {
+                                    want
+                                };
+                                l.play(&b, Follow::Held(held), || {
+                                    Some(input.lock_ok().lane(&LaneConfig {
+                                        latency_ms: want,
+                                        max_correction_ppm: 1000.0,
+                                        ..Default::default()
+                                    }))
+                                });
+                                // A transmitter on this machine (shared memory): the desk,
+                                // whose clock the program's buffers follow.
+                                if b.audio.via == "machine" {
+                                    desk2.arrived(
+                                        b.tx,
+                                        b.audio.channels.first().map_or(0, Vec::len),
+                                        b.audio.header.sample_rate,
+                                    );
+                                }
+                                target2.store(l.target_ms(), Ordering::Relaxed);
+                            }
+                            RouterEvent::Gone(tx) => {
+                                let mut l = lanes2.lock_ok();
+                                l.gone(tx);
+                                target2.store(l.target_ms(), Ordering::Relaxed);
+                                drop(l);
+                                desk2.gone(tx);
+                            }
+                            // Identify (not announced: this router leaves `identify` off) and later events.
+                            _ => {}
+                        }
+                    })
+                    .map_err(|e| format!("IDN inputs: {e}"))?,
+                )
+            }
+            _ => None,
+        };
+        // (Looked at under the lock `Driver::end_wait` sets it under: a driver closed before
+        // this keeps nothing, one closed after it lets go of all this itself.)
+        let mut addr = self.out_addr.lock_ok();
+        if ends.load(Ordering::Relaxed) {
+            drop(addr);
+            return Ok(false);
+        }
+        *addr = out.as_ref().map(|o| (o.name().to_owned(), o.port()));
+        *self.out.lock_ok() = out;
+        *self.joined.lock_ok() = Some(Joined {
+            _publisher: publisher,
+            _router: router,
+        });
+        Ok(true)
+    }
 }
 
 /// The sound of one transmitter on this machine (through shared memory: the desk) as it
@@ -323,14 +456,16 @@ pub struct Driver {
     error: Mutex<String>,
     buffers: Arc<Mutex<Option<Buffers>>>,
     clock: Mutex<Option<Clock>>,
-    /// The thread sending the outputs (it hands the output back when it ends).
-    sender: Mutex<Option<std::thread::JoinHandle<Option<Output>>>>,
+    /// The thread sending the outputs.
+    sender: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Ends the thread that waits for the Node, when set.
+    wait_ends: Mutex<Option<Arc<AtomicBool>>>,
     /// Frames a half, while there are buffers (read without their lock: a program may ask
     /// for the latency from inside its callback).
     frames: AtomicU32,
-    /// The output's name and port on the network (kept: the output itself moves to the
-    /// sender while running).
-    out_addr: Mutex<Option<(String, u16)>>,
+    /// The output's name and port on the network (kept: the sender holds the output while it
+    /// sends a block).
+    out_addr: Arc<Mutex<Option<(String, u16)>>>,
     /// Samples since start and the time of the last buffer (ns since `epoch`).
     position: Arc<Position>,
     /// The last clock's number (its thread's `ON_CLOCK`), kept until its sender is joined.
@@ -359,8 +494,9 @@ impl Driver {
             buffers: Arc::default(),
             clock: Mutex::new(None),
             sender: Mutex::new(None),
+            wait_ends: Mutex::new(None),
             frames: AtomicU32::new(BUFFER.2),
-            out_addr: Mutex::new(None),
+            out_addr: Arc::default(),
             position: Arc::default(),
             clock_id: AtomicU64::new(0),
             target_ms: Arc::default(),
@@ -371,116 +507,97 @@ impl Driver {
     }
 
     /// Joins the network: the output (always) and the routable receiver (with the Node).
-    /// `node`: the machine's Node, if it runs.
+    /// `node`: the machine's Node; `None`: without one, the output unencrypted.
     pub fn init(&self, node: Option<Arc<Node>>, mdns: Option<bool>) -> Result<(), String> {
-        let c = &self.config;
-        let publisher = Publisher::new(PublisherConfig {
-            secure: node.as_ref().map(|n| n.secure_config()),
-            mdns,
-            ..Default::default()
-        })
-        .map_err(|e| format!("IDN: {e}"))?;
-        let out = (c.outputs > 0)
-            .then(|| {
-                Output::new(
-                    &publisher,
-                    OutputConfig {
-                        audio_labels: (1..=c.outputs).map(|i| format!("Out {i}")).collect(),
-                        ..OutputConfig::new(&c.name)
-                    },
-                )
-            })
-            .transpose()
-            .map_err(|e| format!("IDN output: {e}"))?;
-        let input = Arc::new(Mutex::new(Mixer::new(
-            self.rate(),
-            c.inputs.max(1),
-            &c.name,
-        )));
-        let lanes: Arc<Mutex<RoutedLanes>> = Arc::default();
-        let desk: Arc<DeskClock> = Arc::default();
-        let target_ms = self.target_ms.clone();
-        let router = match (&node, c.inputs) {
-            (Some(n), k) if k > 0 => {
-                let labels: Vec<String> = (1..=k).map(|i| format!("In {i}")).collect();
-                let rx = Arc::new(
-                    AudioReceiver::register_as(
-                        n,
-                        &c.name,
-                        k,
-                        &labels,
-                        idn_open_protocol::node::routing::ReceiverKind::AsioDriver,
-                    )
-                    .map_err(|e| format!("IDN inputs: {e}"))?,
-                );
-                // Each route's lane lock to the Node, for its status and the Site Manager's.
-                RoutedLanes::report_to(&lanes, &rx);
-                let (input, lanes2, latency) = (input.clone(), lanes.clone(), c.latency_ms);
-                let (desk2, target2) = (desk.clone(), target_ms.clone());
-                Some(
-                    Router::start(n.clone(), rx, RouterConfig::default(), move |ev| {
-                        match ev {
-                            RouterEvent::Block(b) => {
-                                let mut l = lanes2.lock_ok();
-                                // Its own, unless the site sets the receiver's (§A.12).
-                                let want = b.latency_ms.unwrap_or(latency);
-                                // The desk on this machine shares the program's clock (R.26):
-                                // its sound needs only a buffer and a block of room.
-                                // (Made at the driver's own latency all the same: a lane's
-                                // first block is taken to the desk's right after.)
-                                let near = desk2.want_ms.load(Ordering::Relaxed);
-                                let held = if b.audio.via == "machine"
-                                    && near > 0
-                                    && b.latency_ms.is_none()
-                                {
-                                    want.min(near)
-                                } else {
-                                    want
-                                };
-                                l.play(&b, Follow::Held(held), || {
-                                    Some(input.lock_ok().lane(&LaneConfig {
-                                        latency_ms: want,
-                                        max_correction_ppm: 1000.0,
-                                        ..Default::default()
-                                    }))
-                                });
-                                // A transmitter on this machine (shared memory): the desk,
-                                // whose clock the program's buffers follow.
-                                if b.audio.via == "machine" {
-                                    desk2.arrived(
-                                        b.tx,
-                                        b.audio.channels.first().map_or(0, Vec::len),
-                                        b.audio.header.sample_rate,
-                                    );
-                                }
-                                target2.store(l.target_ms(), Ordering::Relaxed);
-                            }
-                            RouterEvent::Gone(tx) => {
-                                let mut l = lanes2.lock_ok();
-                                l.gone(tx);
-                                target2.store(l.target_ms(), Ordering::Relaxed);
-                                drop(l);
-                                desk2.gone(tx);
-                            }
-                            // Identify (not announced: this router leaves `identify` off) and later events.
-                            _ => {}
-                        }
-                    })
-                    .map_err(|e| format!("IDN inputs: {e}"))?,
-                )
-            }
-            _ => None,
-        };
-        *self.out_addr.lock_ok() = out.as_ref().map(|o| (o.name().to_owned(), o.port()));
-        *self.net.lock_ok() = Some(Net {
-            _publisher: publisher,
-            out,
-            _router: router,
-            input,
-            lanes,
-            desk,
-        });
+        self.end_wait();
+        let net = self.new_net();
+        net.join(&self.config, node, mdns, &AtomicBool::new(false))?;
+        *self.net.lock_ok() = Some(net);
         Ok(())
+    }
+
+    /// As [`init`](Self::init) for a machine whose Node doesn't answer yet: returns at once,
+    /// and joins when `ask`, on a thread of its own, gives the Node (`None`: given up, as when
+    /// the flag it is handed is set, at the driver's end). Until then the program's clock
+    /// runs, its inputs are silent and nothing of its outputs is on the network.
+    pub fn init_later(
+        &self,
+        mdns: Option<bool>,
+        ask: impl Fn(&AtomicBool) -> Option<Arc<Node>> + Send + 'static,
+    ) -> Result<(), String> {
+        /// Between two tries to join through a Node that answers.
+        const AGAIN: Duration = Duration::from_secs(5);
+        self.end_wait();
+        let (net, config) = (self.new_net(), self.config.clone());
+        *self.net.lock_ok() = Some(net.clone());
+        let ends = Arc::new(AtomicBool::new(false));
+        *self.wait_ends.lock_ok() = Some(ends.clone());
+        std::thread::Builder::new()
+            .name("idn-asio-node".into())
+            .spawn(move || {
+                let mut said = String::new();
+                while let Some(node) = ask(&ends) {
+                    // (The Node may have answered just as the driver was closed.)
+                    if ends.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match net.join(&config, Some(node), mdns, &ends) {
+                        Ok(false) => return,
+                        Ok(true) => {
+                            idn_open_protocol::log::log(
+                                "idn-asio: the IDN Node answers now: on the network",
+                            );
+                            return;
+                        }
+                        Err(e) if e != said => {
+                            idn_open_protocol::log::log(&format!("idn-asio: {e}; trying again"));
+                            said = e;
+                        }
+                        Err(_) => {}
+                    }
+                    if !idn_open_protocol::audio::pace::sleep_unless_stopped(AGAIN, &ends) {
+                        return;
+                    }
+                }
+            })
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether it waits for the machine's Node, with nothing on the network meanwhile
+    /// ([`init_later`](Self::init_later)).
+    pub fn waiting_for_node(&self) -> bool {
+        let net = self.net.lock_ok();
+        net.as_ref().is_some_and(|n| n.joined.lock_ok().is_none())
+    }
+
+    /// The thread that waits for the Node, if any, ends by itself soon (never waited for: a
+    /// host may be in its callback).
+    fn end_wait(&self) {
+        let waits = self.wait_ends.lock_ok().take();
+        if let Some(ends) = waits {
+            // (Not between a join's look at it and what the join keeps: `Net::join`.)
+            let _addr = self.out_addr.lock_ok();
+            ends.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The network side, not joined yet.
+    fn new_net(&self) -> Net {
+        let c = &self.config;
+        Net {
+            out: Arc::default(),
+            out_addr: self.out_addr.clone(),
+            target_ms: self.target_ms.clone(),
+            joined: Arc::default(),
+            input: Arc::new(Mutex::new(Mixer::new(
+                self.rate(),
+                c.inputs.max(1),
+                &c.name,
+            ))),
+            lanes: Arc::default(),
+            desk: Arc::default(),
+        }
     }
 
     pub fn rate(&self) -> u32 {
@@ -597,7 +714,7 @@ impl Driver {
         if self.running() {
             return Ok(());
         }
-        // A sender left by a stop from inside the callback: its output back first.
+        // A sender left by a stop from inside the callback: ended first.
         if self.sender.lock_ok().is_some() {
             self.stop_locked();
         }
@@ -640,9 +757,12 @@ impl Driver {
         for _ in 0..blocks {
             let _ = spare_tx.try_send((0..outputs).map(|_| Vec::with_capacity(frames)).collect());
         }
-        // The output handed over once the sender runs (a sender that didn't start kept
-        // it, and every later start had none).
-        let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Option<Output>>(1);
+        // The output, where it stays: one there only later (the Node answered while the
+        // program ran) is sent to from the next block on.
+        let out = {
+            let net = self.net.lock_ok();
+            net.as_ref().map(|n| n.out.clone()).unwrap_or_default()
+        };
         // The buffers of blocks sent, back from the network when it has sent them, for the
         // clock's next blocks (room for the blocks in hand and those receivers still hold;
         // shared sound buffers).
@@ -654,9 +774,12 @@ impl Driver {
         let sender = std::thread::Builder::new()
             .name("idn-asio-send".into())
             .spawn(move || {
-                let out = out_rx.recv().ok().flatten();
+                // As urgent as the clock that hands it the blocks: held off by a busy
+                // program, its blocks reached the receivers late. (It waits for each.)
+                idn_common::rt::audio_this_thread_quick();
                 while let Ok((sample_rate, b, due_mono)) = rx.recv() {
-                    let Some(o) = &out else {
+                    let held = out.lock_ok();
+                    let Some(o) = held.as_ref() else {
                         let _ = spare_tx.try_send(b);
                         continue;
                     };
@@ -678,10 +801,8 @@ impl Driver {
                         o.send_audio(block, opts)
                     }));
                 }
-                out
             })
             .map_err(|e| e.to_string())?;
-        let _ = out_tx.send(self.net.lock_ok().as_mut().and_then(|n| n.out.take()));
         let ctx = ctx as usize;
         let stop2 = stop.clone();
         let id = CLOCKS.fetch_add(1, Ordering::Relaxed);
@@ -695,7 +816,12 @@ impl Driver {
             .name("idn-asio-clock".into())
             .spawn(move || {
                 ON_CLOCK.with(|c| c.set(id));
-                raise_priority();
+                // Above the program's own threads: it is the program's sound card. (The way
+                // that never waits, and never through RealtimeKit: its limit on work
+                // without a pause is the whole process's, and the program's own work runs
+                // here.)
+                idn_common::rt::audio_this_thread_quick();
+                let mut pause = idn_common::pause::Pause::new();
                 // Started again after a panic in the driver's own work (the program's
                 // callback can't unwind into here: a panic there ends the host anyway).
                 let beat = idn_common::heartbeat::Heartbeat::new();
@@ -744,6 +870,8 @@ impl Driver {
                         };
                         while !stop2.load(Ordering::Relaxed) {
                             beat.beat();
+                            // (Buffers behind their time run with no sleep between.)
+                            pause.turn();
                             // In 64 bits: `period * k as u32` wrapped after 2³² buffers (33 days
                             // of 32-frame buffers), and the clock then spun without a buffer.
                             let due_mono = pacer.due(k);
@@ -834,12 +962,8 @@ impl Driver {
             Ok(t) => t,
             Err(e) => {
                 self.clock.lock_ok().take();
-                // (Its channel went with the closure: the sender ends, the output back.)
-                if let Ok(out) = sender.join()
-                    && let Some(n) = self.net.lock_ok().as_mut()
-                {
-                    n.out = out;
-                }
+                // (Its channel went with the closure: the sender ends.)
+                let _ = sender.join();
                 return Err(e.to_string());
             }
         };
@@ -892,13 +1016,10 @@ impl Driver {
         if self.on_my_clock() {
             return;
         }
-        // The output back from the sender thread, for the next start.
+        // The sender done with the output, before the next start.
         let sender = self.sender.lock_ok().take();
-        if let Some(s) = sender
-            && let Ok(out) = s.join()
-            && let Some(n) = self.net.lock_ok().as_mut()
-        {
-            n.out = out;
+        if let Some(s) = sender {
+            let _ = s.join();
         }
     }
 
@@ -922,19 +1043,8 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
+        self.end_wait();
         self.stop();
-    }
-}
-
-/// The clock thread above the program's own threads (it is the program's sound card).
-fn raise_priority() {
-    #[cfg(windows)]
-    // SAFETY: the current thread's pseudo-handle; no other preconditions.
-    unsafe {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-        };
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     }
 }
 
@@ -1031,20 +1141,33 @@ pub unsafe extern "C" fn idn_asio_free(p: *mut c_void) {
     }
 }
 
-/// 1 when ready; else 0, with the reason in `idn_asio_error`.
+/// 1 when ready, also while the machine's Node doesn't answer yet (nothing is on the
+/// network until it does); else 0, with the reason in `idn_asio_error`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idn_asio_init(p: *mut c_void) -> i32 {
     // SAFETY: the module's contract (`p` from `idn_asio_new`, not freed).
     guarded(unsafe { dr(p) }, |drv| {
-        let node = Node::connect(&format!("idn-asio ({})", drv.config.name))
-            .ok()
-            .map(Arc::new);
-        if node.is_none() {
+        let app = format!("idn-asio ({})", drv.config.name);
+        if idn_open_protocol::node::endpoints().is_empty() {
             idn_open_protocol::log::log(
-                "idn-asio: no IDN Node: outputs only, no inputs from the routing matrix",
+                "idn-asio: the IDN Node is turned off: outputs only, unencrypted, no inputs from the routing matrix",
             );
+            return drv.init(None, None);
         }
-        drv.init(node, None)
+        match Node::connect(&app) {
+            Ok(n) => drv.init(Some(Arc::new(n)), None),
+            // Never unencrypted because the Node is late: joined once it answers, asked on a
+            // thread of its own, and the host goes on meanwhile.
+            Err(e) => {
+                idn_open_protocol::log::log(&format!(
+                    "idn-asio: waiting for the IDN Node, nothing is sent until it answers ({e}); IDN_NODE=off in the program's environment: without it, unencrypted"
+                ));
+                drv.init_later(None, move |ends: &AtomicBool| {
+                    let ended = || ends.load(Ordering::Relaxed);
+                    idn_open_protocol::cli::node_to_send_with(&app, |_| {}, ended).map(Arc::new)
+                })
+            }
+        }
     })
 }
 
@@ -1329,5 +1452,97 @@ mod position_tests {
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::*;
+    use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+
+    unsafe extern "C" fn silent(_ctx: *mut c_void, _half: i32, _samples: u64, _ns: u64) {}
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Without its Node the driver runs the program with nothing on the network; joined
+    /// while the program runs, its sound goes out. The wait ends with the driver.
+    #[test]
+    fn nothing_is_on_the_network_until_the_node_answers() {
+        let d = Driver::new(Config {
+            name: "ASIO waits".into(),
+            inputs: 2,
+            outputs: 2,
+            latency_ms: 10,
+        });
+        let over = Arc::new(AtomicBool::new(false));
+        let over2 = over.clone();
+        d.init_later(Some(false), move |ends: &AtomicBool| {
+            while !ends.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            over2.store(true, Ordering::Relaxed);
+            None
+        })
+        .unwrap();
+        d.create_buffers(256).unwrap();
+        d.start(silent, std::ptr::null_mut()).unwrap();
+        until("the program's clock runs", || d.position().0 > 0);
+        assert!(d.waiting_for_node() && d.output().is_none());
+        assert!(d.net.lock_ok().as_ref().unwrap().out.lock_ok().is_none());
+
+        // (Joined as the waiting thread does, here without a Node.)
+        let net = d.net.lock_ok().clone().unwrap();
+        let open = AtomicBool::new(false);
+        assert!(net.join(&d.config, None, Some(false), &open).unwrap());
+        assert!(!d.waiting_for_node());
+        let (_, port) = d.output().unwrap();
+        let input = Input::open(InputConfig::new(&format!("127.0.0.1:{port}"))).unwrap();
+        until("its sound goes out", || {
+            matches!(
+                input.recv(Duration::from_millis(100)),
+                Some(InputEvent::Audio(_))
+            )
+        });
+        assert!(!over.load(Ordering::Relaxed));
+        drop(net);
+        drop(d);
+        until("the wait ends with the driver", || {
+            over.load(Ordering::Relaxed)
+        });
+    }
+
+    /// A driver closed while its thread joins keeps nothing on the network.
+    #[test]
+    fn a_join_after_the_end_keeps_nothing() {
+        let d = Driver::new(Config {
+            name: "ASIO closed".into(),
+            inputs: 0,
+            outputs: 2,
+            latency_ms: 10,
+        });
+        let net = d.new_net();
+        let ended = AtomicBool::new(true);
+        assert!(!net.join(&d.config, None, Some(false), &ended).unwrap());
+        assert!(net.out.lock_ok().is_none() && net.joined.lock_ok().is_none());
+        assert!(d.output().is_none());
+    }
+
+    /// Told to do without a Node, its output is there at once.
+    #[test]
+    fn without_a_node_the_output_is_there_at_once() {
+        let d = Driver::new(Config {
+            name: "ASIO alone".into(),
+            inputs: 0,
+            outputs: 2,
+            latency_ms: 10,
+        });
+        d.init(None, Some(false)).unwrap();
+        assert!(!d.waiting_for_node() && d.output().is_some());
     }
 }

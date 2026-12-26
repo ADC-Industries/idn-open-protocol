@@ -100,6 +100,73 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
+/// In the state folder, how many syncs that changed something it has seen; the database
+/// keeps the same number (`meta`, [`NUMBER_META`]). The folder's is raised first, so a
+/// folder whose number is the lower one is an older copy of it (a volume's old copy put
+/// back, another volume used before). In no copy of the folder, by its name.
+const NUMBER_FILE: &str = "store-files-number.tmp";
+const NUMBER_META: &str = "files_number";
+/// The folder an older folder's own files are set aside in, before the time. In no copy.
+const OLD_FILES: &str = "old-files.bad-";
+
+/// The number `dir` keeps; `None`: none (or nothing readable as one). One that can't be read
+/// now is an error: which of the two is newer isn't guessed.
+fn number_of(dir: &Path) -> io::Result<Option<u64>> {
+    let path = dir.join(NUMBER_FILE);
+    match std::fs::read(&path) {
+        Ok(b) => Ok(String::from_utf8(b)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
+
+/// The number the database keeps.
+fn number_kept(p: &Pg) -> io::Result<Option<u64>> {
+    Ok(p.meta_get(NUMBER_META)?.and_then(|t| t.parse().ok()))
+}
+
+/// Whether the folder with number `here` is older than the database with `kept`. A folder
+/// with none is a new volume, or one from before the numbers: not known to be.
+fn is_older(here: Option<u64>, kept: Option<u64>) -> bool {
+    matches!((here, kept), (Some(h), Some(k)) if h < k)
+}
+
+/// Raises both numbers after a sync that changed something: the folder's first, so one cut
+/// off between the two never makes this folder look old.
+fn raise_number(p: &Pg, dir: &Path) -> io::Result<()> {
+    let next = number_of(dir)?.max(number_kept(p)?).unwrap_or(0) + 1;
+    idn_common::fsutil::write(dir.join(NUMBER_FILE), next.to_string())?;
+    p.meta_set(NUMBER_META, &next.to_string())
+}
+
+/// The folder is as the database is now: its number is the database's, when it had a lower
+/// one or none.
+fn take_number(p: &Pg, dir: &Path) -> io::Result<()> {
+    let kept = number_kept(p)?;
+    if kept > number_of(dir)?
+        && let Some(n) = kept
+    {
+        idn_common::fsutil::write(dir.join(NUMBER_FILE), n.to_string())?;
+    }
+    Ok(())
+}
+
+/// Moves `rel` out of the state folder into its folder `aside`.
+fn set_aside(dir: &Path, aside: &str, rel: &str) -> io::Result<()> {
+    let to = dir.join(aside).join(rel);
+    if let Some(parent) = to.parent() {
+        // (It may hold keys.)
+        idn_common::fsutil::private_dir(&dir.join(aside))?;
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::rename(dir.join(rel), &to) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
 /// The first bytes of a file's data sealed under a key.
 const SEALED: &[u8; 8] = b"IDNSEAL1";
 /// A sealed row's bytes before the sealed data: [`SEALED`], then the nonce.
@@ -201,13 +268,62 @@ fn kept(key: Option<&Sealer>, rel: &str, data: Vec<u8>) -> io::Result<Vec<u8>> {
     }
 }
 
+/// In the state folder once its rows are sealed: which key they are sealed under (as
+/// [`SEAL_META`] names it). The database's own mark is only as good as who can write there:
+/// with it taken out, rows written in the clear were taken as good and sealed. In no copy of
+/// the folder, by its name.
+const SEAL_FILE: &str = "store-files-sealed.tmp";
+
+/// The key the folder's rows were last sealed under ([`SEAL_FILE`]), if they were.
+fn sealed_before(dir: &Path) -> io::Result<Option<String>> {
+    let path = dir.join(SEAL_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(t) => Ok(Some(t.trim().to_owned()).filter(|t| !t.is_empty())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
+
+/// The folder knows its rows are sealed under `check` ("": not sealed) from now on.
+fn note_sealed(dir: &Path, check: &str) -> io::Result<()> {
+    if sealed_before(dir)?.as_deref().unwrap_or("") == check {
+        return Ok(());
+    }
+    if check.is_empty() {
+        return std::fs::remove_file(dir.join(SEAL_FILE));
+    }
+    idn_common::fsutil::write(dir.join(SEAL_FILE), check)
+}
+
 /// The key every row is sealed under, when [`SEAL_META`] agrees with the key given;
 /// else the rows are brought to it first (sealed, sealed under the new key, or opened),
-/// one row at a time, the way marked so one cut off partway is taken up again.
-fn seal_as_asked(p: &Pg) -> io::Result<()> {
+/// one row at a time, the way marked so one cut off partway is taken up again. Rows that may
+/// be unsealed by that mark, in a folder that knows they are sealed ([`SEAL_FILE`]), are
+/// refused, unless the application says they are to be sealed again.
+fn seal_as_asked(p: &Pg, dir: &Path) -> io::Result<()> {
     let (key, old) = p.files_keys();
     let want = key.map_or("", |k| k.check.as_str());
     let have = p.meta_get(SEAL_META)?.unwrap_or_default();
+    if have == want && !want.is_empty() {
+        return note_sealed(dir, want);
+    }
+    if want.is_empty() && old.is_some() {
+        // (Asked to be unsealed: rows in the clear are right from here on, also when this is
+        // cut off partway.)
+        note_sealed(dir, "")?;
+    } else if have.split('+').any(str::is_empty)
+        && !p.files_seal_again()
+        && sealed_before(dir)?.is_some()
+        && !listed(p)?.is_empty()
+    {
+        return Err(idn_common::err::invalid_data(format!(
+            "store: the state folder's files in the database were sealed and are no longer \
+             marked so: rows in it may be someone else's. If the database was put back from \
+             before the sealing, say so (PgConfig::files_seal_again) or remove {SEAL_FILE} \
+             from {}",
+            dir.display()
+        )));
+    }
     if have == want {
         return Ok(());
     }
@@ -295,6 +411,7 @@ fn seal_as_asked(p: &Pg) -> io::Result<()> {
         ));
     } else {
         p.meta_set(SEAL_META, want)?;
+        note_sealed(dir, want)?;
         p.log(&format!(
             "store: the state folder's files in Postgres sealed under the key given ({n})"
         ));
@@ -447,6 +564,17 @@ fn mode_of(_: &std::fs::Metadata) -> i32 {
     0o644
 }
 
+/// The mode a file at `rel` is kept and written with, `mode` being the folder's or the row's:
+/// a key or another secret is for its owner only (a row from a system without modes said
+/// 0644 of a key too, and the key was written so).
+fn kept_mode(rel: &str, mode: i32) -> i32 {
+    if mode & 0o077 != 0 && idn_open_protocol::state_table::private_file(rel) {
+        0o600
+    } else {
+        mode
+    }
+}
+
 /// A file modified less than this before it was read may be written again within the same
 /// file-time tick at the same size: its time isn't trusted, and the next sync reads it
 /// again (such a second write never reached the database).
@@ -510,10 +638,10 @@ fn fetch(p: &Pg, rel: &str) -> io::Result<Option<(Vec<u8>, i32)>> {
         return Ok(None);
     };
     let Some(key) = p.files_keys().0 else {
-        return Ok(Some((row, mode)));
+        return Ok(Some((row, kept_mode(rel, mode))));
     };
     match key.open(rel, &row) {
-        Some(data) => Ok(Some((data, mode))),
+        Some(data) => Ok(Some((data, kept_mode(rel, mode)))),
         None => Err(idn_common::err::invalid_data(format!(
             "store: files: {rel} in the database doesn't open under the key given"
         ))),
@@ -539,9 +667,13 @@ fn fetch_row(p: &Pg, rel: &str) -> io::Result<Option<(Vec<u8>, i32)>> {
 /// first): only the files it lacks are written from the database (a new container's empty
 /// volume), none written over or removed, and then what changed is sent. The first start
 /// on a database sends everything.
+///
+/// A folder known to be older than the database ([`is_older`]) takes the database's files as
+/// after a restore, its own that differ set aside. (Sent as if it were the newer one, an old
+/// copy of the volume put users, passwords and keys back that had long been changed.)
 pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
     std::fs::create_dir_all(dir)?;
-    seal_as_asked(p)?;
+    seal_as_asked(p, dir)?;
     let key = p.files_keys().0;
     if !meta_has(p, "files_seeded")? {
         let n = sync(p, dir)?;
@@ -553,17 +685,20 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
             )
             .map(drop)
         })?;
+        take_number(p, dir)?;
         p.log(&format!(
             "store: the state folder's files sent to Postgres ({n})"
         ));
         return Ok(n);
     }
     let restored = meta_has(p, "restored")?;
+    let aside = is_older(number_of(dir)?, number_kept(p)?)
+        .then(|| format!("{OLD_FILES}{}", idn_common::epoch::secs()));
     let skip = p.files_skip.lock_ok().clone();
     let db = listed(p)?;
     let looked = SystemTime::now();
     let local = walk(dir, &skip)?;
-    if !restored {
+    if !restored && aside.is_none() {
         let mut n = 0u64;
         for rel in db.keys() {
             if !rel_ok(rel, &skip) || local.contains_key(rel) || dir.join(rel).exists() {
@@ -580,7 +715,16 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
                 "store: {n} files missing from the state folder written from Postgres"
             ));
         }
-        return Ok(n + sync(p, dir)?);
+        n += sync(p, dir)?;
+        take_number(p, dir)?;
+        return Ok(n);
+    }
+    if let Some(aside) = &aside {
+        p.log(&format!(
+            "store: the state folder {} is older than the database: the database's files are \
+             taken, the folder's own that differ are kept in {aside}",
+            dir.display()
+        ));
     }
     let cap = cap(p);
     let mut seen = p.files_seen.lock_ok();
@@ -607,8 +751,9 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
             if let Ok(data) = std::fs::read(&path)
                 && digest(key, &data) == row.sha
             {
-                if other_mode(row.mode, mode_of(m))
-                    && let Err(e) = set_mode(&path, row.mode)
+                let mode = kept_mode(rel, row.mode);
+                if other_mode(mode, mode_of(m))
+                    && let Err(e) = set_mode(&path, mode)
                 {
                     p.log(&format!("store: files: {rel}: its mode not put back: {e}"));
                 }
@@ -619,6 +764,9 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
         let Some((data, mode)) = fetch(p, rel)? else {
             continue;
         };
+        if let Some(aside) = &aside {
+            set_aside(dir, aside, rel)?;
+        }
         put(&path, &data, mode)?;
         let looked = SystemTime::now();
         let m = std::fs::metadata(&path)?;
@@ -627,6 +775,11 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
     }
     for (rel, (path, m)) in &local {
         if db.contains_key(rel) || m.len() > cap {
+            continue;
+        }
+        if let Some(aside) = &aside {
+            set_aside(dir, aside, rel)?;
+            n += 1;
             continue;
         }
         match std::fs::remove_file(path) {
@@ -640,8 +793,14 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
         n += 1;
     }
     p.log(&format!(
-        "store: {n} files of the state folder written from Postgres (restored)"
+        "store: {n} files of the state folder written from Postgres ({})",
+        if aside.is_some() {
+            "an older folder"
+        } else {
+            "restored"
+        }
     ));
+    take_number(p, dir)?;
     Ok(n)
 }
 
@@ -740,15 +899,42 @@ impl Asked {
     }
 }
 
+/// How many files one sync fails to send before it leaves the rest to the next.
+const FAILED_MOST: u64 = 3;
+
 fn pass(p: &Pg, dir: &Path, asked: Asked) -> io::Result<u64> {
     // One sync at a time: the list of what was sent is held throughout.
     let mut seen = p.files_seen.lock_ok();
     if matches!(asked, Asked::NowAndThen) && p.files_over.load(Ordering::SeqCst) {
         return Ok(0);
     }
+    let mut unsent = 0;
+    let done = pass_over(p, dir, asked, &mut seen, &mut unsent);
+    // Whether the database's copy is whole now, and since when it isn't.
+    let lacks = unsent + p.files_unread.lock_ok().len() as u64;
+    let mut behind = p.files_behind.lock_ok();
+    *behind = (done.is_err() || lacks > 0).then(|| crate::FilesBehind {
+        since_ms: behind
+            .as_ref()
+            .map_or_else(|| idn_common::epoch::millis() as i64, |b| b.since_ms),
+        files: lacks,
+    });
+    done
+}
+
+/// One pass over the folder: what changed sent, what was removed removed. A file that can't
+/// be sent doesn't hold up the others: counted in `unsent`, the first one's error the
+/// answer; after [`FAILED_MOST`] of them, or with the server gone, the rest is left to the
+/// next pass.
+fn pass_over(
+    p: &Pg,
+    dir: &Path,
+    asked: Asked,
+    seen: &mut HashMap<String, FileSeen>,
+    unsent: &mut u64,
+) -> io::Result<u64> {
     asked.in_time(0)?;
     let cap = cap(p);
-    let key = p.files_keys().0;
     let skip = p.files_skip.lock_ok().clone();
     let rule = p.files_rule.lock_ok().clone();
     let mut db = listed(p)?;
@@ -760,6 +946,17 @@ fn pass(p: &Pg, dir: &Path, asked: Asked) -> io::Result<u64> {
     held_back(dir, &db, &local, &skip, percent)?;
     let mut n = 0u64;
     let mut not_read = BTreeMap::new();
+    let mut first = None;
+    // Whether the pass ends here; `Some`: the error of what wasn't sent.
+    let mut give_up = |e: io::Error| {
+        *unsent += 1;
+        first.get_or_insert(e);
+        *unsent >= FAILED_MOST
+            || matches!(asked, Asked::Last(_))
+            || p.away_since_ms().is_some()
+            || p.gave_up()
+    };
+    let mut cut = false;
     for (rel, (path, m)) in &local {
         if m.len() > cap {
             // Said when the file first goes over, not merely the first time it is seen:
@@ -774,79 +971,138 @@ fn pass(p: &Pg, dir: &Path, asked: Asked) -> io::Result<u64> {
             seen.insert(rel.clone(), seen_of(m, Vec::new(), looked));
             // A copy from when it was smaller would be written back over it.
             if db.contains_key(rel) {
-                asked.in_time(n)?;
-                let rel2 = rel.clone();
-                p.on_writer(move |c| {
-                    c.execute("DELETE FROM files WHERE path = $1", &[&rel2])
-                        .map(drop)
-                })?;
-                n += 1;
-            }
-            continue;
-        }
-        let unchanged = seen.get(rel).is_some_and(|s| {
-            s.len == m.len() && s.modified.is_some() && s.modified == m.modified().ok()
-        });
-        let row = db.get(rel);
-        let mode = mode_of(m);
-        // Its mode alone changed (a key made private): that is sent alone.
-        let new_mode = row.is_some_and(|r| other_mode(r.mode, mode));
-        if unchanged && row.is_some_and(|r| seen.get(rel).is_some_and(|s| s.sha == r.sha)) {
-            if new_mode {
-                send_mode(p, rel, mode)?;
-                n += 1;
-            }
-            continue;
-        }
-        asked.in_time(n)?;
-        let data = match std::fs::read(path) {
-            Ok(data) => data,
-            // Gone or being replaced since the folder was listed: the next sync has it.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                not_read.insert(rel.clone(), e.to_string());
-                continue;
-            }
-        };
-        let sha = digest(key, &data);
-        if row.is_some_and(|r| r.sha == sha) {
-            if new_mode {
-                send_mode(p, rel, mode)?;
-                n += 1;
+                match asked.in_time(n).and_then(|()| take_out(p, rel)) {
+                    Ok(()) => n += 1,
+                    Err(e) => cut = give_up(e),
+                }
             }
         } else {
-            let (rel2, sha2) = (rel.clone(), sha.clone());
-            let data = kept(key, rel, data)?;
-            let now = idn_common::epoch::millis() as i64;
-            p.on_writer_sending(data.len(), move |c| {
-                c.execute(
-                    "INSERT INTO files (path, data, sha256, mode, updated_ms) \
-                     VALUES ($1, $2, $3, $4, $5) \
-                     ON CONFLICT (path) DO UPDATE SET data = EXCLUDED.data, \
-                     sha256 = EXCLUDED.sha256, mode = EXCLUDED.mode, \
-                     updated_ms = EXCLUDED.updated_ms",
-                    &[&rel2, &data, &sha2, &mode, &now],
-                )
-                .map(drop)
-            })?;
-            n += 1;
+            match send_changed(
+                p,
+                (rel, path.as_path(), m),
+                db.get(rel),
+                seen,
+                (looked, asked, n),
+            ) {
+                Ok(Sent::Changed) => n += 1,
+                Ok(Sent::Same) => {}
+                Ok(Sent::Unread(why)) => {
+                    not_read.insert(rel.clone(), why);
+                }
+                Err(e) => cut = give_up(e),
+            }
         }
-        seen.insert(rel.clone(), seen_of(m, sha, looked));
+        if cut {
+            break;
+        }
     }
-    for rel in db.keys().chain(&not_kept) {
-        if !local.contains_key(rel) {
-            asked.in_time(n)?;
-            let rel2 = rel.clone();
-            p.on_writer(move |c| {
-                c.execute("DELETE FROM files WHERE path = $1", &[&rel2])
-                    .map(drop)
-            })?;
-            seen.remove(rel);
-            n += 1;
+    if !cut {
+        for rel in db.keys().chain(&not_kept) {
+            if !local.contains_key(rel) {
+                match asked.in_time(n).and_then(|()| take_out(p, rel)) {
+                    Ok(()) => {
+                        seen.remove(rel);
+                        n += 1;
+                    }
+                    Err(e) => cut = give_up(e),
+                }
+            }
+            if cut {
+                break;
+            }
+        }
+    }
+    if cut {
+        // (Those it didn't come to are as the pass before found them.)
+        for (rel, why) in p.files_unread.lock_ok().iter() {
+            not_read.entry(rel.clone()).or_insert_with(|| why.clone());
         }
     }
     unread(p, not_read);
-    Ok(n)
+    if n > 0
+        && let Err(e) = raise_number(p, dir)
+    {
+        first.get_or_insert(e);
+    }
+    match first {
+        None => Ok(n),
+        Some(e) => Err(e),
+    }
+}
+
+/// What became of one file in a pass.
+enum Sent {
+    Changed,
+    Same,
+    /// It can't be read, and why.
+    Unread(String),
+}
+
+/// Sends the folder's file `rel` when it isn't as the database's `row`. `seen`: as each file
+/// was last sent; `looked`: when the folder was looked at, in the sync `asked` for, which
+/// has made `n` changes.
+fn send_changed(
+    p: &Pg,
+    (rel, path, m): (&String, &Path, &std::fs::Metadata),
+    row: Option<&Row>,
+    seen: &mut HashMap<String, FileSeen>,
+    (looked, asked, n): (SystemTime, Asked, u64),
+) -> io::Result<Sent> {
+    let key = p.files_keys().0;
+    let unchanged = seen.get(rel).is_some_and(|s| {
+        s.len == m.len() && s.modified.is_some() && s.modified == m.modified().ok()
+    });
+    let mode = kept_mode(rel, mode_of(m));
+    // Its mode alone changed (a key made private): that is sent alone.
+    let new_mode = row.is_some_and(|r| other_mode(r.mode, mode));
+    if unchanged && row.is_some_and(|r| seen.get(rel).is_some_and(|s| s.sha == r.sha)) {
+        if !new_mode {
+            return Ok(Sent::Same);
+        }
+        send_mode(p, rel, mode)?;
+        return Ok(Sent::Changed);
+    }
+    asked.in_time(n)?;
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        // Gone or being replaced since the folder was listed: the next sync has it.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Sent::Same),
+        Err(e) => return Ok(Sent::Unread(e.to_string())),
+    };
+    let sha = digest(key, &data);
+    let same = row.is_some_and(|r| r.sha == sha);
+    if !same {
+        let (rel2, sha2) = (rel.clone(), sha.clone());
+        let data = kept(key, rel, data)?;
+        let now = idn_common::epoch::millis() as i64;
+        p.on_writer_sending(data.len(), move |c| {
+            c.execute(
+                "INSERT INTO files (path, data, sha256, mode, updated_ms) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (path) DO UPDATE SET data = EXCLUDED.data, \
+                 sha256 = EXCLUDED.sha256, mode = EXCLUDED.mode, \
+                 updated_ms = EXCLUDED.updated_ms",
+                &[&rel2, &data, &sha2, &mode, &now],
+            )
+            .map(drop)
+        })?;
+    } else if new_mode {
+        send_mode(p, rel, mode)?;
+    }
+    seen.insert(rel.clone(), seen_of(m, sha, looked));
+    Ok(match same && !new_mode {
+        true => Sent::Same,
+        false => Sent::Changed,
+    })
+}
+
+/// Takes the row of `rel` out of the database.
+fn take_out(p: &Pg, rel: &str) -> io::Result<()> {
+    let rel = rel.to_owned();
+    p.on_writer(move |c| {
+        c.execute("DELETE FROM files WHERE path = $1", &[&rel])
+            .map(drop)
+    })
 }
 
 /// Sends a file's mode, its data as it is.
@@ -887,6 +1143,46 @@ mod tests {
         // An empty file too.
         let empty = a.seal("e", b"").unwrap();
         assert_eq!(a.open("e", &empty).as_deref(), Some(&b""[..]));
+    }
+
+    #[test]
+    fn an_older_folder_is_told_by_its_number() {
+        let d = idn_common::testing::TempDir::new("kv-files-number");
+        assert_eq!(number_of(&d).unwrap(), None);
+        std::fs::write(d.join(NUMBER_FILE), "7").unwrap();
+        assert_eq!(number_of(&d).unwrap(), Some(7));
+        std::fs::write(d.join(NUMBER_FILE), [0xff]).unwrap();
+        assert_eq!(number_of(&d).unwrap(), None);
+        std::fs::remove_file(d.join(NUMBER_FILE)).unwrap();
+        std::fs::create_dir(d.join(NUMBER_FILE)).unwrap();
+        assert!(number_of(&d).is_err(), "not taken for none");
+        assert!(is_older(Some(6), Some(7)));
+        for (here, kept) in [
+            (Some(7), Some(7)),
+            (Some(8), Some(7)),
+            (None, Some(7)),
+            (Some(7), None),
+        ] {
+            assert!(!is_older(here, kept));
+        }
+        // Neither the number nor what is set aside is ever sent.
+        assert!(skipped(NUMBER_FILE));
+        assert!(skipped(&format!("{OLD_FILES}1/users.json")));
+        // Set aside whole, with its folders.
+        std::fs::create_dir(d.join("authority")).unwrap();
+        std::fs::write(d.join("authority/ca.key"), b"old").unwrap();
+        set_aside(&d, "old-files.bad-1", "authority/ca.key").unwrap();
+        assert!(!d.join("authority/ca.key").exists());
+        let kept = std::fs::read(d.join("old-files.bad-1/authority/ca.key"));
+        assert_eq!(kept.unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_keys_mode_is_private_whatever_its_row_says() {
+        assert_eq!(kept_mode("authority/ca.key", 0o644), 0o600);
+        assert_eq!(kept_mode("server.key", 0o660), 0o600);
+        assert_eq!(kept_mode("server.key", 0o400), 0o400);
+        assert_eq!(kept_mode("devices.tsv", 0o644), 0o644);
     }
 
     #[test]

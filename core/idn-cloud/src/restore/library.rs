@@ -6,13 +6,14 @@
 //! restored: the open library writes it.
 
 use super::{Host, Mode, Plain};
+use idn_common::code::Refusal;
 use idn_common::sync::LockOk as _;
 use idn_library::server::LibraryServer;
 use idn_library::{recording, transcripts};
 use idn_open_protocol::state_table::library_own;
 use idn_rclone::path::under;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::Mutex;
@@ -23,15 +24,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// and what it keeps per item), which the open library writes itself (what the copy keeps
 /// there per item comes back with the items all the same: [`Host::side_files`]); each
 /// recording being written in `library` now (one being made is neither fetched over nor
-/// put aside); and the places of its archived items (their files are in the library's
+/// put aside); a switcher's recordings while the library's backup leaves them out (the copy
+/// not having them says nothing of them); and the places of its archived items (their files are in the library's
 /// bucket, not here), but not an archived recording an earlier restore still owes files of
 /// (`owed`: [`owed_file`](super::owed_file)): its small files come with this one. Asked as a
-/// restore begins, which is refused when what is owed can't be read now (of a damaged list
-/// nothing is known: archived recordings are all left out).
+/// restore begins, which is refused when what is owed can't be read now. Of a damaged list
+/// nothing is known: of each archived recording only what is here already and its sound
+/// files are left out then, so what is missing comes ([`unknown_owed`]).
 pub fn library_skips(library: &LibraryServer, owed: &Path) -> io::Result<Vec<String>> {
     let mut rules: Vec<String> = library_own().into_iter().map(str::to_owned).collect();
     rules.extend(idn_library::recording::growing_excludes(library.dir()));
-    let owed: Vec<String> = super::owed::owed_before(owed)?
+    rules.extend(library.backup_excludes());
+    let Some(owed) = super::owed::owed_before(owed)? else {
+        rules.extend(unknown_owed(library));
+        return Ok(rules);
+    };
+    let owed: Vec<String> = owed
         .iter()
         .map(|p| format!("/{}", recording::glob_escaped(p)))
         .collect();
@@ -42,6 +50,65 @@ pub fn library_skips(library: &LibraryServer, owed: &Path) -> io::Result<Vec<Str
     };
     rules.extend(library.archived_places().into_iter().filter(|p| !owes(p)));
     Ok(rules)
+}
+
+/// The rules for the archived items when it isn't known what an earlier restore still owes
+/// of them: their places, but of a recording its files that are here and its sound files
+/// (in the bucket), one by one. (Left out whole, its small files not yet back were in no
+/// list, and the next copy took them for deleted.) Above [`OWED_EACH`](super::owed::OWED_EACH)
+/// such rules, or when a folder can't be listed, the recordings left are left out whole.
+fn unknown_owed(library: &LibraryServer) -> Vec<String> {
+    let escaped = recording::glob_escaped;
+    let mut recordings: HashMap<String, (String, Vec<String>)> = library
+        .archived_recordings()
+        .into_iter()
+        .map(|(path, files)| (format!("/{}/**", escaped(&path)), (path, files)))
+        .collect();
+    let mut left = super::owed::OWED_EACH;
+    let mut rules = Vec::new();
+    for place in library.archived_places() {
+        let Some((path, files)) = recordings.remove(&place) else {
+            rules.push(place);
+            continue;
+        };
+        let mut skip: BTreeSet<String> = files.into_iter().collect();
+        let listed = files_below(&under(library.dir(), &path), "", &mut skip);
+        if listed.is_err() || skip.len() > left {
+            rules.push(place);
+            continue;
+        }
+        left -= skip.len();
+        rules.extend(
+            skip.iter()
+                .map(|f| format!("/{}/{}", escaped(&path), escaped(f))),
+        );
+    }
+    rules
+}
+
+/// The paths of the files in folder `dir` and those below it, each after `at`; none where
+/// there is no such folder. Links aren't followed.
+fn files_below(dir: &Path, at: &str, out: &mut BTreeSet<String>) -> io::Result<()> {
+    let list = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        list => list?,
+    };
+    for e in list {
+        let e = e?;
+        let path = format!("{at}{}", e.file_name().to_string_lossy());
+        if e.file_type()?.is_dir() {
+            files_below(&e.path(), &format!("{path}/"), out)?;
+        } else {
+            out.insert(path);
+        }
+    }
+    Ok(())
+}
+
+/// The library's refusal `why` as an error with its code.
+fn refused(why: String) -> io::Error {
+    let r = Refusal::from(why);
+    r.code.io(r.text)
 }
 
 /// The open library a restore is made into.
@@ -133,8 +200,8 @@ impl Host for LibraryHost<'_> {
     }
 
     /// The copy's items listed at once, before their files are here.
-    fn coming(&self, files: &[(String, u64)]) {
-        self.library.coming_begin(files);
+    fn coming(&self, files: &[(String, u64)]) -> io::Result<()> {
+        self.library.coming_begin(files).map_err(refused)
     }
 
     fn arriving(&self, path: &str, here: Option<u64>) {
@@ -161,22 +228,25 @@ impl Host for LibraryHost<'_> {
         index: Option<&Value>,
         files: &[(String, String)],
         mode: Mode,
-    ) -> HashMap<String, u64> {
+    ) -> io::Result<HashMap<String, u64>> {
         let Some(index) = index else {
-            return HashMap::new();
+            return Ok(HashMap::new());
         };
         // (A recording whose files were put aside is no item any more: the copy's may come
         // back as itself at another place.)
         if self.moved_plain.swap(false, Ordering::Relaxed) {
             self.library.rescan();
         }
-        let back = self.library.expect_back(index, files);
+        let back = self.library.expect_back(index, files).map_err(refused)?;
         *self.left.lock_ok() = back.left;
-        self.library.take_sets(index, mode == Mode::Replace);
-        back.times
+        self.library
+            .take_sets(index, mode == Mode::Replace)
+            .map_err(refused)?;
+        Ok(back
+            .times
             .into_iter()
             .map(|(path, time, _)| (path, time))
-            .collect()
+            .collect())
     }
 
     fn left(&self) -> Vec<String> {
@@ -207,12 +277,14 @@ impl Host for LibraryHost<'_> {
         LibraryServer::is_side_file(path)
     }
 
-    fn side_files(&self, index: &Value, there: &[String]) -> Vec<(String, String)> {
-        self.library.side_files_wanted(index, there)
+    fn side_files(&self, index: &Value, there: &[String]) -> io::Result<Vec<(String, String)>> {
+        self.library
+            .side_files_wanted(index, there)
+            .map_err(refused)
     }
 
-    fn side_files_done(&self) {
-        self.library.sidecars_changed();
+    fn side_files_done(&self) -> io::Result<()> {
+        self.library.sidecars_changed().map_err(refused)
     }
 
     fn end(&self) {
@@ -230,15 +302,10 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::Duration;
 
     fn put(dir: &Path, rel: &str, body: &str, modified: u64) {
-        let p = dir.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, body).unwrap();
-        let f = std::fs::File::options().write(true).open(&p).unwrap();
-        f.set_modified(UNIX_EPOCH + Duration::from_secs(modified))
-            .unwrap();
+        idn_common::testing::put_file(dir, rel, body, Some(modified));
     }
 
     fn ask(dest: &Path, target: &Path, mode: Mode) -> Ask {
@@ -257,12 +324,46 @@ mod tests {
                 "",
             ),
             base: "IDN/library/box".into(),
+            own: Some("IDN/library/box".into()),
             target: target.to_owned(),
             exclude,
             mode,
             as_of: None,
             owed: None,
+            known: crate::restore::Known::default(),
         }
+    }
+
+    /// With switchers' recordings left out of the library's backup, a replace doesn't put
+    /// them aside for not being in the copy; other videos it does.
+    #[test]
+    fn recordings_left_out_of_the_backup_are_left_alone() {
+        let d = idn_common::testing::TempDir::new("idn-cloud-restore-left-out");
+        let (dest, target) = (d.join("dest"), d.join("media"));
+        put(&dest.join("IDN/library/box"), "current/a.mp4", "kept", 5);
+        put(&target, "a.mp4", "kept", 5);
+        put(&target, "Recordings/cam.mp4", "camera", 9);
+        put(&target, "Recordings/Sunday/cam.MKV", "camera", 9);
+        put(&target, "Recordings/notes.txt", "notes", 9);
+        put(&target, "Videos/cam.mp4", "camera", 9);
+        let library = LibraryServer::open(&target, "Lib").unwrap();
+        library.set_backup_switcher_recordings(false).unwrap();
+        let mut a = ask(&dest, &target, Mode::Replace);
+        a.exclude
+            .extend(library_skips(&library, &d.join("owed.json")).unwrap());
+        let host = LibraryHost::new(&library, "test");
+        let done = run(
+            &Storage::at(&d.join("state")),
+            &a,
+            &host,
+            &Arc::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((done.fetched, done.aside), (0, 2), "{:?}", done.failed);
+        assert!(target.join("Recordings/cam.mp4").is_file());
+        assert!(target.join("Recordings/Sunday/cam.MKV").is_file());
+        assert!(!target.join("Videos/cam.mp4").exists());
     }
 
     /// A replace leaves a recording being made as it is: not put aside, and the copy's
@@ -331,7 +432,9 @@ mod tests {
         );
         let pair = |p: &str| (p.to_owned(), p.to_owned());
         assert_eq!(
-            s.expect_back(&index, &[pair(first), pair(left)]).expected,
+            s.expect_back(&index, &[pair(first), pair(left)])
+                .unwrap()
+                .expected,
             1
         );
         put(&dir, first, &session, 700_000);
@@ -365,6 +468,64 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join(left)).unwrap(), markers);
         assert!(s.is_archived(id));
         assert!(!owed.exists() && library_skips(&s, &owed).unwrap().contains(&place));
+    }
+
+    /// The list of what is owed damaged: of an archived recording, the files not here come with
+    /// the next restore; those here, and its sound files, are left as they are.
+    #[test]
+    fn a_damaged_list_brings_what_an_archived_recording_misses() {
+        let d = idn_common::testing::TempDir::new("idn-cloud-restore-archived-damaged");
+        let (dest, dir) = (d.join("dest"), d.join("library"));
+        let base = dest.join("IDN/library/box/current");
+        let session = json!({"rate": 48_000, "tracks": []}).to_string();
+        let markers = json!({"rate": 48_000, "next_id": 1, "markers": []}).to_string();
+        let id = "0123456789abcdef";
+        let index = json!({"items": [{"id": id, "path": "Recordings/Easter", "size": 900,
+            "mtime": 700_000, "title": "Easter", "tags": [], "kind": "recording",
+            "archived": {"at": 5, "key": "Lib/Recordings/Easter", "facts": {"seconds": 1.0},
+                "files": [{"file": "01 Vox.wav", "size": 800, "mtime": 700_000,
+                    "sha256": "ab".repeat(32)}]}}]});
+        let (first, left) = (
+            "Recordings/Easter/session.json",
+            "Recordings/Easter/markers.json",
+        );
+        let sound = "Recordings/Easter/01 Vox.wav";
+        put(&base, first, "of an older copy", 600_000);
+        put(&base, left, &markers, 700_000);
+        put(&base, sound, "from before it was archived", 600_000);
+        put(&base, ".library/index-readable.json", &index.to_string(), 1);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        let pair = |p: &str| (p.to_owned(), p.to_owned());
+        s.expect_back(&index, &[pair(first), pair(left)]).unwrap();
+        put(&dir, first, &session, 700_000);
+        s.rescan();
+        assert!(s.is_archived(id));
+        let owed = d.join("owed.json");
+        std::fs::write(&owed, "[\"Recordings/Eas").unwrap();
+        let rules = library_skips(&s, &owed).unwrap();
+        assert!(!rules.contains(&"/Recordings/Easter/**".to_owned()));
+        for here in [first, sound] {
+            assert!(rules.contains(&format!("/{here}")), "{here}: {rules:?}");
+        }
+        let mut a = ask(&dest, &dir, Mode::Merge);
+        a.exclude.extend(rules);
+        a.owed = Some(owed.clone());
+        let done = run(
+            &Storage::at(&d.join("state")),
+            &a,
+            &LibraryHost::new(&s, "cloud restore"),
+            &Arc::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(done.failed.is_empty(), "{:?}", done.failed);
+        assert_eq!((done.fetched, done.owed), (1, 0));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).ok();
+        assert_eq!(read(left).as_deref(), Some(markers.as_str()));
+        assert_eq!(read(first).as_deref(), Some(session.as_str()));
+        assert_eq!(read(sound), None, "in the bucket");
+        assert!(s.is_archived(id) && !owed.exists());
     }
 
     /// A recording with no sound that an archived one's small files came in as gives it its
@@ -613,6 +774,48 @@ mod tests {
         assert!(s.catalog().items.iter().all(|i| i.coming.is_none()));
     }
 
+    /// While the library's disk is away a restore fetches nothing into the empty folder: it
+    /// ends with why, all still owed.
+    #[test]
+    fn nothing_is_fetched_while_the_librarys_disk_is_away() {
+        let d = idn_common::testing::TempDir::new("idn-cloud-restore-disk-away");
+        let (dest, dir) = (d.join("dest"), d.join("library"));
+        let base = dest.join("IDN/library/box/current");
+        std::fs::create_dir_all(&dir).unwrap();
+        put(&base, "a.wav", "a sound", 700_000);
+        let index = json!({"items": [{"id": "aaaaaaaaaaaaaaaa", "path": "a.wav", "size": 7,
+            "mtime": 700_000, "title": "A", "tags": [], "kind": "sound"}]});
+        put(&base, ".library/index-readable.json", &index.to_string(), 1);
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        let restored = || {
+            run(
+                &Storage::at(&d.join("state")),
+                &ask(&dest, &dir, Mode::Merge),
+                &LibraryHost::new(&s, "cloud restore"),
+                &Arc::default(),
+                &mut |_| {},
+            )
+            .unwrap()
+        };
+        // (A library that has saved its index: only then is its folder known as its own.)
+        std::fs::write(dir.join("kept.wav"), "kept").unwrap();
+        s.rescan();
+        let away = d.join("away");
+        std::fs::rename(&dir, &away).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        s.rescan();
+        let done = restored();
+        assert_eq!((done.fetched, done.owed), (0, 1));
+        assert_eq!(done.failed, [idn_common::code::LIBRARY_AWAY]);
+        assert!(!dir.join("a.wav").exists());
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::rename(&away, &dir).unwrap();
+        s.rescan();
+        let done = restored();
+        assert_eq!((done.fetched, done.owed), (1, 0), "{:?}", done.failed);
+        assert_eq!(s.id_of("a.wav").as_deref(), Some("aaaaaaaaaaaaaaaa"));
+    }
+
     /// The same as of a past day, the copy holding each later run's `removed`.
     #[test]
     fn an_item_brought_back_by_a_merge_is_still_itself_after_a_replace_as_of_a_day() {
@@ -833,6 +1036,7 @@ mod tests {
         let remote = ask(dest, dir, Mode::Merge).location.remote;
         crate::own::sync(
             idn_rclone::place::open(&remote).unwrap().unwrap().as_ref(),
+            None,
             &crate::own::Limiter::new(""),
             dir,
             &crate::own::Filter::new(&crate::library_exclude()),

@@ -8,9 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn put(root: &Path, path: &str, data: &[u8]) {
-    let p = root.join(path);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, data).unwrap();
+    idn_common::testing::put_file(root, path, data, None);
 }
 
 fn sha(data: &[u8]) -> String {
@@ -516,4 +514,41 @@ fn a_recording_in_the_index_is_its_files() {
     let mut cc = CopyCheck::default();
     compare(&mut cc, &fewer, Some(&items), &sums, None);
     assert_eq!(cc.missing, ["Recordings/sunday/desk.json"]);
+}
+
+/// A place that goes away while files are read back ends that: what wasn't read is neither
+/// read nor unreadable. A file that a copy replaced meanwhile isn't unreadable either.
+#[test]
+fn a_place_that_goes_away_is_no_unreadable_file() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-verify-away");
+    let root = d.join("remote");
+    for (name, body) in [("a", "one"), ("b", "two"), ("c", "three")] {
+        put(&root, &format!("IDN/x/box/current/{name}"), body.as_bytes());
+    }
+    let listed: BTreeMap<String, u64> = [("a", 3), ("b", 3), ("c", 5)]
+        .map(|(p, n)| (p.to_owned(), n))
+        .into();
+    let place = idn_rclone::FolderPlace::new(&remote(&root)).unwrap();
+    let stop = AtomicBool::new(false);
+    let back = |during: &dyn Fn()| {
+        let paced = |_: usize| {
+            during();
+            Ok(())
+        };
+        let most = Duration::from_millis(50);
+        read_back(&place, "IDN/x/box", &listed, &paced, &stop, most)
+            .map_err(|_| "stopped")
+            .unwrap()
+    };
+    let replaced = back(&|| put(&root, "IDN/x/box/current/b", b"newer"));
+    assert_eq!(replaced.sums.keys().collect::<Vec<_>>(), ["a", "c"]);
+    assert!(replaced.changed.contains("b") && replaced.unread.is_empty());
+    assert!(replaced.gone.is_none());
+    put(&root, "IDN/x/box/current/b", b"two");
+    let away = back(&|| {
+        let _ = std::fs::rename(&root, d.join("away"));
+    });
+    assert_eq!(away.sums.keys().collect::<Vec<_>>(), ["a"]);
+    assert!(away.gone.is_some());
+    assert!(away.unread.is_empty() && away.changed.is_empty());
 }

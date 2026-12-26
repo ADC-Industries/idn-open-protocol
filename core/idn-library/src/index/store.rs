@@ -2,6 +2,37 @@
 
 use super::*;
 
+/// Items kept aside, as the files hold them: `[{"entry", "at", "back"?}]` (`"back": true`:
+/// expected back from a copy of the library).
+pub(super) fn gone_json<'a>(gone: impl IntoIterator<Item = &'a (Entry, u64, bool)>) -> Value {
+    json!(
+        gone.into_iter()
+            .map(|(e, at, back)| {
+                let mut g = json!({"entry": e.to_json(), "at": at});
+                if *back {
+                    g["back"] = json!(true);
+                }
+                g
+            })
+            .collect::<Vec<_>>()
+    )
+}
+
+/// The items kept aside in [`gone_json`]'s `v`.
+pub(super) fn gone_from(v: &Value) -> VecDeque<(Entry, u64, bool)> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| {
+            Some((
+                Entry::from_json(&g["entry"])?,
+                g["at"].as_u64().unwrap_or(0),
+                g["back"] == true,
+            ))
+        })
+        .collect()
+}
+
 impl Index {
     /// The index of the library at `dir` (empty when there is none yet). One that can't
     /// be read is set aside (said in the log) and the index starts empty: [`Index::load`]
@@ -130,6 +161,9 @@ impl Index {
         if self.previews != crate::proxy::Previews::default() {
             v["previews"] = self.previews.to_json();
         }
+        if self.switcher_recordings_out {
+            v["backup_switcher_recordings"] = json!(false);
+        }
         v
     }
 
@@ -140,6 +174,7 @@ impl Index {
         self.previews = crate::proxy::Previews::default()
             .with(&v["previews"])
             .unwrap_or_default();
+        self.switcher_recordings_out = v["backup_switcher_recordings"] == false;
         self.roots = v["roots"]
             .as_object()
             .into_iter()
@@ -149,36 +184,8 @@ impl Index {
         self.top_sets = strings(&v["top_sets"]);
     }
 
-    /// The items kept aside: `[{"entry", "at", "back"?}]` (`"back": true`: expected back
-    /// from a copy of the library).
-    pub(super) fn gone_json(&self) -> Value {
-        json!(
-            self.gone
-                .iter()
-                .map(|(e, at, back)| {
-                    let mut g = json!({"entry": e.to_json(), "at": at});
-                    if *back {
-                        g["back"] = json!(true);
-                    }
-                    g
-                })
-                .collect::<Vec<_>>()
-        )
-    }
-
     pub(super) fn take_gone(&mut self, v: &Value) {
-        self.gone = v
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|g| {
-                Some((
-                    Entry::from_json(&g["entry"])?,
-                    g["at"].as_u64().unwrap_or(0),
-                    g["back"] == true,
-                ))
-            })
-            .collect();
+        self.gone = gone_from(v);
     }
 
     /// The whole index as its snapshot file holds it.
@@ -198,7 +205,7 @@ impl Index {
                 .collect::<Vec<_>>()
         );
         v["marks"] = json!(self.marks);
-        v["gone"] = self.gone_json();
+        v["gone"] = gone_json(&self.gone);
         v["sets"] = json!(sets.values().map(Set::to_json).collect::<Vec<_>>());
         v["aliases"] = json!(self.aliases);
         v["replaced"] = json!(
@@ -257,15 +264,20 @@ impl Index {
         if shares.is_empty() {
             return journal::save(self, &self.sets, whole);
         }
-        // The library's own part (its sets this index's own, not copied), then each
-        // share's (one out of reach or busy now: kept for the next write).
+        // The library's own part (its sets this index's own, not copied, and what the shares
+        // don't have yet), then each share's (one out of reach or busy now: kept for the next
+        // write).
         let own = self.part(None);
         own.written.swap(&self.written);
         let wrote = journal::save(&own, &self.sets, whole);
         own.written.swap(&self.written);
         wrote?;
+        // (A server writes them with its index let go.)
+        if self.shares_apart {
+            return Ok(());
+        }
         for n in shares {
-            if let Err(e) = self.write_share(&n, whole) {
+            if let Err(e) = self.write_share(&n, whole, shared::Wait::Yes) {
                 idn_open_protocol::log::log(&format!("library: share {n}: not written: {e}"));
             }
         }
@@ -408,6 +420,7 @@ impl Index {
             && let Some(e) = self.items.get_mut(id)
         {
             e.rev += 1;
+            self.owe(id);
         }
         self.tell(kind, id, detail);
     }
@@ -415,6 +428,21 @@ impl Index {
     /// A change told on the feed as it is (its revision as it came: another server's,
     /// [`shared`]).
     pub(crate) fn tell(&mut self, kind: &'static str, id: &str, detail: Option<Value>) {
+        let rights = (kind == "set_changed")
+            .then(|| self.set_rights(id).cloned())
+            .flatten();
+        self.tell_to(kind, id, detail, rights);
+    }
+
+    /// [`tell`](Self::tell), a set's change with who may see that set: for one that is
+    /// gone from the index by now.
+    pub(crate) fn tell_to(
+        &mut self,
+        kind: &'static str,
+        id: &str,
+        detail: Option<Value>,
+        rights: Option<Rights>,
+    ) {
         self.seq += 1;
         if kind == "set_changed" {
             // (Kept apart too, for catching up.)
@@ -423,6 +451,7 @@ impl Index {
                 kind,
                 id: id.to_owned(),
                 detail: detail.clone(),
+                rights: rights.clone(),
             });
             while self.set_events.len() > SET_EVENTS_KEPT {
                 if let Some(c) = self.set_events.pop_front() {
@@ -435,6 +464,7 @@ impl Index {
             kind,
             id: id.to_owned(),
             detail,
+            rights,
         });
         while self.changes.len() > CHANGES_KEPT {
             self.changes.pop_front();

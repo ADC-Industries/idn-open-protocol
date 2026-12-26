@@ -43,14 +43,16 @@
 //!
 //! // Receiving: by full source name ("HOST (name)") or "ip:port".
 //! let input = Input::open(InputConfig::new("STUDIO-PC (Camera 1)"))?;
-//! while let Some(event) = input.recv(Duration::from_millis(100)) {
-//!     match event {
-//!         InputEvent::Video(v) => println!("{}x{} picture", v.picture.width, v.picture.height),
-//!         InputEvent::State(s) => println!("connection: {s:?}"),
-//!         _ => {}
+//! loop {
+//!     match input.recv(Duration::from_millis(100)) {
+//!         Some(InputEvent::Video(v)) => {
+//!             println!("{}x{} picture", v.picture.width, v.picture.height)
+//!         }
+//!         Some(InputEvent::State(s)) => println!("connection: {s:?}"),
+//!         Some(_) => {}
+//!         None => {} // nothing came in that time (it may still be connecting): go on
 //!     }
 //! }
-//! # Ok(())
 //! # }
 //! ```
 //!
@@ -141,6 +143,7 @@ pub fn process_cpu_time() -> std::time::Duration {
 }
 
 pub mod access;
+pub mod aes67;
 pub mod api;
 pub mod audio;
 pub mod backup;

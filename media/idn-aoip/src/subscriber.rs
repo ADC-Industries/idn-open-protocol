@@ -46,7 +46,10 @@ fn retry_after(misses: u32) -> Duration {
 type Resolved = BTreeMap<(String, String), (Instant, Option<ChanInfo>, u32)>;
 
 /// A plan's slots: each resolved receive channel's flow and slot.
-type PlanSlots = BTreeMap<usize, (u16, usize)>;
+type PlanSlots = BTreeMap<usize, Place>;
+
+/// A flow's number and a slot in it.
+type Place = (u16, usize);
 
 /// A lookup held back for the longest wait (as after a 4th miss): what it found is used, or
 /// it is looked up again, only then.
@@ -55,6 +58,14 @@ fn hold_lookup(resolved: &mut Resolved, key: &(String, String), now: Instant) {
         e.0 = now;
         e.2 = e.2.max(4);
     }
+}
+
+/// Whether the channel `info` tells of comes in flow `f` of its device.
+fn in_flow(info: Option<&ChanInfo>, f: &Flow) -> bool {
+    info.is_some_and(|i| match &f.kind {
+        Kind::Multicast { bundle, .. } => i.bundle.is_some_and(|(b, _)| b == *bundle),
+        Kind::Unicast { .. } => f.slots.contains(&i.id),
+    })
 }
 
 /// The receive channels (1-based, in order) the plan puts in flow `number`.
@@ -165,6 +176,9 @@ struct Receiving {
     /// What each channel was subscribed to when its failure was kept: a new subscription
     /// starts clean.
     failed_for: BTreeMap<usize, (String, String)>,
+    /// Each channel's flow and slot in the last plan, and the (device, channel) it had them
+    /// for.
+    placed: BTreeMap<usize, (Place, (String, String))>,
     /// The flow-control sequence number.
     seq: u16,
     /// The wait before the next pass.
@@ -178,6 +192,7 @@ impl Receiving {
             resolved: BTreeMap::new(),
             failed: BTreeMap::new(),
             failed_for: BTreeMap::new(),
+            placed: BTreeMap::new(),
             seq: 0,
             pass_every: Duration::from_secs(2),
         }
@@ -203,7 +218,7 @@ impl Receiving {
             .collect();
         let wants = self.wants(keys, dev.format.rate, now);
         let current: Vec<Flow> = self.flows.values().cloned().collect();
-        let p = receiver::plan(&wants, &current, dev.rx.len(), dev.active_latency_ns);
+        let p = receiver::plan(&wants, &current, dev.rx.len(), dev.active_latency_ns, now);
         let mut pass = Pass {
             sub,
             dev: &dev,
@@ -219,6 +234,12 @@ impl Receiving {
         for a in &p.actions {
             pass.carry_out(a);
         }
+        self.placed = p
+            .slots
+            .iter()
+            .filter(|(_, (n, _))| self.flows.contains_key(n))
+            .filter_map(|(rx, place)| Some((*rx, (*place, key_of.get(rx)?.clone()))))
+            .collect();
         let rx_flows = self.flow_page(&sub.engine, &p.slots, now);
         let moved = self.set_statuses(&sub.server, &p.slots, rx_flows, now);
         if !moved.is_empty() {
@@ -237,7 +258,8 @@ impl Receiving {
         }
     }
 
-    /// Lost flows dropped; their channels resolved again (§6.7).
+    /// Lost flows dropped; their channels resolved again (§6.7), and only theirs: the
+    /// device's other flows may be working (one lookup missed then stopped them all).
     fn drop_lost(&mut self, engine: &Engine, now: Instant) {
         let lost: Vec<u16> = self
             .flows
@@ -248,7 +270,9 @@ impl Receiving {
         for n in lost {
             if let Some(f) = self.flows.remove(&n) {
                 engine.rx.lock_ok().remove(&n);
-                self.resolved.retain(|(d, _), _| *d != f.device);
+                self.resolved
+                    .retain(|(d, _), (_, info, _)| *d != f.device || !in_flow(info.as_ref(), &f));
+                self.placed.retain(|_, ((of, _), _)| *of != n);
             }
         }
     }
@@ -341,8 +365,20 @@ impl Receiving {
     fn wants(&mut self, keys: Vec<(usize, String, String)>, own: u32, now: Instant) -> Vec<Want> {
         keys.into_iter()
             .map(|(rx, device, channel)| {
-                let info = self.info_for(rx, &(device.clone(), channel), own, now);
-                Want { rx, device, info }
+                let key = (device.clone(), channel);
+                let info = self.info_for(rx, &key, own, now);
+                // (One that failed has no place: another rate, a set-up refused.)
+                let last = self
+                    .placed
+                    .get(&rx)
+                    .filter(|(_, of)| *of == key && !self.failed.contains_key(&rx))
+                    .map(|(place, _)| *place);
+                Want {
+                    rx,
+                    device,
+                    info,
+                    last,
+                }
             })
             .collect()
     }
@@ -823,6 +859,53 @@ mod tests {
         r.looked_up(key.clone(), Some(info(48_000)), later);
         assert_eq!(r.info_for(1, &key, 48_000, later), Some(info(48_000)));
         assert_eq!(r.failed.get(&1), None);
+    }
+
+    /// One flow of a device lost: its own channels are looked up again, the others' lookups
+    /// and places stay.
+    #[test]
+    fn a_lost_flow_forgets_its_own_channels_only() {
+        let now = Instant::now();
+        let flow = |kind: Kind, slots: Vec<u16>| Flow {
+            number: 1,
+            device: "tx".into(),
+            kind,
+            slots,
+            bits: 24,
+            fpp: 32,
+            latency_ns: 0,
+            created: now,
+            last_packet: None,
+        };
+        let unicast = flow(
+            Kind::Unicast {
+                flowctl: SocketAddr::from((Ipv4Addr::LOCALHOST, 4455)),
+                handle: None,
+            },
+            vec![1, 2],
+        );
+        let multicast = flow(
+            Kind::Multicast {
+                group: Ipv4Addr::new(239, 255, 1, 2),
+                port: 4321,
+                bundle: 3,
+            },
+            vec![0; 2],
+        );
+        let one = info(48_000);
+        let other = ChanInfo {
+            id: 9,
+            ..one.clone()
+        };
+        let joined = ChanInfo {
+            bundle: Some((3, 1)),
+            ..other.clone()
+        };
+        assert!(in_flow(Some(&one), &unicast));
+        assert!(!in_flow(Some(&other), &unicast));
+        assert!(!in_flow(None, &unicast));
+        assert!(in_flow(Some(&joined), &multicast));
+        assert!(!in_flow(Some(&one), &multicast));
     }
 
     #[test]

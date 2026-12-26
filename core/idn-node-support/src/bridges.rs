@@ -209,7 +209,7 @@ fn list_text(l: &[CaptureSource]) -> String {
         .join(", ")
 }
 
-/// What this machine does for the site link (spec/extensions/idn-remote.md X.1).
+/// What this machine does for the site link (idn-node.md §N.14.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SiteLinkMode {
     /// Nothing (the default).
@@ -230,7 +230,7 @@ pub struct SiteLinkSetting {
     /// The groups whose sources cross (default `public`).
     pub groups: Option<String>,
     /// How sound crosses: `auto` (the default: Opus once the link is tight), `pcm` or
-    /// `opus` (X.12.8).
+    /// `opus` (idn-node.md §N.14.2).
     pub sound: Option<String>,
     /// Sources straight from their machines when the limit is at least this many Mbit/s
     /// (idn-link.md §L.4.6): a number, or `off`; `None`: the default (100).

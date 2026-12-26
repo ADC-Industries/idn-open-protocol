@@ -197,12 +197,20 @@ impl LinkMedia {
 /// no more than half the places.
 pub(super) const PROVE_FROM: usize = MAX_HANDSHAKES / 2;
 
-/// A connection holds its place while it is being set up; what is open isn't counted.
+/// Handshakes in progress from one address: as many as the receivers one machine may have on a
+/// sender, which all connect at once after a restart. (With fewer, those over the limit fell
+/// back from QUIC.) One host may so hold every place with handshakes it never finishes: a
+/// newcomer gets the oldest one's ([`PLACES`]).
+pub(super) const HANDSHAKES_PER_ADDRESS: usize = crate::sender::MAX_SESSIONS;
+
+/// A connection holds its place while it is being set up; what is open isn't counted. With
+/// all places taken, a newcomer gets that of the oldest.
 const PLACES: PlaceRules = PlaceRules {
     all: MAX_HANDSHAKES,
-    per_address: usize::MAX,
+    per_address: HANDSHAKES_PER_ADDRESS,
     open_per_address: usize::MAX,
     unproven: PROVE_FROM,
+    make_room: true,
 };
 
 impl LinkServer {
@@ -216,24 +224,21 @@ impl LinkServer {
         on_accept: impl Fn(Accepted) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
-        Self::bind_socket(sock, link, secure, on_accept)
+        Self::bind_socket(sock, link, move || secure.clone(), on_accept)
     }
 
     /// As [`Self::bind`], on a socket already bound (a sender's UDP twin of its TCP port,
-    /// kept from when it was found free).
+    /// kept from when it was found free); `secure` is asked again for every connection.
     pub fn bind_socket(
         sock: UdpSocket,
         link: LinkConfig,
-        secure: Option<SecureConfig>,
+        secure: impl Fn() -> Option<SecureConfig> + Send + Sync + 'static,
         on_accept: impl Fn(Accepted) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        // One socket serves every receiver: room for what arrives in bursts from all of
-        // them. What is sent keeps the system's own buffer, as over secure QUIC: in one of
-        // 8 MB, media QUIC had sent waited behind a slow hop near this machine, seconds of
-        // it, where the sender's rules no longer saw it.
-        let _ = socket2::SockRef::from(&sock).set_recv_buffer_size(8 << 20);
+        // One socket serves every receiver.
+        crate::quic::room_for_bursts(&sock);
         let port = sock.local_addr()?.port();
-        let first = Arc::new(Local::new(&link, secure.as_ref()));
+        let first = Arc::new(Local::new(&link, secure().as_ref()));
         let endpoint = {
             let _g = crate::quic::runtime().enter();
             quinn::Endpoint::new(
@@ -257,19 +262,10 @@ impl LinkServer {
                 // place for the 10 s of a handshake and real receivers were refused. The
                 // receiver's quinn follows the Retry by itself; without pressure, no extra
                 // round trip. The Retry key is the endpoint's, kept for its life.
-                let ip = incoming.remote_address().ip();
-                let place = match places.take(ip, incoming.remote_address_validated()) {
-                    Taken::Place(p) => p,
-                    Taken::Prove => {
-                        let _ = incoming.retry();
-                        continue;
-                    }
-                    Taken::Full => {
-                        incoming.refuse();
-                        continue;
-                    }
+                let Some((incoming, place)) = admit(incoming, &places) else {
+                    continue;
                 };
-                let local = Arc::new(Local::new(&link, secure.as_ref()));
+                let local = Arc::new(Local::new(&link, secure().as_ref()));
                 let Ok(cfg) = server_config(&local) else {
                     incoming.refuse();
                     continue;
@@ -280,7 +276,12 @@ impl LinkServer {
                     if slow > 0 {
                         tokio::time::sleep(Duration::from_millis(slow)).await;
                     }
-                    let r = accept(incoming, cfg, &local).await;
+                    let replaced = place.replaced();
+                    let r = tokio::select! {
+                        r = accept(incoming, cfg, &local) => r,
+                        // (Not logged: a flood would fill the log.)
+                        () = replaced.notified() => return,
+                    };
                     drop(place);
                     match r {
                         Ok(a) => on_accept(a),

@@ -8,6 +8,7 @@ use crate::desk::{
     bus_strip_name, chain_strip, channel_chain, named_bus,
 };
 use faults::{Failures, Fault, Kind, Place, RETRY_FIRST, RETRY_MOST};
+use idn_common::backoff::Backoff;
 use idn_common::paths::Helper;
 use idn_common::sync::LockOk as _;
 use idn_plugin_host::protocol::{ChainAudio, Running};
@@ -25,6 +26,18 @@ pub mod faults;
 const BUILD: Duration = Duration::from_secs(30);
 /// Other requests.
 const QUICK: Duration = Duration::from_secs(5);
+/// How long after a plugin, its settings or its window changed its latency is looked at
+/// each round; else once in [`LATENCY_EVERY`].
+const LATENCY_SETTLES: Duration = Duration::from_secs(10);
+/// How often the chains are asked for their latency while nothing changes. The question is
+/// also what makes a chain's main thread in the host look at what its plugins ask of it (a
+/// callback, a restart, a restart to try again): no longer than this.
+const LATENCY_EVERY: Duration = Duration::from_secs(1);
+/// The wait before a chain whose plugins don't answer is asked again, as [`READ_AGAIN`].
+const SILENT_AGAIN: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(120));
+/// The wait before a state that couldn't be read is asked for again; it doubles while it
+/// goes on failing, up to the second.
+const READ_AGAIN: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(60));
 
 /// The host as the desk sees it.
 struct HostIo(Arc<Host>);
@@ -32,6 +45,10 @@ struct HostIo(Arc<Host>);
 impl Inserts for HostIo {
     fn submit(&self, seq: u64, chains: &[ChainAudio]) {
         self.0.submit_ref(seq, chains);
+    }
+
+    fn submit_within(&self, seq: u64, chains: &[ChainAudio], within: Option<Duration>) {
+        self.0.submit_within(seq, chains, within);
     }
 
     fn take(&self, seq: u64, wait: Duration) -> Option<Vec<ChainAudio>> {
@@ -285,6 +302,7 @@ impl Blame {
 /// What the host's events change of a desk's [`Plugins`] (its fields of these names),
 /// for the thread that reads them.
 struct Heard {
+    moved: Arc<Mutex<Instant>>,
     dirty: Arc<Mutex<BTreeSet<(u32, usize)>>>,
     windows: Arc<Mutex<BTreeSet<(u32, usize)>>>,
     errors: Arc<Mutex<BTreeMap<u32, Fault>>>,
@@ -308,6 +326,13 @@ impl Heard {
                 .or_insert_with(Instant::now);
             self.errors.lock_ok().insert(at.0, why.into());
         };
+        // (What it says of a chain's plugins may change the chain's latency.)
+        if matches!(
+            e["event"].as_str(),
+            Some("param" | "running" | "plugin_failed" | "plugin_running")
+        ) {
+            *self.moved.lock_ok() = Instant::now();
+        }
         match e["event"].as_str() {
             Some("param") => {
                 self.dirty.lock_ok().insert(at);
@@ -404,6 +429,40 @@ pub struct Plugins {
     /// Whether the last apply wanted any plugin: a host that stops while none is wanted
     /// is said as that, not as a crash.
     in_use: AtomicBool,
+    /// Plugins whose state couldn't be read when it was last asked for.
+    unread: Mutex<BTreeMap<(u32, usize), Unread>>,
+    /// Chains whose plugins don't answer the desk (their sound goes on), and when they are
+    /// asked again.
+    silent: Mutex<BTreeMap<u32, Silent>>,
+    /// How long the host waits for a plugin's block while an export runs
+    /// ([`Plugins::patient`]); `None`: as the live desk needs it.
+    patience: Mutex<Option<Duration>>,
+    /// Hosts lost with plugins in use: crashed, or let go of for a hung plugin.
+    lost: AtomicU64,
+    /// When a plugin or its settings last changed, and when the chains were last asked for
+    /// their latency ([`Plugins::latency_due`]).
+    moved: Arc<Mutex<Instant>>,
+    latency_asked: Mutex<Instant>,
+}
+
+/// Questions in a row a chain leaves unanswered before it is said: a plugin loading its
+/// samples is slow, not hung.
+const SILENT_SAID: u32 = 3;
+
+/// A chain whose plugins don't answer: how many questions in a row, and when it is asked
+/// again. (Asked each round, one hung window held up the desk's saves and its watch by five
+/// seconds a round.)
+struct Silent {
+    times: u32,
+    waits: Backoff,
+    next: Instant,
+}
+
+/// A plugin's state that couldn't be read: why, and when it is asked for again.
+struct Unread {
+    why: String,
+    waits: Backoff,
+    next: Instant,
 }
 
 /// A signature of what is to be built (to tell when it changed).
@@ -488,6 +547,12 @@ impl Plugins {
             notes: Mutex::default(),
             last_crash: Mutex::new(None),
             in_use: AtomicBool::new(false),
+            unread: Mutex::default(),
+            silent: Mutex::default(),
+            patience: Mutex::default(),
+            lost: AtomicU64::new(0),
+            moved: Arc::new(Mutex::new(Instant::now())),
+            latency_asked: Mutex::new(Instant::now()),
         }
     }
 
@@ -543,6 +608,10 @@ impl Plugins {
         let Some(dead) = h.take() else {
             return Ok(());
         };
+        // (Counted before it is let go of: an export never finds neither.)
+        if self.in_use.load(Ordering::SeqCst) {
+            self.lost.fetch_add(1, Ordering::SeqCst);
+        }
         *self.current.lock_ok() = Weak::new();
         let why = self.why_stopped(&dead);
         if why == Stop::Idle {
@@ -650,6 +719,10 @@ impl Plugins {
                 }
             })
             .map_err(|e| e.to_string())?;
+        // (Started for a mix move of the export under way.)
+        if let Some(wait) = *self.patience.lock_ok() {
+            tell_patience(&host, wait);
+        }
         *h = Some(host.clone());
         *self.current.lock_ok() = Arc::downgrade(&host);
         Ok(host)
@@ -658,6 +731,7 @@ impl Plugins {
     /// What the host's events change, for the thread that reads them.
     fn heard(&self) -> Heard {
         Heard {
+            moved: self.moved.clone(),
             dirty: self.dirty.clone(),
             windows: self.windows.clone(),
             errors: self.errors.clone(),
@@ -680,6 +754,7 @@ impl Plugins {
     /// (It doesn't wait for an apply under way: that one's answers from the old host are
     /// thrown away, `epoch` having moved.)
     pub fn set_aside(&self, chain: u32) {
+        self.lost.fetch_add(1, Ordering::SeqCst);
         {
             let mut built = self.built.lock_ok();
             if let Some(b) = built.get(&chain) {
@@ -701,6 +776,19 @@ impl Plugins {
         let mut h = self.host.lock_ok();
         *self.current.lock_ok() = Weak::new();
         h.take();
+    }
+
+    /// The host waits up to `wait` for each block's plugins until the answer is dropped (an
+    /// export has no clock to keep), instead of leaving a late one out.
+    pub(crate) fn patient(&self, wait: Duration) -> Patient<'_> {
+        *self.patience.lock_ok() = Some(wait);
+        if let Ok(h) = self.running_host() {
+            tell_patience(&h, wait);
+        }
+        Patient {
+            plugins: self,
+            lost: self.lost.load(Ordering::SeqCst),
+        }
     }
 
     /// Whether the host was running and has stopped (crashed). (Also with nothing built
@@ -925,6 +1013,8 @@ impl Plugins {
         if whole && self.epoch.load(Ordering::SeqCst) == began {
             *self.applied.lock_ok() = Some((began, asked));
         }
+        // (Built just now, however long that took: their latencies settle.)
+        *self.moved.lock_ok() = Instant::now();
         let chains = self.chains();
         let io = host
             .filter(|_| !chains.is_empty())
@@ -1105,12 +1195,31 @@ impl Plugins {
             let place = Some(Place::of(inserts, index));
             add(id, Fault { why, place });
         }
+        for (&(id, index), u) in self.unread.lock_ok().iter() {
+            let inserts = built.get(&id).map_or(&[][..], |b| b.inserts.as_slice());
+            let place = Some(Place::of(inserts, index));
+            let why = format!(
+                "its settings couldn't be saved: the desk keeps those it last saved: {}",
+                u.why
+            );
+            add(id, Fault { why, place });
+        }
         drop(built);
+        for (&id, _) in self
+            .silent
+            .lock_ok()
+            .iter()
+            .filter(|(_, s)| s.times >= SILENT_SAID)
+        {
+            let why = "a plugin doesn't answer the desk: its sound goes on, but its settings \
+                       can't be read or changed";
+            add(id, why.into());
+        }
         all.iter().map(|((id, _), f)| listed(*id, f)).collect()
     }
 
     /// Why chains couldn't be built, only (not plugins set aside after a crash, nor those
-    /// that couldn't be started again): a plugin
+    /// that couldn't be started again or saved): a plugin
     /// just added to a strip with one of these is taken out again.
     pub fn load_errors(&self) -> Vec<Value> {
         let errors = self.errors.lock_ok();
@@ -1193,6 +1302,7 @@ impl Plugins {
             QUICK,
         )?;
         self.dirty.lock_ok().insert((chain, index));
+        *self.moved.lock_ok() = Instant::now();
         let latency = r["latency"].as_u64().map(|l| l as u32);
         let mut built = self.built.lock_ok();
         Ok(match (built.get_mut(&chain), latency) {
@@ -1216,9 +1326,21 @@ impl Plugins {
         Ok(r)
     }
 
+    /// Whether the chains are to be asked for their latency at `now`: each time for some
+    /// seconds after a plugin or its settings changed and while a plugin's window is open,
+    /// else once a second. (Asked four times a second for good, a desk at rest woke every
+    /// chain's threads for an answer that never changed.)
+    pub fn latency_due(&self, now: Instant) -> bool {
+        let since = |t: &Mutex<Instant>| now.saturating_duration_since(*t.lock_ok());
+        since(&self.moved) < LATENCY_SETTLES
+            || !self.windows.lock_ok().is_empty()
+            || since(&self.latency_asked) >= LATENCY_EVERY
+    }
+
     /// Asks each chain for its latency again (a plugin may know it only once it runs);
     /// whether any changed.
     pub fn poll_latency(&self) -> bool {
+        *self.latency_asked.lock_ok() = Instant::now();
         let ids: Vec<u32> = self.built.lock_ok().keys().copied().collect();
         if ids.is_empty() {
             return false;
@@ -1228,7 +1350,12 @@ impl Plugins {
         };
         let mut changed = false;
         for id in ids {
-            let Ok(r) = host.request(json!({"cmd": "latency", "chain": id}), QUICK) else {
+            if !self.ask_now(id) {
+                continue;
+            }
+            let r = host.request(json!({"cmd": "latency", "chain": id}), QUICK);
+            self.answered(id, r.is_ok());
+            let Ok(r) = r else {
                 continue;
             };
             let Some(l) = r["latency"].as_u64().map(|l| l as u32) else {
@@ -1240,6 +1367,9 @@ impl Plugins {
                 b.latency = l;
                 changed = true;
             }
+        }
+        if changed {
+            *self.moved.lock_ok() = Instant::now();
         }
         changed
     }
@@ -1281,12 +1411,50 @@ impl Plugins {
     fn chain_gone(&self, id: u32) {
         self.windows.lock_ok().retain(|&(c, _)| c != id);
         self.not_started.lock_ok().retain(|&(c, _), _| c != id);
+        self.unread.lock_ok().retain(|&(c, _), _| c != id);
+        self.silent.lock_ok().remove(&id);
     }
 
     /// The host is gone, and every chain's windows and restarts that failed with it.
     fn host_gone(&self) {
         self.windows.lock_ok().clear();
         self.not_started.lock_ok().clear();
+        self.unread.lock_ok().clear();
+        self.silent.lock_ok().clear();
+    }
+
+    /// Chain `id` answered the desk, or didn't in time.
+    fn answered(&self, id: u32, yes: bool) {
+        let mut all = self.silent.lock_ok();
+        if yes {
+            all.remove(&id);
+            return;
+        }
+        let s = all.entry(id).or_insert_with(|| Silent {
+            times: 0,
+            waits: Backoff::new(SILENT_AGAIN.0, SILENT_AGAIN.1),
+            next: Instant::now(),
+        });
+        s.times += 1;
+        s.next = Instant::now() + s.waits.next();
+    }
+
+    /// Whether chain `id` is asked now: it answers, or it is its turn again.
+    fn ask_now(&self, id: u32) -> bool {
+        let all = self.silent.lock_ok();
+        all.get(&id).is_none_or(|s| s.next <= Instant::now())
+    }
+
+    /// Whether plugins are wanted and there is no host for them: one couldn't be started.
+    /// Not while an apply is under way (it may be starting one), nor when the plugins were
+    /// given up.
+    pub fn host_missing(&self) -> bool {
+        let Ok(_turn) = self.applying.try_lock() else {
+            return false;
+        };
+        self.in_use.load(Ordering::SeqCst)
+            && self.given_up.lock_ok().is_none()
+            && self.current.lock_ok().upgrade().is_none()
     }
 
     /// Whether a plugin's own window is open.
@@ -1308,11 +1476,20 @@ impl Plugins {
             .collect()
     }
 
-    /// Reads the state of plugins whose parameters changed (all of them with `all`):
-    /// those whose state is new. `within`: the longest it takes over all of them; those not
-    /// answered by then are left as they are (`None`: each has its time to answer).
-    pub fn refresh(&self, all: bool, within: Option<Duration>) -> Vec<ReadState> {
+    /// Reads the state of plugins whose parameters changed (all of them with `all`): those
+    /// whose state is new, and those whose state couldn't be read (the settings keep the
+    /// one they have, and it is asked for again, ever more seldom). `within`: the longest
+    /// it takes over all of them; those not answered by then are read later (`None`: each
+    /// has its time to answer).
+    pub fn refresh(&self, all: bool, within: Option<Duration>) -> Refreshed {
         let end = within.and_then(|w| Instant::now().checked_add(w));
+        let mut read = Refreshed::default();
+        let Ok(h) = self.running_host() else {
+            // (What changed since went with the host: it starts again with the old states.)
+            read.old = self.changed_since("the plugin host isn't running");
+            self.dirty.lock_ok().clear();
+            return read;
+        };
         let todo: Vec<(u32, usize)> = if all {
             self.built
                 .lock_ok()
@@ -1320,38 +1497,59 @@ impl Plugins {
                 .flat_map(|(&id, b)| (0..b.inserts.len()).map(move |i| (id, i)))
                 .collect()
         } else {
-            std::mem::take(&mut *self.dirty.lock_ok())
+            let now = Instant::now();
+            let changed = self.dirty.lock_ok().clone();
+            let unread = self.unread.lock_ok();
+            changed
                 .into_iter()
+                .filter(|at| unread.get(at).is_none_or(|u| u.next <= now) && self.ask_now(at.0))
                 .collect()
         };
-        let Ok(h) = self.running_host() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for (chain, index) in todo {
+        for at in todo {
+            // (Its mark taken first: a knob turned from here on marks it again.)
+            self.dirty.lock_ok().remove(&at);
+            let Some(place) = self.place(at) else {
+                continue;
+            };
             let left = end.map_or(QUICK, |e| {
                 e.saturating_duration_since(Instant::now()).min(QUICK)
             });
             if left.is_zero() {
-                break;
+                self.dirty.lock_ok().insert(at);
+                let why = "there was no time left to ask for it".to_owned();
+                read.old.push(StateOld::new(at.0, place, why));
+                continue;
             }
-            let Ok(r) = h.request(
-                json!({"cmd": "state", "chain": chain, "index": index}),
-                left,
-            ) else {
-                continue;
+            let (chain, index) = at;
+            let asked = h
+                .request(
+                    json!({"cmd": "state", "chain": chain, "index": index}),
+                    left,
+                )
+                .and_then(|r| match r["state"].as_str() {
+                    Some(s) => Ok(s.to_owned()),
+                    None => Err("no state in its answer".to_owned()),
+                });
+            let state = match asked {
+                Ok(s) => s,
+                Err(why) => {
+                    // (Kept marked: it was forgotten, and what the plugin was changed to
+                    // was never saved.)
+                    self.dirty.lock_ok().insert(at);
+                    self.not_read(at, &why);
+                    read.old.push(StateOld::new(chain, place, why));
+                    continue;
+                }
             };
-            let Some(state) = r["state"].as_str() else {
-                continue;
-            };
+            self.unread.lock_ok().remove(&at);
             let mut built = self.built.lock_ok();
             if let Some(c) = built.get_mut(&chain)
                 && let Some(b) = c.inserts.get_mut(index)
-                && b.state != state
+                && b.state != state.as_str()
             {
-                let before = std::mem::replace(&mut b.state, PluginState::from(state));
+                let before = std::mem::replace(&mut b.state, PluginState::from(state.as_str()));
                 c.fresh.insert(index);
-                out.push(ReadState {
+                read.new.push(ReadState {
                     chain,
                     index,
                     key: b.key.clone(),
@@ -1360,7 +1558,105 @@ impl Plugins {
                 });
             }
         }
-        out
+        read
+    }
+
+    /// Plugin `at`'s place in its chain as built now, if it is there.
+    fn place(&self, (chain, index): (u32, usize)) -> Option<Place> {
+        let built = self.built.lock_ok();
+        let inserts = &built.get(&chain)?.inserts;
+        (index < inserts.len()).then(|| Place::of(inserts, index))
+    }
+
+    /// The state of plugin `at` couldn't be read, `why`: asked for again after a while.
+    fn not_read(&self, at: (u32, usize), why: &str) {
+        let mut unread = self.unread.lock_ok();
+        let u = unread.entry(at).or_insert_with(|| Unread {
+            why: String::new(),
+            waits: Backoff::new(READ_AGAIN.0, READ_AGAIN.1),
+            next: Instant::now(),
+        });
+        why.clone_into(&mut u.why);
+        u.next = Instant::now() + u.waits.next();
+    }
+
+    /// The plugins changed since their state was last read, not asked now, `why`.
+    pub(crate) fn changed_since(&self, why: &str) -> Vec<StateOld> {
+        let changed = self.dirty.lock_ok().clone();
+        changed
+            .into_iter()
+            .filter_map(|at| Some(StateOld::new(at.0, self.place(at)?, why.to_owned())))
+            .collect()
+    }
+}
+
+/// What [`Plugins::refresh`] read.
+#[derive(Debug, Default)]
+pub struct Refreshed {
+    /// The states that are new.
+    pub new: Vec<ReadState>,
+    /// The plugins whose state couldn't be read: the settings keep the one they have.
+    pub old: Vec<StateOld>,
+}
+
+/// A plugin whose state in the settings may be older than what it plays, and why.
+#[derive(Clone, Debug)]
+pub struct StateOld {
+    pub chain: u32,
+    fault: Fault,
+}
+
+impl StateOld {
+    fn new(chain: u32, place: Place, why: String) -> StateOld {
+        let place = Some(place);
+        StateOld {
+            chain,
+            fault: Fault { why, place },
+        }
+    }
+
+    /// As the state's `plugins.errors` lists a plugin: `strip`, `index`, `name`, `key`,
+    /// `error`.
+    pub fn json(&self) -> Value {
+        listed(self.chain, &self.fault)
+    }
+}
+
+/// Tells `h` how long it waits for a block's plugins (nothing: as a live desk needs it).
+fn tell_patience(h: &Host, wait: Duration) {
+    let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    h.tell(json!({"cmd": "patient", "wait_ms": ms}));
+}
+
+/// A host waiting for its plugins ([`Plugins::patient`]), until dropped.
+pub(crate) struct Patient<'a> {
+    plugins: &'a Plugins,
+    /// The hosts lost before.
+    lost: u64,
+}
+
+impl Patient<'_> {
+    /// Refused once a host was lost since, or has stopped: what was played since is without
+    /// its plugins.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        let p = self.plugins;
+        let stopped = p.stopped() && p.in_use.load(Ordering::SeqCst);
+        if stopped || p.lost.load(Ordering::SeqCst) != self.lost {
+            return Err(
+                "the plugin host stopped while the export was made (a plugin crashed or hung)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Patient<'_> {
+    fn drop(&mut self) {
+        *self.plugins.patience.lock_ok() = None;
+        if let Ok(h) = self.plugins.running_host() {
+            tell_patience(&h, Duration::ZERO);
+        }
     }
 }
 
@@ -1387,6 +1683,26 @@ impl Plugins {
                 c.fresh.remove(&r.index);
             }
         }
+    }
+
+    /// The settings couldn't take these states, `why`: read again later (they were taken
+    /// for stored, and never came into the settings). Those plugins.
+    pub(crate) fn not_stored(&self, states: &[ReadState], why: &str) -> Vec<StateOld> {
+        let mut old = Vec::new();
+        for r in states {
+            if let Some(c) = self.built.lock_ok().get_mut(&r.chain)
+                && let Some(b) = c.inserts.get_mut(r.index).filter(|b| b.state == r.state)
+            {
+                b.state = r.before.clone();
+                c.fresh.remove(&r.index);
+            }
+            let at = (r.chain, r.index);
+            if let Some(place) = self.place(at) {
+                self.dirty.lock_ok().insert(at);
+                old.push(StateOld::new(r.chain, place, why.to_owned()));
+            }
+        }
+        old
     }
 }
 

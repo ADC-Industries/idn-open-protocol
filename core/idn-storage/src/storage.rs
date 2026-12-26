@@ -2,16 +2,16 @@
 
 use crate::health::{Event, Health, Registry, State, of_error, worst};
 use crate::live::{Live, LiveNow, LiveRule, Order};
-use crate::locations::{Listed, Locations};
+use crate::locations::{Listed, Locations, UsedBy, Uses};
 use crate::machine::Machine;
 use crate::open::{Opened, Programs, Starter};
-use crate::{Location, Space, Speed, WORK_DIR};
+use crate::{Allowed, Location, Space, Speed, WORK_DIR};
 use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
 use idn_rclone::Remote;
 use idn_rclone::place::{PutAs, Trouble, sign_in_refused, told};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,8 +46,8 @@ pub struct Storage {
     /// Where each location is and how it is signed in to, by its id, as `health` speaks of it
     /// (`None`: its sign-in can't be opened).
     remotes: Mutex<HashMap<String, Option<Remote>>>,
-    /// Who uses what: the location's id by the feature's name, and which one of that name.
-    uses: Mutex<BTreeMap<(String, String), String>>,
+    /// Who uses what.
+    uses: Uses,
     speeds: Mutex<HashMap<String, Arc<Speed>>>,
     programs: Programs,
     live: Arc<Live>,
@@ -59,6 +59,52 @@ pub struct Storage {
     testing: Mutex<HashSet<String>>,
     /// Those that refuse the sign-in while removals are owed there, by their ids: said.
     owed_refused: Mutex<BTreeSet<String>>,
+}
+
+/// The features that use the location `id`, each name once.
+fn users_of(uses: &UsedBy, id: &str) -> Vec<String> {
+    let mut names: Vec<String> = uses
+        .iter()
+        .filter(|(_, i)| *i == id)
+        .map(|((f, _), _)| f.clone())
+        .collect();
+    // (In the names' order already.)
+    names.dedup();
+    names
+}
+
+/// Whether the change `v` says that the files were moved, or may be left behind.
+fn moved(v: &Value) -> io::Result<bool> {
+    match &v["moved"] {
+        Value::Null => Ok(false),
+        m => m
+            .as_bool()
+            .ok_or_else(|| idn_common::err::invalid_input("moved: true or false")),
+    }
+}
+
+/// An error where `change` makes the location `l` another place while `users` or `others` use
+/// it, and it isn't said that this is meant (`moved`).
+fn stays_for(
+    l: &Listed,
+    change: &Value,
+    moved: bool,
+    mut users: Vec<String>,
+    others: &[String],
+) -> io::Result<()> {
+    users.extend_from_slice(others);
+    if users.is_empty() || moved || !l.moves(change).map_err(idn_common::err::invalid_input)? {
+        return Ok(());
+    }
+    Err(Code::InUse.io_as(
+        io::ErrorKind::InvalidInput,
+        format_args!(
+            "remote: {} is in use by: {}, and this is another place (\"moved\": true: the \
+             files were moved there, or may be left behind)",
+            l.name,
+            users.join(", ")
+        ),
+    ))
 }
 
 impl Storage {
@@ -236,15 +282,7 @@ impl Storage {
 
     /// The features that use the location `id` in this program, each name once.
     pub fn used_by(&self, id: &str) -> Vec<String> {
-        let u = self.uses.lock_ok();
-        let mut names: Vec<String> = u
-            .iter()
-            .filter(|(_, i)| *i == id)
-            .map(|((f, _), _)| f.clone())
-            .collect();
-        // (In the names' order already.)
-        names.dedup();
-        names
+        users_of(&self.uses.lock_ok(), id)
     }
 
     /// The ids of the locations the features of this program use, each once: also of those
@@ -254,12 +292,41 @@ impl Storage {
         ids.into_iter().collect()
     }
 
+    /// The location `id` changed ([`Locations::change`]) for a caller that may name only the
+    /// places `by` allows. To another place while a feature uses it, or while `others` (other
+    /// machines' uses) names anybody: refused ([`Code::InUse`]) unless `change` has `moved`:
+    /// true (the files are there already, or may be left behind). A new sign-in alone is no
+    /// such change. No feature begins to use it between that look and the change. (It could,
+    /// and its files were then looked for in the new place.)
+    pub fn change(
+        &self,
+        id: &str,
+        change: &Value,
+        by: &Allowed<'_>,
+        others: &[String],
+    ) -> io::Result<Location> {
+        let moved = moved(change)?;
+        self.locations
+            .change_kept(id, change, by, &self.uses, |l, uses| {
+                stays_for(l, change, moved, users_of(uses, id), others)
+            })
+    }
+
+    /// Whether [`Storage::change`] would refuse `change` now because something uses the
+    /// location: for a caller with something to do before it.
+    pub fn may_change(&self, id: &str, change: &Value, others: &[String]) -> io::Result<()> {
+        let l = self.locations.known(id)?;
+        stays_for(&l, change, moved(change)?, self.used_by(id), others)
+    }
+
     /// The location `id` removed from the list; refused while a feature uses it, or while
     /// `others` (other machines' uses) names anybody.
     pub fn remove(&self, id: &str, others: &[String]) -> io::Result<()> {
-        let mut used = self.used_by(id);
-        used.extend_from_slice(others);
-        self.locations.remove(id, &used)
+        self.locations.remove_kept(id, &self.uses, |uses| {
+            let mut used = users_of(uses, id);
+            used.extend_from_slice(others);
+            used
+        })
     }
 
     /// The location `id` removed from the list though features of this program use it: who
@@ -268,9 +335,9 @@ impl Storage {
     /// touched. Refused ([`Code::Busy`]) while this program sends or fetches something there: a
     /// feature's transfer isn't this one's to end.
     pub fn remove_in_use(&self, id: &str) -> io::Result<Vec<String>> {
-        let name = self.locations.listed(id).map(|l| l.name);
+        let name = self.locations.known(id)?.name;
         let speed = self.speeds.lock_ok().get(id).cloned();
-        if let Some(name) = name.as_ref().filter(|_| speed.is_some_and(|s| s.is_busy())) {
+        if speed.is_some_and(|s| s.is_busy()) {
             return Err(Code::Busy.io_as(
                 io::ErrorKind::InvalidInput,
                 format_args!(
@@ -278,12 +345,14 @@ impl Storage {
                 ),
             ));
         }
-        let used = self.used_by(id);
-        self.locations.remove(id, &[])?;
+        let mut used = Vec::new();
+        self.locations.remove_kept(id, &self.uses, |uses| {
+            used = users_of(uses, id);
+            Vec::new()
+        })?;
         if !used.is_empty() {
             idn_open_protocol::log::log(&format!(
-                "storage locations: {} removed, though in use by: {}",
-                name.unwrap_or_default(),
+                "storage locations: {name} removed, though in use by: {}",
                 used.join(", ")
             ));
         }
@@ -539,8 +608,16 @@ impl Storage {
 
     /// The order followed here before the start, followed on.
     fn keep_order(&self) {
-        let kept = idn_common::fsutil::load_json::<Value>(&self.work.join(LIVE_FILE));
-        let Ok(Some(v)) = kept else { return };
+        let v = match idn_common::fsutil::load_json::<Value>(&self.work.join(LIVE_FILE)) {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(e) => {
+                idn_open_protocol::log::log(&format!(
+                    "storage locations: {e}: transfers go on until they are paused again"
+                ));
+                return;
+            }
+        };
         if let Ok(o) = Order::from_json(&v)
             && o.holds()
         {
@@ -614,7 +691,7 @@ fn probe(work: &Path, place: &Opened) -> io::Result<Option<Space>> {
     std::fs::create_dir_all(work.join("test")).map_err(own)?;
     std::fs::write(&from, &text).map_err(own)?;
     let there = place
-        .send(&name, &from, PutAs::default(), &mut |_, _| true)
+        .send(&name, &from, PutAs::default(), &|| true, &mut |_, _| true)
         .and_then(|()| {
             let mut got = Vec::new();
             place.read(&name, &mut |b| {

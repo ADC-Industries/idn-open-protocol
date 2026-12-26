@@ -8,7 +8,7 @@ use super::*;
 pub struct PlanarFrame {
     /// The plane layout: [`Fourcc::Shq2`] (4:2:2), `Shq0` (4:2:0) or `Shq4` (4:4:4).
     pub layout: Fourcc,
-    /// Width in pixels.
+    /// Width in pixels, as [`VideoFrame::width`].
     pub width: usize,
     /// Height in pixels.
     pub height: usize,
@@ -182,7 +182,10 @@ impl AudioBlock {
 /// nothing and is detected as a repeat.
 #[derive(Debug, Clone)]
 pub struct VideoFrame {
-    /// Width in pixels, 1–8192.
+    /// Width in pixels, 1–8192. IDN inputs take pictures up to 4K (4096 × 2160 pixels,
+    /// either way round) and refuse larger ones, unless their
+    /// [`InputConfig::max_picture`](crate::input::InputConfig::max_picture) says more; a
+    /// SpeedHQ or compressed picture over 8192 × 4320 pixels may be refused by any decoder.
     pub width: usize,
     /// Height in pixels, 1–8192.
     pub height: usize,
@@ -369,6 +372,9 @@ pub struct OutputStats {
     pub replaced: u64,
     /// Frames sent that were identical to the previous one (encoding reused).
     pub repeated: u64,
+    /// New pictures left unconverted because nothing took them: no receiver that asked for
+    /// pictures, no tap that wants some ([`Output::picture_rests`]).
+    pub rested: u64,
     /// Encrypted multicast (`mcast/1`): group key changes so far.
     pub mc_key_changes: u64,
     /// Encrypted multicast: receivers on it now.

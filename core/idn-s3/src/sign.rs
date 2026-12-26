@@ -43,15 +43,7 @@ fn mac(key: &[u8], data: &[u8]) -> Vec<u8> {
 /// `s` with every byte but the unreserved ones (`A–Z a–z 0–9 - _ . ~`) as `%XX`; a `/`
 /// is kept when `keep_slash` (a path).
 pub(crate) fn encode(s: &str, keep_slash: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) || (keep_slash && b == b'/') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    idn_common::text::percent_encode(s, if keep_slash { "/" } else { "" })
 }
 
 /// A query as it is sent and signed: pairs encoded, sorted by name then value.

@@ -610,3 +610,100 @@ fn an_interlaced_output_is_received_as_whole_frames() {
         assert!(frames >= 3, "local {local}: {frames} frames");
     }
 }
+
+/// Ready planes sent again keep their content id; anything else about the picture changed
+/// is a new one, and planes with their sizes only never stand for one another.
+#[test]
+fn only_the_same_ready_planes_keep_their_id() {
+    use crate::shq::Plane16;
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Ids")).unwrap();
+    let planes = |v: u8| {
+        let plane = |(width, height): (usize, usize)| Plane {
+            width,
+            height,
+            data: vec![v; width * height],
+        };
+        let sizes = Fourcc::Shq2.plane_sizes(16, 8);
+        Arc::new(sizes.into_iter().map(plane).collect::<Vec<_>>())
+    };
+    let frame = |planes: &Arc<Vec<Plane>>| PlanarFrame {
+        layout: Fourcc::Shq2,
+        width: 16,
+        height: 8,
+        planes: planes.clone(),
+        timestamp: None,
+        timecode: None,
+        audio: None,
+        coded: None,
+    };
+    let (a, b) = (planes(1), planes(1));
+    let id = |p: &Arc<Vec<Plane>>| out.planes_id(&frame(p), true, None);
+    let first = id(&a);
+    assert_eq!(id(&a), first, "the same planes");
+    assert_eq!(out.stats().repeated, 1);
+    let other = id(&b);
+    assert_ne!(other, first, "other planes, though alike");
+    assert_ne!(id(&a), first, "not the last ones sent");
+    // The 16-bit planes beside them.
+    let deep: [Arc<Vec<Plane16>>; 2] = [Arc::default(), Arc::default()];
+    let with = |d: &Arc<Vec<Plane16>>| out.planes_id(&frame(&a), true, Some(d));
+    let plain = id(&a);
+    let precise = with(&deep[0]);
+    assert_ne!(precise, plain);
+    assert_eq!(with(&deep[0]), precise);
+    assert_ne!(with(&deep[1]), precise);
+    assert_ne!(id(&a), precise);
+    // Sizes only: always new, and nothing before them is taken up again after.
+    let last = id(&a);
+    let sizes = [0, 1].map(|_| out.planes_id(&frame(&a), false, None));
+    assert_ne!(sizes[0], sizes[1]);
+    assert_ne!(id(&a), last);
+    // Planes let go of are nothing's.
+    let gone = id(&b);
+    drop(b);
+    assert_ne!(id(&planes(1)), gone);
+}
+
+/// Pictures sent while nothing takes them aren't converted, but for the first; their sound
+/// goes on.
+#[test]
+fn pictures_nothing_takes_rest_and_their_sound_goes_on() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Rests")).unwrap();
+    let got = Arc::new(Mutex::new((0u32, 0u32)));
+    let g = got.clone();
+    let _tap = out.tap_while(
+        || false,
+        move |f| {
+            let mut g = g.lock_ok();
+            g.0 += u32::from(f.width > 0);
+            g.1 += u32::from(!f.audio.is_empty());
+        },
+    );
+    let end = Instant::now() + Duration::from_secs(10);
+    for v in 1..=5u8 {
+        let mut f = VideoFrame::rgba(16, 8, vec![v; 16 * 8 * 4].into(), AlphaMode::Opaque);
+        f.audio = Some(AudioBlock::new(48_000, vec![vec![0.5; 480]]));
+        out.send(f).unwrap();
+        // (Each taken before the next: a waiting one would be replaced.)
+        while out.stats().rested < u64::from(v) - 1 || out.shared.slot.lock_ok().is_some() {
+            assert!(Instant::now() < end, "{:?}", out.stats());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    while got.lock_ok().1 < 5 {
+        assert!(Instant::now() < end, "sound lost: {:?}", got.lock_ok());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(out.stats().rested, 4);
+    assert!(got.lock_ok().0 <= 1, "{:?}", got.lock_ok());
+}

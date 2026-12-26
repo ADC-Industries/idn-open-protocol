@@ -46,7 +46,7 @@ pub(super) fn lists(r: &NodeReport, device: &str) -> bool {
 
 /// Stage 2's settings and commands (`network-devices/do` ops; the Node's
 /// `idn_aoip_device::writes::Command`). Names only here: no protocol code (K.2).
-const SETTINGS_OPS: &[&str] = &[
+pub const SETTINGS_OPS: &[&str] = &[
     "set_latency",
     "set_rate",
     "set_encoding",
@@ -61,7 +61,7 @@ const SETTINGS_OPS: &[&str] = &[
 
 /// Reboot and the resets (K.5): the device's current name as `confirm`, one device a
 /// request (no bulk action sends them).
-const DANGEROUS_OPS: &[&str] = &["reboot", "factory_reset", "clear_config"];
+pub const DANGEROUS_OPS: &[&str] = &["reboot", "factory_reset", "clear_config"];
 
 /// The settings a machine's Node offers now (its report's `commands`: those checked on
 /// real equipment, all with its lab switch).
@@ -385,7 +385,7 @@ mod tests {
     fn report(fp: &str, xml: &str) -> NodeReport {
         NodeReport {
             fingerprint: fp.into(),
-            report: idn_open_protocol::xml::parse(xml).unwrap(),
+            report: idn_open_protocol::xml::parse(xml).unwrap().into(),
             age: Duration::ZERO,
             address: None,
         }

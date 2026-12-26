@@ -99,6 +99,9 @@ enum Wake {
     Command(Box<proto::ToChild>),
     /// The display service's screen's tick (`--commands`).
     Tick,
+    /// This machine's Node answers, that didn't when a screen's process started
+    /// (`--commands`): the site's encryption from now on.
+    Node(Box<idn_open_protocol::node::Node>),
     /// The screen refreshed (a screen driven directly showing a wall's pictures by time,
     /// §D.8.7): the picture due by the next refresh is drawn, if there is a new one.
     // (Made on Linux only: the refreshes are read through KMS.)
@@ -167,6 +170,8 @@ struct App {
     pads: bool,
     /// Placed at (x, y) with this size (`--at`, side by side).
     at: Option<(i32, i32, u32, u32)>,
+    /// The Node connected to since the start ([`Wake::Node`]), kept as the site's keys are.
+    late_node: Option<idn_open_protocol::node::Node>,
     /// The site's Discovery Server, to list sources from.
     site_server: Option<String>,
     /// A screen of the display service (`--commands`, §D.8).
@@ -207,6 +212,14 @@ fn browse(server: Option<String>) -> Option<idn_open_protocol::discovery::Browse
 }
 
 impl App {
+    /// The errors of the GPU the receivers work on.
+    fn gpu_errors(&self) -> idn_open_protocol::gpu::ErrorSlot {
+        self.renderer
+            .as_ref()
+            .map(|r| r.errors_in())
+            .unwrap_or_default()
+    }
+
     /// Receives `source` instead of the one shown.
     fn start_source(&mut self, source: String) {
         self.release_held();
@@ -228,6 +241,7 @@ impl App {
             discovery_server: base.discovery_server.clone(),
             gpu: self.renderer.as_ref().map(|r| r.hand_in()),
             gpu_software: self.renderer.as_ref().is_some_and(|r| r.software),
+            gpu_errors: self.gpu_errors(),
             game: self.game,
             sync: None,
             lead: None,
@@ -463,6 +477,7 @@ fn run(args: Vec<String>) {
         discovery_server: None,
         gpu: None,
         gpu_software: false,
+        gpu_errors: Default::default(),
         game,
         sync: None,
         lead: None,
@@ -554,6 +569,7 @@ fn run(args: Vec<String>) {
         discovery_server: None,
         gpu: None,
         gpu_software: false,
+        gpu_errors: Default::default(),
         game,
         sync: None,
         lead: None,
@@ -585,6 +601,7 @@ fn run(args: Vec<String>) {
         browser: None,
         pads: false,
         at,
+        late_node: None,
         site_server,
         cmd: commands.then(commands::Child::default),
         dirty: Default::default(),
@@ -593,6 +610,9 @@ fn run(args: Vec<String>) {
     };
     if commands {
         commands::read_stdin(proxy.clone());
+        if node.is_none() {
+            commands::find_node(proxy.clone());
+        }
         commands::start_ticker(proxy);
     }
     #[cfg(target_os = "linux")]

@@ -1,7 +1,7 @@
 //! `idn audio recv`: an IDN source played on a sound card; and the routable receiver
 //! (`recv --routable`, and `mic`'s).
 
-use super::{finish, jumps, level, through};
+use super::{Aside, finish, jumps, level, through};
 use crate::{Playback, PlaybackConfig};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery;
@@ -67,8 +67,10 @@ pub(super) fn recv_routable(
     RoutedLanes::report_to(&lanes, &rx);
     // The playback's own latency, unless the site sets the receiver's (§A.12).
     let own_ms = st.target_ms;
+    let aside = Aside::start();
     let router = {
-        let (lanes, maker, identifier) = (lanes.clone(), maker.clone(), identifier.clone());
+        let (lanes, maker) = (lanes.clone(), maker.clone());
+        let (identifier, aside) = (identifier.clone(), aside.clone());
         Router::start(
             node.clone(),
             rx.clone(),
@@ -102,9 +104,14 @@ pub(super) fn recv_routable(
                 }
                 // A transmitter asks this receiver to identify itself: it plays sound, so
                 // the tone when asked, on its channels only, on the device as it is now.
+                // (Aside: it writes a line and starts threads, and every route's blocks
+                // wait for this callback.)
                 RouterEvent::Identify { tx, identify } => {
                     let m = maker.lock_ok().clone();
-                    identifier.act(tx, identify, m.as_ref().map(|m| (m, n)));
+                    let (identifier, tx) = (identifier.clone(), tx.to_owned());
+                    aside.run(move || {
+                        identifier.act(&tx, identify, m.as_ref().map(|m| (m, n)));
+                    });
                 }
                 _ => {}
             },
@@ -166,8 +173,9 @@ pub(super) fn recv_routable(
                     ""
                 }
             );
-            for (tx, lane) in lanes.lock_ok().iter() {
-                let st = lane.stats();
+            // (The figures first, the lanes let go before a line is written: every route's
+            // blocks go through them, and an output that blocked stopped all the sound.)
+            for (tx, st) in RoutedLanes::stats_of(&lanes) {
                 println!(
                     "      {tx}: {} blocks ({} ch {} Hz), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms, {}{}",
                     st.blocks_in,
@@ -190,6 +198,7 @@ pub(super) fn recv_routable(
     }
     // The router first: a request arriving late would start a blink again after the stop.
     drop(router);
+    aside.wait(Aside::END);
     identifier.stop();
     drop(lanes);
     drop(playback);
@@ -299,6 +308,8 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
     // The source asking this receiver to identify itself: it plays sound, so the tone
     // when asked.
     let identifier = crate::identify::Identifier::new(led, blink_ms);
+    // This thread pushes the sound: its lines are written on another.
+    let aside = Aside::start();
     // The device lost (a USB interface unplugged): opened again once it is back.
     let mut again = crate::reopen::Reopen::default();
     loop {
@@ -322,13 +333,16 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
             };
             again.opened();
             if again.say(&line) {
-                println!("{line}");
+                aside.say(line);
             }
         }
         if let Some(i) = input.take_identify() {
             // The device as it is now (none while it is away: no tone).
             let maker = playback.as_ref().map(Playback::lanes);
-            identifier.act(&source, i, maker.as_ref().map(|m| (m, m.device_channels())));
+            let (identifier, source) = (identifier.clone(), source.clone());
+            aside.run(move || {
+                identifier.act(&source, i, maker.as_ref().map(|m| (m, m.device_channels())));
+            });
         }
         match input.recv(Duration::from_millis(100)) {
             Some(InputEvent::Audio(a)) => {
@@ -345,7 +359,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
             }
             Some(InputEvent::State(s)) => {
                 let st = input.stats();
-                println!(
+                aside.say(format!(
                     "{s:?}; encrypted: {}",
                     match (st.link_mode, st.encrypted, st.site_trust) {
                         (Some("open"), _, _) => "yes (IDN link, not authenticated)",
@@ -357,18 +371,18 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
                         (None, true, false) => "yes (secure/1, passphrase)",
                         _ => "no",
                     }
-                );
+                ));
             }
-            Some(InputEvent::Error(e)) => println!("error: {e}"),
+            Some(InputEvent::Error(e)) => aside.say(format!("error: {e}")),
             _ => {}
         }
         let done = seconds > 0 && start.elapsed() >= Duration::from_secs(seconds);
         if Instant::now() >= next || done {
             let Some(p) = &playback else {
-                println!(
+                aside.say(format!(
                     "{:4.0} s: the sound card away (opened again when it is back)",
                     start.elapsed().as_secs_f64()
-                );
+                ));
                 next += Duration::from_secs(10);
                 if done {
                     break;
@@ -376,7 +390,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
                 continue;
             };
             let st = p.stats();
-            println!(
+            aside.say(format!(
                 "{:4.0} s: {} blocks in ({} ch {} Hz), {} frames out (device block {}), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms, errors {}, {}{}",
                 start.elapsed().as_secs_f64(),
                 st.blocks_in,
@@ -392,13 +406,14 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
                 st.errors,
                 jumps(&st),
                 through(&st),
-            );
+            ));
             next += Duration::from_secs(10);
         }
         if done {
             break;
         }
     }
+    aside.wait(Aside::END);
     identifier.stop();
     finish(playback, input);
 }

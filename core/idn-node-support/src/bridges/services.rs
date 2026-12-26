@@ -372,7 +372,7 @@ pub fn commands_of(status: &Element) -> Vec<Vec<String>> {
 
 /// The services a Node's status asks this session to run, switched on, by id with their
 /// commands. The site link and AES67 aren't among them: the Node service runs those
-/// itself (idn-remote.md X.12.1).
+/// itself (idn-node.md §N.14.2).
 pub fn session_services(status: &Element) -> Vec<(String, Vec<String>)> {
     services_of(status)
         .into_iter()

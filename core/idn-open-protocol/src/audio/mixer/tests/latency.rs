@@ -86,6 +86,58 @@ fn a_mixers_adapting_lanes_hold_one_target() {
     let later = t0 + SYNC_FORGET + Duration::from_millis(1);
     assert_eq!(g.publish(1, 2.0, later), 2.0, "lane 2 gone: forgotten");
 }
+/// A latency brought down while playing gets a resampler with chunks to match (it kept
+/// those of its first latency, 10 ms of them at a 5 ms latency), the same stream going on
+/// without a step; brought up again, the small ones stay.
+#[test]
+fn a_lower_latency_gets_smaller_chunks() {
+    let mixer = Mixer::new(48000, 2, "test");
+    let lane = mixer.lane(&LaneConfig {
+        latency_ms: 40,
+        max_correction_ppm: 1000.0,
+        ..Default::default()
+    });
+    let mut heard = Vec::new();
+    let mut run = |blocks: usize| {
+        for _ in 0..blocks {
+            lane.push_all(48000, &[vec![0.5f32; 480], vec![0.5; 480]]);
+            let mut buf = [0f32; 480 * 2];
+            mixer.fill(&mut buf);
+            heard.extend(buf.iter().step_by(2).copied());
+        }
+        let inner = lane.inner.lock_ok();
+        inner.rate.as_ref().map(|(_, _, r)| r.chunk())
+    };
+    assert_eq!(run(20), Some(480));
+    lane.set_latency(5);
+    assert_eq!(run(20), Some(48));
+    lane.set_latency(40);
+    assert_eq!(run(1), Some(48));
+    assert_eq!(lane.stats().streams, 1, "the same stream");
+    let from = heard.iter().position(|&v| v > 0.49).expect("it plays");
+    let step = heard[from..]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0f32, f32::max);
+    assert!(step < 0.02, "a step of {step}");
+    assert!((heard[heard.len() - 1] - 0.5).abs() < 0.01);
+}
+/// A lane made to adapt has the chunks of its own least latency while its receiver holds
+/// it higher: it may adapt again.
+#[test]
+fn a_lane_held_by_its_receiver_keeps_its_own_small_chunks() {
+    let mixer = Mixer::new(48000, 2, "test");
+    let lane = mixer.lane(&LaneConfig {
+        latency_ms: 40,
+        adaptive: true,
+        min_ms: 2,
+        ..Default::default()
+    });
+    lane.follow_site(Some(40));
+    lane.push_all(48000, &[vec![0.5f32; 480]]);
+    let inner = lane.inner.lock_ok();
+    assert_eq!(inner.rate.as_ref().map(|(_, _, r)| r.chunk()), Some(48));
+}
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_lower_latency_cuts_the_surplus_once() {
@@ -837,6 +889,78 @@ fn a_target_far_above_its_need_comes_down_faster() {
     l.cfg.slew_ppm = 0.0;
     l.run(15_000);
     assert!(l.inner.auto_ms > 110.0, "{} ms", l.inner.auto_ms);
+}
+
+impl Fed {
+    /// A block `late_ms` late, those after it at once until caught up.
+    fn late(&mut self, late_ms: u64) {
+        self.at += (2 + late_ms) * 1_000_000;
+        self.block();
+        for _ in 0..late_ms / 2 {
+            self.block();
+        }
+    }
+}
+
+/// A lane at 2 ms whose path is late by 10 ms twice, a second apart, about 5 s in: raised
+/// to what that needs, with `fall_after_s` set.
+fn raised_by_a_late_path(fall_after_s: u32) -> Fed {
+    let mut l = Fed::new(2.0);
+    l.cfg.fall_after_s = fall_after_s;
+    l.run(4000);
+    l.late(10);
+    l.run(1000);
+    l.late(10);
+    // (10 ms, a fifth more and 0.5 ms.)
+    assert!(
+        (l.inner.auto_ms - 12.5).abs() < 0.01,
+        "{} ms",
+        l.inner.auto_ms
+    );
+    l
+}
+
+/// A lane comes down no lower than what its path needed in the last `fall_after_s`
+/// seconds, and comes down once that has passed. (On the last half minute alone it stepped
+/// under what a block needs that comes late once every few minutes.)
+#[test]
+fn a_lane_holds_what_its_path_needed_for_the_time_set() {
+    let mut l = raised_by_a_late_path(20);
+    // (In tests the last half minute is 3 s: long gone, and 16 s of the 20 past.)
+    l.run(16_000);
+    assert!(
+        (l.inner.auto_ms - 12.5).abs() < 0.01,
+        "fell early: {} ms",
+        l.inner.auto_ms
+    );
+    l.run(12_000);
+    assert!(l.inner.auto_ms < 3.5, "still held: {} ms", l.inner.auto_ms);
+    // With no such time, on the last arrivals alone, it was down long before.
+    let mut l = raised_by_a_late_path(0);
+    l.run(16_000);
+    assert!(l.inner.auto_ms < 3.5, "{} ms", l.inner.auto_ms);
+}
+
+/// One block late by 20 ms or more over all the path needed is a stall: the lane does not
+/// rise for it, and it is not held afterwards, however long `fall_after_s` is.
+#[test]
+fn a_stall_does_not_hold_a_lanes_latency_up() {
+    let mut l = Fed::new(40.0);
+    l.cfg.fall_after_s = 60;
+    // Coming down to its need of 2 ms, a second of the way.
+    l.run(4000);
+    let was = l.inner.auto_ms;
+    assert!((15.0..38.0).contains(&was), "{was} ms");
+    l.late(30);
+    l.run(1000);
+    assert_eq!(l.inner.auto_ms, was, "neither raised nor lowered by it");
+    // (Kept as the path's need, it would hold the lane there for the 60 s.)
+    l.run(11_000);
+    assert!(
+        l.inner.auto_ms < 3.5,
+        "held by the stall: {} ms",
+        l.inner.auto_ms
+    );
 }
 
 /// The callbacks' lateness: against the earliest around, forgotten after the window, and a

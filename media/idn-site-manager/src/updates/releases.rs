@@ -178,7 +178,7 @@ impl Updates {
     }
 
     /// A token for the pieces of `product`'s `version`, for [`TOKEN_FOR`].
-    pub(super) fn new_token(&self, product: &str, version: &str) -> String {
+    pub(crate) fn new_token(&self, product: &str, version: &str) -> String {
         let token = idn_open_protocol::random::token_hex(16);
         let now = Instant::now();
         let mut tokens = self.tokens.lock_ok();

@@ -195,6 +195,9 @@ pub struct Want {
     pub rx: usize,
     pub device: String,
     pub info: Option<ChanInfo>,
+    /// The flow and slot this same subscription had in the last plan, if any: kept while
+    /// the flow receives and the channel isn't resolved now (a lookup nobody answered).
+    pub last: Option<(u16, usize)>,
 }
 
 /// What to do.
@@ -234,7 +237,17 @@ pub struct Plan {
 /// channels, one per transmitter group (not into freed slots of old flows: §7.3's
 /// advice); flows nothing uses are stopped. `own_min_ns` is the receiver's lowest
 /// latency, `rx_count` its receive channels.
-pub fn plan(wants: &[Want], flows: &[Flow], rx_count: usize, own_min_ns: u32) -> Plan {
+///
+/// A channel not resolved now keeps its place in a flow that receives ([`Want::last`]): a
+/// lookup missed once is no reason to stop sound that arrives. (It stopped the flow, at
+/// its transmitter too.)
+pub fn plan(
+    wants: &[Want],
+    flows: &[Flow],
+    rx_count: usize,
+    own_min_ns: u32,
+    now: Instant,
+) -> Plan {
     let mut p = Plan::default();
     let mut used: Vec<u16> = Vec::new();
     let mut taken: Vec<u16> = flows.iter().map(|f| f.number).collect();
@@ -247,7 +260,19 @@ pub fn plan(wants: &[Want], flows: &[Flow], rx_count: usize, own_min_ns: u32) ->
     let mut new: BTreeMap<(String, SocketAddr), (ChanInfo, Vec<u16>)> = BTreeMap::new();
     let mut joins: BTreeMap<(String, u16), u16> = BTreeMap::new();
     for w in wants {
-        let Some(info) = &w.info else { continue };
+        let Some(info) = &w.info else {
+            if let Some((n, slot)) = w.last
+                && flows
+                    .iter()
+                    .any(|f| f.number == n && f.device == w.device && f.receiving(now))
+            {
+                p.slots.insert(w.rx, (n, slot));
+                if !used.contains(&n) {
+                    used.push(n);
+                }
+            }
+            continue;
+        };
         // Already received: share its slot.
         if let Some((f, slot)) = flows.iter().find_map(|f| {
             (f.device == w.device)
@@ -376,6 +401,7 @@ mod tests {
             rx,
             device: "Stage-Box".into(),
             info: Some(info(id, 16)),
+            last: None,
         }
     }
 
@@ -415,7 +441,7 @@ mod tests {
     #[test]
     fn new_channels_in_groups_of_eight() {
         let wants: Vec<Want> = (1..=10).map(|n| want(n, n as u16)).collect();
-        let p = plan(&wants, &[], 64, 2_000_000);
+        let p = plan(&wants, &[], 64, 2_000_000, Instant::now());
         let setups: Vec<&Action> = p
             .actions
             .iter()
@@ -460,7 +486,7 @@ mod tests {
         let flows = vec![flow(1, vec![1, 2]), flow(2, vec![7])];
         // RX 1 and RX 5 both take TX 2 (one slot); TX 3 is new; flow 2 is unused.
         let wants = vec![want(1, 2), want(5, 2), want(2, 3)];
-        let p = plan(&wants, &flows, 64, 1_000_000);
+        let p = plan(&wants, &flows, 64, 1_000_000, now);
         assert_eq!(p.slots[&1], (1, 1));
         assert_eq!(p.slots[&5], (1, 1));
         assert!(p.actions.contains(&Action::Stop { number: 2 }));
@@ -473,13 +499,52 @@ mod tests {
         assert_eq!(p.slots[&2], (3, 0));
     }
 
+    /// A channel whose lookup nobody answered keeps its place in a flow that receives, and
+    /// only there; one not subscribed any more doesn't hold its flow.
+    #[test]
+    fn a_missed_lookup_keeps_a_flow_that_receives() {
+        let now = Instant::now();
+        let mut f = Flow {
+            number: 2,
+            device: "Stage-Box".into(),
+            kind: Kind::Unicast {
+                flowctl: "10.0.0.9:4455".parse().unwrap(),
+                handle: None,
+            },
+            slots: vec![7, 8],
+            bits: 24,
+            fpp: 32,
+            latency_ns: 2_000_000,
+            created: now,
+            last_packet: Some(now),
+        };
+        let missed = Want {
+            info: None,
+            last: Some((2, 1)),
+            ..want(3, 8)
+        };
+        let of = |w: &[Want], f: &Flow| plan(w, std::slice::from_ref(f), 64, 1_000_000, now);
+        let p = of(std::slice::from_ref(&missed), &f);
+        assert!(p.actions.is_empty());
+        assert_eq!(p.slots[&3], (2, 1));
+        let stop = vec![Action::Stop { number: 2 }];
+        assert_eq!(of(&[], &f).actions, stop);
+        let never = Want {
+            last: None,
+            ..missed.clone()
+        };
+        assert_eq!(of(&[never], &f).actions, stop);
+        f.last_packet = None;
+        assert_eq!(of(&[missed], &f).actions, stop);
+    }
+
     #[test]
     fn multicast_joined_once() {
         let mut a = want(1, 4);
         a.info.as_mut().unwrap().bundle = Some((2, 1));
         let mut b = want(2, 5);
         b.info.as_mut().unwrap().bundle = Some((2, 2));
-        let p = plan(&[a, b], &[], 64, 1_000_000);
+        let p = plan(&[a, b], &[], 64, 1_000_000, Instant::now());
         assert_eq!(
             p.actions,
             vec![Action::Join {

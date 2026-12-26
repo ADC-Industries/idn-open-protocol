@@ -160,12 +160,13 @@ fn agent(a: &Args) -> ExitCode {
             #[cfg(windows)]
             drop(message_box(&title, &text));
             #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("notify-send")
-                .args(["-a", "IDN", &title, &text])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            let _ = idn_common::supervisor::spawn_owned(
+                std::process::Command::new("notify-send")
+                    .args(["-a", "IDN", &title, &text])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+            );
         }),
         ..Default::default()
     }) {

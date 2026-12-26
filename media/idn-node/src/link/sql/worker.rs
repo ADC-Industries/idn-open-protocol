@@ -285,6 +285,9 @@ impl Drop for EndChild {
     }
 }
 
+/// The worker as this program's own account. It loads other makers' database drivers, so it
+/// gets none of IDN's secrets in its environment (the connection's own come over its input),
+/// and it ends with this program.
 fn spawn_same(program: &Helper) -> io::Result<Proc> {
     use std::process::Stdio;
     let mut cmd = program.command();
@@ -292,12 +295,7 @@ fn spawn_same(program: &Helper) -> io::Result<Proc> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
-    }
-    let mut child = cmd.spawn()?;
+    let mut child = idn_common::supervisor::spawn_owned(&mut cmd)?;
     let input = child
         .stdin
         .take()

@@ -10,9 +10,9 @@ idn-site-manager.md §SM.2.
 
 ## 1. Source, and the folder the programs expect
 
-IDN is libraries. A release carries no built programs (its assets are the napi tarball,
-the Android libraries and `SHA256SUMS`). Pin a tag, build what you carry from that tagged
-source (section 9 has the commands: Debian 12, so the programs run on Debian 12, Ubuntu
+IDN is libraries. A release carries no built programs (its assets are the napi tarball, the
+browser Voice library's tarball, the Android libraries and `SHA256SUMS`). Pin a tag, build
+what you carry from that tagged source (section 9 has the commands: Debian 12, so the programs run on Debian 12, Ubuntu
 24.04 and 26.04 and later), and lay the folder out as below. The layout and the file names
 are what the programs expect, whoever built them:
 
@@ -116,7 +116,14 @@ The machine's settings are one document in the state folder, `/var/lib/idn-node/
 Change it with `idn-node set`, `idn-node module …` or the local API, which check it as the
 Node reads it; edit it by hand only while the Node is stopped (the Node writes it whole,
 comments are not kept, and one that isn't TOML is set aside as `node.toml.bad-…` and the
-Node starts on its defaults). A `node.xml` from an earlier build is not read. `name` is in
+Node starts on the machine's own settings, `own.toml`, in the one site it remembers, the
+modules' settings gone, with the problem `settings_lost` in its status; remembering several
+sites, it is in none until one is chosen or left; one that is there and can't be read, its access changed or its
+disk failing, is left as it is: the Node then joins no site and changes nothing until it
+reads, with the problem `settings_unread` in its status). After the first start a hand edit of the
+Node's own keys has to be made in `own.toml` too, beside it: `node.toml` is made again from that
+at each join, switch and leave, and an edit of `node.toml` alone is undone then (the modules'
+tables, `[mqtt]`, `[files]`, …, are in `node.toml` alone). A `node.xml` from an earlier build is not read. `name` is in
 it only when the machine was given one (by a person, or by its active site): with none, the
 machine goes by its computer's name, also once that changes. A name written there, the
 computer's own too, counts as given.
@@ -186,7 +193,8 @@ alone shows it, `--clear` removes it. The registration is `update-carrier.json` 
 `/var/lib/idn-node` (mode 600, the service's user); the local API only reads it (`GET
 /update/carrier`): no program but root registers a command the Node runs. The command
 runs as the service's user `idn-node`, with `NoNewPrivileges`, on a read-only system, and
-stopping `idn-node.service` ends it: hand the install to something of your own outside
+stopping `idn-node.service` ends it (none of IDN's own secrets, `IDN_API_KEY`,
+`IDN_SITE_PASSWORD` and the like, is in its environment): hand the install to something of your own outside
 the service — for example a oneshot unit of yours that runs `apt-get install -y PACKAGE`
 as root, started with `systemctl start --no-block your-product-update@….service` and
 allowed to user `idn-node` by a polkit rule your package installs. The package is under
@@ -241,7 +249,9 @@ commands are `installer/linux/build/build.sh` and `in-container.sh`, which
 `build-essential pkg-config clang libclang-dev cmake curl ca-certificates xz-utils git
 libasound2-dev libxkbcommon-dev libwayland-dev libudev-dev glslc patchelf dpkg-dev
 unixodbc-dev libpcsclite-dev` (`unixodbc-dev` for the Node's SQL module, `libpcsclite-dev`
-for `idn-release`), and Rust 1.99.1 (rustup, minimal profile). The source is mounted
+for `idn-release`), and Rust 1.99.1 (minimal profile; `scripts/install-rust.sh` runs the
+installer of a named version only when its checksum is the one written there, and stops the
+build while none is). The source is mounted
 read-only at `/src`, cargo's home and the target folder as volumes.
 
 **FFmpeg 8.1**, the LGPL shared build for Linux that BtbN made, pinned and checked:
@@ -347,48 +357,3 @@ libasound2 (>= 1.1.0), libc6 (>= 2.36), libgcc-s1 (>= 4.2), libodbc2 (>= 2.3.1),
 --only-keep-debug FILE FILE.debug`, `strip --strip-debug --strip-unneeded FILE`, then
 `objcopy --add-gnu-debuglink=FILE.debug FILE` (run in the `.debug` file's folder).
 gdb and crash readers find the symbols by that name.
-## 1. Source, and the folder the programs expect
-
-IDN is libraries. A release carries no built programs (its assets are the napi tarball,
-the Android libraries and `SHA256SUMS`). Pin a tag, build what you carry from that tagged
-source (section 9 has the commands: Debian 12, so the programs run on Debian 12, Ubuntu
-24.04 and 26.04 and later), and lay the folder out as below. The layout and the file names
-are what the programs expect, whoever built them:
-
-```
-<your folder>/
-  bin/        idn  idn-node  idn-session  idn-codec  idn-switcher  idn-display
-              idn-plugin-host  idn-aoip  idn-site-manager
-              idn-release (signs your releases, section 6: a build-machine tool)
-              rclone (v1.76.1 as released, MIT: Drive and SMB destinations; the programs run only
-              this exact file, checked by its SHA-256)
-              ffmpeg  ffprobe (FFmpeg 8.1's programs: `idn`'s library probes files and
-              makes thumbnails and preview copies with them)
-  lib/        FFmpeg 8.1's libraries (BtbN's LGPL build), under their sonames
-  plugins/    clap/IDN.clap
-              vst3/IDN.vst3/Contents/x86_64-linux/IDN.so
-              cwASIO/libidn_asio.so
-  share/      idn-site-manager.service, idn-site-manager.env (samples, installer/linux),
-              idn-session.desktop (the helper's autostart entry, installer/linux),
-              50-idn-node.rules (the polkit rule, installer/linux, for reading; the Node
-              writes its own)
-  LICENSE-MIT  LICENSE-APACHE  NOTICE   (from the source)
-```
-
-Helper programs are found by name, beside the Node: `idn-session`, `idn-codec`,
-`idn-switcher`, `idn-display`, `idn-plugin-host`, `idn-aoip`, `rclone`, `ffmpeg` and
-`ffprobe`. Keep these names and the folder layout. A program that carries IDN's helpers in
-its own executable starts them through it instead (docs/HOSTING.md, section 6, "Helpers
-in your own executable").
-
-Install `bin/` and `lib/` side by side (e.g. `/usr/lib/<product>/idn/bin` and
-`/usr/lib/<product>/idn/lib`): the programs look for FFmpeg in `$ORIGIN/../lib` first.
-Links from `/usr/bin` are fine. Your package's `Depends:` should carry the list in
-section 9 and `systemd`. Among them: `libodbc2` (unixODBC) for `idn-node`, whose SQL module
-connects through ODBC (the database's own ODBC driver is the site's to install), and
-`libpcsclite1` for `idn-release` alone (a package without `idn-release` may leave it
-out; signing with a YubiKey also needs the `pcscd` service on that machine). The names are Debian 12's: in a
-`.deb`'s `Depends:` they hold on Ubuntu 24.04 and later too (`libasound2` is provided by
-`libasound2t64` there), but a script that runs `apt-get install` by name needs the
-`t64` name on those releases.
-

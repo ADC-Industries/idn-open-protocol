@@ -35,7 +35,6 @@ impl SiteManager {
             })
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| format!("machine-{}", &fp[..8]));
-        let tags = recovered_tags(hello);
         let topic = match self.unique_topic(&name, fp) {
             Ok(t) => t,
             Err(e) => {
@@ -48,14 +47,11 @@ impl SiteManager {
             fingerprint: fp.to_owned(),
             topic,
             name,
-            tags,
+            // (Never the machine's own word: they decide its modules, services and updates.)
+            tags: BTreeMap::new(),
             enrolled_ms: now,
             last_seen_ms: now,
-            version: hello
-                .get("version")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned(),
+            version: super::super::enrol::hello_version(hello),
             carrier: crate::link::server::updates::carrier_of(hello),
             revoked: false,
             left: false,
@@ -94,7 +90,7 @@ impl SiteManager {
         }
         self.records_changed();
         let detail = serde_json::json!({ "fingerprint": m.fingerprint, "name": m.name,
-            "tags": m.tags, "version": m.version });
+            "tags": m.tags, "tags_said": tags_said(hello), "version": m.version });
         self.audit("machine", &m.topic, "machine.recovered", detail.clone());
         let mut ev = detail;
         ev["event"] = "recovered".into();
@@ -120,9 +116,9 @@ enum Recovered {
     Revoked,
 }
 
-/// The tags a recovering machine says it was given (only valid ones), else none: the
-/// application sets them again (`PUT /api/machines/{fp}/tags`).
-fn recovered_tags(hello: &serde_json::Value) -> BTreeMap<String, String> {
+/// The tags a recovering machine says it was given (only valid ones), told with its recovery
+/// and not taken: whoever knows them sets them again (`PUT /api/machines/{fp}/tags`).
+fn tags_said(hello: &serde_json::Value) -> BTreeMap<String, String> {
     let ok = super::super::enrol::tag_ok;
     hello
         .get("tags")
@@ -142,11 +138,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_valid_tags_are_taken_back() {
+    fn only_valid_tags_are_told() {
         let h = serde_json::json!({ "tags": { "plant": "PD", "bad key": "x", "n": 3 } });
-        let t = recovered_tags(&h);
+        let t = tags_said(&h);
         assert_eq!(t.len(), 1);
         assert_eq!(t.get("plant").map(String::as_str), Some("PD"));
-        assert!(recovered_tags(&serde_json::json!({})).is_empty());
+        assert!(tags_said(&serde_json::json!({})).is_empty());
+    }
+
+    /// A machine recovered after a restore has none of the tags it says it had, only told;
+    /// set by someone, it has them. Its version is cut.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recovered_machine_doesnt_choose_its_tags() {
+        let d = idn_common::testing::TempDir::new("idn-sm-recover-tags");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let fp = "ab".repeat(32);
+        let hello = serde_json::json!({
+            "name": "PRESS", "tags": {"role": "desk"}, "version": "9".repeat(1 << 20),
+        });
+        let m = sm.recover_machine(&fp, &hello).unwrap();
+        assert!(m.tags.is_empty(), "{:?}", m.tags);
+        assert_eq!(m.version.len(), 64);
+        let told = sm.journal_after(0, 100).unwrap();
+        let told = told.iter().find(|e| e["event"] == "recovered").unwrap();
+        assert_eq!(told["tags"], serde_json::json!({}));
+        assert_eq!(told["tags_said"], serde_json::json!({"role": "desk"}));
+        sm.shutdown().await;
     }
 }

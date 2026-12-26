@@ -21,6 +21,7 @@
 
 use super::{Entry, PassedOver, Place, PutAs, Space, Trouble, beside, stopped, told, top_kept};
 use crate::path::local;
+use crate::walk::device_of;
 use crate::{Remote, walk};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -63,17 +64,6 @@ pub struct FolderPlace {
     note: Option<PathBuf>,
     /// The note is as it should be: not written again by this one.
     noted: Arc<AtomicBool>,
-}
-
-/// The device the file or folder `m` is of is on, where the system says.
-#[cfg(unix)]
-fn device(m: &fs::Metadata) -> Option<u64> {
-    Some(std::os::unix::fs::MetadataExt::dev(m))
-}
-
-#[cfg(not(unix))]
-fn device(_: &fs::Metadata) -> Option<u64> {
-    None
 }
 
 /// `e` with the path it is about in front; one the system refused is a refusal of the
@@ -131,7 +121,7 @@ fn other_case(name: &str) -> String {
 /// time and when the system last changed anything of it. A file written whole is given its
 /// source's time, often an old one, just before it takes its name.
 #[cfg(unix)]
-fn last_touched(m: &fs::Metadata) -> u64 {
+pub(super) fn last_touched(m: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt as _;
     walk::modified_of(m).max(u64::try_from(m.ctime()).unwrap_or(0))
 }
@@ -139,7 +129,7 @@ fn last_touched(m: &fs::Metadata) -> u64 {
 /// When something last came to the file `m` is of, as far as the system tells, in seconds
 /// since 1970: the newer of its time and when it was made.
 #[cfg(not(unix))]
-fn last_touched(m: &fs::Metadata) -> u64 {
+pub(super) fn last_touched(m: &fs::Metadata) -> u64 {
     let made = m.created().ok();
     let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     walk::modified_of(m).max(made.map_or(0, |d| d.as_secs()))
@@ -153,6 +143,17 @@ fn read_some(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
             r => return r,
         }
     }
+}
+
+/// What this machine's note says of a folder's [`MARKER`].
+#[derive(Debug, PartialEq)]
+enum Noted {
+    /// There is no note: the folder wasn't used before.
+    Never,
+    /// The marked folder was on this device (`None`: not known).
+    On(Option<u64>),
+    /// There is one that can't be read now, or is damaged (`true`), and why.
+    Unsure(bool, String),
 }
 
 impl FolderPlace {
@@ -249,18 +250,31 @@ impl FolderPlace {
             }
         }
         // (Never used before: a new, empty folder is as good as any.)
-        let Some(was) = self.device_noted() else {
-            return Ok(());
+        let was = match self.device_noted() {
+            Noted::Never => return Ok(()),
+            Noted::On(was) => was,
+            // (Taken for never used, a copy was begun anew on the disk below.)
+            Noted::Unsure(_, why) => {
+                return Err(told(
+                    Trouble::NotMounted,
+                    format!(
+                        "folder {}: it was used before, but not marked now, and the note of which \
+                         disk it was on can't be read ({why}): nothing is written or read (when it \
+                         is the right one, put an empty file named {MARKER} there)",
+                        self.base.display()
+                    ),
+                ));
+            }
         };
         let now = match there {
-            Some(m) => device(m),
+            Some(m) => device_of(m),
             // (The one it would be made on.)
             None => self
                 .base
                 .ancestors()
                 .skip(1)
                 .find_map(|p| fs::metadata(p).ok())
-                .and_then(|m| device(&m)),
+                .and_then(|m| device_of(&m)),
         };
         let another = was.zip(now).is_some_and(|(a, b)| a != b);
         let empty = there.is_some()
@@ -282,26 +296,46 @@ impl FolderPlace {
         ))
     }
 
-    /// The device the note says the marked folder was on (`Some(None)`: not known); `None`:
-    /// there is no note.
-    fn device_noted(&self) -> Option<Option<u64>> {
-        let v = idn_common::fsutil::load_json_readonly::<serde_json::Value>(self.note.as_ref()?);
-        v.ok().flatten().map(|v| v["device"].as_u64())
+    /// The device the note says the marked folder was on.
+    fn device_noted(&self) -> Noted {
+        let Some(note) = &self.note else {
+            return Noted::Never;
+        };
+        match idn_common::fsutil::load_json_readonly::<serde_json::Value>(note) {
+            Ok(None) => Noted::Never,
+            Ok(Some(v)) => Noted::On(v["device"].as_u64()),
+            Err(e) => Noted::Unsure(e.kind() == io::ErrorKind::InvalidData, e.to_string()),
+        }
     }
 
     /// Noted: the folder, `m`, has its [`MARKER`]. (Without the note the place works as it
     /// did before there was one.)
     fn note_down(&self, m: &fs::Metadata) {
         let Some(note) = &self.note else { return };
-        if self.noted.swap(true, Ordering::Relaxed) || self.device_noted() == Some(device(m)) {
+        if self.noted.swap(true, Ordering::Relaxed) {
             return;
         }
+        match self.device_noted() {
+            Noted::On(was) if was == device_of(m) => return,
+            Noted::Unsure(true, why) => {
+                idn_open_protocol::log::log(&format!(
+                    "folder places: {}: {why}: set aside, written anew",
+                    note.display()
+                ));
+                if idn_common::fsutil::copy_aside(note).is_err() {
+                    return;
+                }
+            }
+            // (Asked again at the next use.)
+            Noted::Unsure(false, _) => return self.noted.store(false, Ordering::Relaxed),
+            Noted::Never | Noted::On(_) => {}
+        }
         let text = serde_json::json!({"folder": self.base.display().to_string(),
-            "device": device(m)});
+            "device": device_of(m)});
         let kept = note
             .parent()
             .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| idn_common::fsutil::write_quick(note, text.to_string()));
+            .and_then(|()| idn_common::fsutil::write_atomic(note, text.to_string().as_bytes()));
         if let Err(e) = kept {
             idn_open_protocol::log::log(&format!("folder places: {}: {e}", note.display()));
         }
@@ -317,8 +351,10 @@ impl FolderPlace {
             return;
         };
         // (Its disk gone since it was looked for: never marked in its place.)
-        if self.device_noted().is_some_and(|was| was != device(&m)) {
-            return;
+        match self.device_noted() {
+            Noted::On(was) if was != device_of(&m) => return,
+            Noted::Unsure(..) => return,
+            Noted::Never | Noted::On(_) => {}
         }
         // (A folder that takes no such file is used without.)
         let made = OpenOptions::new()
@@ -346,6 +382,50 @@ impl FolderPlace {
         }
     }
 
+    /// `at`, a place in the destination that is to be read, written or moved: refused when it,
+    /// or a folder on the way to it from the destination's own, is a link. (A listing passes
+    /// over the links it finds, but began in a folder that was one: whoever may write at the
+    /// destination had files read that only this program may, and others written over.) The
+    /// destination's own folder may be a link: it was named so.
+    fn unlinked(&self, at: PathBuf) -> io::Result<PathBuf> {
+        let way = at.strip_prefix(&self.base).unwrap_or(Path::new(""));
+        let mut here = self.base.clone();
+        for part in way.components() {
+            here.push(part);
+            match fs::symlink_metadata(&here) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(told(
+                        Trouble::BadPath,
+                        format!("folder {}: a link: not followed", here.display()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if not_there(&e) => break,
+                Err(e) => return Err(about(&here, e)),
+            }
+        }
+        Ok(at)
+    }
+
+    /// `at`, a folder in the destination that is to be removed: refused when a folder above it
+    /// is a link. (A link in its own place is removed itself, not what it leads to.)
+    fn unlinked_above(&self, at: PathBuf) -> io::Result<PathBuf> {
+        if let Some(above) = at.parent().filter(|p| p.starts_with(&self.base)) {
+            self.unlinked(above.to_owned())?;
+        }
+        Ok(at)
+    }
+
+    /// The folder that is to hold `at`, already looked at ([`FolderPlace::unlinked`]), made
+    /// when it is missing; looked at again after, as a link may have been put there meanwhile.
+    fn make_above(&self, at: &Path) -> io::Result<()> {
+        let Some(dir) = at.parent() else {
+            return Ok(());
+        };
+        fs::create_dir_all(dir).map_err(|e| about(dir, e))?;
+        self.unlinked(dir.to_owned()).map(drop)
+    }
+
     /// The folders above `at` that are empty now removed, up to the top (kept).
     fn tidy_above(&self, at: &Path) {
         let mut dir = at.parent();
@@ -365,9 +445,12 @@ impl FolderPlace {
         modified: Option<u64>,
         fill: &mut dyn FnMut(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
-        let to = self.at(path)?;
+        let to = self.unlinked(self.at(path)?)?;
         let temp = super::temp_for(&to, PARTIAL);
-        super::write_whole(&to, &temp, modified, true, &mut |temp| {
+        super::write_whole(&to, &temp, modified, true, None, &mut |temp| {
+            // (Again, with its folder made by now. Not by [`write_whole`]'s own look, which
+            // resolves the whole path: some shares and drives refuse that.)
+            self.unlinked(temp.to_owned())?;
             fill(&mut OpenOptions::new().write(true).create_new(true).open(temp)?)
         })
         .map_err(|e| {
@@ -408,7 +491,7 @@ impl Place for FolderPlace {
         if self.create {
             fs::create_dir_all(&self.base).map_err(|e| about(&self.base, e))?;
             // (One made again: empty, it would be taken for a mount point.)
-            if self.device_noted().is_some() {
+            if matches!(self.device_noted(), Noted::On(_)) {
                 self.mark("");
             }
         }
@@ -416,7 +499,7 @@ impl Place for FolderPlace {
     }
 
     fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
-        let top = self.dir(dir)?;
+        let top = self.unlinked(self.dir(dir)?)?;
         if fs::metadata(&top).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             return Ok(());
         }
@@ -431,6 +514,11 @@ impl Place for FolderPlace {
                 odd.note(&p);
                 Ok(())
             }
+            // (Not a list without it: it would be taken for a file that isn't there.)
+            walk::Found::Unread(p, why) => Err(io::Error::other(format!(
+                "folder {}: can't be read ({why})",
+                top.join(p).display()
+            ))),
         });
         odd.say(&top.display().to_string());
         walked.map_err(|e| {
@@ -443,7 +531,7 @@ impl Place for FolderPlace {
     }
 
     fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
-        let at = self.dir(dir)?;
+        let at = self.unlinked(self.dir(dir)?)?;
         let entries = match fs::read_dir(&at) {
             Ok(e) => e,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -464,7 +552,7 @@ impl Place for FolderPlace {
     }
 
     fn size(&self, path: &str) -> io::Result<Option<u64>> {
-        let at = self.at(path)?;
+        let at = self.unlinked(self.at(path)?)?;
         match fs::metadata(&at) {
             Ok(m) => Ok(m.is_file().then_some(m.len())),
             Err(e) if not_there(&e) => Ok(None),
@@ -513,10 +601,9 @@ impl Place for FolderPlace {
         with: PutAs<'_>,
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
-        let (at, kept) = (self.at(path)?, self.at(keep)?);
-        if let Some(dir) = kept.parent() {
-            fs::create_dir_all(dir).map_err(|e| about(dir, e))?;
-        }
+        let at = self.unlinked(self.at(path)?)?;
+        let kept = self.unlinked(self.at(keep)?)?;
+        self.make_above(&kept)?;
         if fs::hard_link(&at, &kept).is_err() {
             self.tidy_above(&kept);
             return super::replace_by_moves(self, path, keep, from, with, moved);
@@ -527,12 +614,11 @@ impl Place for FolderPlace {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        let (a, b) = (self.at(from)?, self.at(to)?);
+        let a = self.unlinked(self.at(from)?)?;
+        let b = self.unlinked(self.at(to)?)?;
         // (Nothing to move: no folder made for it.)
         fs::symlink_metadata(&a).map_err(|e| about(&a, e))?;
-        if let Some(dir) = b.parent() {
-            fs::create_dir_all(dir).map_err(|e| about(dir, e))?;
-        }
+        self.make_above(&b)?;
         fs::rename(&a, &b).map_err(|e| about(&a, e))?;
         self.tidy_above(&a);
         Ok(())
@@ -545,16 +631,15 @@ impl Place for FolderPlace {
         to: &str,
         stop: &mut dyn FnMut() -> bool,
     ) -> io::Result<()> {
-        let (a, b) = (self.at(from)?, self.at(to)?);
+        let a = self.unlinked(self.at(from)?)?;
+        let b = self.unlinked(self.at(to)?)?;
         if stop() {
             return Err(stopped());
         }
         if !a.is_dir() || fs::symlink_metadata(&b).is_ok() {
             return super::folder_by_files(self, from, to, stop);
         }
-        if let Some(dir) = b.parent() {
-            fs::create_dir_all(dir).map_err(|e| about(dir, e))?;
-        }
+        self.make_above(&b)?;
         fs::rename(&a, &b).map_err(|e| about(&a, e))
     }
 
@@ -581,12 +666,24 @@ impl Place for FolderPlace {
         if dir.trim_matches('/').is_empty() {
             return Err(top_kept());
         }
-        let at = self.dir(dir)?;
+        let at = self.unlinked_above(self.dir(dir)?)?;
         match fs::remove_dir_all(&at) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(about(&at, e)),
         }
+    }
+
+    fn remove_all_unless(&self, dir: &str, stop: &dyn Fn() -> bool) -> io::Result<()> {
+        if dir.trim_matches('/').is_empty() {
+            return Err(top_kept());
+        }
+        let at = self.unlinked_above(self.dir(dir)?)?;
+        // (A link in the folder's place goes, not what it leads to.)
+        if fs::symlink_metadata(&at).is_ok_and(|m| m.is_symlink()) {
+            return self.remove_all(dir);
+        }
+        remove_tree(&at, stop)
     }
 
     /// (Files half written, any machine's: a write that goes on changes its file's time, and
@@ -639,7 +736,7 @@ impl Place for FolderPlace {
         path: &str,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<Option<u64>> {
-        let at = self.at(path)?;
+        let at = self.unlinked(self.at(path)?)?;
         let Some((mut f, _)) = open(&at)? else {
             return Ok(None);
         };
@@ -693,7 +790,7 @@ impl Place for FolderPlace {
     }
 
     fn read_range(&self, path: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
-        let at = self.at(path)?;
+        let at = self.unlinked(self.at(path)?)?;
         let Some((mut f, size)) = open(&at)? else {
             return Ok(None);
         };
@@ -716,7 +813,7 @@ impl Place for FolderPlace {
         to: &Path,
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<bool> {
-        let at = self.at(path)?;
+        let at = self.unlinked(self.at(path)?)?;
         let Some((mut from, size)) = open(&at)? else {
             return Ok(false);
         };
@@ -762,6 +859,38 @@ impl Place for FolderPlace {
         fs::rename(&part, to)?;
         Ok(true)
     }
+}
+
+/// The folder `at` and all in it removed, file by file, given up when `stop` says so (the
+/// error is [`stopped`]'s). Links are removed, not followed; what is gone already is no
+/// error.
+fn remove_tree(at: &Path, stop: &dyn Fn() -> bool) -> io::Result<()> {
+    let gone = |r: io::Result<()>, at: &Path| match r {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(about(at, e)),
+        _ => Ok(()),
+    };
+    let list = match fs::read_dir(at) {
+        Ok(list) => list,
+        Err(e) => return gone(Err(e), at),
+    };
+    for e in list {
+        if stop() {
+            return Err(stopped());
+        }
+        let e = e.map_err(|e| about(at, e))?;
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_tree(&path, stop)?;
+            continue;
+        }
+        // (A link to a folder is removed as a folder on Windows.)
+        let link = e.file_type().is_ok_and(|t| t.is_symlink());
+        match fs::remove_file(&path) {
+            Err(_) if link && cfg!(windows) => gone(fs::remove_dir(&path), &path)?,
+            r => gone(r, &path)?,
+        }
+    }
+    gone(fs::remove_dir(at), at)
 }
 
 #[cfg(test)]
@@ -1203,6 +1332,85 @@ mod tests {
         assert_eq!(trouble(&file.ready().unwrap_err()), Trouble::BadPath);
     }
 
+    /// A link below the destination's own folder is an error for whatever reads through it, not
+    /// a way to files elsewhere; the destination's own folder may be one.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_destination_is_not_read_through() {
+        use std::os::unix::fs::symlink;
+        let base = TempDir::new("place-folder-links");
+        let secret = base.join("secret");
+        fs::create_dir_all(secret.join("current")).unwrap();
+        fs::write(secret.join("current/key"), b"key").unwrap();
+        fs::create_dir_all(base.join("dest/job/box")).unwrap();
+        symlink(secret.join("current"), base.join("dest/job/box/current")).unwrap();
+        symlink(&secret, base.join("dest/job/other")).unwrap();
+        symlink(base.join("dest"), base.join("named")).unwrap();
+        let p = FolderPlace::new(&remote(&base.join("named"), None, false)).unwrap();
+        let back = base.join("back");
+        for dir in ["job/box/current", "job/other/current"] {
+            assert!(files(&p, dir).is_err(), "{dir}");
+            assert!(p.folders(dir).is_err());
+            let key = format!("{dir}/key");
+            assert!(p.get(&key).is_err() && p.size(&key).is_err());
+            assert!(p.fetch(&key, &back, &mut |_, _| true).is_err());
+            assert!(p.read(&key, &mut |_| Ok(())).is_err());
+        }
+        assert!(!back.exists() && !base.join("back.part").exists());
+        // The named one being a link is no matter.
+        p.put_bytes("job/box/plain", b"x").unwrap();
+        assert_eq!(p.get("job/box/plain").unwrap().unwrap(), b"x");
+        assert_eq!(files(&p, "job/box").unwrap(), ["plain"]);
+    }
+
+    /// Nor written, moved or removed through: nothing behind it is made, changed or gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_destination_is_not_written_through() {
+        use std::os::unix::fs::symlink;
+        let base = TempDir::new("place-folder-links-write");
+        let outside = base.join("outside");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("sub/key"), b"key").unwrap();
+        fs::create_dir_all(base.join("dest/job")).unwrap();
+        symlink(&outside, base.join("dest/job/linked")).unwrap();
+        symlink(base.join("dest"), base.join("named")).unwrap();
+        let p = FolderPlace::new(&remote(&base.join("named"), None, false)).unwrap();
+        let new = base.join("new.bin");
+        fs::write(&new, b"new").unwrap();
+        let mut go = |_: u64, _: u64| true;
+        let mut on = || false;
+        let as_is = PutAs::default();
+        p.put_bytes("job/own/a", b"a").unwrap();
+        for r in [
+            p.put("job/linked/sub/key", &new, as_is, &mut go),
+            p.put("job/linked/made/x", &new, as_is, &mut go),
+            p.replace("job/linked/sub/key", "job/kept/key", &new, as_is, &mut go),
+            p.replace("job/own/a", "job/linked/kept/a", &new, as_is, &mut go),
+            p.rename("job/linked/sub/key", "job/own/key"),
+            p.rename("job/own/a", "job/linked/made/a"),
+            p.rename_folder("job/linked/sub", "job/own/sub", &mut on),
+            p.rename_folder("job/own", "job/linked/own", &mut on),
+            p.remove("job/linked/sub/key"),
+            p.remove_all("job/linked/sub"),
+            p.remove_all_unless("job/linked/sub", &|| false),
+        ] {
+            assert_eq!(trouble(&r.unwrap_err()), Trouble::BadPath);
+        }
+        let there: Vec<_> = fs::read_dir(&outside).unwrap().flatten().collect();
+        assert_eq!(there.len(), 1);
+        assert_eq!(fs::read(outside.join("sub/key")).unwrap(), b"key");
+        assert_eq!(files(&p, "job/own").unwrap(), ["a"]);
+        assert_eq!(p.get("job/own/a").unwrap().unwrap(), b"a");
+        assert!(!base.join("dest/job/kept").exists());
+        // A link in the place of a folder to remove goes itself, not what it leads to.
+        p.remove_all_unless("job/linked", &|| false).unwrap();
+        assert!(!base.join("dest/job/linked").exists() && outside.join("sub/key").exists());
+        // The named one being a link is no matter.
+        p.rename("job/own/a", "job/b").unwrap();
+        assert_eq!(files(&p, "job").unwrap(), ["b"]);
+    }
+
     #[test]
     fn a_folder_in_a_destination_is_made_by_a_write_and_tells_its_disks_room() {
         let d = TempDir::new("place-folder-under");
@@ -1336,7 +1544,7 @@ mod tests {
         assert_eq!(open().get("a").unwrap().unwrap(), b"a");
         assert_eq!(
             open().device_noted(),
-            Some(device(&fs::metadata(&dest).unwrap()))
+            Noted::On(device_of(&fs::metadata(&dest).unwrap()))
         );
         // Without: another's files under the mount point, or none there at all.
         elsewhere();
@@ -1347,6 +1555,62 @@ mod tests {
         let e = open().reach("").unwrap_err();
         assert_eq!(trouble(&e), Trouble::NotMounted, "{e}");
         assert!(!dest.exists(), "nothing made under the mount");
+    }
+
+    /// A damaged note isn't "never used": an unmarked folder isn't written to, a marked one is
+    /// the one it was, and noted anew.
+    #[test]
+    fn a_folder_with_a_damaged_note_is_used_only_when_marked() {
+        let base = TempDir::new("place-folder-note-damaged");
+        let (dest, notes) = (base.join("dest"), base.join("notes"));
+        fs::create_dir(&dest).unwrap();
+        let open = || {
+            FolderPlace::new(&remote(&dest, None, true))
+                .unwrap()
+                .noted_in(&notes)
+        };
+        let s = open();
+        s.put_bytes("a", b"a").unwrap();
+        let note = s.note.clone().unwrap();
+        fs::write(&note, b"").unwrap();
+        fs::remove_file(dest.join(MARKER)).unwrap();
+        let e = open().put_bytes("b", b"b").unwrap_err();
+        assert_eq!(trouble(&e), Trouble::NotMounted, "{e}");
+        assert!(!dest.join("b").exists() && !dest.join(MARKER).exists());
+        fs::write(dest.join(MARKER), b"").unwrap();
+        open().put_bytes("b", b"b").unwrap();
+        assert!(matches!(open().device_noted(), Noted::On(_)));
+        assert_eq!(idn_common::fsutil::set_aside_copies(&note).len(), 1);
+    }
+
+    /// A folder's removal ends between two files when told to, what is left whole; the next
+    /// goes on with it, and what a link in it leads to stays.
+    #[test]
+    fn a_folders_removal_stops_between_files_when_told() {
+        let base = TempDir::new("place-folder-remove-stop");
+        let s = bucket(&base);
+        for p in ["old/a/1", "old/a/2", "old/b/3", "kept/1"] {
+            s.put_bytes(p, b"x").unwrap();
+        }
+        let asked = std::cell::Cell::new(0);
+        let left = || files(&s, "").unwrap();
+        // (Asked before each entry: a folder, then its first file, then its second.)
+        let e = s
+            .remove_all_unless("old", &|| asked.replace(asked.get() + 1) >= 2)
+            .unwrap_err();
+        assert_eq!(trouble(&e), Trouble::Stopped, "{e}");
+        assert_eq!(left().len(), 3, "{:?}", left());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            base.join("dest/voice/kept"),
+            base.join("dest/voice/old/link"),
+        )
+        .unwrap();
+        s.remove_all_unless("old", &|| false).unwrap();
+        assert_eq!(left(), ["kept/1"]);
+        assert!(!base.join("dest/voice/old").exists());
+        s.remove_all_unless("old", &|| false).unwrap();
+        assert!(s.remove_all_unless("", &|| false).is_err());
     }
 
     #[cfg(target_os = "linux")]

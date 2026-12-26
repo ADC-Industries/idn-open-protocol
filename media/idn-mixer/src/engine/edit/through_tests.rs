@@ -1,11 +1,9 @@
 //! What goes through an edit list (§M.37): playing, exports and waveform data.
 
 use super::*;
-use crate::engine::OfflineConfig;
-use crate::record::{Transport, WavIn, peaks};
-use idn_common::pcm::Pcm;
+use crate::record::{Transport, peaks};
+use crate::testkit::{self, ended, offline, read_wav};
 use idn_common::testing::TempDir;
-use idn_common::wav::WavWriter;
 
 const RATE: u32 = 48_000;
 const LEN: usize = 3 * RATE as usize;
@@ -20,14 +18,9 @@ fn ramp(first: usize) -> Vec<f32> {
 /// inputs 1 and 2), three seconds each, with recorded markers at `markers` (samples,
 /// ids from 1) and the tracks' peaks.
 fn recording(root: &Path, name: &str, tracks: [Vec<f32>; 2], markers: &[(u64, &str)]) -> PathBuf {
-    let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    for (file, t) in ["01 Pastor.wav", "02 Keys.wav"].iter().zip(&tracks) {
+    let dir = testkit::recording(root, name, RATE, [&tracks[0], &tracks[1]]);
+    for file in ["01 Pastor.wav", "02 Keys.wav"] {
         let path = dir.join(file);
-        let mut w = WavWriter::create(&path, Pcm::F32, 1, RATE).unwrap();
-        w.write(t).unwrap();
-        w.sync().unwrap();
-        drop(w);
         peaks::make(
             &path,
             &peaks::path_for(&path),
@@ -35,11 +28,6 @@ fn recording(root: &Path, name: &str, tracks: [Vec<f32>; 2], markers: &[(u64, &s
         )
         .unwrap();
     }
-    let session = json!({"rate": RATE, "started": "2026-01-01 10:00:00", "tracks": [
-        {"channel": 1, "name": "Pastor", "input": 1, "file": "01 Pastor.wav"},
-        {"channel": 2, "name": "Keys", "input": 2, "file": "02 Keys.wav"},
-    ]});
-    std::fs::write(dir.join("session.json"), session.to_string()).unwrap();
     let markers: Vec<Value> = markers
         .iter()
         .enumerate()
@@ -53,49 +41,16 @@ fn recording(root: &Path, name: &str, tracks: [Vec<f32>; 2], markers: &[(u64, &s
     dir
 }
 
-fn offline(root: &Path, dir: &Path) -> Console {
-    Console::start_offline(OfflineConfig {
-        recording: dir.to_owned(),
-        state_dir: Some(root.join("state")),
-        exports: Some(root.join("exports")),
-        mdns: Some(false),
-        ..Default::default()
-    })
-    .unwrap()
-}
-
-/// The export `id`'s end, waited for.
-fn ended(c: &Console, id: &Value) -> Value {
-    let end = Instant::now() + Duration::from_secs(60);
-    loop {
-        let s = c.render_state();
-        if s["last"]["id"] == id["id"] {
-            return s["last"].clone();
-        }
-        assert!(Instant::now() < end, "the export did not end: {s}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// An export asked for and waited for: how it ended.
 fn export(c: &Console, ask: &Value) -> Value {
     let id = c.render(ask).unwrap();
     ended(c, &id)
 }
 
-/// A file of an export: its channels.
-fn read_wav(p: &Path) -> Vec<Vec<f32>> {
-    let mut w = WavIn::open(p).unwrap();
-    let mut out = vec![Vec::new(); usize::from(w.channels)];
-    let n = w.frames as usize;
-    assert_eq!(w.read(n, &mut out).unwrap(), n, "{}", p.display());
-    out
-}
-
 /// A track of an export ended `last`.
 fn track(last: &Value, file: &str) -> Vec<f32> {
     let folder = PathBuf::from(last["folder"].as_str().unwrap());
-    read_wav(&folder.join("tracks").join(file)).remove(0)
+    read_wav(&folder.join("tracks").join(file)).1.remove(0)
 }
 
 /// Cuts away the span `from..to` of every lane, the rest closed up.
@@ -123,7 +78,7 @@ fn the_soundcheck_plays_through_the_list() {
         .map(|k| if k / RATE as usize == 1 { 0.5 } else { 0.1 })
         .collect();
     let dir = recording(root.path(), "Service", [t.clone(), t], &[]);
-    let c = offline(root.path(), &dir);
+    let c = offline(root.path(), &dir, None);
     let sc = || c.state()["soundcheck"].clone();
     assert_eq!(sc()["seconds"], 3.0);
     c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
@@ -167,7 +122,7 @@ fn an_export_goes_through_the_list() {
             (5 * SECOND / 2, "Prayer"),
         ],
     );
-    let c = offline(root.path(), &dir);
+    let c = offline(root.path(), &dir, None);
     c.desk(&json!({"edit_cut_fade_ms": 0})).unwrap();
     assert!(c.desk(&json!({"edit_cut_fade_ms": 51})).is_err());
     c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
@@ -264,7 +219,7 @@ fn an_export_goes_through_the_list() {
 fn an_export_takes_the_list_as_it_was_asked_for() {
     let root = TempDir::new("mixer-edit-export-then");
     let dir = recording(root.path(), "Service", [ramp(0), ramp(7)], &[]);
-    let c = offline(root.path(), &dir);
+    let c = offline(root.path(), &dir, None);
     c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
     c.edit_ops(&cut(SECOND, 2 * SECOND), None, None, None)
         .unwrap();
@@ -288,7 +243,7 @@ fn an_export_takes_the_list_as_it_was_asked_for() {
 fn an_edit_is_refused_while_the_recording_is_exported() {
     let root = TempDir::new("mixer-edit-exported");
     let dir = recording(root.path(), "Service", [ramp(0), ramp(7)], &[]);
-    let c = offline(root.path(), &dir);
+    let c = offline(root.path(), &dir, None);
     c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
     c.edit_ops(&cut(SECOND, 2 * SECOND), None, None, None)
         .unwrap();
@@ -326,7 +281,7 @@ fn an_exports_moves_go_through_the_list_it_names() {
     ];
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     std::fs::write(dir.join(crate::record::moves::FILE), text).unwrap();
-    let c = offline(root.path(), &dir);
+    let c = offline(root.path(), &dir, None);
     // (A list as recorded, then the one open.)
     c.edit_open_in(Some("whole"), Some(Store::Local)).unwrap();
     c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
@@ -349,7 +304,9 @@ fn an_exports_moves_go_through_the_list_it_names() {
             .find(|f| f.starts_with("stems/01"))
             .unwrap_or_else(|| panic!("no stem of channel 1: {last}"))
             .to_owned();
-        let s = read_wav(&PathBuf::from(last["folder"].as_str().unwrap()).join(file)).remove(0);
+        let s = read_wav(&PathBuf::from(last["folder"].as_str().unwrap()).join(file))
+            .1
+            .remove(0);
         let r = RATE as usize;
         rms(&s[3 * r / 5..r])
     };
@@ -367,7 +324,7 @@ fn an_exports_moves_go_through_the_list_it_names() {
 fn peaks_go_through_the_list() {
     let root = TempDir::new("mixer-edit-peaks");
     let dir = recording(root.path(), "Service", [ramp(0), ramp(7)], &[]);
-    let c = offline(root.path(), &dir);
+    let c = offline(root.path(), &dir, None);
     let level = Some(256);
     let recorded = c.peaks("Service", 1, level, None, None, None).unwrap();
     c.desk(&json!({"edit_cut_fade_ms": 0})).unwrap();

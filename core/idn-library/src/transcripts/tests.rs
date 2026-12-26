@@ -538,7 +538,7 @@ fn refusals() {
 
     let viewer = json!({"id": r.rec, "as": {"role": "viewer"}});
     let e = ask(&r.s, "transcribe", viewer.clone()).unwrap_err();
-    assert!(e.contains("read-only"), "{e}");
+    assert_eq!(e, idn_common::code::LIBRARY_VIEWER);
     assert!(ask(&r.s, "transcript_remove", viewer).is_err());
     // (Reading is anyone's.)
     assert!(

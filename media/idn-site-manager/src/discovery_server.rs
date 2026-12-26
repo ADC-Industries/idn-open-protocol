@@ -20,7 +20,9 @@ const USAGE: &str = "usage: idn discovery-server [--port P] [--trust-dir DIR [--
     \x20                   else \"site-manager\" in the state folder\n\
     \x20 --setup           make the site's keys (and the site password from IDN_SITE_PASSWORD, if set)\n\
     \x20                   and stop: the carrier's install step before the Node runs it\n\
-    \x20 --passphrase      devices that know it join without approval (and can still be revoked);\n\
+    \x20 --passphrase      devices that know it join by themselves, nobody asked, until one of\n\
+    \x20                   them is revoked (then not until it is changed); at least 8\n\
+    \x20                   characters; it does not encrypt the site's keys;\n\
     \x20                   -: read from standard input, @FILE: from a file\n\
     \x20 --panel-port N    the Site Manager's web panel (https, all interfaces; default 29202)\n\
     \x20 --panel-password-file FILE   set the site password from the file's first line\n\
@@ -374,15 +376,14 @@ fn restore_first(
             }
             let keep = crate::tokens::keep_api_keys_asked(keep_api_keys);
             let keep_logins = crate::tokens::keep_login_tokens_asked(keep_login_tokens);
-            idn_open_protocol::backup::restore(&files, dir, true)?;
             // What follows a restore (the store renewed, the backup's API keys switched
             // off) is done by the next start that opens the store, this one or, after
-            // `--setup`, the service's: the folder's mark says so until then (
-            // after `--setup` it was never done).
-            idn_open_protocol::backup::mark_renew(
-                dir,
-                &crate::tokens::restore_note(keep, keep_logins),
-            )?;
+            // `--setup`, the service's: the folder's mark says so until then (after
+            // `--setup` it was never done). Both marks before the first file: cut off
+            // partway, the folder isn't started as a site.
+            crate::restores::restore_begins(dir, &crate::tokens::restore_note(keep, keep_logins))?;
+            idn_open_protocol::backup::restore(&files, dir, true)?;
+            crate::restores::restore_in_place(dir)?;
             println!(
                 "restored {} files from the backup of {} ({})",
                 files.len(),
@@ -433,12 +434,15 @@ fn set_up(
     // The site's options in its one settings store (§SM.5.4), as at a start: a staged
     // backup put in place first (it holds the store's file).
     std::fs::create_dir_all(dir)?;
+    crate::restores::refuse_under_way(dir)?;
     let mut restored = restored;
     if crate::site_lists::apply_staged(dir)? {
         println!("restored the backup the panel staged");
         restored = true;
     }
-    let store = idn_store::Store::open_redb(&dir.join("site.redb"))?;
+    let file = dir.join(crate::site_lists::STORE_FILE);
+    crate::restores::refuse_lost_store(&file, dir, dir)?;
+    let store = idn_store::Store::open_redb(&file)?;
     let settings = crate::site_settings::SiteSettings::open(&store)?;
     let a = crate::host::open_authority(
         dir,

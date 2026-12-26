@@ -7,7 +7,8 @@
 //! quinn is asynchronous; it runs on a small private tokio runtime, and this module
 //! offers blocking/channel interfaces to the thread-based rest of the crate.
 
-use crate::carrier::{Kind, MediaQueue, PlaceRules, Places, Taken, read_length, read_rest};
+use crate::access::limits::address_key;
+use crate::carrier::{Kind, MediaQueue, PlaceRules, Places, admit, read_length, read_rest};
 use crate::frame::Limits;
 use crate::quic::server::{MediaKind, stream_token};
 use crate::random::secure_random;
@@ -15,10 +16,10 @@ use crate::secure::Creds;
 use crate::transport::receiver::Sink;
 use idn_common::sync::LockOk as _;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// ALPN of the secure media connection (§E.8.4).
 pub const MEDIA_ALPN: &[u8] = b"IDN_v1";
@@ -32,20 +33,19 @@ pub fn simulate_udp_blocked(on: bool) {
     SIMULATE_BLOCKED.store(on, Ordering::Relaxed);
 }
 
-/// Secure media connections served at once, in all and from one address (as the plain
-/// QUIC receiver's: one sender per session, a few more while reconnecting).
-const MAX_CONNECTIONS: usize = 16;
-const MAX_PER_ADDRESS: usize = 4;
-
-/// An address is proven (a QUIC Retry answered) before it takes a place: made-up first
-/// packets claiming an address hold none of its places. The sender's quinn follows the Retry
-/// by itself.
+/// The plain QUIC receiver's places (one sender per session, a few more while reconnecting):
+/// a sender that comes back takes the place of its address's oldest connection, and a
+/// newcomer that of the oldest handshake not finished. Here an address is proven (a QUIC
+/// Retry answered) before it takes a place: made-up first packets claiming an address hold
+/// none of its places. The sender's quinn follows the Retry by itself. (With the places
+/// merely counted, one host without credentials held them all with handshakes it never
+/// finished.)
 const PLACES: PlaceRules = PlaceRules {
-    all: MAX_CONNECTIONS,
-    per_address: MAX_PER_ADDRESS,
-    open_per_address: usize::MAX,
     unproven: 0,
+    ..crate::quic::server::PLACES
 };
+/// An address that gave a wrong media token gets no new connection for this long.
+const WRONG_TOKEN_HOLD: Duration = Duration::from_secs(60);
 /// Sound is skipped only with this much of it waiting.
 const SOUND_LIMIT: u64 = 2 << 20;
 
@@ -182,10 +182,12 @@ pub struct SquicServer {
 struct Tokens {
     current: [u8; 16],
     old: Vec<[u8; 16]>,
+    /// The connections (quinn's ids) with a stream that opened with the current token.
+    serving: std::collections::HashSet<usize>,
 }
 
 /// The `via` a wrong media token is reported with (to the sink, as an error): the input
-/// ends the session (§E.8.4).
+/// says so, and its session goes on (§E.8.4).
 pub const WRONG_TOKEN: &str = "squic-wrong-token";
 
 impl SquicServer {
@@ -193,13 +195,7 @@ impl SquicServer {
     /// `creds`.
     pub fn start(creds: &Creds, port: u16, limits: Limits, sink: Sink) -> io::Result<Self> {
         let cfg = server_config(creds)?;
-        // Port 0: the next free one of IDN's media range (senders connect in to it: a
-        // firewall rule names the range).
-        let sock = if port == 0 {
-            idn_common::ports::media_udp(Ipv4Addr::UNSPECIFIED.into())?
-        } else {
-            std::net::UdpSocket::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port))?
-        };
+        let sock = crate::quic::media_socket((Ipv4Addr::UNSPECIFIED, port).into())?;
         let endpoint = {
             let _g = runtime().enter();
             quinn::Endpoint::new(
@@ -217,9 +213,11 @@ impl SquicServer {
         let token = Arc::new(Mutex::new(Tokens {
             current: secure_random::<16>(),
             old: Vec::new(),
+            serving: Default::default(),
         }));
         let (ep, tok) = (endpoint.clone(), token.clone());
-        let places: Arc<Places> = Places::new(PLACES);
+        let places = Places::new(PLACES);
+        let wrong: Wrong = Arc::default();
         runtime().spawn(async move {
             while let Some(incoming) = ep.accept().await {
                 if SIMULATE_BLOCKED.load(Ordering::Relaxed) {
@@ -230,22 +228,24 @@ impl SquicServer {
                 // host flooding handshakes, or one site device opening connections without
                 // end, can't fill it).
                 let ip = incoming.remote_address().ip();
-                let place = match places.take(ip, incoming.remote_address_validated()) {
-                    Taken::Place(p) => p,
-                    Taken::Prove => {
-                        let _ = incoming.retry();
-                        continue;
-                    }
-                    Taken::Full => {
-                        incoming.refuse();
-                        continue;
-                    }
+                if held_off(&wrong, ip) {
+                    incoming.refuse();
+                    continue;
+                }
+                let Some((incoming, mut place)) = admit(incoming, &places) else {
+                    continue;
                 };
-                let (tok, sink) = (tok.clone(), sink.clone());
+                let (tok, sink, wrong) = (tok.clone(), sink.clone(), wrong.clone());
                 tokio::spawn(async move {
-                    let _place = place;
-                    // A peer without the site certificate fails here, inside rustls.
-                    let Ok(conn) = incoming.await else { return };
+                    // At its address's limit the oldest connection goes, the current
+                    // session's last (another program at the same address, behind one
+                    // router, would close it).
+                    let serving =
+                        |c: &quinn::Connection| tok.lock_ok().serving.contains(&c.stable_id());
+                    let Some(conn) = crate::carrier::open(incoming, &mut place, serving).await
+                    else {
+                        return;
+                    };
                     while let Ok(rs) = conn.accept_uni().await {
                         tokio::spawn(read_stream(
                             rs,
@@ -254,8 +254,10 @@ impl SquicServer {
                             ids,
                             limits,
                             sink.clone(),
+                            wrong.clone(),
                         ));
                     }
+                    tok.lock_ok().serving.remove(&conn.stable_id());
                 });
             }
         });
@@ -296,6 +298,7 @@ impl SquicServer {
                 t.old.remove(0);
             }
             t.current = token;
+            t.serving.clear();
         }
         Offer {
             port: self.port,
@@ -312,6 +315,16 @@ impl Drop for SquicServer {
     }
 }
 
+/// The addresses that gave a wrong media token ([`address_key`]), and when.
+type Wrong = Arc<Mutex<std::collections::HashMap<IpAddr, Instant>>>;
+
+/// Whether `ip` gave a wrong media token less than [`WRONG_TOKEN_HOLD`] ago.
+fn held_off(wrong: &Wrong, ip: IpAddr) -> bool {
+    let mut w = wrong.lock_ok();
+    w.retain(|_, at| at.elapsed() < WRONG_TOKEN_HOLD);
+    w.contains_key(&address_key(ip))
+}
+
 async fn read_stream(
     mut rs: quinn::RecvStream,
     conn: quinn::Connection,
@@ -319,6 +332,7 @@ async fn read_stream(
     ids: (u32, u32),
     limits: Limits,
     sink: Sink,
+    wrong: Wrong,
 ) {
     let mut head = [0u8; 32];
     if rs.read_exact(&mut head).await.is_err() {
@@ -326,10 +340,14 @@ async fn read_stream(
     }
     // The media token binds the stream to the current authenticated control session.
     let (current, stale) = {
-        let t = token.lock_ok();
+        let mut t = token.lock_ok();
         // (Compared in constant time: it is a secret of the session.)
+        let current = crate::trust::proto::same(&head[..16], &t.current);
+        if current {
+            t.serving.insert(conn.stable_id());
+        }
         (
-            crate::trust::proto::same(&head[..16], &t.current),
+            current,
             t.old
                 .iter()
                 .any(|o| crate::trust::proto::same(&head[..16], o)),
@@ -342,15 +360,26 @@ async fn read_stream(
             crate::log::log("secure QUIC: stream with a stale media token closed");
         } else {
             // A token this receiver never gave out, from a peer with the site's
-            // credentials: possibly an attack. The connection and the session end
-            // (§E.8.4).
-            crate::log::log("secure QUIC: stream with a wrong media token: connection closed");
+            // credentials: possibly an attack. That connection ends and its address is
+            // held off; the session goes on, nothing of the stream was taken (§E.8.4).
+            // (Ending the session let any machine with the site's credentials keep
+            // another's picture away.) Reported once a connection.
+            let from = conn.remote_address().ip();
+            let first = wrong
+                .lock_ok()
+                .insert(address_key(from), Instant::now())
+                .is_none();
+            if first {
+                crate::log::log(&format!(
+                    "secure QUIC: a stream from {from} with a wrong media token: its connection closed"
+                ));
+                sink(
+                    MediaKind::Video,
+                    WRONG_TOKEN,
+                    Err(crate::frame::FrameError::BadText),
+                );
+            }
             conn.close(3u32.into(), b"wrong media token");
-            sink(
-                MediaKind::Video,
-                WRONG_TOKEN,
-                Err(crate::frame::FrameError::BadText),
-            );
         }
         return;
     }
@@ -391,7 +420,8 @@ async fn read_stream(
 /// Why a secure QUIC connection could not be used.
 #[derive(Debug)]
 pub enum ConnectError {
-    /// Nothing answered in time (UDP blocked?): fall back to encrypted inline media.
+    /// Nothing answered in time (UDP blocked?), or the receiver had no place for it: fall
+    /// back to encrypted inline media.
     Unreachable(String),
     /// The peer answered but the connection failed (certificate, ALPN, protocol): no
     /// fallback, the session ends (§E.8.4).
@@ -460,6 +490,15 @@ pub fn connect(
             }
             Ok(Err(quinn::ConnectionError::TimedOut)) => {
                 return Err(ConnectError::Unreachable("timed out".into()));
+            }
+            // Turned away before the handshake: no word on who either side is. (It ended the
+            // session, with no picture and no sound.)
+            Ok(Err(quinn::ConnectionError::ConnectionClosed(c)))
+                if c.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED =>
+            {
+                return Err(ConnectError::Unreachable(
+                    "the receiver takes no more connections now".into(),
+                ));
             }
             Ok(Err(e)) => return Err(ConnectError::Rejected(e.to_string())),
             Ok(Ok(c)) => c,

@@ -72,19 +72,23 @@ Use these; don't write another. Below the library, in `idn_common`:
   as a date: `epoch::civil_from_days`, and back: `epoch::days_from_civil`; an RFC 3339
   time read: `epoch::rfc3339`.
 - **Saved files**: `fsutil::write` (whole or not at all, on disk), `write_private`,
-  `write_quick`; read back with `fsutil::load_json` (serde) or `fsutil::load_saved` (any
-  parser): a damaged file is set aside as `NAME.bad-SECS-PID-N` (the newest 5 kept) and
-  the `Err` logged; one that can't be read stays where it is and is set aside only by the
-  next save, which fails if it can't be. A caller that refuses its request instead reads
-  with `fsutil::load_saved_in_place` and asks `fsutil::still_there` whether the file is
-  still there (refuse, never save) or was set aside. A file only people write and
-  the program never saves (`asio.json`): `fsutil::load_json_readonly`, never moved, the
-  `Err` (file, line, column) logged and the defaults used. A secret's file cleared:
+  `write_quick`; one too big for memory written as a part file, then
+  `fsutil::put_in_place(part, to)` (synced, renamed, its folder synced); read back with
+  `fsutil::load_json` (serde) or `fsutil::load_saved` (any parser): a damaged file is set
+  aside as `NAME.bad-SECS-PID-N` (the newest 5 kept) and the `Err` logged; one that can't
+  be read stays where it is and is set aside only by the next save, which fails if it
+  can't be. A caller that refuses its request instead reads with
+  `fsutil::load_saved_in_place` and asks `fsutil::still_there` whether the file is still
+  there (refuse, never save) or was set aside. A file only people write and the program
+  never saves (`asio.json`): `fsutil::load_json_readonly`, never moved, the `Err` (file,
+  line, column) logged and the defaults used. A secret's file cleared:
   `fsutil::remove_set_asides` too.
 - **Speech models**: `speech::MODELS` (name, size, what each is for, its file's pin),
   `speech::model(name)`, `speech::names()` for a refusal, `speech::models_dir(state)` for
   their folder. Transcripts: `idn_voice_audio::transcribe` (feature `transcribe`) has the
   types a transcriber and its askers share, and the askers' job queue (`queue::Queue`).
+- **Who listened to what**: `listened::Listened` (an entry), `ListenedPick` (a read) and
+  `ListenedPage` (its answer, filled with `take`), for the library's log and Voice's.
 - **Tests**: one that can't run here (no GPU, no database, no ffmpeg) says so with
   `testing::skip(need, why)` and returns (`testing::need_value` for a variable that names
   what it needs), never a silent `return` or an `eprintln!`; `testing::wait_until` /
@@ -93,14 +97,18 @@ Use these; don't write another. Below the library, in `idn_common`:
   reaches this machine by: reply and advertise with it), `net::outgoing_ip()`.
   `host:port` as typed: `net::split_host`, `with_default_port`, `resolve_with_default`
   (IPv6 in brackets or bare, zones), `is_ipv6`; an address string to an `IpAddr`:
-  `net::ip_of_addr`.
+  `net::ip_of_addr`. A thread that receives datagrams: `net::recv_or_wait` (an error that
+  isn't a time-out waits a moment, never a busy loop).
+- **A body whose length the other side says**: `body::read` / `body::read_async` (memory
+  grows as the bytes come, not by the length claimed).
 - **Paths a person gives**: `fsutil::file_inside` / `dir_inside` / `new_file_inside`
   (inside these folders, links and `..` resolved, network paths refused first); a name
   that becomes a file or folder: `fsutil::safe_name` (Windows-safe), or made into one
   with `to_safe_name`; a name not taken yet ("NAME (2)"): `free_name`,
   `free_folder_name`, `new_folder` (made at once), `numbered_name`; a file read whole
   that someone else chose: `fsutil::read_capped` (a size cap; never a device or FIFO).
-- **Text**: `text::percent_decode(s, plus_space)` (a URL's query or path);
+- **Text**: `text::percent_decode(s, plus_space)` (a URL's query or path),
+  `text::percent_encode(s, keep)` (a part of one);
   `text::url_host_only(s)` for an address in an error, a log or a status (its scheme and
   host: a key may be in the rest); `text::url_masked` keeps the rest and hides the login,
   the secret query values and an RTMP key, `text::url_parts` takes an address apart.
@@ -118,9 +126,14 @@ Use these; don't write another. Below the library, in `idn_common`:
   call); never `/proc/stat` or `/proc/meminfo` read again.
 - **Helper programs**: `supervisor::spawn_owned(&mut cmd)` for every child (IDN's secrets
   kept out of its environment unless set on it, no console window, ending with this
-  process); `supervisor::Keeper::start(ChildSpec::new(p).args(…)…)` for one kept running
-  (the shared exit-status rules, back-off and quick-failure time, output lines logged
-  with a prefix, `stdin_goodbye` for one that says goodbye); `Supervisor` for the Node's
+  process), `spawn_owned_as_is` for one `cmd::gently` gave a low priority;
+  `cmd::RunWithin` (`output_within`, `status_within`) for a tool run to its end within a
+  limit (the secrets kept from it too; it doesn't end with this process), `cmd::run_until`
+  for one that works for long and can be stopped; `supervisor::scrub_secrets(&mut cmd)`
+  before the start of one that can't be (it may outlive this process, or is started some
+  other way); `supervisor::Keeper::start(ChildSpec::new(p).args(…)…)` for one kept running
+  (the shared exit-status rules, back-off and quick-failure time, output lines logged with
+  a prefix, `stdin_goodbye` for one that says goodbye); `Supervisor` for the Node's
   bridges. Never a restart loop of one's own.
 - **IDN's programs and state**: `paths::find_program(name, also_path)` /
   `program_or_name(name)` (IDN's programs folder, which an embedder sets with
@@ -129,6 +142,10 @@ Use these; don't write another. Below the library, in `idn_common`:
 - **Tokio runtimes**: `runtime::build(name, workers)` (feature `tokio`) returning an
   `OwnedRuntime` (shut down safely wherever it is dropped); `runtime::Builder` for one on the
   calling thread, with a limit on its blocking threads, or kept for the whole program.
+- **Sound threads**: `rt::audio_this_thread()` first thing in each (what a real-time
+  thread starts is at normal priority); `rt::audio_this_thread_quick()` for threads made
+  often. One whose work can come without a break calls `pause::Pause::turn()` each time
+  round.
 - **A thread kept in a `Mutex<Option<JoinHandle>>`**: `worker::join_taken` waits for it with
   the lock free.
 - **Logging**: `log::set_logger` / `log::log` is the one logger (the library's
@@ -144,6 +161,13 @@ Use these; don't write another. Below the library, in `idn_common`:
 
 In `idn_open_protocol`:
 
+- **An input kept open**: `input::open_kept`, or `input::Reopen` in a loop of one's own (the
+  waits between tries, each reason said once), never a fixed sleep.
+- **QUIC servers**: `carrier::Places` with `admit` and `open` (places per address, handshakes
+  under way included), the socket from `quic::media_socket`. Connections counted per address
+  over TCP: `access::limits::ConnSlots`.
+- **TCP keepalive**: `transport::keepalive_every`.
+- **AAC packets to sound**: `codec::AacIn` (opened for the format, again after a failure).
 - **Random**: `random::secure_random::<N>()` is the one source (keys, tokens, ids);
   `random::token_hex(n)`, `code_digits(n)` (uniform: never `% 1_000_000`),
   `code_base32(n)` (no 0/O, 1/I), `below(n)`.

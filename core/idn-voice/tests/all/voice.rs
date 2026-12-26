@@ -581,6 +581,50 @@ async fn other_sites_pages_are_refused() {
     assert!(tokio_tungstenite::connect_async(req).await.is_ok());
 }
 
+/// A guest's socket and a change from a page of another origin are refused; from the
+/// server's own page, one of a listed origin and a program (no `Origin`) they are taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_come_from_this_servers_pages_or_listed_ones() {
+    let (addr, v) = server().await;
+    let guest = async |origin: Option<&str>| {
+        let mut req = format!("ws://{addr}/voice/ws?guest=Visitor")
+            .into_client_request()
+            .unwrap();
+        if let Some(o) = origin {
+            req.headers_mut().insert("Origin", o.parse().unwrap());
+        }
+        tokio_tungstenite::connect_async(req).await.is_ok()
+    };
+    let own = format!("http://{addr}");
+    assert!(guest(None).await);
+    assert!(guest(Some(&own)).await);
+    let app = "https://app.example.com";
+    for other in [app, "null"] {
+        assert!(!guest(Some(other)).await, "{other}");
+    }
+    v.set_origins(&[format!("{app}/")]).unwrap();
+    assert!(guest(Some(app)).await);
+    assert!(!guest(Some("https://evil.example")).await);
+    assert!(v.set_origins(&["*".into()]).is_err());
+    assert!(guest(Some(app)).await, "the list as it was");
+    // A change, though it has the page's header.
+    let ann = login(addr, "ann").await;
+    let change = async |origin: &str| {
+        let b = json!({"channel": "Nowhere", "text": "x"}).to_string();
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /voice/api/messages HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-IDN-Voice: 1\r\nOrigin: {origin}\r\nCookie: {ann}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).contains("a page of another site")
+    };
+    assert!(change("https://evil.example").await);
+    assert!(!change(app).await && !change(&own).await);
+}
+
 /// A program's call (an operations system, a cue) posts into a channel: the channel by
 /// name whatever the case, and `from` as the program says.
 #[tokio::test(flavor = "multi_thread")]
@@ -896,7 +940,8 @@ async fn calls_are_limited() {
 }
 
 /// Sound on a session's stream is held to a rate, as its datagrams are: a flood is
-/// dropped and counted before the hub's lock, and listeners get no more than the rate.
+/// dropped and counted before the hub's lock, and listeners get no more than the rate and
+/// what may come at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn stream_sound_is_limited() {
     let (addr, v) = server().await;
@@ -918,7 +963,11 @@ async fn stream_sound_is_limited() {
     b.send(json!({"t": "talk", "on": true, "channel": crew}))
         .await;
     while b.wait("talking").await["on"] != true {}
-    let sent = 3 * idn_voice::hub::MAX_STREAM_SOUND_PER_S as usize;
+    let (rate, burst) = (
+        idn_voice::hub::MAX_STREAM_SOUND_PER_S as usize,
+        idn_voice::hub::MAX_STREAM_SOUND_BURST as usize,
+    );
+    let sent = burst + 3 * rate;
     let start = std::time::Instant::now();
     for i in 0..sent {
         b.talk_frame(&[0xF8, i as u8]).await;
@@ -931,7 +980,7 @@ async fn stream_sound_is_limited() {
     let taken = sent - dropped;
     assert!(dropped > 0, "nothing dropped of {sent}");
     assert!(
-        taken <= seconds * idn_voice::hub::MAX_STREAM_SOUND_PER_S as usize,
+        taken <= burst + seconds * rate,
         "{taken} taken in {seconds} s"
     );
     d.frames(taken).await;
@@ -1167,6 +1216,46 @@ async fn channel_names_fit_a_topic() {
         assert_eq!(st, 400, "{name}: {v}");
         assert!(v["error"].as_str().unwrap().contains("/, + or #"), "{v}");
     }
+}
+
+/// A change of a channel that leaves fields out keeps them; one of another kind starts as
+/// a new channel does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_a_channel_keeps_what_it_leaves_out() {
+    let (addr, _v) = server().await;
+    let ann = login(addr, "ann").await;
+    let post = |body: Value| {
+        let ann = ann.clone();
+        async move {
+            let (st, _, c) = http(addr, "POST", "/voice/api/channels", &ann, &body).await;
+            assert_eq!(st, 200, "{c}");
+            c
+        }
+    };
+    let c = post(
+        json!({"name": "Dock", "kind": "walkie", "half_duplex": true, "limit_s": 20,
+        "access": "auth", "allow": [{"role": "driver", "talk": true}], "record": false,
+        "description": "The dock", "as_source": true, "talk_source": "PA"}),
+    )
+    .await;
+    let same =
+        post(json!({"id": c["id"], "name": "Dock 2", "kind": "walkie", "access": "auth"})).await;
+    let mut want = c.clone();
+    want["name"] = json!("Dock 2");
+    assert_eq!(same, want);
+    // Given, they change; taken off with null.
+    let now = post(
+        json!({"id": c["id"], "name": "Dock 2", "kind": "walkie", "access": "auth",
+        "allow": null, "record": true, "talk_source": null, "half_duplex": false}),
+    )
+    .await;
+    assert_eq!((&now["allow"], &now["record"]), (&json!([]), &json!(true)));
+    assert_eq!(now["half_duplex"], false);
+    assert!(now["talk_source"].is_null(), "{now}");
+    assert_eq!(
+        (&now["limit_s"], &now["as_source"]),
+        (&json!(20), &json!(true))
+    );
 }
 
 /// A talkback channel: members talk but don't hear each other; an administrator who
@@ -1671,4 +1760,200 @@ async fn a_dispatcher_waits_for_another_where_the_site_says_so() {
         b.send(off.clone()).await;
         while b.wait("talking").await["on"] != false {}
     }
+}
+
+/// The test host with bob's account removed when a test says so.
+#[derive(Default)]
+struct RemovingHost(std::sync::atomic::AtomicBool);
+
+impl Host for RemovingHost {
+    fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
+        None
+    }
+    fn login(
+        &self,
+        name: &str,
+        password: &str,
+        ip: std::net::IpAddr,
+    ) -> Result<User, idn_voice::LoginRefused> {
+        TestHost.login(name, password, ip)
+    }
+    fn users(&self) -> Vec<User> {
+        let gone = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        users()
+            .into_iter()
+            .filter(|u| !gone || u.name != "bob")
+            .collect()
+    }
+    fn audit(&self, _: &str, _: &str, _: Value) {}
+}
+
+/// `path` opened as a browser does (no header of the page's), with `extra` header lines:
+/// its status and the whole `Set-Cookie`.
+async fn opened(addr: SocketAddr, path: &str, extra: &str) -> (u16, String) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Connection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let status = text.split(' ').nth(1).unwrap().parse().unwrap();
+    let set = text.lines().find_map(|l| {
+        let (k, v) = l.split_once(": ")?;
+        k.eq_ignore_ascii_case("set-cookie").then(|| v.to_owned())
+    });
+    (status, set.unwrap_or_default())
+}
+
+/// A console link signs its user in once, whoever opens it; only an administrator makes
+/// one; it is no use once the user is removed. Its cookie works inside another site's page
+/// only over HTTPS.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_link_signs_in_once() {
+    let host = Arc::new(RemovingHost::default());
+    let (addr, _v) = server_with(host.clone()).await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let make = async |cookie: &str, user: &str| {
+        let body = json!({"user": user});
+        http(addr, "POST", "/voice/api/links", cookie, &body).await
+    };
+    assert_eq!(make(&bob, "bob").await.0, 403);
+    assert_eq!(make("", "bob").await.0, 401);
+    assert_eq!(make(&ann, "zed").await.0, 400);
+    let link = async || {
+        let (st, _, l) = make(&ann, "bob").await;
+        assert_eq!(st, 200, "{l}");
+        assert_eq!(l["expires_s"], 300);
+        l["path"].as_str().unwrap().to_owned()
+    };
+    let path = link().await;
+    let (st, set) = opened(addr, &path, "").await;
+    assert_eq!(st, 200);
+    assert!(set.contains("; SameSite=Strict"), "{set}");
+    assert!(!set.contains("; Secure"), "{set}");
+    let cookie = set.split(';').next().unwrap();
+    let (_, _, me) = http(addr, "GET", "/voice/api/me", cookie, &json!({})).await;
+    assert_eq!(me["name"], "bob");
+    assert_eq!(me["admin"], false);
+    // Used: nobody signs in with it again.
+    assert_eq!(opened(addr, &path, "").await, (403, String::new()));
+
+    let (st, set) = opened(addr, &link().await, "X-Forwarded-Proto: https\r\n").await;
+    assert_eq!(st, 200);
+    assert!(set.contains("; SameSite=None"), "{set}");
+    assert!(set.contains("; Secure"), "{set}");
+
+    let path = link().await;
+    host.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(opened(addr, &path, "").await, (403, String::new()));
+}
+
+/// Everything sent so far by `c` is answered once this returns; what it was told
+/// meanwhile is in `held`.
+async fn settled(c: &mut Client) {
+    c.send(json!({"t": "ping"})).await;
+    c.wait("pong").await;
+}
+
+/// A guest reaches no one but through a channel: no call, talk or message to a person, no
+/// list of the site's people nor who is on, no settings kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_reaches_no_person() {
+    let (addr, _v) = server().await;
+    let (ann, bob) = (login(addr, "ann").await, login(addr, "bob").await);
+    let mut b = Client::connect(addr, &bob, "").await;
+    let mut g = Client::connect(addr, "", "?guest=Visitor").await;
+    for (ask, why) in [
+        (json!({"t": "call", "user": "bob"}), "guests can't call"),
+        (
+            json!({"t": "talk", "on": true, "user": "bob"}),
+            "guests can't talk to a person",
+        ),
+        (
+            json!({"t": "message", "user": "bob", "text": "hello"}),
+            "guests can't message a person",
+        ),
+        (json!({"t": "users"}), "sign in to see the site's people"),
+        (
+            json!({"t": "settings", "settings": {"instant_from": "never"}}),
+            "guests have no settings",
+        ),
+    ] {
+        g.send(ask.clone()).await;
+        let e = g.wait("error").await;
+        assert_eq!((&e["what"], &e["error"]), (&ask["t"], &json!(why)));
+    }
+    // Someone comes on: bob is told, the guest isn't.
+    let _a = Client::connect(addr, &ann, "").await;
+    while !b.wait("presence").await["users"]
+        .to_string()
+        .contains("ann")
+    {}
+    settled(&mut g).await;
+    settled(&mut b).await;
+    let of = |c: &Client, t: &str| c.held.iter().any(|m| m["t"] == t);
+    assert!(!of(&g, "presence") && !of(&g, "users"), "{:?}", g.held);
+    for t in ["ring", "instant", "message"] {
+        assert!(!of(&b, t), "{t}: {:?}", b.held);
+    }
+}
+
+/// Bob and dan in an open channel that isn't recorded: its number and both.
+async fn two_in_a_channel(addr: SocketAddr) -> (u64, Client, Client) {
+    let ann = login(addr, "ann").await;
+    let body = json!({"name": "Crew", "kind": "walkie", "access": "open", "record": false});
+    let crew = make_channel(addr, &ann, body).await;
+    let mut b = Client::connect(addr, &login(addr, "bob").await, "").await;
+    let mut d = Client::connect(addr, &login(addr, "dan").await, "").await;
+    for c in [&mut b, &mut d] {
+        c.send(json!({"t": "join", "channel": crew})).await;
+        c.wait("joined").await;
+    }
+    (crew, b, d)
+}
+
+/// A session sends 30 messages and starts 120 talks a minute at most; another's aren't
+/// held back by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_and_talk_starts_are_limited() {
+    let (addr, _v) = server().await;
+    let (crew, mut b, mut d) = two_in_a_channel(addr).await;
+    let message = json!({"t": "message", "channel": crew, "text": "hello"});
+    let talk = json!({"t": "talk", "on": true, "channel": crew});
+    for (what, ask, most) in [("message", message, 30), ("talk", talk, 120)] {
+        for _ in 0..most {
+            b.send(ask.clone()).await;
+        }
+        settled(&mut b).await;
+        let refused = b.held.iter().find(|m| m["t"] == "error");
+        assert_eq!(refused, None, "{what}: within the limit");
+        b.send(ask.clone()).await;
+        let e = b.wait("error").await;
+        assert_eq!((&e["what"], &e["code"]), (&json!(what), &json!("too_many")));
+        b.send(json!({"t": "talk", "on": false})).await;
+        settled(&mut b).await;
+        d.send(ask).await;
+        settled(&mut d).await;
+        let refused = d.held.iter().find(|m| m["t"] == "error");
+        assert_eq!(refused, None, "{what}: another session's");
+    }
+}
+
+/// A sound packet larger than any may be is dropped; the talk goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sound_packet_too_large_reaches_nobody() {
+    let (addr, _v) = server().await;
+    let (crew, mut b, mut d) = two_in_a_channel(addr).await;
+    b.send(json!({"t": "talk", "on": true, "channel": crew}))
+        .await;
+    while b.wait("talking").await["on"] != true {}
+    b.talk_frame(&[0xF8; idn_voice::hub::MAX_PACKET + 1]).await;
+    b.talk_frame(&[0xF8, 7, 7]).await;
+    settled(&mut b).await;
+    d.frames(1).await;
+    settled(&mut d).await;
+    assert_eq!(d.frames.len(), 1);
+    assert!(d.frames[0].ends_with(&[0xF8, 7, 7]));
+    assert!(d.frames[0].len() < 100, "{}", d.frames[0].len());
 }

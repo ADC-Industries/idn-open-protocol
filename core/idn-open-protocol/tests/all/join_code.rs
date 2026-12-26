@@ -5,7 +5,8 @@ use crate::common::{Site, device_config, open_site, site, wait_event, wait_state
 use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_common::testing::{TempDir, wait_for};
 use idn_open_protocol::discovery::DiscoveryServer;
-use idn_open_protocol::trust::{Enrollment, JoinMode, TrustState};
+use idn_open_protocol::trust::{Enrollment, JoinMode, TrustState, proto};
+use idn_open_protocol::xml::Element;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -561,11 +562,11 @@ fn a_huge_wait_from_the_authority_does_not_stop_the_device() {
 #[test]
 fn a_files_only_member_revoked_by_its_folders_list_is_revoked() {
     let s = site("jc-files-revoked", Some("the site's passphrase"));
-    for (name, running) in [("LINKED-A (App)", true), ("LINKED-B (App)", false)] {
+    // (Both joined first: a revocation ends the joins by passphrase.)
+    let joined = [("LINKED-A (App)", true), ("LINKED-B (App)", false)]
+        .map(|(name, running)| (name, running, s.member(name).fingerprint()));
+    for (name, running, fp) in joined {
         let dir = s.dir.join(name);
-        let e = s.member(name);
-        let fp = e.fingerprint();
-        drop(e);
         let files_only = || Enrollment::start(device_config("", &dir, name, None)).unwrap();
         let mut d = running.then(files_only);
         if let Some(d) = &d {
@@ -581,4 +582,140 @@ fn a_files_only_member_revoked_by_its_folders_list_is_revoked() {
         assert_eq!(d.state(), TrustState::Revoked, "{name}");
         assert!(d.creds().is_none());
     }
+}
+
+/// What a device joining a scripted authority ends with as its error. `script` plays the
+/// authority from the join (given) on, with a CA of its own; the device pins nothing.
+fn refusal(
+    tag: &str,
+    passphrase: Option<&str>,
+    script: impl FnOnce(&mut std::net::TcpStream, &Element, &Authority) + Send + 'static,
+) -> String {
+    let dir = TempDir::new(tag);
+    let fake = Authority::open(AuthorityConfig {
+        state_dir: dir.join("fake"),
+        passphrase: None,
+    })
+    .unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = l.local_addr().unwrap().to_string();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        next(&mut s); // the hello
+        let ok = Element::new("idn_trust_ok")
+            .with_attr("version", "2")
+            .with_attr("ca", &proto::b64(&fake.ca_der()))
+            .with_attr("join", "approval");
+        proto::send(&mut s, &ok.to_xml()).unwrap();
+        let join = next(&mut s);
+        script(&mut s, &join, &fake);
+        // Until the device closes.
+        while matches!(s.read(&mut [0u8; 256]), Ok(n) if n > 0) {}
+    });
+    // (Without a person at it: nothing but the checks keeps it from joining.)
+    let state = dir.join("device");
+    let d = Enrollment::start(device_config(&server, &state, "ROGUE (App)", passphrase)).unwrap();
+    let st = wait_state(&d, 20, |s| {
+        matches!(s, TrustState::Error(_) | TrustState::Enrolled { .. })
+    });
+    assert!(!state.join("ca.crt").exists(), "a CA pinned: {st:?}");
+    assert!(!state.join("device.crt").exists(), "{st:?}");
+    t.join().unwrap();
+    match st {
+        TrustState::Error(e) => e,
+        st => panic!("not refused: {st:?}"),
+    }
+}
+
+fn next(s: &mut std::net::TcpStream) -> Element {
+    proto::recv_into(s, &mut Vec::new(), proto::MAX_PLAIN)
+        .unwrap()
+        .expect("open")
+}
+
+/// The comparison exchange up to the reveal of `reveal`, committed to as `na`.
+fn compare(s: &mut std::net::TcpStream, na: [u8; 32], reveal: [u8; 32]) {
+    let c = Element::new("idn_commit").with_attr("c", &proto::b64(&proto::commit(&na)));
+    proto::send(s, &c.to_xml()).unwrap();
+    assert_eq!(next(s).name, "idn_nonce");
+    let r = Element::new("idn_reveal").with_attr("n", &proto::b64(&reveal));
+    // (Refused at once by the device: it may have closed.)
+    let _ = proto::send(s, &r.to_xml());
+}
+
+fn status(state: &str) -> Element {
+    Element::new("idn_join_status").with_attr("state", state)
+}
+
+/// A certificate message for the device key `spki`, issued by `fake`.
+fn cert_for(fake: &Authority, spki: &[u8]) -> String {
+    let (cert, _) = fake.enrol_approved(spki, "ROGUE (App)", "app").unwrap();
+    Element::new("idn_cert")
+        .with_attr("cert", &proto::b64(&cert))
+        .to_xml()
+}
+
+/// The device's key, from its join.
+fn key_in(join: &Element) -> Vec<u8> {
+    join.attr("key").and_then(proto::unb64).unwrap()
+}
+
+/// An authority that opens its commitment with another nonce, chosen once it has the
+/// device's, could make the codes match.
+#[test]
+fn a_reveal_that_isnt_the_committed_nonce_ends_the_join() {
+    let e = refusal("jc-reveal", None, |s, join, fake| {
+        compare(s, [7; 32], [8; 32]);
+        let _ = proto::send(s, &status("pending").to_xml());
+        let _ = proto::send(s, &status("approved").to_xml());
+        let _ = proto::send(s, &cert_for(fake, &key_in(join)));
+    });
+    assert!(e.contains("does not match its commitment"), "{e}");
+}
+
+/// "Approved" at once, with nothing that proves the site: anyone who answers at the
+/// Discovery Server's address could say so.
+#[test]
+fn an_approval_that_proves_nothing_ends_the_join() {
+    for passphrase in [None, Some("St Mark's AV team")] {
+        let e = refusal("jc-bare", passphrase, |s, join, fake| {
+            let _ = proto::send(s, &status("approved").to_xml());
+            let _ = proto::send(s, &cert_for(fake, &key_in(join)));
+        });
+        assert!(e.contains("without a code or passphrase proof"), "{e}");
+    }
+}
+
+/// An authority that doesn't know the passphrase is not trusted for saying it does.
+#[test]
+fn an_authority_with_a_wrong_passphrase_proof_is_not_trusted() {
+    let e = refusal("jc-proof", Some("St Mark's AV team"), |s, join, fake| {
+        let ok = status("approved").with_attr("psk_mac", &proto::b64(&[0u8; 32]));
+        let _ = proto::send(s, &ok.to_xml());
+        let _ = proto::send(s, &cert_for(fake, &key_in(join)));
+    });
+    assert!(e.contains("passphrase proof is wrong"), "{e}");
+}
+
+/// A certificate sent before anything was compared or proven.
+#[test]
+fn a_certificate_before_the_approval_ends_the_join() {
+    let e = refusal("jc-early", None, |s, join, fake| {
+        let _ = proto::send(s, &cert_for(fake, &key_in(join)));
+    });
+    assert!(e.contains("certificate before approval"), "{e}");
+}
+
+/// A certificate for another machine's key, after an approval as it should be.
+#[test]
+fn a_certificate_for_another_key_ends_the_join() {
+    let e = refusal("jc-other-key", None, |s, _, fake| {
+        compare(s, [7; 32], [7; 32]);
+        let other = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+        proto::send(s, &status("pending").to_xml()).unwrap();
+        proto::send(s, &status("approved").to_xml()).unwrap();
+        let _ = proto::send(s, &cert_for(fake, &other.spki()));
+    });
+    assert!(e.contains("not for this device"), "{e}");
 }

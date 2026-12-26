@@ -133,7 +133,7 @@ fn all_schemes() -> Vec<SignatureScheme> {
 
 #[test]
 fn a_network_port_presents_the_site_certificate_while_the_machine_is_in_the_site() {
-    let site = site("lan-tls", Some("St Mark"));
+    let site = site("lan-tls", Some("St Mark's AV team"));
     let authority = &site.authority;
     let ca = authority.ca_der();
     assert!(

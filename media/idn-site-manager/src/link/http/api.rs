@@ -78,7 +78,7 @@ fn engine_token_for(app: &App, c: Caller, h: &HeaderMap, peer: &str, body: &[u8]
         Err(e) => {
             return idn_web::axum::refused(
                 StatusCode::SERVICE_UNAVAILABLE,
-                idn_common::code::Code::Internal,
+                idn_common::code::Code::Busy,
                 format!("the users: {e}"),
             );
         }
@@ -303,6 +303,8 @@ pub(super) struct DownBody {
     /// A string is sent as its UTF-8 bytes; anything else as JSON.
     #[serde(default)]
     payload: serde_json::Value,
+    /// The payload's bytes in base64, instead of `payload`.
+    payload_b64: Option<String>,
     #[serde(default)]
     retain: bool,
     qos: Option<u8>,
@@ -325,6 +327,7 @@ pub(super) async fn send_to(
     let d = crate::site_api::messages::DownMessage {
         topic: b.topic,
         payload: b.payload,
+        payload_b64: b.payload_b64,
         retain: b.retain,
         qos: b.qos,
     };
@@ -450,6 +453,13 @@ pub(super) async fn mqtt_ws(
 ) -> Response {
     let from = remote(&headers, &parts);
     let broker = app.sm.broker().clone();
+    // (Before anything is upgraded, as for a machine's link.)
+    if !broker.has_room(&from) {
+        return err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many connections logging in",
+        );
+    }
     ws.protocols(["mqtt"])
         .max_message_size(17 << 20)
         .on_upgrade(move |socket| async move {

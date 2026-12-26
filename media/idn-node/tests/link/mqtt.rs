@@ -5,10 +5,10 @@
 //! writes are refused.
 
 use crate::common;
-use common::{dir, free_tcp, free_udp, wait};
+use common::{dir, free_tcp, free_udp, link_config, wait};
 
 use bytes::Bytes;
-use idn_node::link::client::{LinkClient, LinkConfig, Value};
+use idn_node::link::client::{LinkClient, Value};
 use idn_site_manager::link::server::{Config, Door, Listen, OffSite, SiteManager};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::mqttbytes::v5::{Packet, PublishProperties};
@@ -212,15 +212,7 @@ impl App {
 }
 
 fn node(d: &Path, hub: &Hub) -> LinkClient {
-    let n = LinkClient::start(LinkConfig {
-        state_dir: d.join("node"),
-        name: "BATCH".into(),
-        version: "test".into(),
-        sites: None,
-        settings: None,
-        carrier: None,
-    })
-    .unwrap();
+    let n = LinkClient::start(link_config(d.join("node"), "BATCH")).unwrap();
     let mut tags = BTreeMap::new();
     tags.insert("plant".into(), "PD".into());
     let (tok, _) = hub

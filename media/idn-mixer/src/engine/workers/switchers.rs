@@ -7,7 +7,9 @@ use super::*;
 /// from for 6 s (or off): the desk is told nothing is known, and following channels stay
 /// up.
 pub(in crate::engine) fn watch_switcher(sh: &Arc<Shared>) {
-    use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+    use idn_open_protocol::input::{Input, InputConfig, InputEvent, Reopen};
+    // A switcher that couldn't be opened, and its tries.
+    let mut again: Option<(String, Reopen)> = None;
     let mut current: Option<(String, Input)> = None;
     let mut heard: Option<Instant> = None;
     let forget = |sh: &Shared| {
@@ -24,6 +26,14 @@ pub(in crate::engine) fn watch_switcher(sh: &Arc<Shared>) {
             current = None;
             heard = None;
             forget(sh);
+            // (Another switcher chosen meanwhile is tried at once.)
+            if again.as_ref().map(|(n, _)| n) != want.as_ref() {
+                again = None;
+            }
+            if again.as_ref().is_some_and(|(_, a)| !a.due()) {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             if let Some(name) = want {
                 let cfg = InputConfig {
                     receiver_name: sh.cfg.name.clone(),
@@ -35,12 +45,21 @@ pub(in crate::engine) fn watch_switcher(sh: &Arc<Shared>) {
                     ..InputConfig::new(&name)
                 };
                 match Input::open(cfg) {
-                    Ok(i) => current = Some((name, i)),
+                    Ok(i) => {
+                        if again.take().is_some() {
+                            idn_open_protocol::log::log(&format!(
+                                "mixer: audio follows video: {name}: opened"
+                            ));
+                        }
+                        current = Some((name, i));
+                    }
                     Err(e) => {
-                        idn_open_protocol::log::log(&format!(
-                            "mixer: audio follows video: {name}: {e}"
-                        ));
-                        std::thread::sleep(Duration::from_secs(2));
+                        let (name, a) = again.get_or_insert_with(|| (name, Reopen::default()));
+                        if a.failed(&e) {
+                            idn_open_protocol::log::log(&format!(
+                                "mixer: audio follows video: {name}: {e} (trying again)"
+                            ));
+                        }
                         continue;
                     }
                 }
@@ -54,9 +73,10 @@ pub(in crate::engine) fn watch_switcher(sh: &Arc<Shared>) {
             Some(InputEvent::Metadata { xml, .. }) => {
                 if let Some((program, on_air, inputs)) = parse_tally(&xml) {
                     heard = Some(Instant::now());
-                    sh.desk
-                        .lock_ok()
-                        .set_on_air(Some(on_air.iter().cloned().collect()));
+                    // (Made before the desk is taken, the one before freed after.)
+                    let names = on_air.iter().cloned().collect();
+                    let old = sh.desk.lock_ok().set_on_air(Some(names));
+                    drop(old);
                     let now = AfvStatus {
                         connected: true,
                         program,

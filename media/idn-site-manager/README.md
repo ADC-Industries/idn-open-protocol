@@ -36,11 +36,16 @@ Environment variables include `IDN_DATA` (the state folder), `IDN_HTTP`, `IDN_QU
 (`postgres://…` with the `postgres` feature), `IDN_SIDECAR`, `IDN_TENANTS` and
 `IDN_SITE_MANAGER_ARGS` for the LAN side (e.g. `--no-announce` off the site's network).
 Files and streams over the link: `IDN_FILE_MAX_GB` (one file, default 16),
-`IDN_FILES_MAX_GB` (all held, 100), `IDN_FILE_FETCHES` (4 per link each way),
+`IDN_FILES_MAX_GB` (all held, 100), `IDN_FILES_MACHINE_SHARE` (percent of it one machine's
+files and offers may hold, 50), `IDN_FILE_FETCHES` (4 per link each way),
 `IDN_FILE_RATE` (bytes/s per link each way, at least 65536, or `off`),
 `IDN_LINK_STREAMS` (64 per link), `IDN_STREAM_IDLE_S` (1800, at least 10) and
 `IDN_LINK_SERVICES` (idn-link.md §L.9.2, §L.9.3). `IDN_PUBLIC_URLS` holds at most 16
 addresses (the tunnel's counts as one); tokens carry the first 8.
+One machine's limits: `IDN_REQUESTS_PER_MACHINE` (requests waiting for an answer, 16),
+`IDN_VALUES_PER_MACHINE` (retained values, 10000) and `IDN_SEEN_PER_MACHINE` (ids of its items
+kept for a day to tell a repeat by, 1000000). The HTTP port's connections:
+`IDN_HTTP_CONNECTIONS` (1024) and `IDN_HTTP_PER_ADDRESS` (256).
 installer/linux/idn-site-manager.env is a commented sample of the common ones.
 
 **A Postgres store holds the site's keys** (its CA key, the API key, the users, the backup
@@ -106,9 +111,8 @@ next time it connects (idn-link.md §L.4.5).
 |---|---|
 | TCP 5959 | the Discovery Server and the site's trust connections |
 | TCP 29202 | the HTTPS API for the LAN (`/api/v1/…`) |
-| TCP 29203, UDP 29203 | Voice over HTTPS, and Voice over IDN's link |
-| UDP 29206 | the machines' link over QUIC (`IDN_QUIC`) |
-| UDP 29207 | Voice's WebRTC |
+| TCP 29203 | Voice over HTTPS (the API's port + 1; `IDN_VOICE_HTTPS`) |
+| UDP 29206 | the site's door (`IDN_QUIC`): the machines' link and Voice, over QUIC |
 | TCP 8080 | HTTP (`IDN_HTTP`): the API (`/api/…`), the link's WebSocket `/idn/link`, `/mqtt`, `/voice` |
 | TCP 1883 / 8883 | the MQTT broker, plain / TLS |
 
@@ -128,7 +132,7 @@ docker build -f installer/docker/site-manager-sidecar/Dockerfile -t idn-site-man
 
 The full image runs with the host's network (mDNS on the site's LAN), with `/data` as its
 volume. The sidecar image is static, `FROM scratch`, with `IDN_SIDECAR=on`.
-`scripts/package.sh --sidecar TAG` saves its archive and digest with the release.
+Neither image is a release asset: build the one you carry from its Dockerfile.
 
 As a service on Linux: installer/linux/idn-site-manager.service and .env
 (docs/LINUX-COMPONENTS.md section 8). On Windows: docs/WINDOWS-COMPONENTS.md.

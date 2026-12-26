@@ -20,22 +20,24 @@
 //! made of the file, in `folder` under `name`. `set_entry_delete {"with_items": true}`
 //! also puts into the trash each content item no entry and no set holds then.
 
+use crate::copies::ToCopy;
 use crate::index::{self, Entry, Index, MAX_INLINE_BYTES, Replaced};
 use crate::merge::{Rev, check_rev};
-use crate::server::{Caller, INCOMING_DIR, LibraryServer, entry_item};
-use crate::{Item, Library, META_DIR, SetEntry, kinds};
+use crate::server::{Caller, LibraryServer, entry_item};
+use crate::{Item, Library, SetEntry, kinds};
+use idn_common::code::{LIBRARY_CLOSING, LIBRARY_VIEWER};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::channel::Peer;
+use idn_open_protocol::channel::{FileInfo, Peer};
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// How long a request carrying a file's bytes inline may take to reach the library and be
 /// written.
 const INLINE_WAIT: Duration = Duration::from_secs(60);
-/// The refusals to a viewer, for a recording, and for a push from no machine.
-const VIEWER: &str = "a viewer can't change items";
+/// The refusals for a recording, and for a push from no machine.
 const RECORDING: &str = "not for a recording (its files are its own)";
 const NO_PUSH: &str =
     "size: a file pushed comes from a machine of the site (here: send its bytes as base64)";
@@ -211,12 +213,18 @@ fn held_by_sets(ix: &Index, id: &str) -> bool {
 }
 
 impl Index {
+    /// The feed's place and how many versions are kept ([`LibraryServer::saved_if_kept`]).
+    pub(crate) fn kept_now(&self) -> (u64, usize) {
+        (self.seq(), self.replaced.len())
+    }
+
     /// Whether item `e`'s bytes may be replaced: not a recording's, nor in an indexed folder
     /// read-only to the library.
     pub(crate) fn may_replace(&self, e: &Entry) -> Result<(), String> {
         if e.kind == crate::recording::KIND {
             return Err(RECORDING.into());
         }
+        self.not_growing(e)?;
         index::protected_refusal(e)?;
         if e.archived.is_some() {
             return Err(crate::archive::archived_refusal());
@@ -224,7 +232,7 @@ impl Index {
         if !self.may_write(&e.path) {
             return Err(index::READ_ONLY_SHARE.to_owned() + ": its bytes can't be replaced there");
         }
-        Ok(())
+        self.share_here(&e.path)
     }
 
     /// Item `id`'s file replaced by the file at `new` (on the library's machine), whose
@@ -237,7 +245,10 @@ impl Index {
     /// file not there: the new bytes come in, no version).
     ///
     /// Not for a recording, nor in an indexed folder whose write switch is off. Nothing is
-    /// written; on an error nothing changed.
+    /// written. On an error nothing changed, but for one case: the bytes it had, set aside
+    /// already, couldn't be put back (its share gone meanwhile). The item is in the trash with
+    /// them then (or, when even that can't be, they stay kept as the version), and the error
+    /// says so: the index is to be written then too ([`LibraryServer::saved_if_kept`]).
     pub fn replace_file(
         &mut self,
         id: &str,
@@ -261,6 +272,9 @@ impl Index {
             .full(&e.path)
             .ok_or("its folder is no longer indexed")?;
         let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
+        if let Some(d) = to.parent() {
+            self.stays_in(d).map_err(|e| e.to_string())?;
+        }
         // The bytes it has, kept aside first (none when its file isn't here).
         let keep = to.is_file();
         let version = keep.then(|| {
@@ -269,34 +283,84 @@ impl Index {
             self.keep_replaced("item", &id, was, by)
         });
         let kept = version.as_ref().map(|v| self.trash_dir_of(&e.path).join(v));
+        // (Only while its bytes are at their place: their folder in the trash is removed only
+        // when empty.)
         let undo = |ix: &mut Index| {
             if let (Some(v), Some(d)) = (&version, &kept) {
                 ix.replaced.remove(v);
-                let _ = std::fs::remove_dir_all(d);
+                let _ = std::fs::remove_dir(d);
+            }
+        };
+        if kept.is_none()
+            && let Some(d) = to.parent()
+            && let Err(x) = std::fs::create_dir_all(d)
+        {
+            return Err(x.to_string());
+        }
+        // The new bytes whole beside their place before anything is moved from it: what can
+        // take long or fail comes first.
+        // (On another disk: copied there already with the index let go, as a rule.)
+        let (copy, failed) = match self.copy_of(new) {
+            Some(Ok(c)) => (Some(c), None),
+            Some(Err(x)) => (None, Some(x)),
+            None => (None, None),
+        };
+        let staged = copy
+            .as_ref()
+            .map_or_else(|| crate::merge::beside(&to), |c| c.at().to_owned());
+        let renamed = copy.is_none() && std::fs::rename(new, &staged).is_ok();
+        if copy.is_none() && !renamed {
+            let at = std::fs::metadata(new).and_then(|m| m.modified()).ok();
+            let copied = failed.map_or_else(
+                || crate::merge::copy_whole(new, &staged, at, &self.stop),
+                Err,
+            );
+            if let Err(x) = copied {
+                undo(self);
+                return Err(format!("{}: {x}", to.display()));
+            }
+        }
+        let unstage = || {
+            if renamed {
+                let _ = std::fs::rename(&staged, new);
+            } else {
+                let _ = std::fs::remove_file(&staged);
             }
         };
         if let Some(d) = &kept {
-            let moved = std::fs::create_dir_all(d)
-                .and_then(|()| crate::merge::move_file(&to, &d.join(&name)));
-            if let Err(x) = moved {
+            let aside = self
+                .make_folder(d)
+                .and_then(|()| self.move_to_trash_dir(&to, &d.join(&name)));
+            if let Err(x) = aside {
+                unstage();
                 undo(self);
                 return Err(format!("{}: {x}", to.display()));
             }
-        } else if let Some(d) = to.parent() {
-            std::fs::create_dir_all(d).map_err(|x| x.to_string())?;
         }
-        let m = crate::merge::move_file(new, &to).and_then(|()| std::fs::metadata(&to));
+        let m = crate::merge::put_in_place(&staged, &to).and_then(|()| std::fs::metadata(&to));
         let m = match m {
             Ok(m) => m,
             Err(x) => {
-                // (The bytes it had put back.)
-                if let Some(d) = &kept {
-                    let _ = crate::merge::move_file(&d.join(&name), &to);
-                }
-                undo(self);
-                return Err(format!("{}: {x}", to.display()));
+                unstage();
+                let why = format!("{}: {x}", to.display());
+                let Some(d) = &kept else {
+                    return Err(why);
+                };
+                // (The bytes it had put back. When they can't be, they are the only copy: they
+                // were removed with the version, and the item left with no file at all.)
+                let had = d.join(&name);
+                return Err(match crate::merge::move_file(&had, &to) {
+                    Ok(()) => {
+                        undo(self);
+                        why
+                    }
+                    Err(_) => self.keep_what_it_had(&e, version.as_deref(), d, by, &why),
+                });
             }
         };
+        if !renamed {
+            let _ = std::fs::remove_file(new);
+        }
         let mut n = e;
         (n.size, n.mtime, n.sha256) = (m.len(), index::mtime_of(&m), Some(sha));
         (n.unsettled, n.sha_here) = (false, true);
@@ -308,22 +372,57 @@ impl Index {
         Ok(version)
     }
 
+    /// Item `e`, whose file is only in `d` (its folder in the trash as version `version`) and
+    /// can't be put back at its place, put into the trash by `by` with it: restorable from
+    /// there. The refusal `why` with where the bytes are.
+    fn keep_what_it_had(
+        &mut self,
+        e: &Entry,
+        version: Option<&str>,
+        d: &Path,
+        by: &str,
+        why: &str,
+    ) -> String {
+        let to = d.with_file_name(&e.id);
+        if std::fs::rename(d, &to).is_err() {
+            return format!("{why}. The bytes it had are kept as a version");
+        }
+        if let Some(v) = version {
+            self.replaced.remove(v);
+        }
+        self.take(&e.id);
+        self.trash.insert(
+            e.id.clone(),
+            index::Trashed {
+                entry: e.clone(),
+                at: idn_common::epoch::secs(),
+                by: by.to_owned(),
+                merged: None,
+            },
+        );
+        self.note("removed", &e.id);
+        format!("{why}. The item is in the trash with the bytes it had: put it back from there")
+    }
+
     /// Item `id` given back the bytes version `r` kept ([`Replaced::file`]), as a replace:
     /// the bytes of now kept as a version in turn (by `by`); `r` no longer kept.
     pub(crate) fn file_put_back(&mut self, id: &str, r: &Replaced, by: &str) -> Result<(), String> {
-        let path = r.was["path"].as_str().unwrap_or("");
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let file = self.trashed_at(path, &r.id).join(name);
-        if name.is_empty() || !file.is_file() {
-            return Err("the version's bytes are no longer kept".into());
-        }
+        let file = self
+            .version_file(r)
+            .ok_or("the version's bytes are no longer kept")?;
         let checked = r.was["unsettled"] != true;
         let sha = match r.was["sha256"]
             .as_str()
             .filter(|s| checked && index::is_sha(s))
         {
             Some(s) => s.to_owned(),
-            None => index::sha256_of(&file, 0).map_err(|e| e.to_string())?,
+            None => index::sha256_of_until(&file, 0, &self.stop).map_err(|e| {
+                if self.stop.load(Ordering::Relaxed) {
+                    LIBRARY_CLOSING.to_owned()
+                } else {
+                    e.to_string()
+                }
+            })?,
         };
         self.replace_file(id, &file, &sha, by)?;
         self.drop_version_file(&r.id);
@@ -331,13 +430,30 @@ impl Index {
         Ok(())
     }
 
+    /// The bytes version `r` kept ([`Replaced::file`]), if they are still there.
+    fn version_file(&self, r: &Replaced) -> Option<PathBuf> {
+        let path = r.was["path"].as_str().unwrap_or("");
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let file = self.trashed_at(path, &r.id).join(name);
+        (!name.is_empty() && file.is_file()).then_some(file)
+    }
+
+    /// What giving back version `id`'s bytes, made against `seen`, would copy to another disk.
+    pub(crate) fn to_put_file_back(&self, id: &str, seen: Rev) -> Vec<ToCopy> {
+        let r = self.replaced.get(id).filter(|r| r.file());
+        r.and_then(|r| Some((r, self.version_file(r)?)))
+            .map_or_else(Vec::new, |(r, f)| {
+                self.to_replace(&r.of, &f, r.was["sha256"].as_str(), seen)
+            })
+    }
+
     /// The bytes version `id` kept ([`Replaced::file`]) removed from the trash (the
-    /// version itself stays listed until taken out).
-    pub(crate) fn drop_version_file(&mut self, id: &str) {
-        if let Some(r) = self.replaced.get(id).filter(|r| r.file()) {
-            let dir = self.trashed_at(r.was["path"].as_str().unwrap_or(""), &r.id);
-            let _ = std::fs::remove_dir_all(dir);
-        }
+    /// version itself stays listed until taken out). Whether they are gone.
+    pub(crate) fn drop_version_file(&self, id: &str) -> bool {
+        self.replaced.get(id).filter(|r| r.file()).is_none_or(|r| {
+            let path = r.was["path"].as_str().unwrap_or("");
+            !self.path_out(path) && self.removed_for_good(&self.trashed_at(path, &r.id))
+        })
     }
 }
 
@@ -350,17 +466,41 @@ impl LibraryServer {
         self.saved(ix);
     }
 
+    /// After a replace that was refused: the index written when it kept something new all the
+    /// same ([`Index::replace_file`]; `before`: [`Index::kept_now`] before it). (Unwritten, the
+    /// next start knew nothing of the old bytes.)
+    pub(crate) fn saved_if_kept(&self, ix: &Index, before: (u64, usize)) {
+        if ix.kept_now() != before {
+            self.saved(ix);
+        }
+    }
+
     /// `bytes` as a file in the incoming folder, and its SHA-256.
     fn inline_file(&self, bytes: &[u8]) -> Result<(PathBuf, String), String> {
         use sha2::{Digest, Sha256};
-        let dir = self.dir.join(META_DIR).join(INCOMING_DIR);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dir = self.incoming_dir().map_err(|e| e.to_string())?;
         let f = dir.join(format!(
             "inline-{}",
             idn_common::hex::hex(&idn_open_protocol::random::secure_random::<8>())
         ));
-        std::fs::write(&f, bytes).map_err(|e| e.to_string())?;
+        // (On the disk before it takes the place of the item's bytes.)
+        let wrote = std::fs::write(&f, bytes).and_then(|()| idn_common::fsutil::sync_file(&f));
+        if let Err(e) = wrote {
+            let _ = std::fs::remove_file(&f);
+            return Err(e.to_string());
+        }
         Ok((f, idn_common::hex::hex(&Sha256::digest(bytes))))
+    }
+
+    /// The file at `path` copied to `tmp`: its SHA-256. Given up when the library closes;
+    /// `tmp` is gone then, as on any error.
+    fn copied_in(&self, path: &Path, tmp: &Path) -> io::Result<String> {
+        crate::merge::copy_until(path, tmp, &self.work.stop)
+            .and_then(|()| index::sha256_of_until(tmp, 0, &self.work.stop))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(tmp);
+                self.or_closing(e)
+            })
     }
 
     /// Item `id`'s bytes replaced by the file at `path` on the library's machine (copied
@@ -368,18 +508,13 @@ impl LibraryServer {
     /// refused with [`index::changed_elsewhere`] when it changed since, unless it
     /// overwrites) by `by`: the item now. For a program hosting the library.
     pub fn replace_from(&self, id: &str, path: &Path, seen: Rev, by: &str) -> Result<Item, String> {
-        let dir = self.dir.join(META_DIR).join(INCOMING_DIR);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        self.may_change()?;
+        let dir = self.incoming_dir().map_err(|e| e.to_string())?;
         let tmp = dir.join(format!(
             "replace-{}",
             idn_common::hex::hex(&idn_open_protocol::random::secure_random::<8>())
         ));
-        let sha = std::fs::copy(path, &tmp)
-            .and_then(|_| index::sha256_of(&tmp, 0))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                e.to_string()
-            })?;
+        let sha = self.copied_in(path, &tmp).map_err(|e| e.to_string())?;
         let v = self.replace_in(id, &tmp, &sha, seen, by)?;
         Item::from_json(&v).ok_or_else(|| "no such item".into())
     }
@@ -392,7 +527,7 @@ impl LibraryServer {
         v: &Value,
     ) -> Result<Value, String> {
         if who.role == "viewer" {
-            return Err(VIEWER.into());
+            return Err(LIBRARY_VIEWER.into());
         }
         let id = v["id"].as_str().unwrap_or("");
         let seen = Rev::of(v);
@@ -427,6 +562,38 @@ impl LibraryServer {
         }
     }
 
+    /// The item at library path `path` that a machine of the site wants to push a file over,
+    /// by its name alone: its id, or why its bytes can't be replaced now (protected, growing,
+    /// a recording, archived, on a read-only share, the library away). `None`: no item there.
+    pub fn pushed_over(&self, path: &str) -> Option<Result<String, String>> {
+        let id = self.id_at(path)?;
+        Some(self.may_change().and_then(|()| {
+            let ix = self.index.lock_ok();
+            ix.may_replace(ix.get(&id).ok_or("no such item")?)?;
+            Ok(id)
+        }))
+    }
+
+    /// Where the file `offer` of machine `from` that replaces an item comes in: the same
+    /// place for the same offer, so that one cut goes on.
+    pub fn pushed_place(&self, from: &Peer, offer: &FileInfo) -> io::Result<PathBuf> {
+        let name = idn_open_protocol::hash::sha256_hex(
+            format!("{}\n{}", from.fingerprint, offer.id).as_bytes(),
+        );
+        Ok(self.incoming_dir()?.join(format!("push-{}", &name[..24])))
+    }
+
+    /// Item `id`'s bytes replaced by the pushed `file` (whole, its SHA-256 `sha`), by `by`: as
+    /// [`replace`](crate::Library::replace) does, checked again now, the bytes it had kept as
+    /// a version. `file` is removed when refused.
+    pub fn replace_pushed(&self, id: &str, file: &Path, sha: &str, by: &str) -> Result<(), String> {
+        if let Err(e) = self.may_change() {
+            let _ = std::fs::remove_file(file);
+            return Err(e);
+        }
+        self.replace_in(id, file, sha, Rev::default(), by).map(drop)
+    }
+
     /// Item `id`'s bytes replaced by `file` (its SHA-256 `sha`), checked against `seen`
     /// now, written as one record: the item now. `file` is removed when refused.
     fn replace_in(
@@ -437,6 +604,7 @@ impl LibraryServer {
         seen: Rev,
         by: &str,
     ) -> Result<Value, String> {
+        let copies = self.copied(|ix| ix.to_replace(id, file, Some(sha), seen));
         let meta = self.meta();
         let facts = self.known.facts.lock_ok();
         let mut ix = self.index.lock_ok();
@@ -444,10 +612,12 @@ impl LibraryServer {
         if let Err(e) = ix.save() {
             idn_open_protocol::log::log(&format!("library: saving its index: {e}"));
         }
+        let before = ix.kept_now();
         let done = check_rev(&ix, id, seen, &meta, &facts)
-            .and_then(|()| ix.replace_file(id, file, sha, by));
+            .and_then(|()| ix.with_copies(copies, |ix| ix.replace_file(id, file, sha, by)));
         if let Err(e) = done {
             let _ = std::fs::remove_file(file);
+            self.saved_if_kept(&ix, before);
             return Err(e);
         }
         self.saved_as_one(&ix);
@@ -466,7 +636,7 @@ impl LibraryServer {
         v: &Value,
     ) -> Result<Value, String> {
         if who.role == "viewer" {
-            return Err(VIEWER.into());
+            return Err(LIBRARY_VIEWER.into());
         }
         if v.get("item").is_some() {
             return Err("item or content, not both".into());
@@ -546,11 +716,12 @@ impl LibraryServer {
     fn entry_from(&self, make: bool, v: &Value, path: &Path) -> Result<Value, String> {
         let who = Caller::local(v);
         if who.role == "viewer" {
-            return Err(VIEWER.into());
+            return Err(LIBRARY_VIEWER.into());
         }
         if v.get("item").is_some() {
             return Err("item or the file, not both".into());
         }
+        self.may_change()?;
         let c = &v["content"];
         if !(c.is_null() || c.is_object()) {
             return Err("content: {\"name\"?, \"folder\"?}".into());
@@ -572,18 +743,14 @@ impl LibraryServer {
         }
         let folder =
             self.entry_content_tried(&who, make, &req, c["folder"].as_str().unwrap_or(""))?;
-        let dir = self.dir.join(META_DIR).join(INCOMING_DIR);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dir = self.incoming_dir().map_err(|e| e.to_string())?;
         let tmp = dir.join(format!(
             "entry-{}",
             idn_common::hex::hex(&idn_open_protocol::random::secure_random::<8>())
         ));
-        let sha = std::fs::copy(path, &tmp)
-            .and_then(|_| index::sha256_of(&tmp, 0))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("{}: {e}", path.display())
-            })?;
+        let sha = self
+            .copied_in(path, &tmp)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         self.entry_content_in(&who, make, &req, &name, &folder, &tmp, &sha)
             .map(|(_, entry)| entry)
     }
@@ -602,15 +769,31 @@ impl LibraryServer {
         file: &Path,
         sha: &str,
     ) -> Result<(String, Value), String> {
+        let copies = self.copied(|ix| {
+            let item = if make {
+                Ok(None)
+            } else {
+                entry_item_now(ix, who, v)
+            };
+            match item {
+                Ok(Some(i)) => ix.to_replace(&i, file, Some(sha), Rev::default()),
+                Ok(None) => ix.to_add(file, folder),
+                Err(_) => Vec::new(),
+            }
+        });
         let mut ix = self.index.lock_ok();
         if let Err(e) = ix.save() {
             idn_open_protocol::log::log(&format!("library: saving its index: {e}"));
         }
-        let r = self.entry_content_with(&mut ix, who, make, v, name, folder, file, sha);
+        let before = ix.kept_now();
+        let r = ix.with_copies(copies, |ix| {
+            self.entry_content_with(ix, who, make, v, name, folder, file, sha)
+        });
         match &r {
             Ok(_) => self.saved_as_one(&ix),
             Err(_) => {
                 let _ = std::fs::remove_file(file);
+                self.saved_if_kept(&ix, before);
             }
         }
         r
@@ -652,9 +835,9 @@ impl LibraryServer {
         // A new item of the file, in `folder` as `name`, and the entry naming it.
         trial(ix, who, make, v, Some(STAND_IN), false)?;
         let (into, folder) = ix.folder_place(folder)?;
-        std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
+        ix.make_folder(&into).map_err(|e| e.to_string())?;
         let to = index::free_place(&into, name);
-        crate::merge::move_file(file, &to).map_err(|e| e.to_string())?;
+        ix.move_file(file, &to).map_err(|e| e.to_string())?;
         let font = crate::filekinds::names_if_font(&index::kind_for(name), &to);
         let rel = index::in_folder(&folder, &to);
         let item = match ix.add(&rel, sha.to_owned(), font) {
@@ -685,24 +868,21 @@ impl LibraryServer {
     /// folder).
     fn entry_delete_with_items(&self, who: &Caller, v: &Value) -> Result<Value, String> {
         if who.role == "viewer" {
-            return Err(VIEWER.into());
+            return Err(LIBRARY_VIEWER.into());
         }
+        let copies = self.copied(|ix| {
+            if ix
+                .set_to_edit(who, v, v["set"].as_str().unwrap_or(""))
+                .is_err()
+            {
+                return Vec::new();
+            }
+            let of = |i: &String| ix.to_delete(i, None, Rev::default());
+            items_of_entries(ix, v).iter().flat_map(of).collect()
+        });
         let mut ix = self.index.lock_ok();
         // (Their items, before they go.)
-        let mut items: Vec<String> = Vec::new();
-        if let Some(s) = ix.sets.get(v["set"].as_str().unwrap_or("")) {
-            for i in v["ids"].as_array().into_iter().flatten() {
-                let item = i
-                    .as_str()
-                    .and_then(|i| s.entries.get(i))
-                    .and_then(|e| e.item.as_deref());
-                if let Some(item) = item.map(|x| ix.resolve(x).to_owned())
-                    && !items.contains(&item)
-                {
-                    items.push(item);
-                }
-            }
-        }
+        let items = items_of_entries(&ix, v);
         let mut req = v.clone();
         if let Some(o) = req.as_object_mut() {
             o.remove("with_items");
@@ -710,15 +890,17 @@ impl LibraryServer {
         let mut answer = ix.set_entry_delete(who, &req)?;
         let by = by_of(who);
         let (mut trashed, mut kept) = (Vec::new(), Vec::new());
-        for i in items {
-            if !ix.items.contains_key(&i) || held_by_sets(&ix, &i) {
-                continue;
+        ix.with_copies(copies, |ix| {
+            for i in items {
+                if !ix.items.contains_key(&i) || held_by_sets(ix, &i) {
+                    continue;
+                }
+                match ix.delete(&i, &by) {
+                    Ok(()) => trashed.push(i),
+                    Err(e) => kept.push(json!({"id": i, "why": e})),
+                }
             }
-            match ix.delete(&i, &by) {
-                Ok(()) => trashed.push(i),
-                Err(e) => kept.push(json!({"id": i, "why": e})),
-            }
-        }
+        });
         answer["trashed"] = json!(trashed);
         if !kept.is_empty() {
             answer["kept"] = json!(kept);
@@ -726,6 +908,25 @@ impl LibraryServer {
         self.saved(&ix);
         Ok(answer)
     }
+}
+
+/// The items the entries `v["ids"]` of set `v["set"]` name, each once.
+fn items_of_entries(ix: &Index, v: &Value) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    if let Some(s) = ix.sets.get(v["set"].as_str().unwrap_or("")) {
+        for i in v["ids"].as_array().into_iter().flatten() {
+            let item = i
+                .as_str()
+                .and_then(|i| s.entries.get(i))
+                .and_then(|e| e.item.as_deref());
+            if let Some(item) = item.map(|x| ix.resolve(x).to_owned())
+                && !items.contains(&item)
+            {
+                items.push(item);
+            }
+        }
+    }
+    items
 }
 
 /// The item entry `v["id"]` of set `v["set"]` has now, when it is in the library (an alias

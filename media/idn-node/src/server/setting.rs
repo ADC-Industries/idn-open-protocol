@@ -6,6 +6,10 @@ use super::*;
 /// The settings' one table: their names in each notation.
 pub(super) mod table;
 
+/// How many times a service restarted from the site is switched on again before it is given
+/// up (over half a minute).
+const RESTART_TRIES: usize = 5;
+
 /// A change of settings checked, its slow parts done (the Argon2 hashes, the passphrase
 /// stretched): put on a copy of the settings by [`apply_to`], the active ones and, for a
 /// change made on this machine, its own (§N.43.1).
@@ -58,7 +62,10 @@ impl Prepared {
         };
         let psk_new = match c.passphrase.take() {
             Some(v) => Some(match v.filter(|v| !v.is_empty()) {
-                Some(p) => Some(SiteKey::psk(&p)?),
+                Some(p) => {
+                    idn_open_protocol::secure::check_passphrase(&p)?;
+                    Some(SiteKey::psk(&p)?)
+                }
                 None => None,
             }),
             None => None,
@@ -268,6 +275,10 @@ pub(crate) fn apply_to(s: &mut Settings, p: &Prepared) -> io::Result<bool> {
     if let Some(v) = c.clock_priority {
         s.clock.priority1 = v;
     }
+    if let Some(v) = &c.clock_leader {
+        s.clock.leaders = v.clone();
+        s.clock.leaders_unread = None;
+    }
     if let Some(v) = c.audio_rate {
         s.audio_rate = v;
     }
@@ -323,12 +334,20 @@ impl NodeCore {
     /// [`Self::set`] with `changing` held by the caller (a site's message, checked to be
     /// from the active membership under the same hold).
     pub(in crate::server) fn set_held(&self, mut c: Change) -> io::Result<()> {
+        self.settings_known()?;
         // Locked by the site (N4, idn-site-manager.md §SM.3): changes come from the Site Manager only, and the
         // lock itself too.
         if !c.from_site && (c.site_lock.is_some() || self.site_locked()) {
             return Err(locked());
         }
         let before = self.settings();
+        // The machine's own settings, which a change made here goes into too: not readable
+        // now, nothing is changed. (The change was saved over none.)
+        let own_now = if c.from_site {
+            None
+        } else {
+            Some(self.own_settings()?)
+        };
         // The Site Manager's password, written to its folder once the rest is good.
         let sitemanager_password = c
             .sitemanager
@@ -336,13 +355,13 @@ impl NodeCore {
             .find(|(k, _)| k == "password")
             .map(|(_, v)| v.clone());
         let sitemanager_hash = match &sitemanager_password {
-            // (As the Site Manager's own `set_password`: 8.)
-            Some(p) if p.chars().count() < 8 => {
-                return Err(idn_common::err::invalid_input(
-                    "the Site Manager's password: use at least 8 characters",
-                ));
+            // (The one minimum for a new password.)
+            Some(p) => {
+                idn_web::check_password_rules(p).map_err(|e| {
+                    idn_common::err::invalid_input(format!("the Site Manager's password: {e}"))
+                })?;
+                Some(idn_web::hash_password(p)?)
             }
-            Some(p) => Some(idn_web::hash_password(p)?),
             None => None,
         };
         let from_site = c.from_site;
@@ -413,8 +432,7 @@ impl NodeCore {
         // to have failed took effect at the next site switch).
         let mut own_before = None;
         let mut pushed_before = None;
-        if !from_site {
-            let mut own = self.own_settings();
+        if let Some(mut own) = own_now {
             own_before = Some(own.clone());
             let mut p_own = p;
             // (Not the site's: its server and passphrase stay in its record.)
@@ -426,9 +444,9 @@ impl NodeCore {
                     if leaving_own {
                         own.sitemanager.on = false;
                     }
-                    if let Err(e) = self.save_own(&own) {
-                        self.log(&format!("settings: keeping the machine's own: {e}"));
-                    }
+                    // (Not kept there, the change is refused: it was answered as made, and
+                    // gone at the next switch of sites.)
+                    self.save_own(&own).map_err(undo_slots)?;
                 }
                 Err(e) => self.log(&format!("settings: the machine's own: {e}")),
             }
@@ -436,6 +454,8 @@ impl NodeCore {
                 pushed_before = self.drop_pushed(&p_own.keys());
             }
         }
+        // (Judged before the settings go into the commit.)
+        let other_site = !from_site && s.site != before.site;
         let (drop, let_go) = if leaving_own {
             // That site's membership goes with its Site Manager switched off.
             (before.site.clone(), None)
@@ -456,13 +476,19 @@ impl NodeCore {
         )
         .map_err(|e| {
             if let Some(own) = &own_before {
-                let _ = self.save_own(own);
+                self.put_back_own(own);
             }
             if let Some((slot, r)) = &pushed_before {
                 self.save_record(slot, r);
             }
             undo_slots(e)
         })?;
+        // Another site chosen by its address (or none): a token join still waiting to be
+        // admitted ends, as at a switch by hand. (It took the machine out of the site chosen
+        // since, once it was let in.)
+        if other_site {
+            self.cancel_waiting_join();
+        }
         {
             let mut n = self.service_changes.lock_ok();
             for id in switched {
@@ -489,8 +515,12 @@ impl NodeCore {
         s: Settings,
         opts: Commit<'_>,
     ) -> io::Result<()> {
+        self.settings_known()?;
         {
             let mut held = self.settings.lock_ok();
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(Code::NotRunning.io("the Node is stopping: nothing was changed"));
+            }
             s.save(&self.dir.join(SETTINGS_FILE))?;
             *held = s.clone();
         }
@@ -500,12 +530,15 @@ impl NodeCore {
         // A site being asked to join isn't any more once a site or an address is set, or
         // the search is off ("Not now"). Taken before the membership restarts, which would
         // otherwise ask it again.
-        let trial = if s.site.is_some() || s.server.is_some() || !s.auto_site {
+        let trial = if s.site.is_some() || s.server.is_some() || !self.auto_site_on(&s) {
             self.trial_site.lock_ok().take()
         } else {
             None
         };
         let site_changed = s.site != before.site;
+        if site_changed {
+            self.site_known();
+        }
         let restart = s.name != before.name
             || s.server != before.server
             || site_changed
@@ -585,17 +618,31 @@ impl NodeCore {
         // or restarted it again. Another service's change is not this one's.)
         let changes = |me: &NodeCore, id: &str| me.service_changes.lock_ok().get(id).copied();
         let at = changes(self, &id);
+        // (A change that fails is tried again: the service stayed off, with no word of it.)
         let me = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            if changes(&me, &id) != at {
-                return;
+            let mut waits = idn_common::backoff::Backoff::new(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(30),
+            );
+            let mut why = String::new();
+            for _ in 0..RESTART_TRIES {
+                std::thread::sleep(waits.next());
+                if changes(&me, &id) != at || me.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                match me.set(super::Change {
+                    service_now: Some((id.clone(), true)),
+                    from_site: true,
+                    ..Default::default()
+                }) {
+                    Ok(()) => return,
+                    Err(e) => why = e.to_string(),
+                }
             }
-            let _ = me.set(super::Change {
-                service_now: Some((id, true)),
-                from_site: true,
-                ..Default::default()
-            });
+            me.log(&format!(
+                "{id}: a restart couldn't switch it on again: {why}"
+            ));
         });
         Ok(())
     }
@@ -746,6 +793,7 @@ impl NodeCore {
             if self.enrollment().is_none_or(|e| !Arc::ptr_eq(&e, from)) {
                 return Err(other_site().into());
             }
+            let mut kept = Ok(());
             if settings {
                 let c = change_from_message(m);
                 // (On a copy first: a value refused here leaves everything as it was.)
@@ -753,7 +801,7 @@ impl NodeCore {
                 let p = Prepared::new(c.clone(), &trial)?;
                 apply_to(&mut trial, &p)?;
                 self.set_held(c)?;
-                self.keep_pushed(m);
+                kept = self.keep_pushed(m);
             }
             // Receivers' latencies (idn-routing.md §A.12) with the routes: `ms` empty
             // clears one.
@@ -775,7 +823,7 @@ impl NodeCore {
                     f.attr("ms").and_then(|v| v.parse().ok()),
                 );
             }
-            Ok(())
+            kept
         });
         match r {
             Ok(()) => {
@@ -847,8 +895,7 @@ impl NodeCore {
             let p = Prepared::new(c.clone(), &trial)?;
             apply_to(&mut trial, &p)?;
             self.set_held(c)?;
-            self.keep_pushed(m);
-            Ok(())
+            self.keep_pushed(m)
         })();
         match r {
             Ok(()) => {

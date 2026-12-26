@@ -2,6 +2,7 @@
 //! theirs, the meters; and its automation (snapshots recalled over time).
 
 use super::*;
+use idn_common::pcm::clean;
 
 mod stages;
 
@@ -86,8 +87,11 @@ impl Desk {
         // (The short ramp, for the levels a change moved during a recall's fade.)
         let quick = self.ramps.quick.max(1) as f32;
         // Last block's plugin results, if they came in time (else that block goes on dry,
-        // counted late). At most one block is outstanding: if the last didn't come back,
-        // this one isn't sent (the host is behind).
+        // counted late). This block is sent whether or not they came: the plugins get
+        // every block, in order. (Not sent after a late answer, the plugins' sound had a
+        // block cut out of it each time the host was a moment late: a click in a reverb's
+        // tail, a block missing from what a send plugin sends on. A host that is behind
+        // answers each block by the time it was given, without the chains not done.)
         let seq = self.inserts.seq;
         self.inserts.seq += 1;
         let plugins = self
@@ -105,14 +109,12 @@ impl Desk {
             _ => None,
         };
         let got = results.is_some();
-        let send = plugins.is_some() && (!self.inserts.sent || got);
+        let send = plugins.is_some();
         let mut results = results.unwrap_or_default();
         // A plugin's NaN or infinity would stay in every filter after it (the bus silent
         // or full scale for the rest of the run, bypassed or not): silence instead.
-        for v in results.iter_mut().flat_map(|r| r.data.iter_mut()) {
-            if !v.is_finite() {
-                *v = 0.0;
-            }
+        for r in results.iter_mut() {
+            clean(&mut r.data);
         }
         let results = results;
         let block = self.block;
@@ -167,15 +169,21 @@ impl Desk {
         // This block to the plugins.
         if let Some(p) = &plugins {
             if send {
-                p.submit(seq, &out_chains.buf[..out_chains.n]);
+                let within = self
+                    .inserts
+                    .next_due
+                    .map(|due| results_within(due, block, hz));
+                p.submit_within(seq, &out_chains.buf[..out_chains.n], within);
             }
             self.inserts.sent = send;
+            self.inserts.sent_n = if send { out_chains.n } else { 0 };
             let mut e = expect;
             e.clear();
             e.extend(self.inserts.chains.keys().copied());
             self.inserts.expect = e;
         } else {
             self.inserts.sent = false;
+            self.inserts.sent_n = 0;
         }
         // The results' buffers back to the host they came from, to be filled again: not
         // freed here, on the clock thread with the desk's lock held.
@@ -235,12 +243,10 @@ impl Desk {
                     {
                         Some(v) => {
                             let x = &mut self.lineup.at[i];
-                            for (o, &v) in x.iter_mut().zip(&v[..self.block]) {
-                                *o = if v.is_finite() {
-                                    v.clamp(-64.0, 64.0) * trim
-                                } else {
-                                    0.0
-                                };
+                            x.copy_from_slice(&v[..self.block]);
+                            clean(x);
+                            for v in x.iter_mut() {
+                                *v *= trim;
                             }
                             self.metering.meters.channel_in[i].take(&self.lineup.at[i], secs);
                             self.lineup.at[i].fill(0.0);
@@ -298,13 +304,8 @@ impl Desk {
                 // absurd level (a fowt scale of 1e38) would stay in every filter of the
                 // strip: silence, and +36 dBFS at most.
                 Some(v) if v.len() >= self.block => {
-                    for (o, &s) in x.iter_mut().zip(&v[..self.block]) {
-                        *o = if s.is_finite() {
-                            s.clamp(-64.0, 64.0)
-                        } else {
-                            0.0
-                        };
-                    }
+                    x.copy_from_slice(&v[..self.block]);
+                    clean(x);
                 }
                 _ => x.fill(0.0),
             }
@@ -369,9 +370,7 @@ impl Desk {
                 let dry = &mut self.chans.nr_scratch[..x.len()];
                 dry.copy_from_slice(x);
                 st.nr_dry.run(dry, idn_dsp::denoise::latency(hz));
-                st.denoise
-                    .get_or_insert_with(|| idn_dsp::denoise::RateDenoiser::new(hz))
-                    .run(x);
+                st.denoise.get_or_insert_with(|| denoiser(i, hz)).run(x);
                 let amount = (c.denoise_amount / 100.0).clamp(0.0, 1.0);
                 if amount < 1.0 {
                     for (v, &d) in x.iter_mut().zip(dry.iter()) {

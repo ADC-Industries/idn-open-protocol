@@ -144,6 +144,10 @@ pub struct LaneStats {
     /// Times it ran dry because the source paused (nothing for over 300 ms: a sender
     /// stopped or restarted, a file at its end).
     pub pauses: u64,
+    /// Times the consumer came for a block while the pushing side held the buffer and the
+    /// copy kept for that was used up: silence for that block (or its end), never a wait.
+    /// The sound goes on after it, that much later.
+    pub held_silent: u64,
     /// Sound dropped because the buffer grew too far past its target (a clock step or a
     /// burst), in ms.
     pub dropped_ms: f64,
@@ -361,6 +365,11 @@ pub struct Mixer {
     /// Lanes may pass their samples through unresampled (`IDN_LANE_THROUGH`; on by
     /// default, `off` turns it off).
     through: bool,
+    /// Lanes count the sound a source has made between its blocks into the level they
+    /// read (`IDN_LANE_BETWEEN`; on by default, `off` reads the ring alone). (Off in this
+    /// crate's tests, which push and take blocks as fast as they can, not by a clock; the
+    /// tests of the rule turn it on.)
+    between: bool,
     /// The consumer takes its blocks on the site clock ([`Mixer::set_site_paced`]).
     site_paced: Arc<AtomicBool>,
 }
@@ -438,12 +447,13 @@ impl Ring {
 /// The consumer's own copy of what a lane plays next (taken only by the consumer's
 /// callback, so never waited for). The ring's lock is also the pushing side's, held
 /// through its level keeping; a callback finding it held plays this copy instead of
-/// waiting (a pushing thread preempted with the lock held kept a sound card waiting,
-/// 2026-11-26), and what it played comes off the ring's front the next time.
+/// waiting (a pushing thread preempted with the lock held kept a sound card waiting),
+/// and what it played comes off the ring's front the next time. With the copy used up it
+/// is silent until the ring is free, and goes on where it was.
 #[derive(Default)]
 struct Spare {
     /// Frames as the ring held them (its columns, `cols`), copied after the last block
-    /// taken with the ring locked: the next block's.
+    /// taken with the ring locked: the next two blocks'.
     data: Vec<f32>,
     cols: Vec<usize>,
     frames: usize,
@@ -458,18 +468,54 @@ struct Spare {
     /// The last frame played, by column: a ring that runs dry just as a block ends has
     /// nothing left to fade, and the next block ramps these down instead of a step.
     played_last: Vec<f32>,
+    /// Its sound broke off (the ring held, the copy used up): it fades in when it goes on.
+    broke_off: bool,
 }
+
+impl Spare {
+    /// Adds the copy's next frames to `mix`, `want` at most, the ring being held; gives how
+    /// many it had. Short of `want`, what it has fades out as a ring run dry does (with
+    /// nothing left, what played last ramps down), and the rest is silence.
+    fn play(&mut self, mix: &mut Mix<'_>, want: usize, dev_ch: usize, dev_rate: u32) -> usize {
+        let w = self.cols.len().max(1);
+        let at = self.owed;
+        let have = self.frames.saturating_sub(at).min(want);
+        let short = have < want;
+        if have > 0 {
+            let part = &self.data[at * w..(at + have) * w];
+            let fade = if short { have.min(FADE_FRAMES) } else { 0 };
+            add_frames(mix, part, &[], &self.cols, dev_ch, have, fade);
+            self.played_last.clear();
+            if short {
+                self.broke_off = true;
+            } else {
+                self.played_last.extend_from_slice(&part[(have - 1) * w..]);
+            }
+            self.owed += have;
+        } else if !self.played_last.is_empty() {
+            ramp_out(mix, &self.played_last, &self.cols, dev_ch, want, dev_rate);
+            self.played_last.clear();
+            self.broke_off = true;
+        }
+        have
+    }
+}
+
+/// The fade where a lane's sound breaks off, and where it goes on after the ring was held:
+/// 2 ms at 48 kHz, in frames.
+const FADE_FRAMES: usize = 96;
 
 /// One lane: a source's buffer, played into the device's mix.
 struct Shared {
     /// Device-rate samples waiting to play, a frame of the ring's columns at a time.
     ring: Mutex<Ring>,
-    /// The consumer's copy of the next block (see [`Spare`]).
+    /// The consumer's copy of the next two blocks (see [`Spare`]).
     spare: Mutex<Spare>,
     /// Playing (the buffer reached its target); cleared by an underrun to refill first.
     ready: AtomicBool,
-    /// Frames per channel left in the ring after each callback took its block, summed,
-    /// and the number of callbacks: the mean fill over the servo's interval.
+    /// Frames per channel left in the ring after each callback took its block (with what
+    /// the source has made since its last block: [`between::counted`]), summed, and the
+    /// number of callbacks: the mean fill over the servo's interval.
     fill_sum: AtomicU64,
     fill_n: AtomicU64,
     /// The device's (shared by the lanes).
@@ -482,13 +528,25 @@ struct Shared {
     /// pauses from all, a restart showed as an underrun until the source was back).
     pauses: AtomicU64,
     jitter_underruns: AtomicU64,
+    /// See [`LaneStats::held_silent`].
+    held_silent: AtomicU64,
     errors: Arc<AtomicU64>,
     dev_ch: usize,
     dev_rate: u32,
     /// The mixer's (see [`Mixer`]).
     cb_mono: Arc<AtomicI64>,
     out_delay_ns: Arc<AtomicI64>,
+    /// `cb_mono` as the callback last came to this lane, playing or not (0: never): older
+    /// than `cb_mono`, the callback under way has yet to come to it.
+    looked_mono: AtomicI64,
     through: bool,
+    /// The mixer's: the sound the source has made between its blocks is counted into the
+    /// level ([`between`]). When the sound pushed so far was made
+    /// ([`crate::ptp::mono_ns`]) and a source block's length in device frames (0: none
+    /// pushed yet, nothing counted).
+    between: bool,
+    made_mono: AtomicI64,
+    made_block: AtomicU32,
     /// The mixer's: its consumer takes blocks on the site clock.
     site_paced: Arc<AtomicBool>,
     /// Its [`Lane`] dropped: what was left of its sound fades out and plays, then the
@@ -511,6 +569,9 @@ struct Shared {
 pub struct Lane {
     shared: Arc<Shared>,
     device: Arc<Mixer>,
+    /// The consumer's name ([`LaneStats::device`]). Not in `stats`, where it is empty: each
+    /// push takes that lock, and a status copied the name with it held.
+    name: String,
     cfg: Mutex<LaneConfig>,
     /// The configuration it was made with (what it goes back to when no latency is set
     /// for its receiver).
@@ -621,6 +682,8 @@ struct Inner {
     dry: Option<(f64, Instant, u32)>,
     /// What the path needed over [`LaneConfig::fall_after_s`]: the way down's floor.
     needed: needed::Needed,
+    /// When the sound pushed so far was made, for the level the callbacks read.
+    made: between::Made,
     /// When it last ran dry short by more than [`ADAPT_SHORT_MAX_MS`] but no more than
     /// [`ADAPT_STALL_MS`]: once is a stall, again within [`ADAPT_MEMORY`] is the path.
     spike_at: Option<Instant>,
@@ -743,6 +806,7 @@ impl Mixer {
             cb_mono: Arc::new(AtomicI64::new(0)),
             out_delay_ns: Arc::new(AtomicI64::new(0)),
             through: idn_common::switches::on("IDN_LANE_THROUGH"),
+            between: !cfg!(test) && idn_common::switches::on("IDN_LANE_BETWEEN"),
             site_paced: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -848,7 +912,8 @@ impl Lane {
             // A quarter of a second to start with (it grows if it must): a second of 64
             // channels was 12 MB per lane, committed memory on Windows.
             ring: Mutex::new(Ring::new(device.dev_rate as usize / 4 * 2)),
-            // Room for a large block of every channel made here, not on the callback.
+            // Room for two blocks of up to 512 frames of every channel (a routed lane has
+            // fewer: more) made here, not on the callback.
             spare: Mutex::new(Spare {
                 data: Vec::with_capacity(1024 * device.dev_ch),
                 cols: Vec::with_capacity(device.dev_ch),
@@ -863,12 +928,17 @@ impl Lane {
             underruns: AtomicU64::new(0),
             pauses: AtomicU64::new(0),
             jitter_underruns: AtomicU64::new(0),
+            held_silent: AtomicU64::new(0),
             errors: device.errors.clone(),
             dev_ch: device.dev_ch,
             dev_rate: device.dev_rate,
             cb_mono: device.cb_mono.clone(),
             out_delay_ns: device.out_delay_ns.clone(),
+            looked_mono: AtomicI64::new(0),
             through: device.through,
+            between: device.between,
+            made_mono: AtomicI64::new(0),
+            made_block: AtomicU32::new(0),
             site_paced: device.site_paced.clone(),
             ending: AtomicBool::new(false),
             sync: device.sync.clone(),
@@ -888,6 +958,7 @@ impl Lane {
         Lane {
             shared,
             device: device.clone(),
+            name,
             cfg: Mutex::new(cfg.clone()),
             own: cfg.clone(),
             inner: Mutex::new(Inner {
@@ -936,6 +1007,7 @@ impl Lane {
                 kept_at: None,
                 dry: None,
                 needed: Default::default(),
+                made: Default::default(),
                 spike_at: None,
                 underran_n: 0,
                 resumed_at: None,
@@ -947,7 +1019,6 @@ impl Lane {
                 cost_window: CostWindow::default(),
             }),
             stats: Mutex::new(LaneStats {
-                device: name,
                 device_rate: device.dev_rate,
                 device_channels: device.dev_ch as u16,
                 target_ms: cfg.latency_ms,
@@ -1007,7 +1078,7 @@ impl Lane {
         let mut inner = self.inner.lock_ok();
         let at = site_ns.zip(mapping);
         inner.paced = paced && at.is_some();
-        let cfg = PushCfg::of(&self.cfg.lock_ok());
+        let cfg = PushCfg::within(&self.cfg.lock_ok(), &self.own);
         push_inner(
             &self.shared,
             &mut inner,
@@ -1028,7 +1099,7 @@ impl Lane {
     ) {
         let mut inner = self.inner.lock_ok();
         inner.paced = false;
-        let cfg = PushCfg::of(&self.cfg.lock_ok());
+        let cfg = PushCfg::within(&self.cfg.lock_ok(), &self.own);
         push_inner(
             &self.shared,
             &mut inner,
@@ -1219,12 +1290,15 @@ impl Lane {
         Instant::now() + self.latency()
     }
 
-    /// This lane's counters and drift correction.
+    /// This lane's counters and drift correction. The lock each push takes is held for a
+    /// copy of the numbers only.
     pub fn stats(&self) -> LaneStats {
         let mut s = self.stats.lock_ok().clone();
+        s.device = self.name.clone();
         s.frames_out = self.device.frames_out.load(Ordering::Relaxed);
         s.pauses = self.shared.pauses.load(Ordering::Relaxed);
         s.underruns = self.shared.jitter_underruns.load(Ordering::Relaxed);
+        s.held_silent = self.shared.held_silent.load(Ordering::Relaxed);
         s.errors = self.device.errors.load(Ordering::Relaxed);
         s.device_block = self.device.block.load(Ordering::Relaxed);
         let pushed = self.shared.pushed_mono.load(Ordering::Relaxed);
@@ -1240,25 +1314,35 @@ impl Lane {
 
 impl Drop for Lane {
     /// Playing, what it holds fades out over up to 5 ms and plays (the rest goes): taken
-    /// away at once, a desk's route removed stopped its sound dead. The mixer
-    /// lets it go once that has played.
+    /// away at once, a desk's route removed stopped its sound dead. Up to a device block
+    /// before the fade stays as it is: a callback that finds the ring held just now plays
+    /// that much from its copy, whole (faded here, the sound went on from the middle of
+    /// the fade: a step). The mixer lets it go once that has played.
     fn drop(&mut self) {
         let s = &self.shared;
         if s.ready.load(Ordering::Relaxed) {
             let mut ring = s.ring.lock_ok();
             let w = ring.width().max(1);
-            let n = (ring.len() / w).min((s.dev_rate / 200) as usize);
+            let have = ring.len() / w;
+            let n = have.min((s.dev_rate / 200) as usize);
             if n > 0 {
-                ring.truncate(n * w);
+                let whole = (have - n).min(s.block.load(Ordering::Relaxed) as usize);
+                ring.truncate((whole + n) * w);
                 for j in 0..n {
                     let g = 1.0 - (j + 1) as f32 / n as f32;
-                    for v in ring.range_mut(j * w..(j + 1) * w) {
+                    let at = (whole + j) * w;
+                    for v in ring.range_mut(at..at + w) {
                         *v *= g;
                     }
                 }
                 s.ending.store(true, Ordering::Relaxed);
                 return;
             }
+            // Playing with nothing left just now (a busy machine): the next callback
+            // ramps down what played last, then the mixer lets it go. (Taken away at
+            // once, its sound stopped dead.)
+            s.ending.store(true, Ordering::Relaxed);
+            return;
         }
         let mut lanes = self.device.lanes.lock_ok();
         lanes.retain(|l| !Arc::ptr_eq(l, &self.shared));
@@ -1428,8 +1512,11 @@ impl Mixer {
             && let Some(mut lanes) = self.lanes.try_lock_ok()
         {
             let before = lanes.len();
+            // (Run dry first: one whose last frames filled a block exactly, or that had
+            // none left when it was dropped, ramps down in the block after.)
             lanes.retain(|l| {
                 !l.ending.load(Ordering::Relaxed)
+                    || l.ready.load(Ordering::Relaxed)
                     || l.ring.try_lock_ok().is_none_or(|r| !r.is_empty())
             });
             if lanes.len() != before {
@@ -1460,10 +1547,15 @@ impl Mixer {
 impl Shared {
     /// Adds this lane's next block to `mix`: nothing when it isn't ready, and when it
     /// runs dry, what is left faded out. Never waits for the pushing side: with the ring
-    /// held there, the block copied last time plays (see [`Spare`]); only without one
-    /// (the first block, a larger block than the last) does it wait. Gives whether it
-    /// played (false when it isn't ready, or for an empty block): what its cost counts.
+    /// held there, the blocks copied last time play (see [`Spare`]); without one (the first
+    /// block, the copy used up or short of a block that grew) the lane is silent for this
+    /// block and counts it, its sound kept for the next. (It waited then: a card's callback
+    /// stood still for as long as a pushing thread put aside held the ring.) Gives whether
+    /// it played (false when it isn't ready, or for an empty block): what its cost counts.
     fn take_into(&self, mix: &mut Mix<'_>) -> bool {
+        // (Before `ready` is read: a lane started from here on plays in the next callback.)
+        self.looked_mono
+            .store(self.cb_mono.load(Ordering::Relaxed), Ordering::Relaxed);
         if !self.ready.load(Ordering::Relaxed) {
             return false;
         }
@@ -1474,31 +1566,21 @@ impl Shared {
         }
         // (The consumer's alone.)
         let mut spare = self.spare.lock_ok();
-        let mut ring = match self.ring.try_lock_ok() {
-            Some(r) => r,
-            None => {
-                let sp = &mut *spare;
-                let at = sp.owed;
-                if sp.frames >= at + want {
-                    let w = sp.cols.len().max(1);
-                    let part = &sp.data[at * w..(at + want) * w];
-                    add_frames(mix, part, &[], &sp.cols, dev_ch, want, 0);
-                    sp.played_last.clear();
-                    sp.played_last.extend_from_slice(&part[(want - 1) * w..]);
-                    sp.owed += want;
-                    return true;
-                }
-                // No copy to play (its first block since it started, the copy used up, or
-                // short of a block that grew): waited for, as before. (Its first block
-                // skipped instead started a lane playing by time a block late: a jump.)
-                self.ring.lock_ok()
+        let Some(mut ring) = self.ring.try_lock_ok() else {
+            let played = spare.play(mix, want, dev_ch, self.dev_rate);
+            if played < want {
+                self.held_silent.fetch_add(1, Ordering::Relaxed);
             }
+            return played > 0;
         };
         // What the last blocks played from the copy comes off the front: those frames,
         // less what the pushing side cut from the front meanwhile (gone already). Fades
         // and columns added meanwhile changed samples, not where frames are. After other
         // moves (rare: one landing in the very block the ring was held), only if the
         // front is still the copy, bit for bit.
+        // Silence put in front since the last block (a latency raised, a clock's step): what
+        // played last ramps down into it. (It stopped dead: a click, then the silence.)
+        let padded = ring.padded != spare.padded_at;
         if spare.owed > 0 {
             let w = ring.width();
             let (cut, pad) = (ring.cut - spare.cut_at, ring.padded - spare.padded_at);
@@ -1531,21 +1613,26 @@ impl Shared {
         let dry = have < want;
         // Dry: what is left fades out over its last 2 ms, the rest is silence, and the
         // buffer refills to its level before playing on.
-        let fade = if dry { have.min(96) } else { 0 };
+        let fade = if dry { have.min(FADE_FRAMES) } else { 0 };
+        // Going on after it broke off: faded in, not a step.
+        if have > 0 && std::mem::take(&mut spare.broke_off) {
+            let n = have.min(FADE_FRAMES);
+            for f in 0..n {
+                let g = (f + 1) as f32 / n as f32;
+                for v in ring.range_mut(f * w..(f + 1) * w) {
+                    *v *= g;
+                }
+            }
+        }
         {
             let (a, b) = ring.as_slices();
             add_frames(mix, a, b, &ring.cols, dev_ch, have, fade);
         }
         // Run dry with nothing left: what played last ramps down over 1 ms (a sender
         // stopped just as a block ended stopped dead). Else the last frame kept.
-        if dry && have == 0 && spare.played_last.len() == w {
-            let n = want.min((self.dev_rate / 1000) as usize).max(1);
-            for f in 0..n {
-                let g = 1.0 - (f + 1) as f32 / n as f32;
-                for (k, &c) in ring.cols.iter().enumerate() {
-                    mix.add(f, c, dev_ch, spare.played_last[k] * g);
-                }
-            }
+        if (dry && have == 0 || padded) && spare.played_last.len() == w {
+            let last = &spare.played_last;
+            ramp_out(mix, last, &ring.cols, dev_ch, want, self.dev_rate);
         }
         if dry {
             spare.played_last.clear();
@@ -1559,13 +1646,24 @@ impl Shared {
             self.ready.store(false, Ordering::Relaxed);
             self.underruns.fetch_add(1, Ordering::Relaxed);
         }
+        // (With what the source has made of its next block by now: the level then moves
+        // as the sound does, not by a block at each arrival.)
+        let block = self.made_block.load(Ordering::Relaxed);
+        let made = if block > 0 {
+            let cb = self.cb_mono.load(Ordering::Relaxed);
+            let at = self.made_mono.load(Ordering::Relaxed);
+            between::counted(cb, at, block, self.dev_rate)
+        } else {
+            0
+        };
         self.fill_sum
-            .fetch_add((ring.len() / w) as u64, Ordering::Relaxed);
+            .fetch_add((ring.len() / w) as u64 + made, Ordering::Relaxed);
         self.fill_n.fetch_add(1, Ordering::Relaxed);
-        // The next block, copied for a callback that finds the ring held (reused room:
-        // no allocation once it has grown to a block).
+        // The next two blocks (of the largest lately), copied for a callback that finds the
+        // ring held (reused room: no allocation once it has grown to them).
         let sp = &mut *spare;
-        sp.frames = if dry { 0 } else { (ring.len() / w).min(want) };
+        let two = 2 * want.max(self.block.load(Ordering::Relaxed) as usize);
+        sp.frames = if dry { 0 } else { (ring.len() / w).min(two) };
         (sp.cut_at, sp.padded_at, sp.moved_at) = (ring.cut, ring.padded, ring.moved);
         sp.cols.clone_from(&ring.cols);
         sp.data.clear();
@@ -1588,6 +1686,25 @@ impl Shared {
         if self.take_into(&mut Mix::Interleaved(data)) {
             self.cost
                 .pulled((crate::ptp::mono_ns() - t).max(0) as u64, frames as u64);
+        }
+    }
+}
+
+/// Ramps `last`, the last frame played (column `k` for the device's channel `cols[k]`),
+/// down to silence over 1 ms, within a block of `want` frames.
+fn ramp_out(
+    mix: &mut Mix<'_>,
+    last: &[f32],
+    cols: &[usize],
+    dev_ch: usize,
+    want: usize,
+    dev_rate: u32,
+) {
+    let n = want.min((dev_rate / 1000) as usize).max(1);
+    for f in 0..n {
+        let g = 1.0 - (f + 1) as f32 / n as f32;
+        for (&v, &c) in last.iter().zip(cols) {
+            mix.add(f, c, dev_ch, v * g);
         }
     }
 }
@@ -1622,9 +1739,39 @@ fn add_frames(
         }
         return;
     }
-    // Each column into its channel (a routed lane's few; per channel for a planar
-    // consumer, the split done as the sound is summed).
     let w = cols.len().max(1);
+    // Per channel for a planar consumer, the split done as the sound is summed: each
+    // column's run of samples into its channel, those faded out in a loop of their own.
+    if let Mix::Planar(p) = mix {
+        let still = have - fade.min(have);
+        let add = |to: &mut [f32], from: &[f32], at: usize| {
+            let whole = still.saturating_sub(at).min(to.len());
+            let (plain, faded) = to.split_at_mut(whole);
+            for (d, v) in plain.iter_mut().zip(from.iter().step_by(w)) {
+                *d += *v;
+            }
+            let rest = from.iter().skip(whole * w).step_by(w);
+            for (j, (d, v)) in faded.iter_mut().zip(rest).enumerate() {
+                *d += *v * ((have - (at + whole + j)) as f32 / fade as f32);
+            }
+        };
+        for (k, &c) in cols.iter().enumerate() {
+            // (A channel the consumer hasn't: nothing.)
+            let Some(ch) = p.get_mut(c) else {
+                continue;
+            };
+            let n = have.min(ch.len());
+            // The frames whose sample of this column is in `a`; `b` has the others' (a
+            // frame may lie across both).
+            let first = a.len().saturating_sub(k).div_ceil(w).min(n);
+            let skip = (first * w + k).saturating_sub(a.len());
+            let (in_a, in_b) = ch[..n].split_at_mut(first);
+            add(in_a, a.get(k..).unwrap_or(&[]), 0);
+            add(in_b, b.get(skip..).unwrap_or(&[]), first);
+        }
+        return;
+    }
+    // Each column into its channel (a routed lane's few).
     for f in 0..have {
         let g = if have - f <= fade {
             (have - f) as f32 / fade as f32
@@ -1643,6 +1790,7 @@ fn add_frames(
     }
 }
 
+mod between;
 mod card_late;
 mod cost;
 mod needed;

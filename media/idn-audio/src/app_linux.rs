@@ -14,6 +14,7 @@
 //! program's later and replaced streams join (browsers open several). A program that
 //! opens the sound card itself, bypassing the sound server, isn't seen.
 
+use crate::virtual_dev::{load_module, pactl};
 use idn_common::cmd::RunWithin as _;
 use idn_common::sync::LockOk as _;
 use serde_json::{Map, Value};
@@ -174,7 +175,7 @@ impl Graph {
 
 /// A command's output, or why it failed. Run without this process's aim at its capture
 /// sink (`virtual_dev::aim_env`): the tools act on what they are told only.
-fn run(cmd: &str, args: &[&str]) -> io::Result<String> {
+pub(crate) fn run(cmd: &str, args: &[&str]) -> io::Result<String> {
     let out = crate::virtual_dev::without_aim(Command::new(cmd).args(args))
         .output_within(std::time::Duration::from_secs(5))
         .map_err(|e| io::Error::new(e.kind(), format!("{cmd}: {e}")))?;
@@ -216,22 +217,14 @@ impl AppTap {
         let loopback: Option<u32> = if links {
             None
         } else {
-            let default = run("pactl", &["get-default-sink"])?.trim().to_owned();
-            let args = [
-                "load-module".to_owned(),
+            let default = pactl(&["get-default-sink"])?.trim().to_owned();
+            Some(load_module(&[
                 "module-loopback".to_owned(),
                 format!("source={sink}.monitor"),
                 format!("sink={default}"),
                 "latency_msec=20".to_owned(),
                 "source_dont_move=true".to_owned(),
-            ];
-            let a: Vec<&str> = args.iter().map(String::as_str).collect();
-            Some(
-                run("pactl", &a)?
-                    .trim()
-                    .parse()
-                    .map_err(|_| io::Error::other("pactl load-module: no module number"))?,
-            )
+            ])?)
         };
         let stop = Arc::new(AtomicBool::new(false));
         let said_text: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(format!(
@@ -274,7 +267,7 @@ impl AppTap {
             Ok(t) => t,
             Err(e) => {
                 if let Some(m) = loopback {
-                    let _ = run("pactl", &["unload-module", &m.to_string()]);
+                    let _ = pactl(&["unload-module", &m.to_string()]);
                 }
                 return Err(e);
             }
@@ -320,7 +313,7 @@ fn tap_pipewire(app: &str, sink: &str) -> io::Result<usize> {
 
 /// PulseAudio: moves the program's streams to the sink; its streams.
 fn tap_pulse(app: &str, sink: &str) -> io::Result<usize> {
-    let sinks: Value = serde_json::from_str(&run("pactl", &["-f", "json", "list", "sinks"])?)
+    let sinks: Value = serde_json::from_str(&pactl(&["-f", "json", "list", "sinks"])?)
         .map_err(|e| io::Error::other(format!("pactl: {e}")))?;
     let ours = sinks
         .as_array()
@@ -329,9 +322,8 @@ fn tap_pulse(app: &str, sink: &str) -> io::Result<usize> {
         .find(|s| s.get("name").and_then(Value::as_str) == Some(sink))
         .and_then(|s| s.get("index"))
         .and_then(Value::as_u64);
-    let inputs: Value =
-        serde_json::from_str(&run("pactl", &["-f", "json", "list", "sink-inputs"])?)
-            .map_err(|e| io::Error::other(format!("pactl: {e}")))?;
+    let inputs: Value = serde_json::from_str(&pactl(&["-f", "json", "list", "sink-inputs"])?)
+        .map_err(|e| io::Error::other(format!("pactl: {e}")))?;
     let mut n = 0;
     for i in inputs.as_array().into_iter().flatten() {
         let Some(props) = i.get("properties").and_then(Value::as_object) else {
@@ -344,7 +336,7 @@ fn tap_pulse(app: &str, sink: &str) -> io::Result<usize> {
         if let (Some(idx), Some(ours)) = (i.get("index").and_then(Value::as_u64), ours)
             && i.get("sink").and_then(Value::as_u64) != Some(ours)
         {
-            let _ = run("pactl", &["move-sink-input", &idx.to_string(), sink]);
+            let _ = pactl(&["move-sink-input", &idx.to_string(), sink]);
         }
     }
     Ok(n)
@@ -357,7 +349,7 @@ impl Drop for AppTap {
             let _ = t.join();
         }
         if let Some(m) = self.loopback.take() {
-            let _ = run("pactl", &["unload-module", &m.to_string()]);
+            let _ = pactl(&["unload-module", &m.to_string()]);
         }
     }
 }
@@ -366,7 +358,7 @@ impl Drop for AppTap {
 /// playback streams (`pactl`, PipeWire's or PulseAudio's), by executable and a name to
 /// show, the playing (not corked) ones first.
 pub fn programs_with_sound() -> io::Result<Vec<(String, String, bool)>> {
-    let list: Value = serde_json::from_str(&run("pactl", &["-f", "json", "list", "sink-inputs"])?)
+    let list: Value = serde_json::from_str(&pactl(&["-f", "json", "list", "sink-inputs"])?)
         .map_err(|e| io::Error::other(format!("pactl: {e}")))?;
     let mut out: Vec<(String, String, bool)> = Vec::new();
     for s in list.as_array().into_iter().flatten() {

@@ -11,6 +11,7 @@
 //! `true` or `false`).
 
 use super::*;
+use idn_open_protocol::ptp::parse_leaders;
 use serde_json::Value;
 
 /// Who may change a setting.
@@ -173,14 +174,23 @@ fn opt(v: &str) -> Option<String> {
     Some(v.to_owned()).filter(|v| !v.is_empty())
 }
 
-/// The panel's optional text: empty, or not a text, clears it.
-fn json_opt(x: &Value) -> Option<String> {
-    x.as_str().map(str::to_owned).filter(|x| !x.is_empty())
+/// The panel's optional text `key`: empty or null clears it; not a text, refused (a
+/// password given as a number cleared it).
+fn json_opt(key: &str, x: &Value) -> Result<Option<String>, String> {
+    match x {
+        Value::Null => Ok(None),
+        Value::String(t) => Ok(Some(t.clone()).filter(|t| !t.is_empty())),
+        _ => Err(format!("{key}: a text (empty or null: none)")),
+    }
 }
 
-/// A panel switch: only `true` or `false` changes it.
-fn json_bool(x: &Value) -> Option<bool> {
-    x.as_bool()
+/// The panel's switch `key`: null leaves it; not `true` or `false`, refused.
+fn json_bool(key: &str, x: &Value) -> Result<Option<bool>, String> {
+    match x {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(*b)),
+        _ => Err(format!("{key}: true or false")),
+    }
 }
 
 /// A switch's change between two settings: the new value where it differs.
@@ -204,24 +214,25 @@ fn prefixed(m: &Element, prefix: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The panel's object of a table's members, each as text (`true`/`false` as on/off, null
-/// as empty); not an object: none.
-fn json_edits(x: &Value) -> Vec<(String, String)> {
-    x.as_object()
-        .map(|o| {
-            o.iter()
-                .map(|(k, x)| {
-                    let x = match x {
-                        Value::String(t) => t.clone(),
-                        Value::Null => String::new(),
-                        Value::Bool(b) => if *b { "on" } else { "off" }.to_owned(),
-                        other => other.to_string(),
-                    };
-                    (k.clone(), x)
-                })
-                .collect()
+/// The panel's object of table `key`'s members, each as text (`true`/`false` as on/off,
+/// null as empty); null: none; not an object, refused.
+fn json_edits(key: &str, x: &Value) -> Result<Vec<(String, String)>, String> {
+    let o = match x {
+        Value::Null => return Ok(Vec::new()),
+        Value::Object(o) => o,
+        _ => return Err(format!("{key}: an object of its settings")),
+    };
+    Ok(o.iter()
+        .map(|(k, x)| {
+            let x = match x {
+                Value::String(t) => t.clone(),
+                Value::Null => String::new(),
+                Value::Bool(b) => if *b { "on" } else { "off" }.to_owned(),
+                other => other.to_string(),
+            };
+            (k.clone(), x)
         })
-        .unwrap_or_default()
+        .collect())
 }
 
 /// The Node's settings, one row each (a table of settings is one row). The order counts
@@ -238,7 +249,12 @@ pub(crate) static ROWS: &[Row] = &[
         request: ByAttr::One(|c, v| c.name = Some(v.to_owned())),
         site: ByAttr::One(|c, v| c.name = Some(v.to_owned())),
         panel: ByJson::One(|c, x| {
-            c.name = x.as_str().map(str::to_owned);
+            // (Null leaves it: a machine has one.)
+            c.name = match x {
+                Value::Null => None,
+                Value::String(t) => Some(t.clone()),
+                _ => return Err("name: a text".into()),
+            };
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
@@ -258,7 +274,7 @@ pub(crate) static ROWS: &[Row] = &[
         gate: Gate::AdminWhileApproving,
         request: ByAttr::One(|c, v| c.server = Some(opt(v))),
         panel: ByJson::One(|c, x| {
-            c.server = Some(json_opt(x));
+            c.server = Some(json_opt("server", x)?);
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
@@ -276,7 +292,7 @@ pub(crate) static ROWS: &[Row] = &[
         request: ByAttr::One(|c, v| c.interface = Some(opt(v))),
         site: ByAttr::One(|c, v| c.interface = Some(opt(v))),
         panel: ByJson::One(|c, x| {
-            c.interface = Some(json_opt(x));
+            c.interface = Some(json_opt("interface", x)?);
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
@@ -295,7 +311,7 @@ pub(crate) static ROWS: &[Row] = &[
         gate: Gate::AdminWhileApproving,
         request: ByAttr::One(|c, v| c.passphrase = Some(opt(v))),
         panel: ByJson::One(|c, x| {
-            c.passphrase = Some(json_opt(x));
+            c.passphrase = Some(json_opt("passphrase", x)?);
             Ok(())
         }),
         ..NONE
@@ -308,7 +324,7 @@ pub(crate) static ROWS: &[Row] = &[
         request: ByAttr::One(|c, v| c.require = Some(on_off(v))),
         site: ByAttr::One(|c, v| c.require = Some(on_off(v))),
         panel: ByJson::One(|c, x| {
-            c.require = json_bool(x);
+            c.require = json_bool("require", x)?;
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| c.require = flag(now.require, want.require)),
@@ -326,7 +342,7 @@ pub(crate) static ROWS: &[Row] = &[
         request: ByAttr::One(|c, v| c.lan_password = Some(opt(v))),
         site: ByAttr::One(|c, v| c.lan_password_hash = Some(opt(v))),
         panel: ByJson::One(|c, x| {
-            c.lan_password = Some(json_opt(x));
+            c.lan_password = Some(json_opt("lan_password", x)?);
             Ok(())
         }),
         pushed: Pushed::When(|p| p.lan_hash.is_some()),
@@ -341,9 +357,7 @@ pub(crate) static ROWS: &[Row] = &[
         request: ByAttr::One(|c, v| c.panel_pin = Some(Some(v.to_owned()))),
         site: ByAttr::One(|c, v| c.panel_pin_hash = Some(opt(v))),
         panel: ByJson::One(|c, x| {
-            c.panel_pin = x
-                .as_str()
-                .map(|p| Some(p.to_owned()).filter(|p| !p.is_empty()));
+            c.panel_pin = Some(json_opt("panel_pin", x)?);
             Ok(())
         }),
         pushed: Pushed::When(|p| p.pin_hash.is_some()),
@@ -383,7 +397,7 @@ pub(crate) static ROWS: &[Row] = &[
         toml: Some("auto_site"),
         request: ByAttr::One(|c, v| c.auto_site = Some(not_off(v))),
         panel: ByJson::One(|c, x| {
-            c.auto_site = json_bool(x);
+            c.auto_site = json_bool("auto_site", x)?;
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
@@ -396,7 +410,7 @@ pub(crate) static ROWS: &[Row] = &[
         json: Some("keep_awake"),
         toml: Some("keep_awake"),
         panel: ByJson::One(|c, x| {
-            c.keep_awake = json_bool(x);
+            c.keep_awake = json_bool("keep_awake", x)?;
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
@@ -413,7 +427,7 @@ pub(crate) static ROWS: &[Row] = &[
         request: ByAttr::One(|c, v| c.approve_programs = Some(on_off(v))),
         site: ByAttr::One(|c, v| c.approve_programs = Some(on_off(v))),
         panel: ByJson::One(|c, x| {
-            c.approve_programs = json_bool(x);
+            c.approve_programs = json_bool("approve_programs", x)?;
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
@@ -429,7 +443,7 @@ pub(crate) static ROWS: &[Row] = &[
         toml: Some("link_requests"),
         request: ByAttr::One(|c, v| c.link_requests = Some(on_off(v))),
         panel: ByJson::One(|c, x| {
-            c.link_requests = json_bool(x);
+            c.link_requests = json_bool("link_requests", x)?;
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
@@ -448,9 +462,19 @@ pub(crate) static ROWS: &[Row] = &[
         gate: Gate::Admin,
         request: ByAttr::One(|c, v| program(c, "allow", v)),
         panel: ByJson::One(|c, p| {
-            let t = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-            let path = t("path");
-            c.program = (!path.is_empty()).then(|| (t("action"), path, t("app")));
+            if p.is_null() {
+                return Ok(());
+            }
+            let t = |k: &str| match p.get(k) {
+                None | Some(Value::Null) => Ok(String::new()),
+                Some(Value::String(t)) => Ok(t.clone()),
+                Some(_) => Err(format!("program.{k}: a text")),
+            };
+            let (action, path, app) = (t("action")?, t("path")?, t("app")?);
+            if path.is_empty() {
+                return Err("program: {\"action\", \"path\", \"app\"}, with a path".into());
+            }
+            c.program = Some((action, path, app));
             Ok(())
         }),
         ..NONE
@@ -528,7 +552,7 @@ pub(crate) static ROWS: &[Row] = &[
         request: ByAttr::One(|c, v| c.clock = Some(not_off(v))),
         site: ByAttr::One(|c, v| c.clock = Some(not_off(v))),
         panel: ByJson::One(|c, x| {
-            c.clock = json_bool(x);
+            c.clock = json_bool("clock.on", x)?;
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| c.clock = flag(now.clock.on, want.clock.on)),
@@ -564,7 +588,16 @@ pub(crate) static ROWS: &[Row] = &[
         request: ByAttr::One(|c, v| c.clock_protocol = idn_open_protocol::ptp::Protocol::parse(v)),
         site: ByAttr::One(|c, v| c.clock_protocol = idn_open_protocol::ptp::Protocol::parse(v)),
         panel: ByJson::One(|c, x| {
-            c.clock_protocol = x.as_str().and_then(idn_open_protocol::ptp::Protocol::parse);
+            // (Empty or null: unchanged.)
+            c.clock_protocol = match x {
+                Value::Null => None,
+                Value::String(t) if t.trim().is_empty() => None,
+                x => Some(
+                    x.as_str()
+                        .and_then(idn_open_protocol::ptp::Protocol::parse)
+                        .ok_or("clock protocol: auto, v2, v1 or both")?,
+                ),
+            };
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
@@ -599,6 +632,39 @@ pub(crate) static ROWS: &[Row] = &[
             }
         }),
         pushed: Pushed::When(|p| p.c.clock_priority.is_some()),
+        ..NONE
+    },
+    // The clocks it may follow, by identity; empty: any.
+    Row {
+        attr: "clock_leader",
+        cli: &[("clock-leader", "clock_leader")],
+        json: Some("clock/leader"),
+        toml: Some("clock.leader"),
+        request: ByAttr::One(|c, v| c.clock_leader = parse_leaders(v).ok()),
+        site: ByAttr::One(|c, v| c.clock_leader = parse_leaders(v).ok()),
+        // The panel's: a text; empty or null: any; else refused.
+        panel: ByJson::One(|c, x| {
+            c.clock_leader = Some(match x {
+                Value::Null => Vec::new(),
+                Value::String(t) => parse_leaders(t).map_err(|e| format!("clock leader: {e}"))?,
+                _ => return Err("clock leader: a text".into()),
+            });
+            Ok(())
+        }),
+        document: ByDocument::Diff(|now, want, c| {
+            if (&want.clock.leaders, &want.clock.leaders_unread)
+                != (&now.clock.leaders, &now.clock.leaders_unread)
+            {
+                c.clock_leader = Some(want.clock.leaders.clone());
+            }
+        }),
+        refuse: Refuse::Unless(|v| match parse_leaders(v) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(
+                "clock_leader: clock identities of 16 hex digits, separated by commas (empty: any)",
+            ),
+        }),
+        pushed: Pushed::When(|p| p.c.clock_leader.is_some()),
         ..NONE
     },
     // The machine's own rate: 44100, 48000, 96000, or empty for the site's.
@@ -884,6 +950,8 @@ pub(crate) static ROWS: &[Row] = &[
             ("netaudio-interface", "netaudio.interface"),
             ("netaudio-desk", "netaudio.desk"),
             ("netaudio-read-only", "netaudio.read_only"),
+            ("netaudio-locked", "netaudio.locked"),
+            ("netaudio-controllers", "netaudio.controllers"),
             ("netaudio-desk-name", "netaudio.desk_name"),
             ("netaudio-desk-block", "netaudio.desk_block"),
             ("netaudio-desk-outputs", "netaudio.desk_outputs"),
@@ -1102,10 +1170,19 @@ pub(crate) fn change_from_message(m: &Element) -> Change {
 /// The panel's settings body (`POST settings`) as a change. `limited`: a session from a
 /// token a program asked for while programs need approval: who may use the Node,
 /// its LAN password, site and passphrase are refused. A key that is present changes the
-/// setting; "" clears an optional one.
+/// setting; "" or null clears an optional one, and null leaves any other. A body that isn't
+/// an object, or a value of another type than its setting's, is refused, nothing changed.
 pub(crate) fn change_from_panel(v: &Value, limited: bool) -> Result<Change, Refusal> {
     if limited && refused_to_limited(v) {
         return Err(Code::NotAllowed.why("this session was opened by a program: approvals, the LAN password, the site and its Site Manager are changed by an administrator's session, or while programs need no approval"));
+    }
+    if !v.is_object() {
+        return Err(Code::BadRequest.why("the settings are an object, a key for each to change"));
+    }
+    if v.get("clock")
+        .is_some_and(|c| !c.is_object() && !c.is_null())
+    {
+        return Err(Code::BadRequest.why("clock: an object of its settings"));
     }
     let mut c = Change::default();
     for r in ROWS {
@@ -1115,7 +1192,7 @@ pub(crate) fn change_from_panel(v: &Value, limited: bool) -> Result<Change, Refu
             ByJson::One(take) => take(&mut c, x)?,
             ByJson::Table => {
                 if let Some(e) = r.edits_mut(&mut c) {
-                    *e = json_edits(x);
+                    *e = json_edits(r.json.unwrap_or_default(), x)?;
                 }
             }
         }
@@ -1132,6 +1209,31 @@ pub(crate) fn document_diff(now: &Settings, want: &Settings, c: &mut Change) {
             diff(now, want, c);
         }
     }
+}
+
+/// The change that puts the settings a site's message names (`named`, by their attributes)
+/// from `now` back to those in `to`; the LAN password and the PIN apart (kept as hashes).
+pub(crate) fn back_to(now: &Settings, to: &Settings, named: impl Fn(&str) -> bool) -> Change {
+    let mut c = Change {
+        from_site: true,
+        ..Default::default()
+    };
+    for r in ROWS {
+        let ByDocument::Diff(diff) = r.document else {
+            continue;
+        };
+        if matches!(r.kind, Kind::One) {
+            if named(r.attr) {
+                diff(now, to, &mut c);
+            }
+            continue;
+        }
+        diff(now, to, &mut c);
+        if let Some(edits) = r.edits_mut(&mut c) {
+            edits.retain(|(k, _)| named(&format!("{}{k}", r.attr)));
+        }
+    }
+    c
 }
 
 /// The site message's attributes prepared change `p` sets (the active site's pushed

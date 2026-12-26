@@ -516,3 +516,30 @@ fn a_v2_clock_hears_a_v1_leader() {
     assert_eq!(s.grandmaster_priority1, 200);
     assert_eq!(quiet.v1_leader_heard(), None);
 }
+
+/// With the leader to accept set, a clock that claims a better priority is not followed.
+#[test]
+fn a_leader_not_accepted_is_not_followed() {
+    let id = |n: u8| [0x1d, 0x4e, 0, 0, 0, 0, 0, n];
+    let cfg = |n: u8, priority1: u8, leaders: Option<Vec<[u8; 8]>>| ClockConfig {
+        event_port: port(26119),
+        general_port: port(26120),
+        leaders,
+        ..ClockConfig::standard(id(n), priority1)
+    };
+    let intruder = Clock::start(cfg(9, 1, Some(vec![]))).unwrap();
+    let leader = Clock::start(cfg(1, 200, Some(vec![]))).unwrap();
+    let follower = Clock::start(cfg(2, 248, Some(vec![id(1)]))).unwrap();
+    let start = Instant::now();
+    while follower.status().state != (State::Slave { locked: true }) {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            follower.status()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(intruder.status().state, State::Master);
+    assert_eq!(leader.status().state, State::Master);
+    assert_eq!(follower.status().grandmaster, id(1));
+}

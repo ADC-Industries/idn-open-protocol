@@ -3,11 +3,13 @@
 //! never half of one (the switcher's inputs and setups were written in place, so a crash
 //! mid-write could lose them all).
 
+use crate::code::{Code, Refusal};
 use crate::sync::LockOk;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Writes `data` to `path` whole, creating parent folders. A file that already holds
 /// exactly `data` is left alone (each write is a sync to the disk).
@@ -48,7 +50,8 @@ pub fn write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
 /// [`write_private`], [`write_quick`]). A file only people write (a hand-edited setting
 /// the program never saves) is read with [`load_json_readonly`], which never moves it. A
 /// caller that never goes on without a file that can't be read (rather than starting
-/// without it and saving over it) uses [`read_saved`] or [`load_saved_in_place`].
+/// without it and saving over it) uses [`read_or_busy`], [`read_saved`] or
+/// [`load_saved_in_place`]: every file whose loss would cost something.
 pub fn load_saved<T>(
     path: &Path,
     parse: impl FnOnce(&[u8]) -> Option<T>,
@@ -110,6 +113,100 @@ pub fn load_saved_in_place<T>(
     read_saved(path, parse).into_result()
 }
 
+/// [`read_saved`] for a program that keeps what a file holds in memory, and saves it: `say`
+/// is given the line for the log, a damaged file's as it is set aside, an unreadable one's
+/// once until it is read ([`crate::log::file_trouble`]). `Ok(None)`: none yet, or it was
+/// damaged. `Err` ([`Code::Busy`]): it can't be read now, and nothing may be saved over it;
+/// [`Unread`] keeps that.
+pub fn read_or_busy<T>(
+    path: &Path,
+    say: impl FnOnce(&str),
+    parse: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<Option<T>, Refusal> {
+    let read = match read_saved(path, parse) {
+        Saved::Read(t) => t,
+        Saved::Damaged(why) => {
+            say(&why);
+            None
+        }
+        Saved::Unread(why) => {
+            if crate::log::file_trouble(path, Some(&why)) {
+                say(&why);
+            }
+            return Err(Code::Busy.why(format!(
+                "what is saved can't be read now, and is not written over: {why}"
+            )));
+        }
+    };
+    crate::log::file_trouble(path, None);
+    Ok(read)
+}
+
+/// How long after a file that couldn't be read a look at what it holds tries it again
+/// ([`Unread::look`]).
+const READ_AGAIN: Duration = Duration::from_secs(5);
+
+/// Beside what a program keeps of a saved file in memory: whether that file couldn't be read
+/// ([`read_or_busy`]), so what is in memory isn't what is saved, and when it was last tried.
+/// Every change reads it again first ([`Unread::again`]) and is refused while it can't be.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Unread(Option<Instant>);
+
+impl Unread {
+    /// What a start's `read` gave: what to go on with (the default while the file can't be
+    /// read), and whether it couldn't be.
+    pub fn start<T: Default>(read: Result<Option<T>, Refusal>) -> (T, Unread) {
+        match read {
+            Ok(t) => (t.unwrap_or_default(), Unread(None)),
+            Err(_) => (T::default(), Unread(Some(Instant::now()))),
+        }
+    }
+
+    /// Whether the file couldn't be read when last tried.
+    pub fn is(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Whether it couldn't, and a look tries it again now ([`Unread::look`]).
+    pub fn due(&self) -> bool {
+        self.0.is_some_and(|t| t.elapsed() >= READ_AGAIN)
+    }
+
+    /// Before a change, or a save: a file that couldn't be read tried again with `read`.
+    /// `Ok(Some(..))`: what it holds, to be taken up in place of what is in memory;
+    /// `Ok(None)`: it was read before. The error: it still can't be read, and the change or
+    /// the save isn't to be made.
+    pub fn again<T: Default>(
+        &mut self,
+        read: impl FnOnce() -> Result<Option<T>, Refusal>,
+    ) -> Result<Option<T>, Refusal> {
+        if self.0.is_none() {
+            return Ok(None);
+        }
+        let read = read();
+        self.0 = read.is_err().then(Instant::now);
+        read.map(|t| Some(t.unwrap_or_default()))
+    }
+
+    /// [`Unread::again`] for a look or a tick: tried a few seconds apart, and what the file
+    /// holds given once it can be read.
+    pub fn look<T: Default>(
+        &mut self,
+        read: impl FnOnce() -> Result<Option<T>, Refusal>,
+    ) -> Option<T> {
+        match self.due() {
+            true => self.again(read).ok().flatten(),
+            false => None,
+        }
+    }
+
+    /// The next [`Unread::look`] tries at once (for a test).
+    #[doc(hidden)]
+    pub fn look_now(&mut self) {
+        self.0 = self.0.map(|t| t.checked_sub(READ_AGAIN).unwrap_or(t));
+    }
+}
+
 /// Whether there is a file at `path`, or no telling.
 pub fn still_there(path: &Path) -> bool {
     !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
@@ -121,7 +218,7 @@ pub fn still_there(path: &Path) -> bool {
 static UNREAD: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
 /// The file read, tried again twice on an error but "not found" (a passing failure).
-fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
+pub fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
     let mut last = None;
     for pause_ms in [0, 20, 80] {
         if pause_ms > 0 {
@@ -310,6 +407,29 @@ fn aside_name(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// The file at `path` kept as `kept` too, beside it, in place of what is there: for one
+/// about to be written anew by [`write_atomic`], which puts a new file under its name and
+/// leaves this one as it is. By a hard link (no byte copied, nothing to sync), else, where
+/// the disk has none, by a copy. Not for a file that is written in place after: the two
+/// names may be one file. Nothing is done when there is no file at `path`.
+pub fn keep_as(path: &Path, kept: &Path) -> io::Result<()> {
+    let tmp = temp_name(kept);
+    if std::fs::hard_link(path, &tmp).is_ok() {
+        let done = replace(&tmp, kept);
+        // (Still there when the rename failed, or `kept` was this file already: a rename
+        // over another name of the same file does nothing.)
+        let _ = std::fs::remove_file(&tmp);
+        if done.is_ok() {
+            return Ok(());
+        }
+    }
+    match std::fs::read(path) {
+        Ok(old) => write_atomic(kept, &old),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// The oldest set-aside copies of `path` removed, all but the newest `keep` (at least 1),
 /// `just_made` never among them.
 fn trim_set_asides(path: &Path, just_made: &Path, keep: usize) {
@@ -324,8 +444,16 @@ fn trim_set_asides(path: &Path, just_made: &Path, keep: usize) {
 /// left in place), for a file read only in part (entries this build can't read left out):
 /// what the next save drops is kept. Never over another copy (made new, with the file's
 /// own mode on Unix, so a private file's copy is private too); the newest
-/// [`KEEP_SET_ASIDE`] kept.
+/// [`KEEP_SET_ASIDE`] kept. On the disk before an older copy goes, and before this returns:
+/// the caller saves the shorter file next. (A power cut could leave that file, an empty
+/// copy, and the older good copy removed.) An error leaves no copy, and the older ones.
 pub fn copy_aside(path: &Path) -> io::Result<PathBuf> {
+    copy_aside_keeping(path, KEEP_SET_ASIDE)
+}
+
+/// [`copy_aside`], keeping the newest `keep` copies (at least 1: the one just made;
+/// `usize::MAX`: all) instead of [`KEEP_SET_ASIDE`].
+pub fn copy_aside_keeping(path: &Path, keep: usize) -> io::Result<PathBuf> {
     let data = std::fs::read(path)?;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -341,8 +469,14 @@ pub fn copy_aside(path: &Path) -> io::Result<PathBuf> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             r => r?,
         };
-        f.write_all(&data)?;
-        trim_set_asides(path, &aside, KEEP_SET_ASIDE);
+        let written = f.write_all(&data).and_then(|()| f.sync_all());
+        drop(f);
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&aside);
+            return Err(e);
+        }
+        sync_folder_of(&aside);
+        trim_set_asides(path, &aside, keep);
         return Ok(aside);
     }
     Err(io::Error::from(io::ErrorKind::AlreadyExists))
@@ -377,6 +511,27 @@ fn move_aside(
             std::fs::rename(path, aside).map(|()| None)
         }
     }
+}
+
+/// The damaged file at `path` moved to a set-aside name beside it (its name as
+/// [`load_saved`]'s), for a file that isn't read whole here (a database): where it is now.
+/// Never over another file, and no older copy is removed for it. An error leaves the file
+/// where it is.
+pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
+    for _ in 0..8 {
+        let aside = aside_name(path);
+        match move_aside(path, &aside, remove) {
+            Ok(None) => return Ok(aside),
+            // (Kept under both names: only the first one counts.)
+            Ok(Some(e)) => {
+                let _ = std::fs::remove_file(&aside);
+                return Err(e);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
 }
 
 /// The set-aside copies of `path` ([`load_saved`]'s `NAME.bad-SECS-PID-N`), oldest
@@ -465,6 +620,76 @@ pub fn write_quick(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result
 /// As [`write_atomic`], readable by this user only from the first byte (keys, hashes).
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     put(path, data, true, true)
+}
+
+/// The file at `path`, one only this user should have (a key). On Unix one of this user's
+/// that others may read or change (put back by a copy that keeps no modes) is made private
+/// again, mode 0600, which is logged. One that another account owns (a container's volume),
+/// or that can't be made private (a mount without modes of its own), is used all the same,
+/// with a line in the log at each read that says who can read it and what to do. Root reads
+/// any owner's (its commands work on a service's folder) without that line. Windows: read as
+/// it is; there a file's access list comes from its folder's ([`lock_down_dir`]).
+pub fn read_private(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)?;
+    #[cfg(unix)]
+    keep_private(&f, path)?;
+    let mut b = Vec::new();
+    f.read_to_end(&mut b)?;
+    Ok(b)
+}
+
+/// As [`read_private`], for a file that something else opens (a database): one there is made
+/// private again, or used with the same line in the log. Not a file: left alone.
+pub fn make_private(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if std::fs::metadata(path)?.is_file() {
+        keep_private(&std::fs::File::open(path)?, path)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// The open file `f` at `path` made private if it is this user's and others may read or
+/// change it; logged, as is one that stays open to them ([`read_private`]).
+#[cfg(unix)]
+fn keep_private(f: &std::fs::File, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    // (Asked and changed on the open file: another can't be put in its place in between.)
+    let m = f.metadata()?;
+    // SAFETY: geteuid has no preconditions and can't fail.
+    let me = unsafe { libc::geteuid() };
+    let was = m.mode() & 0o777;
+    let mine = me == 0 || m.uid() == me;
+    let mut now = was;
+    if mine && was & 0o077 != 0 {
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        // (Looked at again: some mounts take the change and keep their own mode.)
+        now = f.metadata()?.mode() & 0o777;
+    }
+    if !mine || now & 0o077 != 0 {
+        crate::log::log_or_stderr(&not_private(path, m.uid(), me, now));
+    } else if now != was {
+        crate::log::log_or_stderr(&format!(
+            "{}: a private file that was open to other accounts (mode {was:03o}): made \
+             private (600); replace the secrets in it if someone may have read them",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The line for a private file used though other accounts can read it: user `owner`'s, of
+/// mode `mode`, read by user `me`.
+#[cfg(unix)]
+fn not_private(path: &Path, owner: u32, me: u32, mode: u32) -> String {
+    format!(
+        "WARNING: {}: a private file that other accounts can read (owner: user {owner}, mode \
+         {mode:03o}; this is user {me}): whoever reads it has the secrets in it. It is used all \
+         the same; give it to this account (chown {me}) and chmod 600 it",
+        path.display()
+    )
 }
 
 /// Folder `dir` made if missing and kept to this user: on Unix narrowed to mode 0700 when
@@ -664,6 +889,24 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// The folder `path` is in synced, where it can be (not every share can sync a folder).
+fn sync_folder_of(path: &Path) {
+    if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = sync_dir(d);
+    }
+}
+
+/// The finished file `part` put at `to`, in place of what is there: `part` synced, renamed,
+/// and its folder synced, so that what is said to be done is still there after a power cut.
+/// For a file too big to be given whole to [`write`]. An error leaves `part` where it is,
+/// for the caller to remove or to go on with.
+pub fn put_in_place(part: &Path, to: &Path) -> io::Result<()> {
+    sync_file(part)?;
+    replace(part, to)?;
+    sync_folder_of(to);
+    Ok(())
+}
+
 fn put(path: &Path, data: &[u8], private: bool, sync: bool) -> io::Result<()> {
     // Unchanged: nothing to write (a short file read is far cheaper than a sync). Not for
     // a private file: written again, it is also made private again.
@@ -715,8 +958,8 @@ fn put(path: &Path, data: &[u8], private: bool, sync: bool) -> io::Result<()> {
     }
     // The rename itself on disk too (the folder synced): a power cut right after could
     // otherwise bring back the old file, or none.
-    if sync && let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let _ = sync_dir(d);
+    if sync {
+        sync_folder_of(path);
     }
     Ok(())
 }
@@ -755,12 +998,18 @@ impl OwnedDir {
         })
     }
 
-    fn at(&self, name: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<std::fs::File> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+    /// `name` as the system takes it: one file's name in the folder, never a path (one that
+    /// climbs out would be opened, or removed, elsewhere).
+    fn name(name: &str) -> io::Result<std::ffi::CString> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(io::Error::other("a file's name in the folder"));
         }
-        let c = std::ffi::CString::new(name).map_err(io::Error::other)?;
+        std::ffi::CString::new(name).map_err(io::Error::other)
+    }
+
+    fn at(&self, name: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<std::fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let c = Self::name(name)?;
         // SAFETY: our folder's descriptor and a NUL-ended name.
         let fd = unsafe {
             libc::openat(
@@ -819,10 +1068,11 @@ impl OwnedDir {
         Ok(f)
     }
 
-    /// Removes `name` (the link itself, if one), if there.
+    /// Removes `name` (the link itself, if one), if there. Nothing for what isn't a file's
+    /// name in the folder.
     pub fn remove(&self, name: &str) {
         use std::os::fd::AsRawFd;
-        if let Ok(c) = std::ffi::CString::new(name) {
+        if let Ok(c) = Self::name(name) {
             // SAFETY: our folder's descriptor and a NUL-ended name.
             unsafe { libc::unlinkat(self.dir.as_raw_fd(), c.as_ptr(), 0) };
         }
@@ -839,6 +1089,38 @@ impl OwnedDir {
     }
 }
 
+/// Removes every link (and Windows junction) under `dir`, not what it leads to, and calls
+/// `each` on `dir` and every folder under it before looking into it. Nothing is followed.
+/// The error: a link that couldn't be removed, or a folder that couldn't be read.
+#[cfg(any(windows, test))]
+fn remove_links(dir: &Path, each: &dyn Fn(&Path)) -> io::Result<()> {
+    let said = |p: &Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", p.display()));
+    let mut folders = vec![dir.to_owned()];
+    while let Some(d) = folders.pop() {
+        each(&d);
+        for entry in std::fs::read_dir(&d).map_err(|e| said(&d, e))? {
+            let p = entry.map_err(|e| said(&d, e))?.path();
+            let kind = match std::fs::symlink_metadata(&p) {
+                Ok(m) => m.file_type(),
+                // (Gone since it was listed.)
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(said(&p, e)),
+            };
+            if kind.is_symlink() {
+                // (A link to a folder is removed as a folder on Windows, a file's as a
+                // file.)
+                std::fs::remove_file(&p)
+                    .or_else(|_| std::fs::remove_dir(&p))
+                    .map_err(|e| said(&p, e))?;
+                eprintln!("idn: {}: a link or junction, removed", p.display());
+            } else if kind.is_dir() {
+                folders.push(p);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Windows: `dir` (and all in it) made SYSTEM's and administrators' only — owner set to
 /// SYSTEM first (a folder in ProgramData that a standard user made before stayed theirs,
 /// and an owner can give itself access again), then the folder's access list replaced by
@@ -849,18 +1131,26 @@ impl OwnedDir {
 /// (The folder's list alone, not with `/T`: given to every file too, the folder-only
 /// flags `(OI)(CI)` were refused on each file after its inherited entries were removed,
 /// which left every file in the IDN Node's folder with none: SYSTEM itself was refused
-/// its own key and log, and the service didn't start (Alpha61–64). Run
+/// its own key and log, and the service didn't start. Run
 /// as SYSTEM, the owner, this also mends such files.)
+///
+/// Links and junctions in it are removed, never followed: each folder is closed to other
+/// accounts before it is looked into, so none can be put there meanwhile. (`icacls /T` goes
+/// through a junction: one a standard user had put in the folder before gave SYSTEM's
+/// ownership and a reset list to whatever it led to.)
 #[cfg(windows)]
 pub fn lock_down_dir(dir: &Path) -> io::Result<()> {
+    use crate::cmd::RunWithin as _;
     use std::process::{Command, Stdio};
+    // (A whole tree may take minutes; one that hangs isn't waited for without an end.)
+    const LIMIT: Duration = Duration::from_secs(600);
     let run = |target: &Path, args: &[&str]| {
-        Command::new("icacls")
+        Command::new(crate::win::system_tool("icacls.exe"))
             .arg(target)
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .status_within(LIMIT)
             .is_ok_and(|s| s.success())
     };
     // Not through a link or junction (a standard user may make one in ProgramData before
@@ -872,6 +1162,16 @@ pub fn lock_down_dir(dir: &Path) -> io::Result<()> {
             dir.display()
         )));
     }
+    // Closed first, then its links gone; only then what goes through the whole tree.
+    let _ = only_system_and_administrators(dir);
+    let _ = run(dir, &["/setowner", "*S-1-5-18", "/C", "/Q"]);
+    remove_links(dir, &|d| {
+        // (One whose list this account may not change yet: made SYSTEM's first.)
+        if only_system_and_administrators(d).is_err() {
+            let _ = run(d, &["/setowner", "*S-1-5-18", "/C", "/Q"]);
+            let _ = only_system_and_administrators(d);
+        }
+    })?;
     let _ = run(dir, &["/setowner", "*S-1-5-18", "/T", "/C", "/Q"]);
     // The folder's list set whole (`icacls /grant:r` replaced only SYSTEM's and the
     // administrators' entries: a user's own from before stayed, full control of the
@@ -1001,6 +1301,25 @@ mod owned_tests {
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_file(d.with_extension("link"));
     }
+
+    /// A name that leads out of the folder is refused before anything is touched
+    /// (`write_new` removed the file it named first).
+    #[test]
+    fn a_name_that_climbs_out_touches_nothing() {
+        let d = crate::testing::TempDir::new("owned-climb");
+        let (folder, beside) = (d.join("folder"), d.join("beside"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&beside, b"keep").unwrap();
+        let o = OwnedDir::open(&folder).unwrap();
+        for name in ["../beside", beside.to_str().unwrap()] {
+            assert!(o.write_new(name, b"x").is_err(), "{name}");
+            o.remove(name);
+            assert_eq!(std::fs::read(&beside).unwrap(), b"keep", "{name}");
+        }
+        o.write_new("inside", b"x").unwrap();
+        o.remove("inside");
+        assert!(!folder.join("inside").exists());
+    }
 }
 
 /// The folder each engine keeps its daily settings copies in (idn-node.md §N.42).
@@ -1032,13 +1351,43 @@ pub fn keep_daily_settings_copies(dir: PathBuf) {
         });
 }
 
+/// The largest file a daily settings copy takes: a guard against a file that is no
+/// setting, far over what a desk's snapshots come to. (It was 4 MB, which a desk's
+/// snapshots pass, and they were left out without a word.)
+const SETTINGS_FILE_MOST: u64 = 256 << 20;
+
 /// An engine's settings copied once a day (idn-node.md §N.42, the per-machine settings
-/// backup): its folder's top-level `.json` and `.txt` files (each under 4 MB) into
+/// backup): its folder's top-level `.json` and `.txt` files (each up to 256 MB) into
 /// `settings-backups/YYYY-MM-DD/` (UTC), readable by its own account only; the newest
 /// `keep` days kept. Nothing when today's copy is there, or while `dir` isn't (a program
 /// that has saved nothing yet; it was logged as an error every minute): the folder made,
-/// or `None`.
+/// or `None`. A file left out of a copy (too large, or it can't be read) is logged with
+/// why.
 pub fn daily_settings_copy(dir: &Path, keep: usize) -> io::Result<Option<PathBuf>> {
+    /// What was said while no copy was made (that is tried again every minute).
+    static SAID: crate::log::Troubles = crate::log::Troubles::new();
+    let mut left_out = Vec::new();
+    let made = settings_copy(dir, keep, SETTINGS_FILE_MOST, &mut left_out);
+    let copied = matches!(made, Ok(Some(_)));
+    for (file, why) in left_out {
+        let file = file.display().to_string();
+        if SAID.is_new(&file, &why) || copied {
+            crate::log::log_or_stderr(&format!(
+                "settings copy: {file} is NOT in today's copy: {why}"
+            ));
+        }
+    }
+    made
+}
+
+/// [`daily_settings_copy`] with files up to `most` bytes; those left out, and why, are
+/// added to `left_out`.
+fn settings_copy(
+    dir: &Path,
+    keep: usize,
+    most: u64,
+    left_out: &mut Vec<(PathBuf, String)>,
+) -> io::Result<Option<PathBuf>> {
     let root = dir.join(SETTINGS_BACKUPS);
     let today = root.join(utc_date(crate::epoch::now().as_secs()));
     if today.exists() {
@@ -1056,8 +1405,14 @@ pub fn daily_settings_copy(dir: &Path, keep: usize) -> io::Result<Option<PathBuf
             p.extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e == "json" || e == "txt")
-                && std::fs::symlink_metadata(p)
-                    .is_ok_and(|m| m.file_type().is_file() && m.len() < 4 << 20)
+                && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+        })
+        .filter(|p| match std::fs::metadata(p) {
+            Ok(m) if m.len() > most => {
+                left_out.push((p.clone(), format!("larger than {most} bytes")));
+                false
+            }
+            _ => true,
         })
         .collect();
     if files.is_empty() {
@@ -1086,9 +1441,15 @@ pub fn daily_settings_copy(dir: &Path, keep: usize) -> io::Result<Option<PathBuf
     }
     let copied = files
         .iter()
-        .try_for_each(|p| match (p.file_name(), std::fs::read(p)) {
+        .try_for_each(|p| match (p.file_name(), read_capped(p, most)) {
             (Some(name), Ok(b)) => write_private(&part.join(name), &b),
-            _ => Ok(()),
+            // (Removed since the folder was listed: no setting any more.)
+            (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            (_, Err(e)) => {
+                left_out.push((p.clone(), e.to_string()));
+                Ok(())
+            }
+            (None, _) => Ok(()),
         })
         .and_then(|()| std::fs::rename(&part, &today));
     if let Err(e) = copied {
@@ -1154,9 +1515,28 @@ pub fn on_network(p: &Path) -> bool {
     )
 }
 
+/// Whether the network path `p` is on the share one of `roots` is on, by their text alone:
+/// nothing is opened.
+fn on_a_share_of(roots: &[PathBuf], p: &Path) -> bool {
+    share_of(p).is_some_and(|s| roots.iter().any(|r| share_of(r).as_ref() == Some(&s)))
+}
+
+/// The computer and the share a Windows network path names (`\\server\share\…`, with `/`
+/// too, or `\\?\UNC\server\share\…`), in lower case; `None`: it is no such path (a drive's,
+/// a device's).
+fn share_of(p: &Path) -> Option<(String, String)> {
+    let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+    let rest = s
+        .strip_prefix(r"\\?\unc\")
+        .or_else(|| s.strip_prefix(r"\\").filter(|r| !r.starts_with(['?', '.'])))?;
+    let mut parts = rest.split('\\');
+    let (server, share) = (parts.next()?, parts.next()?);
+    (!server.is_empty() && !share.is_empty()).then(|| (server.to_owned(), share.to_owned()))
+}
+
 /// `path` resolved (relative to `base` when relative; refused without one) and kept only
-/// if it is inside one of `roots`. Windows network paths (`\\server\share`) are refused
-/// unless a root is one.
+/// if it is inside one of `roots`. A Windows network path (`\\server\share`) is refused
+/// unless a root is on that very share.
 fn inside(roots: &[PathBuf], path: &Path, base: Option<&Path>) -> Option<PathBuf> {
     let p = if path.is_absolute() {
         path.to_path_buf()
@@ -1164,8 +1544,9 @@ fn inside(roots: &[PathBuf], path: &Path, base: Option<&Path>) -> Option<PathBuf
         base?.join(path)
     };
     // Refused before anything touches it: opening a network path connects (and on
-    // Windows offers the user's credentials) to that machine.
-    if on_network(&p) && !roots.iter().any(|r| on_network(r)) {
+    // Windows offers the user's credentials) to that machine. (With one root on a share, a
+    // path to any other computer was opened before it was found to be outside.)
+    if on_network(&p) && !on_a_share_of(roots, &p) {
         return None;
     }
     let p = p.canonicalize().ok()?;
@@ -1173,6 +1554,20 @@ fn inside(roots: &[PathBuf], path: &Path, base: Option<&Path>) -> Option<PathBuf
         .into_iter()
         .any(|r| p.starts_with(&r))
         .then_some(p)
+}
+
+/// Whether `at`, in the folder `base` by its name, is in it as it really is too: no link on
+/// the way to it, in the part that is there now, leads out of `base`. The rest may be made
+/// then. (A `base` that isn't there holds no link.)
+pub fn stays_inside(base: &Path, at: &Path) -> bool {
+    let Ok(real) = base.canonicalize() else {
+        return base.symlink_metadata().is_err();
+    };
+    // (A link that leads nowhere is there, and can't be resolved: refused.)
+    at.ancestors()
+        .find(|up| up.symlink_metadata().is_ok())
+        .and_then(|up| up.canonicalize().ok())
+        .is_some_and(|up| up.starts_with(&real))
 }
 
 /// An existing file inside one of `roots` (a user-given source: media, a picture, a data

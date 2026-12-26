@@ -468,12 +468,8 @@ impl Version {
         moved || put
     }
 
-    /// The moves to play: `recorded` with this version over them. A leaf the version
-    /// sets follows the version from that line until a release naming it (or a whole it
-    /// is part of), where it is set as the recorded moves have it there (over `base`, the
-    /// settings the recorded moves change) and follows them again.
-    pub fn over(&self, base: &Value, recorded: &Log) -> Log {
-        // Each leaf's spans under the version: from a sample to another (`None`: on).
+    /// Each leaf's spans under the version: from a sample to another (`None`: on).
+    fn spans(&self) -> Vec<(Keys, u64, Option<u64>)> {
         let mut open: BTreeMap<Keys, u64> = BTreeMap::new();
         let mut spans: Vec<(Keys, u64, Option<u64>)> = Vec::new();
         for l in &self.lines {
@@ -498,12 +494,36 @@ impl Version {
             }
         }
         spans.extend(open.into_iter().map(|(k, from)| (k, from, None)));
+        spans
+    }
+
+    /// What it makes of recorded moves that come after it was put over the others.
+    pub fn held(&self) -> Held {
+        let release = |l: &&VersionLine| matches!(l, VersionLine::Release { .. });
+        Held {
+            on: self
+                .spans()
+                .into_iter()
+                .filter(|(_, _, to)| to.is_none())
+                .map(|(k, from, _)| (k, from))
+                .collect(),
+            released: self.lines.iter().rfind(release).map(VersionLine::at),
+            lines: self.lines.iter().map(VersionLine::at).collect(),
+        }
+    }
+
+    /// The moves to play: `recorded` with this version over them. A leaf the version
+    /// sets follows the version from that line until a release naming it (or a whole it
+    /// is part of), where it is set as the recorded moves have it there (over `base`, the
+    /// settings the recorded moves change) and follows them again.
+    pub fn over(&self, base: &Value, recorded: &Log) -> Log {
+        let spans = self.spans();
         let mut out = recorded.clone();
         let mut back = Vec::new();
         let player = spans
             .iter()
             .any(|s| s.2.is_some())
-            .then(|| Player::new(base.clone(), recorded));
+            .then(|| Player::new(base.clone(), recorded.clone()));
         for (k, from, to) in &spans {
             let last = to.map_or(u64::MAX, |t| t.saturating_sub(1));
             if to.is_none_or(|t| t > *from) {
@@ -528,6 +548,42 @@ impl Version {
             VersionLine::Release { .. } => None,
         }));
         out
+    }
+}
+
+/// The controls a version holds to its end, for recorded moves added to those it is
+/// already over ([`Version::held`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    /// Each leaf held, and from which sample.
+    on: Vec<(Keys, u64)>,
+    /// The last release's sample.
+    released: Option<u64>,
+    /// Every line's sample, in order.
+    lines: Vec<u64>,
+}
+
+impl Held {
+    /// Of the recorded moves `more`, what is played: as [`Version::over`] all of them would
+    /// have it. `None` when that has to be made again: one at or before a release (what is
+    /// given back there may be another value), or at the sample of a line (which comes
+    /// after it).
+    pub fn added(&self, more: Vec<Move>) -> Option<Vec<Move>> {
+        let mut out = Vec::with_capacity(more.len());
+        for m in more {
+            if self.released.is_some_and(|r| m.at <= r) || self.lines.binary_search(&m.at).is_ok() {
+                return None;
+            }
+            let held = |q: &[String]| {
+                self.on
+                    .iter()
+                    .any(|(k, from)| *from <= m.at && q.starts_with(k))
+            };
+            if let Some(set) = filter(&m.set, |q| !held(q)) {
+                out.push(Move { at: m.at, set });
+            }
+        }
+        Some(out)
     }
 }
 

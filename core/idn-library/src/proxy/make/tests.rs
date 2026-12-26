@@ -1,5 +1,6 @@
 use super::*;
 use idn_common::cmd::RunWithin as _;
+use std::process::Stdio;
 
 /// What a video needs for its preview copy: one when higher than a copy; none when
 /// small already; nothing while its facts are for another file, its height or length
@@ -215,6 +216,27 @@ fn a_copy_is_stopped_when_told() {
     .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::Interrupted);
     assert!(t0.elapsed() < Duration::from_secs(5));
+}
+
+/// FFmpeg's programs open nothing but files, whatever a media file names inside, and take no
+/// block of memory without a limit; all three commands begin so. What one says beyond the
+/// limit is an error, not a buffer that grows with it.
+#[cfg(unix)]
+#[test]
+fn a_hostile_file_is_read_within_limits() {
+    let c = reading(PathBuf::from("ffmpeg"));
+    let args: Vec<_> = c.get_args().map(|a| a.to_str().unwrap()).collect();
+    assert_eq!(
+        args,
+        ["-protocol_whitelist", "file", "-max_alloc", BLOCK_MOST]
+    );
+    let made = include_str!("../make.rs");
+    assert_eq!(made.matches("let mut c = reading(").count(), 3);
+    assert_eq!(made.matches("\"-i\"").count(), 2, "every input after it");
+    let mut c = Command::new("sh");
+    c.args(["-c", "while :; do echo more of the same text || exit; done"]);
+    let e = run_until(&mut c, Duration::from_secs(60), &AtomicBool::new(false)).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
 }
 
 /// With ffmpeg here (and its H.264 encoder): a real copy of a short test video, 360

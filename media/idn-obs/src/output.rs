@@ -5,13 +5,15 @@
 use crate::entry::{guarded, object, on};
 use crate::names::{OUTPUT_ID, OUTPUT_NAME};
 use crate::{ObsSettings, ffi};
+use idn_open_protocol::api::Output;
 use idn_plugin_kit::keys::{ENCODING, NAME, QUALITY};
 use idn_plugin_kit::{
     ColorSpace, FrameFormat, OutputFormat, OutputSettings, OutputSide, PixelFormat, PlaneRef,
-    Range, VideoFrame,
+    Range, Started, VideoFrame,
 };
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The sound OBS is asked for.
@@ -225,15 +227,24 @@ fn begin(o: &IdnOutput) -> bool {
             fps,
             sample_rate: RATE,
         };
-        let out = match o.side.start(&cfg, fmt) {
-            Ok(out) => out,
+        // (An output that waited for the IDN Node: on the network now, or why it can't be.)
+        let preview = cfg.preview;
+        let later = move |r: Result<Arc<Output>, String>| match r {
+            Ok(out) => crate::panel::note(preview, Some(&out), None),
+            Err(e) => crate::panel::note(preview, None, Some(e)),
+        };
+        let started = match o.side.start(&cfg, fmt, later) {
+            Ok(s) => s,
             Err(e) => {
                 say_why(o, &e);
                 crate::panel::note(o.side.is_preview(), None, Some(e));
                 return false;
             }
         };
-        crate::panel::note(o.side.is_preview(), Some(&out), None);
+        match &started {
+            Started::Sending(out) => crate::panel::note(preview, Some(out), None),
+            Started::Waiting(why) => crate::panel::note_waiting(preview, why),
+        }
         if !ffi::obs_output_begin_data_capture(o.output, 0) {
             o.side.abort();
             let why = "OBS didn't start giving its picture and sound";

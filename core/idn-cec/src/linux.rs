@@ -4,6 +4,7 @@ use crate::{Bus, Found, NO_PHYS, REFUSED, same_connector};
 use std::fs::File;
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `struct cec_msg`.
 #[repr(C)]
@@ -93,6 +94,8 @@ pub struct Adapter {
     path: PathBuf,
     /// The name a TV shows for this machine, where this claims its address.
     name: String,
+    /// The kernel said the device is no more (unplugged): this one never answers again.
+    gone: AtomicBool,
 }
 
 impl Adapter {
@@ -117,6 +120,7 @@ impl Adapter {
             f,
             path: path.to_owned(),
             name: name.to_owned(),
+            gone: AtomicBool::new(false),
         })
     }
 
@@ -126,11 +130,11 @@ impl Adapter {
         // borrowed for the call only.
         let r = unsafe { libc::ioctl(self.f.as_raw_fd(), req as _, arg as *mut T) };
         if r < 0 {
-            return Err(format!(
-                "{}: {what}: {}",
-                self.path.display(),
-                std::io::Error::last_os_error()
-            ));
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ENODEV) {
+                self.gone.store(true, Ordering::Relaxed);
+            }
+            return Err(format!("{}: {what}: {e}", self.path.display()));
         }
         Ok(())
     }
@@ -156,7 +160,34 @@ impl Adapter {
     }
 }
 
+/// How the message `m` went, from the kernel's status bits once it was sent: taken by its
+/// receiver and, where a `reply` was asked for, answered.
+pub(crate) fn outcome(m: &Msg, reply: bool) -> Result<(), String> {
+    if m.tx_status & TX_OK == 0 {
+        return Err(if m.tx_status & (TX_NACK | TX_MAX_RETRIES) != 0 {
+            "the TV didn't answer (off at the wall, or its HDMI-CEC turned off in its \
+             menu)"
+                .into()
+        } else {
+            format!("sending failed (status {:#04x})", m.tx_status)
+        });
+    }
+    if reply {
+        if m.rx_status & RX_FEATURE_ABORT != 0 {
+            return Err(REFUSED.into());
+        }
+        if m.rx_status & RX_OK == 0 {
+            return Err("the TV didn't answer in time".into());
+        }
+    }
+    Ok(())
+}
+
 impl Bus for Adapter {
+    fn gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
+
     fn phys(&mut self) -> Result<u16, String> {
         let mut pa = NO_PHYS;
         self.ioctl(G_PHYS_ADDR, &mut pa, "physical address")?;
@@ -205,23 +236,7 @@ impl Bus for Adapter {
         };
         m.msg[..msg.len()].copy_from_slice(msg);
         self.ioctl(TRANSMIT, &mut m, "sending")?;
-        if m.tx_status & TX_OK == 0 {
-            return Err(if m.tx_status & (TX_NACK | TX_MAX_RETRIES) != 0 {
-                "the TV didn't answer (off at the wall, or its HDMI-CEC turned off in its \
-                 menu)"
-                    .into()
-            } else {
-                format!("sending failed (status {:#04x})", m.tx_status)
-            });
-        }
-        if reply.is_some() {
-            if m.rx_status & RX_FEATURE_ABORT != 0 {
-                return Err(REFUSED.into());
-            }
-            if m.rx_status & RX_OK == 0 {
-                return Err("the TV didn't answer in time".into());
-            }
-        }
+        outcome(&m, reply.is_some())?;
         Ok(m.msg[..(m.len as usize).min(16)].to_vec())
     }
 }

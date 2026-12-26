@@ -37,6 +37,8 @@ pub trait AnyTable {
     fn copy_in(&self, from: &Read<'_>, to: &Write<'_>) -> io::Result<u64>;
     /// Makes it, empty, in the write transaction `to`.
     fn make_in(&self, to: &Write<'_>) -> io::Result<()>;
+    /// Makes it in the write transaction `to`, every row it has there removed.
+    fn clear_in(&self, to: &Write<'_>) -> io::Result<()>;
     /// How many rows it has as `r` sees it (0 for a table not made yet).
     fn rows(&self, r: &Read<'_>) -> io::Result<u64>;
 }
@@ -58,6 +60,11 @@ impl<K: KeyCodec + ?Sized, V: Codec + ?Sized> AnyTable for Table<K, V> {
         to.create_table(*self)
     }
 
+    fn clear_in(&self, to: &Write<'_>) -> io::Result<()> {
+        to.create_table(*self)?;
+        to.clear(*self).map(drop)
+    }
+
     fn rows(&self, r: &Read<'_>) -> io::Result<u64> {
         r.len(*self)
     }
@@ -69,7 +76,8 @@ impl<K: KeyCodec + ?Sized, V: Codec + ?Sized> AnyTable for Table<K, V> {
 /// the rows copied, `None` when there was nothing to move (no file, a redb store, moved
 /// already, or rows of its own). The move is marked in the store's `meta`
 /// (`moved_from_redb`: `copying`, then `done`), so it happens once; one cut off partway
-/// is refused at the next start, with what to do. The file is then renamed `NAME.moved`
+/// is made again from the start (its tables were empty before it, and no program runs on
+/// them until it is done). The file is then renamed `NAME.moved`
 /// (`site.redb.moved`), so a schema dropped and made again, or a backup from before the
 /// move put back, never takes in its old rows unseen; a rename that fails is logged (the
 /// mark still keeps the move from happening twice).
@@ -81,6 +89,7 @@ pub fn move_from_redb(
     if !to.is_postgres() || !file.exists() {
         return Ok(None);
     }
+    let mut again = false;
     match to.meta_get(MOVED)?.as_deref() {
         Some("done") => {
             // Said, not silent: a file there again after its move (put
@@ -91,24 +100,18 @@ pub fn move_from_redb(
             ));
             return Ok(None);
         }
-        Some(_) => {
-            return Err(idn_common::err::other(format!(
-                "moving {} into Postgres was cut off partway: drop the schema and start again \
-                 to copy it again (not the `{MOVED}` row alone: the rows already copied \
-                 would then be taken for a store in use, and nothing copied)",
-                file.display()
-            )));
-        }
+        Some(_) => again = true,
         None => {}
     }
-    let used = to.read(|r| {
-        for t in tables {
-            if t.rows(r)? > 0 {
-                return Ok(true);
+    let used = !again
+        && to.read(|r| {
+            for t in tables {
+                if t.rows(r)? > 0 {
+                    return Ok(true);
+                }
             }
-        }
-        Ok(false)
-    })?;
+            Ok(false)
+        })?;
     if used {
         // Said, not silent: a file left beside a database with rows of its own is either
         // an old one or a move that came too late.
@@ -122,7 +125,15 @@ pub fn move_from_redb(
     // A table the program doesn't list fails the move here, before anything is written
     // (found after the copy, it left the move marked as cut off for good).
     from.read(|r| known_tables(r, tables))?;
-    to.meta_set(MOVED, "copying")?;
+    if again {
+        to.log(&format!(
+            "store: moving {} into Postgres was cut off partway: copied again",
+            file.display()
+        ));
+        to.write(|w| tables.iter().try_for_each(|t| t.clear_in(w)))?;
+    } else {
+        to.meta_set(MOVED, "copying")?;
+    }
     let rows = from.read(|r| copy_tables(r, to, tables, ROWS_PER_COMMIT))?;
     to.meta_set(MOVED, "done")?;
     // The source closed before it is renamed (Windows refuses an open file's rename).
@@ -290,8 +301,9 @@ pub fn write_new_dir<T>(
 }
 
 /// Copies every file under `from` into `to` (which exists), folders made as found, each
-/// file and folder synced to the disk; links not followed (each logged as left out, after
-/// `log_name` when there is one, the name of what the copy is for);
+/// file and folder synced to the disk, a key or another secret for this user only
+/// ([`idn_open_protocol::state_table::private_file`]); links not followed (each logged as
+/// left out, after `log_name` when there is one, the name of what the copy is for);
 /// `skip(path)` leaves a file or a folder out (its path under `from`, with `/`). A name that isn't UTF-8 fails the copy (it can't be shown to `skip`,
 /// and a copy never leaves a file out unseen). Returns the files and bytes copied.
 pub fn copy_dir(
@@ -396,7 +408,11 @@ impl CopyDir<'_> {
             return self.copy(path, dest, rel);
         }
         if t.is_file() {
-            self.bytes += std::fs::copy(path, dest)?;
+            self.bytes += if idn_open_protocol::state_table::private_file(rel) {
+                copy_private(path, dest)?
+            } else {
+                std::fs::copy(path, dest)?
+            };
             sync_file(dest)?;
             self.files += 1;
             return Ok(());
@@ -410,6 +426,28 @@ impl CopyDir<'_> {
         );
         Ok(())
     }
+}
+
+/// The file `from` copied to `to`, there for this user only from the first byte, whatever the
+/// mode of `from` (a snapshot kept where files have no modes came back with its keys open to
+/// others). Returns its bytes.
+fn copy_private(from: &Path, to: &Path) -> io::Result<u64> {
+    let mut src = std::fs::File::open(from)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
+    let mut dest = o.open(to)?;
+    // (One there already keeps its mode when opened.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        dest.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    io::copy(&mut src, &mut dest)
 }
 
 /// Every file and folder under `dir` (and `dir`) synced to the disk; links left alone.
@@ -638,6 +676,33 @@ mod tests {
         assert!(to.join("sub/b").exists() && !to.join("a").exists());
         empty_dir(&to, &[]).unwrap();
         assert!(is_empty_dir(&to).unwrap());
+    }
+
+    /// Keys and secrets are for this user only in the copy, whatever mode they come with.
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_key_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = TempDir::new("store-snap-keys");
+        let (from, to) = (d.join("from"), d.join("to"));
+        std::fs::create_dir_all(from.join("authority")).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        for rel in ["authority/ca.key", "server.key", "users.json", "notes.txt"] {
+            std::fs::write(from.join(rel), b"abc").unwrap();
+            let open = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(from.join(rel), open).unwrap();
+        }
+        let copied = copy_dir(&from, &to, &|_: &str| false, None).unwrap();
+        assert_eq!(copied, (4, 12));
+        let mode = |rel: &str| {
+            let m = std::fs::metadata(to.join(rel)).unwrap();
+            m.permissions().mode() & 0o777
+        };
+        for rel in ["authority/ca.key", "server.key", "users.json"] {
+            assert_eq!(mode(rel), 0o600, "{rel}");
+            assert_eq!(std::fs::read(to.join(rel)).unwrap(), b"abc");
+        }
+        assert_eq!(mode("notes.txt"), 0o644);
     }
 
     /// A file or a folder that goes while a folder in use is copied is left out, unless the

@@ -301,6 +301,7 @@ fn a_following_mix_tile_shows_the_programs_scene() {
         position: 0.0,
         running: false,
         follow,
+        dropped: Default::default(),
     };
     assert_eq!(mix(true, None).tile_bus(Some(7)), Some(7));
     assert_eq!(mix(false, Some(3)).tile_bus(Some(7)), Some(3));
@@ -1317,6 +1318,7 @@ fn a_mixs_luma_wipe_without_its_pattern_is_a_mix() {
             position: 0.25,
             running: true,
             follow,
+            dropped: Default::default(),
         };
         let mut drawer = SceneDrawer::default();
         let at = (Instant::now(), (320, 180));
@@ -1397,6 +1399,37 @@ fn a_place_waits_on_when_its_worker_cannot_start() {
     assert_eq!(sw.input_delays_now(id), Ok((40, 0)));
 }
 
+/// Two adds for one place at the same moment: the one that comes too late changes nothing of
+/// the input the other put there.
+#[test]
+fn an_add_that_comes_too_late_changes_nothing() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "TooLate".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let cam = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
+    let id = sw.add_input_as("Late", Source::Waiting, "late").unwrap();
+    let shot = Source::Virtual {
+        input: cam,
+        view: View::WHOLE,
+    };
+    let e = sw.add_input_by("Late", shot, "late", |run| {
+        // (The other add, whole, between this one's look and its end.)
+        let first = sw.add_input_as("Late", Source::Colour(Ycc::BLACK), "late");
+        assert_eq!(first.unwrap(), id);
+        std::thread::Builder::new().spawn(run)
+    });
+    assert!(e.unwrap_err().to_string().contains("here already"));
+    assert!(matches!(sw.slot(id).unwrap().source(), Source::Colour(_)));
+    assert!(!sw.shared.cams.views.lock_ok().contains_key(&id));
+}
+
 /// A trigger's action leaves the buses, the transition and the fade to black as the same
 /// call of the API does, a stinger's swap under way too.
 #[test]
@@ -1468,4 +1501,96 @@ fn a_trigger_changes_the_program_as_the_api_does() {
     // Asked to be on, it stays on.
     fire(&sw.shared, &TriggerAction::Ftb { on: true });
     assert!(now().4);
+}
+
+/// The program's sound card opens and closes with its lock free, so the state answers
+/// meanwhile; one that won't open is refused and leaves the sound as it was.
+#[cfg(feature = "card")]
+#[test]
+fn the_state_answers_while_a_sound_card_opens() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "CardOpens".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let source = AudioSource::Card {
+        device: Some("no such card".into()),
+        first: 0,
+    };
+    let asked = std::cell::Cell::new(0);
+    let change = sw.shared.sound.card_change.lock_ok();
+    let e = sw
+        .program_card(&source, 0, |device, first, _lane| {
+            assert_eq!((device.as_deref(), first), (Some("no such card"), 0));
+            assert!(sw.shared.sound.card.try_lock().is_ok(), "the lock is free");
+            assert!(sw.state()["audio"]["card"].is_null());
+            asked.set(asked.get() + 1);
+            Err("it hangs".into())
+        })
+        .unwrap_err();
+    drop(change);
+    assert_eq!((e.as_str(), asked.get()), ("it hangs", 1));
+    assert!(sw.shared.sound.card.lock_ok().is_none());
+}
+
+/// The preview and the multiview, on but with nobody taking them, are made once and then
+/// rest; a receiver that comes has its picture soon after asking for it (at the next one
+/// due: the time allowed is an unoptimised build's).
+#[test]
+fn preview_and_multiview_rest_until_a_receiver_comes() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "RestingViews".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        preview_output: true,
+        multiview_output: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let sh = &sw.shared;
+    let preview = sh.outs.preview_out.as_deref().unwrap();
+    let previews = || preview.stats().submitted;
+    let drawn = || sh.mv.multiview.lock_ok().0;
+    let end = Instant::now() + Duration::from_secs(20);
+    while previews() == 0 || drawn() == 0 {
+        assert!(Instant::now() < end, "the first ones are always made");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let rested = (previews(), drawn());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!((previews(), drawn()), rested, "made for nobody");
+    // (Its inputs stay wanted, and no old picture is there for the API.)
+    assert!(super::views::multiview_wanted(sh));
+    assert!(sh.mv.multiview.lock_ok().1.is_none());
+
+    let multiview = sh.mv.multiview_out.lock_ok().clone().unwrap();
+    for out in [preview, &*multiview] {
+        let input = Input::open(InputConfig::new(&format!("127.0.0.1:{}", out.port()))).unwrap();
+        let (end, mut asked) = (Instant::now() + Duration::from_secs(20), None);
+        loop {
+            assert!(Instant::now() < end, "{}: no picture", out.name());
+            if out.pictures_taken() {
+                asked.get_or_insert_with(Instant::now);
+            }
+            if let Some(InputEvent::Video(_)) = input.recv(Duration::from_millis(5)) {
+                break;
+            }
+        }
+        let waited = asked.map_or(Duration::ZERO, |t: Instant| t.elapsed());
+        assert!(
+            waited < Duration::from_secs(2),
+            "{}: {waited:?}",
+            out.name()
+        );
+    }
+    drop(multiview);
 }

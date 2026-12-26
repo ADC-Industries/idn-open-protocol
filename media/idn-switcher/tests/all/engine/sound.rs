@@ -165,6 +165,11 @@ fn per_input_sound_delay() {
 
 /// An output sending a grey picture and a 1 kHz tone at `amp` 30 times a second.
 fn tone(publisher: &Publisher, name: &str, amp: f32) -> (Arc<Output>, Arc<AtomicBool>) {
+    tones(publisher, name, [amp; 2])
+}
+
+/// As [`tone`], each side at its own level.
+fn tones(publisher: &Publisher, name: &str, amps: [f32; 2]) -> (Arc<Output>, Arc<AtomicBool>) {
     let out = Arc::new(Output::new(publisher, OutputConfig::new(name)).unwrap());
     let stop = Arc::new(AtomicBool::new(false));
     let (o, s) = (out.clone(), stop.clone());
@@ -173,9 +178,11 @@ fn tone(publisher: &Publisher, name: &str, amp: f32) -> (Arc<Output>, Arc<Atomic
         let start = Instant::now();
         let mut n = 0u32;
         while !s.load(Ordering::Relaxed) {
-            let wave: Vec<f32> = (0..1600)
-                .map(|i| amp * ((k + i) as f32 * 2.0 * std::f32::consts::PI / 48.0).sin())
-                .collect();
+            let wave = amps.map(|amp| -> Vec<f32> {
+                (0..1600)
+                    .map(|i| amp * ((k + i) as f32 * 2.0 * std::f32::consts::PI / 48.0).sin())
+                    .collect()
+            });
             k += 1600;
             let f = Frame::solid(W, H, Ycc::from_rgb(90, 90, 90));
             let _ = o.send_planes(PlanarFrame {
@@ -187,7 +194,7 @@ fn tone(publisher: &Publisher, name: &str, amp: f32) -> (Arc<Output>, Arc<Atomic
                 timecode: None,
                 audio: Some(idn_open_protocol::api::AudioBlock::new(
                     48_000,
-                    vec![wave.clone(), wave],
+                    wave.to_vec(),
                 )),
                 coded: None,
             });
@@ -284,6 +291,84 @@ fn the_monitor_hears_as_streamed_preview_and_solo() {
     sw.remove_input(ib).unwrap();
     assert_eq!(sw.state()["monitor"]["solo"], serde_json::json!([]));
     assert!(sw.monitor_solo(999, true).is_err());
+    stop_a.store(true, Ordering::Relaxed);
+    stop_b.store(true, Ordering::Relaxed);
+}
+
+/// A source whose samples are no numbers, on a muted, a hidden or a heard layer: the
+/// program's sound of the other source is as it was. (Times a level of zero they are still
+/// no numbers: the whole program was gone, the layer muted or not.)
+#[test]
+fn a_broken_source_leaves_the_program_its_sound() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let (a, stop_a) = tone(&publisher, "Good", 0.5);
+    // Its right side a quiet tone: its meter shows that its sound comes in.
+    let (b, stop_b) = tones(&publisher, "Broken", [f32::NAN, 0.1]);
+    let sw = Switcher::start(SwitcherConfig {
+        name: "BrokenSource".into(),
+        width: W,
+        height: H,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let net = |o: &Output| Source::Network(format!("127.0.0.1:{}", o.port()));
+    let good = sw.add_input("Good", net(&a)).unwrap();
+    let broken = sw.add_input("Broken", net(&b)).unwrap();
+    let sc = sw.add_input("Scene", Source::Scene).unwrap();
+    let layers = |muted: bool, visible: bool| {
+        vec![
+            Item {
+                source: ItemSource::Input(good),
+                ..Default::default()
+            },
+            Item {
+                source: ItemSource::Input(broken),
+                muted,
+                visible,
+                ..Default::default()
+            },
+        ]
+    };
+    sw.scene_items(sc, layers(true, true)).unwrap();
+    sw.program(sc).unwrap();
+    // The program's left side as it goes out: its loudest sample, and how many are none.
+    let seen = Arc::new(Mutex::new((0f32, 0usize)));
+    let s = seen.clone();
+    let _tap = sw.program_output().tap(move |f| {
+        let mut s = s.lock_ok();
+        for v in f.audio.first().into_iter().flat_map(|c| c.iter()) {
+            if v.is_finite() {
+                s.0 = s.0.max(v.abs());
+            } else {
+                s.1 += 1;
+            }
+        }
+    });
+    let both_in = || {
+        let m = sw.meters();
+        let db = |id: u32, side: usize| m["inputs"][id.to_string()][side].as_f64();
+        db(good, 0).is_some_and(|v| v > -10.0) && db(broken, 1).is_some_and(|v| v > -25.0)
+    };
+    wait_for("both sources' sound", Duration::from_secs(10), both_in);
+    for (muted, visible) in [(true, true), (false, false), (false, true)] {
+        sw.scene_items(sc, layers(muted, visible)).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        *seen.lock_ok() = (0.0, 0);
+        std::thread::sleep(Duration::from_millis(600));
+        let (peak, none) = *seen.lock_ok();
+        assert_eq!(none, 0, "muted {muted}, visible {visible}");
+        assert!(
+            (peak - 0.5).abs() < 0.05,
+            "muted {muted}, visible {visible}: {peak}"
+        );
+    }
     stop_a.store(true, Ordering::Relaxed);
     stop_b.store(true, Ordering::Relaxed);
 }

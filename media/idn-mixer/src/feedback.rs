@@ -16,8 +16,11 @@
 //! harmonics), stays at one frequency over several frames, and grows while it does.
 
 use crate::desk::{BUS_STRIPS, Desk, Settings, bus_strip_name};
-use crate::dsp::{Filter, Shape, db, fft};
+use crate::dsp::{Filter, Shape, db, real_fft};
+use realfft::RealToComplex;
+use realfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Notches a bus has at most.
 pub const MAX_NOTCHES: usize = 6;
@@ -210,8 +213,11 @@ pub struct Analyser {
     rate: f32,
     n: usize,
     window: Vec<f32>,
-    re: Vec<f32>,
-    im: Vec<f32>,
+    fft: Arc<dyn RealToComplex<f32>>,
+    /// The frame, windowed; its transform; the transform's working space.
+    windowed: Vec<f32>,
+    bins: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
     /// Each bin's power (a full-scale sine's bin reads 1), and in dB.
     lin: Vec<f32>,
     db: Vec<f32>,
@@ -222,14 +228,17 @@ pub struct Analyser {
 impl Analyser {
     pub fn new(rate: u32) -> Analyser {
         let n = frame_len(rate);
+        let fft = real_fft(n);
         Analyser {
             rate: rate as f32,
             n,
             window: (0..n)
                 .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / n as f32).cos())
                 .collect(),
-            re: vec![0.0; n],
-            im: vec![0.0; n],
+            windowed: fft.make_input_vec(),
+            bins: fft.make_output_vec(),
+            scratch: fft.make_scratch_vec(),
+            fft,
             lin: vec![0.0; n / 2 + 1],
             db: vec![0.0; n / 2 + 1],
             found: Vec::with_capacity(PEAKS),
@@ -244,19 +253,20 @@ impl Analyser {
         let x = &x[x.len().saturating_sub(n)..];
         let pad = n - x.len();
         for i in 0..n {
-            self.re[i] = if i < pad {
+            self.windowed[i] = if i < pad {
                 0.0
             } else {
                 x[i - pad] * self.window[i]
             };
-            self.im[i] = 0.0;
         }
-        fft(&mut self.re, &mut self.im);
+        self.fft
+            .process_with_scratch(&mut self.windowed, &mut self.bins, &mut self.scratch)
+            .expect("lengths from the plan");
         // The Hann window's gain (0.5) and the half spectrum (×2) cancel: |X| / (n/4) per
         // sine, as the EQ analyser reads it.
         let norm = (n as f32 / 4.0).powi(2);
         for k in 0..=n / 2 {
-            let p = (self.re[k] * self.re[k] + self.im[k] * self.im[k]) / norm;
+            let p = self.bins[k].norm_sqr() / norm;
             self.lin[k] = p;
             self.db[k] = 10.0 * p.max(1e-20).log10();
         }
@@ -673,42 +683,48 @@ impl Watch {
         }
     }
 
-    /// Under the desk's lock: each watched bus's newest frame copied out (a bus quieter
-    /// than the least level, or that the desk stopped feeding, counts as silent).
+    /// Every bus's frame taken ([`Watch::take_bus`]).
     pub fn take(&mut self, d: &Desk) {
+        for k in 0..BUS_STRIPS {
+            self.take_bus(d, k);
+        }
+    }
+
+    /// Under the desk's lock: bus strip `k`'s newest frame copied out when it is watched (a
+    /// bus quieter than the least level, or that the desk stopped feeding, counts as
+    /// silent). One bus at a time: the desk's clock takes that lock every block.
+    pub fn take_bus(&mut self, d: &Desk, k: usize) {
         let s = d.settings();
         let gate = db(s.feedback.min_level_db);
         let half_hop = (hop(self.rate) / 2) as u64;
-        for k in 0..BUS_STRIPS {
-            let f = &mut self.feeds[k];
-            f.got = Got::Nothing;
-            f.mode = s.bus(k).map_or(FeedbackMode::Off, |b| b.feedback);
-            if f.mode == FeedbackMode::Off {
-                (f.seen, f.stale) = (0, 0);
-                continue;
-            }
-            let written = d.feedback_written(k);
-            if written < f.seen {
-                f.seen = 0;
-            }
-            if written < self.n as u64 {
-                continue;
-            }
-            if written - f.seen < half_hop {
-                f.stale += 1;
-                if f.stale >= STALE_ROUNDS {
-                    f.got = Got::Quiet;
-                }
-                continue;
-            }
-            (f.seen, f.stale) = (written, 0);
-            if d.feedback_peak(k) < gate {
-                f.got = Got::Quiet;
-                continue;
-            }
-            d.feedback_frame(k, &mut self.frames[k]);
-            f.got = Got::Frame;
+        let f = &mut self.feeds[k];
+        f.got = Got::Nothing;
+        f.mode = s.bus(k).map_or(FeedbackMode::Off, |b| b.feedback);
+        if f.mode == FeedbackMode::Off {
+            (f.seen, f.stale) = (0, 0);
+            return;
         }
+        let written = d.feedback_written(k);
+        if written < f.seen {
+            f.seen = 0;
+        }
+        if written < self.n as u64 {
+            return;
+        }
+        if written - f.seen < half_hop {
+            f.stale += 1;
+            if f.stale >= STALE_ROUNDS {
+                f.got = Got::Quiet;
+            }
+            return;
+        }
+        (f.seen, f.stale) = (written, 0);
+        if d.feedback_peak(k) < gate {
+            f.got = Got::Quiet;
+            return;
+        }
+        d.feedback_frame(k, &mut self.frames[k]);
+        f.got = Got::Frame;
     }
 
     /// With the desk let go: the frames taken analysed, what changed by bus strip.

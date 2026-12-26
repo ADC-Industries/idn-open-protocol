@@ -39,6 +39,7 @@ impl Worker {
                 self.intake.sink.clone(),
                 keys.filter(|_| encrypted),
                 self.queue.media_lost.clone(),
+                !self.cfg.receive_video,
             )
         };
         match start {

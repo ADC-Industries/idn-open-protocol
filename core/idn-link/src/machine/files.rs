@@ -35,8 +35,38 @@ const RETRY: Duration = Duration::from_secs(20);
 /// Site Manager took the offer (it is in the outbox no more) and may still be fetching the
 /// file, or waiting for the link to.
 const OFFERED_KEPT: Duration = Duration::from_secs(30 * 86_400);
+/// An offer the Site Manager had no room for, beside its copy in `files/out/`:
+/// `<id>.later.json`.
+const LATER_SUFFIX: &str = ".later.json";
+/// It is offered again this long after, then after twice as long each time...
+const LATER_FIRST: Duration = Duration::from_secs(60);
+/// ... up to this.
+const LATER_MOST: Duration = Duration::from_secs(3600);
 /// An offer waiting in `files/in/` to be fetched: `<id>.offer.json`.
 const OFFER_SUFFIX: &str = ".offer.json";
+
+/// An offer to be made again ([`LATER_SUFFIX`]).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Later {
+    offer: Offer,
+    /// The offer's own time: it stays the file's.
+    time_ms: i64,
+    /// How often there was no room for it.
+    tries: u32,
+    /// When it is due again.
+    next_ms: i64,
+}
+
+/// The item offering `offer`: its id is the file's, by which the Site Manager tells repeats
+/// apart.
+fn offer_item(offer: &Offer) -> io::Result<Item> {
+    let payload = serde_json::to_vec(offer).map_err(io::Error::other)?;
+    let mut it = Item::new(wire::OP_FILE, lf::KIND, payload);
+    if let Some(b) = hex16(&offer.id) {
+        it.id = b;
+    }
+    Ok(it)
+}
 
 /// The machine's files over the link. Held by the link client ([`LinkClient::files`]).
 pub struct NodeFiles {
@@ -159,7 +189,9 @@ impl NodeFiles {
         let mut gone = 0usize;
         let now = wire::now_ms();
         for id in ids.difference(&queued) {
-            if !self.may_be_fetched(id, now) && self.out.remove(id).is_ok() {
+            // (One there was no room for is offered again, however old.)
+            let wanted = self.later(id).is_some() || self.may_be_fetched(id, now);
+            if !wanted && self.drop_out(id).is_ok() {
                 gone += 1;
             }
         }
@@ -199,7 +231,7 @@ impl NodeFiles {
         for id in &copies {
             let wanted = offering.contains(id) || queued.contains(id);
             // (One deleted with its own offer just before is no longer there.)
-            if !wanted && self.out.remove(id).is_ok_and(|was| was) {
+            if !wanted && self.drop_out(id).is_ok_and(|was| was) {
                 gone += 1;
             }
         }
@@ -298,16 +330,7 @@ impl NodeFiles {
             size: info.size,
             sha256: info.sha256.clone(),
         };
-        let mut it = Item::new(
-            wire::OP_FILE,
-            lf::KIND,
-            serde_json::to_vec(&offer).map_err(io::Error::other)?,
-        );
-        // The offer's id is the file's: the Site Manager tells repeats apart by it.
-        if let Some(b) = hex16(&info.id) {
-            it.id = b;
-        }
-        match node.queue(it) {
+        match node.queue(offer_item(&offer)?) {
             Ok(_) => Ok(info.id.clone()),
             Err(e) => {
                 let _ = self.out.remove(&info.id);
@@ -449,12 +472,117 @@ impl NodeFiles {
         self.queue_offer(node, &info)
     }
 
-    /// The Site Manager refused an offer for good (too large, no room there), or has
-    /// the file whole already: the copy kept for it goes.
+    /// The Site Manager refused an offer for good (too large), or has the file whole
+    /// already: the copy kept for it goes.
     pub(crate) fn offer_settled(&self, it: &Item) {
         if let Some(id) = offer_id(it) {
-            let _ = self.out.remove(&id);
+            let _ = self.drop_out(&id);
         }
+    }
+
+    /// The Site Manager took an offer: it is not to be made again.
+    pub(crate) fn offer_kept(&self, it: &Item) {
+        if let Some(id) = offer_id(it) {
+            let _ = std::fs::remove_file(self.later_path(&id));
+        }
+    }
+
+    /// The Site Manager has no room for the file offered by `it` now: the offer is kept with
+    /// the copy, to be made again ([`offer_again`](Self::offer_again)). False when it isn't
+    /// (no file's offer, or the disk doesn't take it): the item is to stay where it is. (Its
+    /// copy was deleted: a site whose store was full for an hour lost what its machines sent
+    /// in it.)
+    pub(crate) fn offer_later(&self, it: &Item) -> bool {
+        let Some(id) = offer_id(it) else {
+            return false;
+        };
+        let Ok(offer) = serde_json::from_slice::<Offer>(&it.payload) else {
+            return false;
+        };
+        let tries = self.later(&id).map_or(0, |l| l.tries);
+        let wait = idn_common::backoff::after(LATER_FIRST, LATER_MOST, tries.saturating_add(1));
+        let l = Later {
+            time_ms: it.time_ms,
+            tries: tries.saturating_add(1),
+            next_ms: wire::now_ms() + wait.as_millis() as i64,
+            offer,
+        };
+        let kept = self.keep_later(&l);
+        static SAID: Mutex<idn_open_protocol::log::Throttle> =
+            Mutex::new(idn_open_protocol::log::Throttle::new(LATER_FIRST));
+        SAID.lock_ok().log(
+            &match &kept {
+                Ok(()) => format!(
+                    "files: the Site Manager has no room for {} ({} bytes) now: kept, and offered again in {} min",
+                    l.offer.name,
+                    l.offer.size,
+                    wait.as_secs() / 60
+                ),
+                Err(e) => format!("files: {} to offer again later: {e}", l.offer.name),
+            },
+            "files not taken yet",
+        );
+        kept.is_ok()
+    }
+
+    /// The offers there was no room for that are due again, queued.
+    fn offer_again(&self, node: &LinkClient) {
+        let Ok(rd) = std::fs::read_dir(self.out.dir()) else {
+            return;
+        };
+        let now = wire::now_ms();
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let id = name.to_str().and_then(|n| n.strip_suffix(LATER_SUFFIX));
+            let Some(mut l) = id.and_then(|id| self.later(id)) else {
+                continue;
+            };
+            // (Never longer than the longest wait: the clock may have been set back.)
+            let most = LATER_MOST.as_millis() as i64;
+            if (1..=most).contains(&(l.next_ms - now)) {
+                continue;
+            }
+            if matches!(self.out.open(&l.offer.id), Ok(None)) {
+                let _ = std::fs::remove_file(self.later_path(&l.offer.id));
+                continue;
+            }
+            // (Its answer says when next; none, after the longest wait.)
+            l.next_ms = now + most;
+            let queued = self.keep_later(&l).and_then(|()| {
+                let mut it = offer_item(&l.offer)?;
+                it.time_ms = l.time_ms;
+                node.queue(it)
+            });
+            if let Err(e) = queued {
+                idn_open_protocol::log::log(&format!(
+                    "files: {} not offered again now: {e}",
+                    l.offer.name
+                ));
+            }
+        }
+    }
+
+    fn later_path(&self, id: &str) -> PathBuf {
+        self.out.dir().join(format!("{id}{LATER_SUFFIX}"))
+    }
+
+    fn later(&self, id: &str) -> Option<Later> {
+        let l: Later = serde_json::from_slice(&std::fs::read(self.later_path(id)).ok()?).ok()?;
+        (l.offer.id == id).then_some(l)
+    }
+
+    fn keep_later(&self, l: &Later) -> io::Result<()> {
+        idn_common::fsutil::write_atomic(
+            &self.later_path(&l.offer.id),
+            &serde_json::to_vec(l).map_err(io::Error::other)?,
+        )
+    }
+
+    /// The copy `id` in `files/out/` deleted, and its offer to be made again with it; whether
+    /// the copy was there.
+    fn drop_out(&self, id: &str) -> io::Result<bool> {
+        let _ = std::fs::remove_file(self.later_path(id));
+        self.out.remove(id)
     }
 
     /// The Site Manager has this machine's file whole (`idn.file.taken`): its copy goes.
@@ -464,7 +592,7 @@ impl NodeFiles {
             .and_then(|v| v["id"].as_str().map(str::to_owned));
         match id {
             Some(id) if lf::valid_id(&id) => {
-                let _ = self.out.remove(&id);
+                let _ = self.drop_out(&id);
                 (wire::ST_OK, Vec::new())
             }
             _ => wire::refused(wire::ST_REFUSED, Code::BadRequest.why("not a file id")),
@@ -528,6 +656,30 @@ impl NodeFiles {
             .collect()
     }
 
+    /// Offer `o`'s file when it is kept here already (the Node stopped after it was kept,
+    /// before its offer went): the offer goes, and the programs are told of the file. (It
+    /// was fetched anew from a Site Manager that had let go of its copy, and the answer
+    /// deleted the file received.) Reads a file through at worst: not on the runtime.
+    fn kept_already(&self, o: &Offer) -> bool {
+        let Some(info) = self
+            .inbox
+            .get(&o.id)
+            .filter(|i| i.sha256.eq_ignore_ascii_case(&o.sha256))
+        else {
+            return false;
+        };
+        self.drop_offer(o);
+        let _ = self.events.send(info);
+        true
+    }
+
+    /// Forgets offer `o` and what was fetched of it so far; a file kept under its id stays.
+    fn drop_offer(&self, o: &Offer) {
+        for end in [OFFER_SUFFIX, ".part", ".v.part"] {
+            let _ = std::fs::remove_file(self.inbox.dir().join(format!("{}{end}", o.id)));
+        }
+    }
+
     /// Fetches offer `o` from the Site Manager over `link`, resumable; once whole and
     /// checked, kept in `files/in/` and told.
     async fn fetch(&self, link: &crate::transport::Link, o: &Offer) -> io::Result<FileInfo> {
@@ -585,7 +737,7 @@ impl NodeFiles {
                     "files: {} not fetched: {e}; offer dropped",
                     o.name
                 ));
-                let _ = self.delete(&o.id);
+                self.drop_offer(o);
             }
             Err(e) => {
                 static SAID: Mutex<idn_open_protocol::log::Throttle> = Mutex::new(
@@ -672,7 +824,8 @@ fn hex16(id: &str) -> Option<[u8; 16]> {
 }
 
 /// Fetches the Site Manager's offers while the link client lives (`node` gives it while
-/// it does): when one comes, and again every [`RETRY`] while the link is up.
+/// it does): when one comes, and again every [`RETRY`] while the link is up; and makes this
+/// machine's own again that there was no room for.
 pub(crate) async fn run(node: impl Fn() -> Option<LinkClient> + Send + 'static) {
     loop {
         let Some(me) = node() else { return };
@@ -681,6 +834,8 @@ pub(crate) async fn run(node: impl Fn() -> Option<LinkClient> + Send + 'static) 
         }
         let files = me.files().clone();
         if let Some(link) = me.link_now() {
+            let (files2, me2) = (files.clone(), me.clone());
+            let _ = tokio::task::spawn_blocking(move || files2.offer_again(&me2)).await;
             for o in files.pending() {
                 if !files.fetching.lock_ok().insert(o.id.clone()) {
                     continue;
@@ -688,6 +843,12 @@ pub(crate) async fn run(node: impl Fn() -> Option<LinkClient> + Send + 'static) 
                 let (files2, link2) = (files.clone(), link.clone());
                 tokio::spawn(async move {
                     let _permit = files2.fetches.clone().acquire_owned().await;
+                    let (files3, o3) = (files2.clone(), o.clone());
+                    let here = tokio::task::spawn_blocking(move || files3.kept_already(&o3)).await;
+                    if matches!(here, Ok(true)) {
+                        files2.fetching.lock_ok().remove(&o.id);
+                        return;
+                    }
                     let r = files2.fetch(&link2, &o).await;
                     files2.fetching.lock_ok().remove(&o.id);
                     files2.fetch_ended(&o, r);
@@ -766,6 +927,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// An offer left behind for a file already received: the file stays, whatever the Site
+    /// Manager says, and its offer goes with no second fetch.
+    #[test]
+    fn a_file_received_outlives_its_offer() {
+        let d = idn_common::testing::TempDir::new("link-files-received");
+        let f = NodeFiles::new(&d, None);
+        let o = Offer {
+            id: lf::new_id(),
+            name: "show.mp4".into(),
+            size: 1,
+            sha256: idn_open_protocol::hash::sha256_hex(b"x"),
+        };
+        let offer = serde_json::to_vec(&o).unwrap();
+        assert_eq!(f.offered(&offer).0, wire::ST_OK);
+        assert!(!f.kept_already(&o), "not here yet");
+        let part = f.inbox.dir().join(format!("{}.part", o.id));
+        std::fs::write(&part, b"x").unwrap();
+        let info = FileInfo {
+            id: o.id.clone(),
+            name: o.name.clone(),
+            size: 1,
+            sha256: o.sha256.clone(),
+            from: None,
+            time_ms: wire::now_ms(),
+        };
+        f.inbox.put(&part, &info).unwrap();
+        // The offer's file still there, as after a power cut.
+        assert_eq!(f.pending(), vec![o.clone()]);
+        let gone = lf::final_answer(io::ErrorKind::NotFound, "no such file");
+        f.fetch_ended(&o, Err(gone));
+        assert!(f.pending().is_empty() && f.get(&o.id).is_some());
+        std::fs::write(f.inbox.dir().join(format!("{}{OFFER_SUFFIX}", o.id)), offer).unwrap();
+        let mut told = f.events();
+        assert!(f.kept_already(&o));
+        assert!(f.pending().is_empty() && f.get(&o.id).is_some());
+        assert_eq!(told.try_recv().unwrap().id, o.id);
+    }
+
     /// At a start, a copy whose offer the Site Manager has already taken stays while it may
     /// still be fetched; one cut short, or offered long ago, goes.
     #[test]
@@ -812,6 +1011,65 @@ mod tests {
         f.sweep_out(|| Ok([kept.clone()].into_iter().collect()));
         assert_eq!(out_ids(&out), HashSet::from([kept, offered]));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A file there is no room for is kept with its offer, over a restart too, and offered
+    /// again under the same id once due, after a longer wait each time; taken or refused for
+    /// good, nothing of the offer is left.
+    #[test]
+    fn a_file_there_is_no_room_for_is_offered_again() {
+        let d = idn_common::testing::TempDir::new("link-files-later");
+        let c = LinkClient::start(crate::machine::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "test machine".into(),
+            version: "0".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let f = c.files();
+        let id = f
+            .offer_bytes(&c, "show.mp4", vec![7; lf::INLINE_MAX as usize + 1])
+            .unwrap();
+        let queued = || c.queued_items();
+        let it = queued().remove(0);
+        assert_eq!(offer_id(&it).as_deref(), Some(id.as_str()));
+        let wait = || f.later(&id).unwrap().next_ms - wire::now_ms();
+        assert!(f.offer_later(&it));
+        let first = wait();
+        assert!(first > 0 && first <= LATER_FIRST.as_millis() as i64);
+        assert!(f.offer_later(&it));
+        assert!(wait() > first, "a longer wait");
+        for _ in 0..40 {
+            assert!(f.offer_later(&it));
+        }
+        assert!(wait() <= LATER_MOST.as_millis() as i64);
+        // Its offer out of the outbox, a start: the copy stays, however old its offer.
+        f.sweep_out(|| Ok(HashSet::new()));
+        assert_eq!(f.kept_out(), HashSet::from([id.clone()]));
+        // Not due yet, then due.
+        f.offer_again(&c);
+        assert_eq!(queued().len(), 1);
+        let mut l = f.later(&id).unwrap();
+        l.next_ms = wire::now_ms() - 1;
+        f.keep_later(&l).unwrap();
+        f.offer_again(&c);
+        f.offer_again(&c);
+        assert_eq!(queued().len(), 2, "queued once more, not twice");
+        assert_eq!(queued()[1], it);
+        // Taken: its copy waits to be fetched, and it isn't offered again.
+        f.offer_kept(&it);
+        assert!(f.later(&id).is_none());
+        assert_eq!(f.kept_out(), HashSet::from([id.clone()]));
+        // Refused for good.
+        assert!(f.offer_later(&it));
+        f.offer_settled(&it);
+        assert!(f.later(&id).is_none());
+        assert!(f.kept_out().is_empty());
+        // (No file's offer: its sender is to keep it.)
+        assert!(!f.offer_later(&Item::new(wire::OP_MESSAGE, "note", Vec::new())));
+        c.stop();
     }
 
     /// The site changed: a copy offered to the last one goes, but not one whose offer is

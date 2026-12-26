@@ -96,6 +96,15 @@ impl Console {
             thread,
         } = w;
         drop(tx);
+        if live {
+            // (Written as they came: nothing is kept in memory. A disk that takes nothing
+            // is left to it.)
+            if !idn_common::worker::join_within(thread, WRITER_WAIT) {
+                let why = "the disk doesn't answer: the last moves may not be written";
+                failed(&self.shared.events, &recording, why);
+            }
+            return Some((recording, dir, Vec::new()));
+        }
         let kept = thread.join().unwrap_or_default();
         Some((recording, dir, kept))
     }
@@ -164,88 +173,61 @@ impl Console {
     }
 
     /// The moves made by hand written into their recording's: for each control touched,
-    /// its moves from the first change to the last replaced.
+    /// its moves from the first change to the last replaced. Those that can't be written
+    /// are kept and tried again ([`save_touches`]); refused with why.
     pub(super) fn moves_record_end(&self) -> Result<(), String> {
-        if self.shared.moves.live.load(Ordering::Acquire) {
+        let sh = &self.shared;
+        if sh.moves.live.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _turn = touch_turn(&self.shared);
+        let _turn = touch_turn(sh);
         // (Where the hand lets go: a control set and held keeps its value to here.)
-        let until = soundcheck_at(&self.shared).unwrap_or(0);
-        let Some((recording, dir, kept)) = self.moves_writer_end(false) else {
-            return Ok(());
-        };
-        self.shared.moves.touched.lock_ok().clear();
-        if kept.is_empty() {
-            return Ok(());
-        }
-        let version = self.shared.moves.version.lock_ok().clone();
-        match version {
-            Some((n, _)) => self.version_change(&dir, &n, |v| {
-                v.merge(&kept, until);
-                Ok(())
-            }),
-            None if crate::record::being_made(&dir) => {
-                Err("the recording is being made: open a mix version (mix_open)".into())
+        let until = soundcheck_at(sh).unwrap_or(0);
+        if let Some((recording, dir, moves)) = self.moves_writer_end(false) {
+            sh.moves.touched.lock_ok().clear();
+            if !moves.is_empty() {
+                let version = sh.moves.version.lock_ok().clone().map(|(n, _)| n);
+                let mut all = sh.moves.unwritten.lock_ok();
+                if all.len() >= UNWRITTEN_MAX {
+                    let t = all.remove(0);
+                    let e = "too many touches wait to be written: the oldest is given up";
+                    failed(&sh.events, &t.recording, e);
+                }
+                all.push(Touch {
+                    recording,
+                    dir,
+                    version,
+                    moves,
+                    until,
+                    why: None,
+                });
             }
-            None => self.moves_change(&dir, |log| {
-                log.merge(&kept);
-                Ok(())
-            }),
         }
-        .map(|_| ())
-        .inspect_err(|e| failed(&self.shared.events, &recording, e))
+        write_touches(sh)
     }
 
     /// The recording in `dir`'s rate (the desk's when it doesn't say).
     pub(super) fn moves_rate(&self, dir: &Path) -> u32 {
-        crate::record::Session::open(dir)
-            .map(|s| s.rate)
-            .unwrap_or(self.shared.rate)
+        rate_of(&self.shared, dir)
     }
 
-    /// Changes the mix version `name` of the recording in `dir` by `f`, where it is kept
-    /// (made when it isn't there: [`version_target`]): read, changed and written whole,
-    /// the one before kept as `.bak`; the playback reads the moves again. The lines it
-    /// has now.
+    /// [`change_version`].
     pub(super) fn version_change(
         &self,
         dir: &Path,
         name: &str,
         f: impl FnOnce(&mut Version) -> Result<(), String>,
     ) -> Result<usize, String> {
-        let rate = self.moves_rate(dir);
-        let _turn = EDITS.lock_ok();
-        let places = places(&self.shared, dir);
-        let at = places.dir(version_target(&self.shared, dir, name));
-        let edit = super::edit::open_on_dir(&self.shared, dir).map(|(l, _)| l.edit);
-        let n = version_edit(at, name, rate, edit, f)?;
-        self.shared.moves.generation.fetch_add(1, Ordering::AcqRel);
-        self.bump();
-        Ok(n)
+        change_version(&self.shared, dir, name, f)
     }
 
-    /// Changes the moves of the recording in `dir` by `f`: the file read, changed and
-    /// written whole (the one before kept as `moves.jsonl.bak`); the playback reads them
-    /// again. The moves it has now.
+    /// [`change_moves`].
     pub(super) fn moves_change(
         &self,
         dir: &Path,
         f: impl FnOnce(&mut Log) -> Result<(), String>,
     ) -> Result<usize, String> {
-        let _turn = EDITS.lock_ok();
-        let rate = crate::record::Session::open(dir)
-            .map(|s| s.rate)
-            .unwrap_or(self.shared.rate);
-        let mut log = Log::load(dir, rate)
-            .map_err(|e| format!("{}: {e}", mv::FILE))?
-            .unwrap_or_else(|| Log::new(rate));
-        f(&mut log)?;
-        log.save(dir)
-            .map_err(|e| format!("the moves couldn't be saved: {e}"))?;
-        self.shared.moves.generation.fetch_add(1, Ordering::AcqRel);
-        self.bump();
-        Ok(log.moves.len())
+        change_moves(&self.shared, dir, f)
     }
 
     /// Recording `recording`'s mix moves (§M.35) from `from` to `to` seconds (both in;
@@ -446,7 +428,8 @@ impl Console {
                     return Ok(());
                 };
                 let until = soundcheck_at(&sh).unwrap_or(0);
-                let _turn = EDITS.lock_ok();
+                let turn = EDITS.of(&dir);
+                let _turn = turn.lock_ok();
                 let places = places(&sh, &dir);
                 let at = places.dir(version_target(&sh, &dir, &n));
                 let edit = super::edit::open_on_dir(&sh, &dir).map(|(l, _)| l.edit);
@@ -460,7 +443,7 @@ impl Console {
         // (No recording starts, nor stops, between this look and the touch's writer: a
         // touch started as a recording did took the one writer first, and none of the
         // recording's moves were written.)
-        let _no_start = super::super::recording::STARTING.lock_ok();
+        let _no_start = self.shared.starting.lock_ok();
         if self.shared.recorder.lock_ok().is_some()
             || self.shared.moves.live.load(Ordering::Acquire)
         {

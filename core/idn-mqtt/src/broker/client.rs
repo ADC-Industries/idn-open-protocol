@@ -7,7 +7,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 
 impl Broker {
-    /// Serves one client connection (TCP, or a WebSocket's bytes) until it ends.
+    /// Serves one client connection (TCP, or a WebSocket's bytes) until it ends. Until it
+    /// has logged in it holds one of a few places, `remote`'s and in all; with none left it is
+    /// closed at once ([`refused`](Self::refused) counts them).
     pub async fn serve<T>(&self, io: T, remote: String)
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -32,6 +34,18 @@ impl Broker {
     where
         T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        // (A stranger until its login: closed unread with no place left, counted and not
+        // logged. Any number of them could sit out the time a CONNECT has.)
+        let place = match open {
+            true => None,
+            false => {
+                let from = idn_web::shares::from_remote(remote);
+                match self.0.logging_in.take(from) {
+                    Some(place) => Some(place),
+                    None => return Ok(()),
+                }
+            }
+        };
         let (mut rd, mut wr) = tokio::io::split(io);
         let mut buf = BytesMut::with_capacity(4096);
         let (first, v4) =
@@ -42,6 +56,7 @@ impl Broker {
             return Err(err("the first packet wasn't CONNECT"));
         };
         self.log_in(&mut wr, v4, open, &login, remote).await?;
+        drop(place);
         let mut client_id = c.client_id.clone();
         let assigned = client_id.is_empty();
         check_client_id(&mut wr, v4, &client_id, assigned, c.clean_start).await?;
@@ -75,9 +90,18 @@ impl Broker {
         // Saved and told: an error here (the client gone at once, a full disk) still ends
         // in the clean-up below, not with its live entry and session left for good (bug
         // review 3).
+        let mut saved = true;
         let setup: io::Result<()> = async {
-            // A clean start forgets what was kept.
-            self.save_session(&client_id, !session_present)?;
+            // A clean start forgets what was kept. A session that ends with the connection
+            // and had nothing kept goes on without the store; any other is told to try
+            // again later.
+            if let Err(e) = self.save_session(&client_id, !session_present)
+                && (session_present || expiry_s > 0)
+            {
+                saved = false;
+                let _ = write_packet(&mut wr, v4, &refused(ConnectReturnCode::ServerBusy)).await;
+                return Err(e);
+            }
             write_packet(
                 &mut wr,
                 v4,
@@ -107,6 +131,7 @@ impl Broker {
             next_pkid: 1,
             sent_upto: 0,
             waiting: std::collections::VecDeque::new(),
+            done_with: Vec::new(),
         };
         let c = &mut conn_state;
         let mut will = will;
@@ -124,6 +149,8 @@ impl Broker {
         } else {
             loop {
                 let deadline = last_heard + limit;
+                // PUBACKs already here go first, so that they are taken together.
+                let acks = puback_next(&buf);
                 tokio::select! {
                     p = read_packet(&mut rd, &mut buf, v4) => {
                         let p = match p { Ok(p) => p, Err(e) => break Err(e) };
@@ -132,8 +159,13 @@ impl Broker {
                         if let Some(end) = end {
                             break end;
                         }
+                        // PUBACKs that came together leave the queue in one write (a
+                        // commit syncs the disk; one was made for each).
+                        if !c.done_with.is_empty() && !puback_next(&buf) {
+                            self.forget_done(c);
+                        }
                     }
-                    out = rx.recv() => {
+                    out = rx.recv(), if !acks => {
                         let Some(out) = out else { break Ok(false) };
                         let end = self.on_out(c, &mut wr, out, &mut will).await;
                         if let Some(end) = end {
@@ -147,15 +179,32 @@ impl Broker {
                 }
             }
         };
+        self.forget_done(c);
         let _ = wr.shutdown().await;
         // Gone: the will (an end without DISCONNECT), the session kept or forgotten.
         self.publish_will(will, &result, &client_id);
-        if !self.end_session(&client_id, conn, keep_while_on, expiry_s) {
+        if !saved && !session_present {
+            // Refused: the new session it asked for isn't kept (its next connection finds
+            // none, and forgets what the store still has of the one before).
+            let mut st = self.0.state.lock_ok();
+            if st.live.get(&client_id).is_some_and(|l| l.conn == conn)
+                && let Some(s) = st.sessions.get_mut(&client_id)
+            {
+                s.expiry_s = 0;
+            }
+        }
+        // (A kept session whose client was refused stays as it was.)
+        if !self.end_session(&client_id, conn, keep_while_on && saved, expiry_s) {
             // Taken over: the new connection owns the session.
             return result.map(|_| ());
         }
-        self.save_session(&client_id, false)?;
-        result.map(|_| ())
+        let left = self.save_session(&client_id, false);
+        let result = result.map(|_| ());
+        // (Not saved: logged there, once an outage.)
+        if persistent {
+            left?;
+        }
+        result
     }
 
     /// The client's login checked (none needed when `open`): refused when it fails.
@@ -197,6 +246,7 @@ impl Broker {
         user: &Option<String>,
         expiry_s: u32,
     ) -> Option<(bool, bool)> {
+        self.0.unstored.lock_ok().forget_will(client_id);
         let mut st = self.0.state.lock_ok();
         // Another login's session (live or kept): refused, not taken over. A session
         // made without a login (the loopback endpoint) is the open clients' alone: a
@@ -217,10 +267,13 @@ impl Broker {
         ) {
             let _ = old.tx.send(Out::Kick);
         }
-        let present = !clean_start && st.sessions.contains_key(client_id);
+        let present = !clean_start && st.sessions.get(client_id).is_some_and(|s| !s.fresh);
         if !present {
-            st.sessions
-                .insert(client_id.to_owned(), SessionRec::default());
+            let new = SessionRec {
+                fresh: true,
+                ..Default::default()
+            };
+            st.sessions.insert(client_id.to_owned(), new);
         }
         let s = st.sessions.get_mut(client_id).unwrap();
         // A kept session taken up again with no expiry: what was kept for it is
@@ -322,7 +375,7 @@ impl Broker {
     ) {
         if let Some(w) = will.filter(|_| !matches!(result, Ok(true))) {
             let topic = String::from_utf8_lossy(&w.topic).into_owned();
-            if mb::valid_topic(&topic) && !self.0.role.reserves(&topic) {
+            if self.client_may_publish(&topic) {
                 let m = Msg::new(&topic, w.message.clone(), (w.qos as u8).min(1), w.retain);
                 // On a Node's local broker the will goes up the link as any publish does
                 // (it reached local subscribers only). Not on the site's:
@@ -330,7 +383,8 @@ impl Broker {
                 if self.0.role == Role::Local {
                     let _ = self.hook(&m);
                 }
-                let _ = self.route(&m, Some(client_id), false);
+                // (Nobody sends it again.)
+                let _ = self.route(&m, Some(client_id), Take::Once);
             }
         }
     }
@@ -357,8 +411,8 @@ impl Broker {
     }
 }
 
-/// The client id checked: refused when none is given for a session to keep, or with a
-/// NUL in it.
+/// The client id checked: refused when none is given for a session to keep, with a NUL in
+/// it, or when it is too long.
 async fn check_client_id<W: AsyncWrite + Unpin>(
     wr: &mut W,
     v4: bool,
@@ -378,7 +432,9 @@ async fn check_client_id<W: AsyncWrite + Unpin>(
         return Err(err("refused: no client id for a persistent session"));
     }
     // A NUL in the id would let its stored queue's key range ([`queue_key`]: id, 0,
-    // sequence) take in another client's; MQTT strings may not hold one anyway.
+    // sequence) take in another client's; MQTT strings may not hold one anyway. One too
+    // long for a key had its session saved and none of its messages: each it was to get
+    // was stored for nobody.
     if !client_id_ok(client_id) {
         let _ = write_packet(
             wr,
@@ -386,7 +442,9 @@ async fn check_client_id<W: AsyncWrite + Unpin>(
             &refused(ConnectReturnCode::ClientIdentifierNotValid),
         )
         .await;
-        return Err(err("refused: a NUL in the client id"));
+        return Err(err(format!(
+            "refused: a NUL in the client id, or more than {CLIENT_ID_MOST} bytes"
+        )));
     }
     Ok(())
 }
@@ -474,6 +532,9 @@ struct Conn<'c> {
     sent_upto: u64,
     /// QoS 1 messages (not stored) waiting for room in the client's window.
     waiting: VecDeque<Msg>,
+    /// Stored messages acknowledged, or skipped, and still in the stored queue: taken out
+    /// before anything more is waited for ([`Broker::forget_done`]).
+    done_with: Vec<u64>,
 }
 
 impl Conn<'_> {
@@ -522,7 +583,7 @@ impl Broker {
             Ok(m) => m,
             Err(e) => return Some(Err(e)),
         };
-        let allowed = mb::valid_topic(&m.topic) && !self.0.role.reserves(&m.topic);
+        let allowed = self.client_may_publish(&m.topic);
         let resent = allowed
             && p.qos == QoS::AtLeastOnce
             && self
@@ -537,10 +598,14 @@ impl Broker {
         } else {
             // Stored first, then handed to the program: a message not stored is sent again
             // by the client, and would have been acted on twice.
-            let routed = self.route(&m, Some(c.client_id), false).is_ok();
+            let routed = self.route(&m, Some(c.client_id), Take::Whole);
+            let full = routed.as_ref().is_err_and(is_retained_full);
+            let too_long = routed.as_ref().is_err_and(|e| code_of(e) == Code::TooLarge);
+            let routed = routed.is_ok();
             let kept = if routed { self.hook(&m) } else { None };
-            // A command (or a local message going up) acked once it is kept; not kept (or
-            // not in 10 s): an error, and a resend isn't taken as a copy.
+            // A command (or a message going down to a machine, or a local one going up)
+            // acked once it is kept; not kept (or not in 10 s): an error, and a resend isn't
+            // taken as a copy.
             let kept = match kept {
                 Some(rx) => tokio::time::timeout(Duration::from_secs(10), rx)
                     .await
@@ -552,6 +617,10 @@ impl Broker {
                     self.0.state.lock_ok().taken(c.client_id, p.pkid, &m);
                 }
                 PubAckReason::Success
+            } else if full {
+                PubAckReason::QuotaExceeded
+            } else if too_long {
+                PubAckReason::TopicNameInvalid
             } else {
                 PubAckReason::UnspecifiedError
             }
@@ -561,7 +630,8 @@ impl Broker {
         // unacknowledged, so the client sends it again. No will: the
         // client hasn't gone. A topic the client may not publish to is still acknowledged
         // (MQTT-3.3.5-2 allows either): it is refused every time, so closing would have
-        // the client reconnect and resend it for ever.
+        // the client reconnect and resend it for ever. One past the retained messages'
+        // limit, or with a topic too long to retain, the same way (the log says it).
         if p.qos == QoS::AtLeastOnce && c.v4 && reason == PubAckReason::UnspecifiedError {
             return Some(Ok(true));
         }
@@ -593,7 +663,7 @@ impl Broker {
     ) -> End {
         let mut codes = Vec::new();
         let mut send_retained = Vec::new();
-        let mut before = Vec::new();
+        let before;
         let mut gone = false;
         'mine: {
             let mut st = self.0.state.lock_ok();
@@ -601,12 +671,11 @@ impl Broker {
             // gone with it), not changed nor made again from here.
             if !st.live.get(c.client_id).is_some_and(|l| l.conn == c.conn) {
                 gone = true;
+                before = Vec::new();
                 break 'mine;
             }
             let sess = st.sessions.entry(c.client_id.to_owned()).or_default();
-            if c.persistent {
-                before = sess.subs.clone();
-            }
+            before = sess.subs.clone();
             for f in &s.filters {
                 if !mb::valid_filter(&f.path) {
                     codes.push(SubscribeReasonCode::TopicFilterInvalid);
@@ -647,11 +716,29 @@ impl Broker {
         if gone {
             return taken_over(c.v4, wr).await;
         }
-        let refused = self.save_session(c.client_id, false).is_err() && c.persistent;
+        // Each filter's retained messages once a packet, read before it is acknowledged (one
+        // told that it has them all would wait for the rest for good), counted as any
+        // delivery is: past MAX_BEHIND the client is too far behind (one SUBSCRIBE naming
+        // `#` a thousand times copied the whole retained store a thousand times).
+        let unsaved = self.save_session(c.client_id, false).is_err() && c.persistent;
+        let read = match unsaved {
+            true => Ok((Vec::new(), false)),
+            false => self.retained_for(send_retained),
+        };
+        let unread = read.is_err();
+        let refused = unsaved || unread;
         if refused {
             // As it was before, so that what the client is told is so.
             if !self.put_subs_back(c, before) {
                 return taken_over(c.v4, wr).await;
+            }
+            if unread {
+                let _ = self.save_session(c.client_id, false);
+                // (A 3.1.1 client may take a refused filter as final: it connects and asks
+                // again instead. No will: it hasn't gone.)
+                if c.v4 {
+                    return Some(Ok(true));
+                }
             }
             for code in &mut codes {
                 if matches!(code, SubscribeReasonCode::Success(_)) {
@@ -675,25 +762,14 @@ impl Broker {
         if refused {
             return None;
         }
-        // Each filter's retained messages once a packet, counted as any delivery is: past
-        // MAX_BEHIND the client is too far behind (one SUBSCRIBE naming `#` a thousand
-        // times copied the whole retained store a thousand times).
-        let mut seen = std::collections::BTreeSet::new();
-        let mut behind = false;
-        'filters: for (filter, qos) in send_retained {
-            if !seen.insert(filter.clone()) {
-                continue;
+        let (retained, mut behind) = read.unwrap_or_default();
+        for m in retained {
+            let n = m.cost();
+            if c.queued.fetch_add(n, Relaxed) + n > MAX_BEHIND {
+                behind = true;
+                break;
             }
-            for mut m in self.retained(&filter, MAX_BEHIND) {
-                m.qos = m.qos.min(qos);
-                m.retain = true;
-                let n = m.cost();
-                if c.queued.fetch_add(n, Relaxed) + n > MAX_BEHIND {
-                    behind = true;
-                    break 'filters;
-                }
-                let _ = c.tx.send(Out::Deliver(m));
-            }
+            let _ = c.tx.send(Out::Deliver(m));
         }
         if behind {
             let _ = write_packet(wr, c.v4, &disconnect(DisconnectReasonCode::QuotaExceeded)).await;
@@ -701,6 +777,29 @@ impl Broker {
         }
         let _ = self.0.hooks.send(Hook::Subscribed);
         None
+    }
+
+    /// The retained messages of `filters` (each with its subscription's QoS), and whether
+    /// there are more than a client may be behind (read no further then).
+    fn retained_for(&self, filters: Vec<(String, u8)>) -> io::Result<(Vec<Msg>, bool)> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        let mut cost = 0usize;
+        for (filter, qos) in filters {
+            if !seen.insert(filter.clone()) {
+                continue;
+            }
+            for mut m in self.retained(&filter, MAX_BEHIND.saturating_sub(cost))? {
+                m.qos = m.qos.min(qos);
+                m.retain = true;
+                cost += m.cost();
+                out.push(m);
+            }
+            if cost > MAX_BEHIND {
+                return Ok((out, true));
+            }
+        }
+        Ok((out, false))
     }
 
     /// The connection's session given `subs` again. `false`: taken over meanwhile, left
@@ -765,8 +864,15 @@ impl Broker {
         None
     }
 
-    /// A PUBACK from the client: its message done (unqueued when stored), then the held
-    /// ones sent as the window allows, and the stored queue asked for more.
+    /// Takes the stored messages the connection is done with out of the queue. One that
+    /// can't be is sent again to the client's next connection.
+    fn forget_done(&self, c: &mut Conn<'_>) {
+        let _ = self.unqueue(c.client_id, c.conn, &c.done_with);
+        c.done_with.clear();
+    }
+
+    /// A PUBACK from the client: its message done (when stored, to be unqueued), then the
+    /// held ones sent as the window allows, and the stored queue asked for more.
     async fn on_puback<W: AsyncWrite + Unpin>(
         &self,
         c: &mut Conn<'_>,
@@ -776,7 +882,7 @@ impl Broker {
         if let Some(seq) = c.inflight.remove(&pkid)
             && seq > 0
         {
-            let _ = self.unqueue(c.client_id, seq);
+            c.done_with.push(seq);
         }
         // The held ones first, in order, as the window allows (sent here: through the
         // channel, newer messages already in it would go before them).
@@ -808,9 +914,16 @@ impl Broker {
         // time.)
         if let Some(e) = d.properties.and_then(|p| p.session_expiry_interval)
             && c.persistent
-            && let Some(s) = self.0.state.lock_ok().sessions.get_mut(c.client_id)
         {
-            s.expiry_s = e.min(MAX_SESSION_EXPIRY);
+            let mut st = self.0.state.lock_ok();
+            // (Taken over, its kick not read yet: the session is the new connection's. A
+            // client back before its old connection's DISCONNECT was read had its session
+            // end with the new one, and lost what waited in it.)
+            if st.live.get(c.client_id).is_some_and(|l| l.conn == c.conn)
+                && let Some(s) = st.sessions.get_mut(c.client_id)
+            {
+                s.expiry_s = e.min(MAX_SESSION_EXPIRY);
+            }
         }
         normal
     }
@@ -835,9 +948,10 @@ impl Broker {
             for (seq, m) in batch {
                 c.sent_upto = seq;
                 if m.expired() || c.too_large(&m) {
-                    let _ = self.unqueue(c.client_id, seq);
+                    c.done_with.push(seq);
                     continue;
                 }
+                self.forget_done(c);
                 let id = take_pkid(&mut c.next_pkid, &c.inflight);
                 c.inflight.insert(id, seq);
                 let p = Packet::Publish(m.to_publish(id, false));
@@ -845,6 +959,7 @@ impl Broker {
                     return Some(Err(e));
                 }
             }
+            self.forget_done(c);
             if at_end {
                 return None;
             }
@@ -888,9 +1003,10 @@ async fn deliver<W: AsyncWrite + Unpin>(c: &mut Conn<'_>, wr: &mut W, m: Msg) ->
     None
 }
 
-/// Whether a client id may be used: no NUL in it (it ends the id in a queue key).
+/// Whether a client id may be used: no NUL in it (it ends the id in a queue key), and no
+/// longer than a queue key takes.
 pub(super) fn client_id_ok(id: &str) -> bool {
-    !id.contains('\0')
+    !id.contains('\0') && id.len() <= CLIENT_ID_MOST
 }
 
 /// Whether a client logged in as `user` (`None`: an open client) may take a session

@@ -133,7 +133,16 @@ impl ApplicationHandler<Wake> for App {
             }
             Wake::Quit => el.exit(),
             Wake::Command(c) => self.on_command(*c),
-            Wake::Tick => self.commands_tick(),
+            Wake::Tick => {
+                self.commands_tick();
+                // A draw that failed tried again (a still asks for no other).
+                if self.draw_errors.owed()
+                    && let Some(w) = &self.window
+                {
+                    w.request_redraw();
+                }
+            }
+            Wake::Node(n) => self.node_there(*n),
             // (Only a screen driven directly reads its refreshes.)
             Wake::Refresh => {}
         }
@@ -214,8 +223,25 @@ impl ApplicationHandler<Wake> for App {
                     if let Some(p) = p {
                         r.upload(&p);
                     }
-                    let drawn = r.draw();
+                    let mut drawn = r.draw();
+                    // (A minimised window's surface is outdated each time: not the GPU.)
+                    if let Err(e) = &mut drawn
+                        && self
+                            .window
+                            .as_ref()
+                            .is_some_and(|w| w.is_minimized() == Some(true))
+                    {
+                        e.unseen = true;
+                    }
                     self.draw_errors.drawn(&drawn, std::time::Instant::now());
+                    // Nothing drawn for long: ends, for whoever runs it to start a new one
+                    // (black, and said to be playing, for good otherwise).
+                    if let Err(e) = drawn
+                        && self.draw_errors.give_up()
+                    {
+                        self.failed = Some(e.why);
+                        el.exit();
+                    }
                 }
             }
             _ => {}

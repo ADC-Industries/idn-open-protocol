@@ -166,7 +166,7 @@ mod share {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
     use std::sync::{Mutex, OnceLock};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// The server: its id (part of every region's name) and the items it hands out, each
     /// with whether the trusted group's other accounts may have it.
@@ -304,35 +304,65 @@ mod share {
         SocketAddr::from_abstract_name(format!("idn-shm-{id}").as_bytes())
     }
 
-    /// This process's server, started on first use.
+    /// This process's server, started on first use; when it couldn't be, tried again at
+    /// most once a second (a caller may ask for each picture). (The first failure, out of
+    /// descriptors for a moment, stayed for the life of the process.)
     pub(super) fn server() -> io::Result<&'static Server> {
-        static S: OnceLock<Result<&'static Server, String>> = OnceLock::new();
-        S.get_or_init(|| {
-            let id = super::fresh_name("s").trim_start_matches("s-").to_owned();
-            let l = UnixListener::bind_addr(&address(&id).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-            let server: &'static Server = Box::leak(Box::new(Server {
-                id,
-                items: Mutex::new(HashMap::new()),
-            }));
-            std::thread::Builder::new()
-                .name("idn-shm-share".into())
-                .spawn(move || {
-                    for c in l.incoming() {
-                        match c {
-                            Ok(c) => {
-                                let _ = serve(server, c);
-                            }
-                            // (Out of descriptors: no busy spin.)
-                            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        static S: OnceLock<&'static Server> = OnceLock::new();
+        static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+        if let Some(s) = S.get() {
+            return Ok(s);
+        }
+        let mut failed = FAILED.lock_ok();
+        // (Started by another thread while this one waited.)
+        if let Some(s) = S.get() {
+            return Ok(s);
+        }
+        if let Some((at, why)) = &*failed
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return Err(io::Error::other(why.clone()));
+        }
+        match start_server() {
+            Ok(s) => {
+                *failed = None;
+                Ok(S.get_or_init(|| s))
+            }
+            Err(e) => {
+                *failed = Some((Instant::now(), e.to_string()));
+                Err(e)
+            }
+        }
+    }
+
+    /// The server's socket and thread.
+    fn start_server() -> io::Result<&'static Server> {
+        let id = super::fresh_name("s").trim_start_matches("s-").to_owned();
+        let l = UnixListener::bind_addr(&address(&id)?)?;
+        // (The thread first: kept for the life of the process only once it runs.)
+        let (tx, rx) = std::sync::mpsc::channel::<&'static Server>();
+        std::thread::Builder::new()
+            .name("idn-shm-share".into())
+            .spawn(move || {
+                let Ok(server) = rx.recv() else {
+                    return;
+                };
+                for c in l.incoming() {
+                    match c {
+                        Ok(c) => {
+                            let _ = serve(server, c);
                         }
+                        // (Out of descriptors: no busy spin.)
+                        Err(_) => std::thread::sleep(Duration::from_millis(100)),
                     }
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(server)
-        })
-        .clone()
-        .map_err(io::Error::other)
+                }
+            })?;
+        let server: &'static Server = Box::leak(Box::new(Server {
+            id,
+            items: Mutex::new(HashMap::new()),
+        }));
+        let _ = tx.send(server);
+        Ok(server)
     }
 
     impl Server {

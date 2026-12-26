@@ -8,7 +8,9 @@
 //! is, after what was held.
 
 use super::MediaFrame;
+use crate::frame::TIMECODE_SYNTHESIZE;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The least a packet of sound holds on Wi-Fi or through a tunnel, ms.
 pub(super) const SLOW_PATH_MS: u32 = 5;
@@ -17,7 +19,13 @@ pub(super) const SLOW_PATH_MS: u32 = 5;
 #[derive(Default)]
 pub(super) struct Bundle {
     held: Option<MediaFrame>,
+    /// How long the block last joined to it plays: the next is due about then.
+    block: Duration,
 }
+
+/// Held sound waits at least this long for its next block (a source's blocks come a few
+/// ms unevenly).
+const WAIT_LEAST: Duration = Duration::from_millis(10);
 
 /// A frame carrying sound and nothing else (what can be joined).
 fn sound_only(f: &MediaFrame) -> bool {
@@ -50,8 +58,12 @@ fn clock_tag_only(m: &str) -> bool {
 }
 
 /// Whether `t` is where `n` samples at `rate` from `start` end, within two samples (all
-/// in 100 ns units).
+/// in 100 ns units). Never by a time the application left out (`TIMECODE_SYNTHESIZE`, on
+/// every block alike: any two followed on, a gap between them or not).
 fn ends_at(start: i64, n: usize, rate: u32, t: i64) -> bool {
+    if start == TIMECODE_SYNTHESIZE || t == TIMECODE_SYNTHESIZE {
+        return false;
+    }
     let rate = i64::from(rate.max(1));
     let end = start.saturating_add(n as i64 * 10_000_000 / rate);
     t.abs_diff(end) <= (2 * 10_000_000 / rate) as u64
@@ -81,6 +93,15 @@ impl Bundle {
     /// What is held, to send now (the source went quiet: held sound isn't kept waiting).
     pub(super) fn flush(&mut self) -> Option<Arc<MediaFrame>> {
         self.held.take().map(Arc::new)
+    }
+
+    /// How long the next block is waited for before what is held goes on its own
+    /// ([`flush`](Self::flush)): two blocks' time; none held, `None`. (The last sound
+    /// before a pause waited 200 ms, and came too late to play.)
+    pub(super) fn wait(&self) -> Option<Duration> {
+        self.held
+            .is_some()
+            .then(|| (self.block * 2).max(WAIT_LEAST))
     }
 
     /// The frames to send now for `f`, in order (none while sound is being held):
@@ -125,6 +146,7 @@ impl Bundle {
                 self.held = Some(copy_of(&f));
             }
         }
+        self.block = super::queue::sound_len(&f);
         let enough = self.held.as_ref().is_some_and(|h| {
             h.audio[0].len() as u64 * 1000 >= u64::from(min_ms) * u64::from(h.sample_rate.max(1))
         });
@@ -186,6 +208,37 @@ mod tests {
         let mut coded = copy_of(&sound(32, 0));
         coded.content_id = Some(7);
         assert_eq!(b.take(Arc::new(coded), SLOW_PATH_MS).len(), 1);
+    }
+
+    /// Blocks whose timecodes were left to the library are joined by their timestamps
+    /// alone: a gap isn't closed up.
+    #[test]
+    fn blocks_without_a_timecode_are_not_joined_across_a_gap() {
+        let block = |ts: i64| {
+            let mut f = copy_of(&sound(32, ts));
+            f.timecode = TIMECODE_SYNTHESIZE;
+            Arc::new(f)
+        };
+        let mut b = Bundle::default();
+        assert!(b.take(block(0), SLOW_PATH_MS).is_empty());
+        assert!(b.take(block(6667), SLOW_PATH_MS).is_empty(), "follows on");
+        let out = b.take(block(1_000_000), SLOW_PATH_MS);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].audio[0].len(), 64);
+    }
+
+    /// What is held waits about two blocks for the next, not a fifth of a second.
+    #[test]
+    fn held_sound_waits_for_its_next_block_only() {
+        let mut b = Bundle::default();
+        assert_eq!(b.wait(), None);
+        b.take(sound(32, 0), 40);
+        assert_eq!(b.wait(), Some(WAIT_LEAST));
+        b.flush();
+        b.take(sound(960, 0), 40);
+        assert_eq!(b.wait(), Some(Duration::from_millis(40)));
+        b.flush();
+        assert_eq!(b.wait(), None);
     }
 
     #[test]

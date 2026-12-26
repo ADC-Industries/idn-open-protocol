@@ -108,6 +108,41 @@ pub struct ClientHello {
     pub tps: Option<Vec<u8>>,
 }
 
+/// The extensions of a hello (`u16 type, u16 length, data`, one after the other); `None`,
+/// the last, where one is cut short.
+pub(super) fn extensions(mut b: &[u8]) -> impl Iterator<Item = Option<(u16, &[u8])>> {
+    std::iter::from_fn(move || {
+        if b.is_empty() {
+            return None;
+        }
+        let Some((t, d, rest)) = first_extension(b) else {
+            b = &[];
+            return Some(None);
+        };
+        b = rest;
+        Some(Some((t, d)))
+    })
+}
+
+/// The first extension of `b`: its type, its data, and what follows it.
+fn first_extension(b: &[u8]) -> Option<(u16, &[u8], &[u8])> {
+    let h = b.get(..4)?;
+    let end = 4 + u16::from_be_bytes([h[2], h[3]]) as usize;
+    let d = b.get(4..end)?;
+    Some((u16::from_be_bytes([h[0], h[1]]), d, &b[end..]))
+}
+
+/// The protocols in an ALPN extension's data; `None`: one is cut short.
+pub(super) fn alpn_list(d: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut list = Vec::new();
+    let mut l = d.get(2..).unwrap_or_default();
+    while let Some((&n, rest)) = l.split_first() {
+        list.push(rest.get(..n as usize)?.to_vec());
+        l = &rest[n as usize..];
+    }
+    Some(list)
+}
+
 pub fn parse_client_hello(body: &[u8]) -> Result<ClientHello, WireError> {
     let bad = WireError::BadPacket;
     let mut p = body;
@@ -127,20 +162,14 @@ pub fn parse_client_hello(body: &[u8]) -> Result<ClientHello, WireError> {
     let cm = take(1)?[0] as usize;
     take(cm)?;
     let el = u16::from_be_bytes(take(2)?.try_into().unwrap()) as usize;
-    let mut exts = take(el)?;
+    let exts = take(el)?;
     let mut hello = ClientHello {
         server_name: None,
         alpn: Vec::new(),
         tps: None,
     };
-    while !exts.is_empty() {
-        if exts.len() < 4 {
-            return Err(bad);
-        }
-        let t = u16::from_be_bytes([exts[0], exts[1]]);
-        let l = u16::from_be_bytes([exts[2], exts[3]]) as usize;
-        let d = exts.get(4..4 + l).ok_or(bad)?;
-        exts = &exts[4 + l..];
+    for ext in extensions(exts) {
+        let (t, d) = ext.ok_or(bad)?;
         match t {
             EXT_SERVER_NAME if d.len() >= 5 => {
                 let nl = u16::from_be_bytes([d[3], d[4]]) as usize;
@@ -148,14 +177,7 @@ pub fn parse_client_hello(body: &[u8]) -> Result<ClientHello, WireError> {
                     .get(5..5 + nl)
                     .map(|n| String::from_utf8_lossy(n).into_owned());
             }
-            EXT_ALPN if d.len() >= 2 => {
-                let mut l = &d[2..];
-                while let Some((&n, rest)) = l.split_first() {
-                    let n = n as usize;
-                    hello.alpn.push(rest.get(..n).ok_or(bad)?.to_vec());
-                    l = &rest[n..];
-                }
-            }
+            EXT_ALPN => hello.alpn.extend(alpn_list(d).ok_or(bad)?),
             EXT_TRANSPORT_PARAMS => hello.tps = Some(d.to_vec()),
             _ => {}
         }
@@ -166,6 +188,20 @@ pub fn parse_client_hello(body: &[u8]) -> Result<ClientHello, WireError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An extension or a protocol cut short is said, and nothing after it is read.
+    #[test]
+    fn extensions_cut_short_are_an_error() {
+        let whole = [0, 16, 0, 5, 0, 3, 2, b'h', b'3', 0, 9, 0, 0];
+        let got: Vec<_> = extensions(&whole).collect();
+        assert_eq!(got, [Some((16, &whole[4..9])), Some((9, &[][..]))]);
+        assert_eq!(alpn_list(&whole[4..9]), Some(vec![b"h3".to_vec()]));
+        assert_eq!(alpn_list(&whole[4..8]), None);
+        assert_eq!(alpn_list(&[0]), Some(Vec::new()));
+        for cut in [1, 3, 8, 10, 12] {
+            assert_eq!(extensions(&whole[..cut]).last(), Some(None), "at {cut}");
+        }
+    }
 
     #[test]
     fn client_hello_roundtrip() {

@@ -51,7 +51,7 @@ impl InSite {
         use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig};
         let authority = Authority::open(AuthorityConfig {
             state_dir: dir.join("authority"),
-            passphrase: Some("choir".into()),
+            passphrase: Some("choir passphrase".into()),
         })
         .unwrap();
         let ds = authority.discovery_server(0).unwrap();
@@ -60,7 +60,7 @@ impl InSite {
             state_dir: dir.join("machine"),
             name: "DESK (App)".into(),
             role: DeviceRole::App,
-            passphrase: Some("choir".into()),
+            passphrase: Some("choir passphrase".into()),
         })
         .unwrap();
         wait_for(
@@ -197,7 +197,12 @@ impl Desk {
                     None => web::Who::local(&r),
                 };
                 match (r.method.as_str(), r.path.as_str()) {
-                    ("GET", "/api/v1/iem") => Response::json(c.iem_description().to_string()),
+                    ("GET", "/api/v1/iem") => {
+                        match c.iem_join(&who, r.param("client").unwrap_or_default()) {
+                            Ok(d) => Response::json(d.to_string()),
+                            Err(e) => Response::json_err("403 Forbidden", &e),
+                        }
+                    }
                     ("GET", "/api/v1/events") => {
                         let c = c.clone();
                         Response::websocket(&r, move |ws| c.events_as(ws, who))
@@ -578,7 +583,7 @@ fn the_site_ca_pinned() {
     );
     let ca = d.in_site.as_ref().unwrap().ca.clone();
     let rx = Receiver::connect(Config {
-        trust: Some(Trust::Certificate(ca)),
+        trust: Some(Trust::Certificate(ca.clone())),
         ..d.config()
     })
     .unwrap();
@@ -591,6 +596,20 @@ fn the_site_ca_pinned() {
     );
     drop(p);
     drop(rx);
+    // The desk's machine by its fingerprint as well; another machine of the site isn't it.
+    let fp = d.in_site.as_ref().unwrap()._member.fingerprint();
+    let of = |machine: String| {
+        Receiver::connect(Config {
+            trust: Some(Trust::Certificate(ca.clone())),
+            machine: Some(machine),
+            ..d.config()
+        })
+    };
+    assert!(of(fp).unwrap().status().session);
+    let e = of("00".repeat(32)).err().unwrap();
+    assert!(matches!(e, Error::Tls(_)), "{e:?}");
+    let e = of("00".into()).err().unwrap();
+    assert!(matches!(e, Error::Config(_)), "{e:?}");
     let (own, _) = d.cert.clone().unwrap();
     let e = Receiver::connect(Config {
         trust: Some(Trust::Certificate(own)),
@@ -1241,6 +1260,38 @@ fn the_c_abi() {
                 .unwrap()
                 .is_empty()
         );
+        // The other setters, each its own control: the desk has what was set.
+        let of = |ch: &str, key: &str| d.mix()["channels"][ch][key].clone();
+        assert_eq!(idn_iem_set_pan(h, 2, 0.25), IDN_IEM_OK);
+        assert_eq!(idn_iem_set_solo(h, 2, 1), IDN_IEM_OK);
+        wait_for("the pan and the solo", Duration::from_secs(3), || {
+            of("2", "pan") == 0.25 && of("2", "solo") == true
+        });
+        assert_eq!(of("2", "mute"), false);
+        assert_eq!(idn_iem_set_in_mix(h, 2, 0), IDN_IEM_OK);
+        wait_for("channel 2 out of the mix", Duration::from_secs(3), || {
+            d.mix()["channels"]["2"].is_null()
+        });
+        // The mixes it may play, one picked, and one that isn't there.
+        let mixes = take(idn_iem_mixes_json(h));
+        assert_eq!(mixes, json!([{"id": "drums", "name": "Drums"}]));
+        let (drums, none) = (c"drums", c"none");
+        assert_eq!(idn_iem_set_mix(h, drums.as_ptr()), IDN_IEM_OK);
+        assert_eq!(idn_iem_set_mix(h, none.as_ptr()), IDN_IEM_NO_MIX);
+        assert_eq!(idn_iem_set_mix(h, std::ptr::null()), IDN_IEM_BAD_ARGUMENT);
+        assert_eq!(take(idn_iem_mix_json(h))["id"], "drums");
+        // A token (this desk asks for none): signed in again with it.
+        assert_eq!(idn_iem_set_token(h, std::ptr::null()), IDN_IEM_BAD_ARGUMENT);
+        assert_eq!(idn_iem_set_token(h, c"".as_ptr()), IDN_IEM_OK);
+        wait_for("the session again", Duration::from_secs(5), || {
+            take(idn_iem_status_json(h))["session"] == true
+        });
+        // Built without a sound output of its own: said.
+        if !cfg!(feature = "play") {
+            let r = idn_iem_play_start(h, std::ptr::null());
+            assert_eq!(r, IDN_IEM_UNSUPPORTED);
+        }
+        assert_eq!(idn_iem_play_stop(h), IDN_IEM_OK);
         idn_iem_free(h);
         // Refused: no desk there.
         let none = UdpSocket::bind("127.0.0.1:0")

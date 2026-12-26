@@ -182,7 +182,8 @@ impl Library {
 
     /// The library's size, its disk's free and total bytes, the trash's days, the preview
     /// copies' settings: `{"library_bytes", "free_bytes", "total_bytes", "items", "trash",
-    /// "trash_days", "keep_free", "previews": {"on", "height", "kbps"}}`.
+    /// "trash_days", "keep_free", "previews": {"on", "height", "kbps"},
+    /// "backup_switcher_recordings"}`.
     pub fn space(&self) -> io::Result<Value> {
         self.ask_json(kinds::SPACE, b"{}")
     }
@@ -264,11 +265,21 @@ impl Library {
         self.ask_admin(kinds::SETTINGS, json!({ "previews": p }))
     }
 
-    /// The site token this library's changes to its folders and settings carry
-    /// ([`add_root`](Self::add_root), [`remove_root`](Self::remove_root),
-    /// [`set_trash_days`](Self::set_trash_days), [`set_previews`](Self::set_previews)): one
-    /// for the IDN Node engine (`node`) with `control`, which the Site Manager gives a signed-in administrator (`POST
-    /// /api/v1/token`). `None` takes it away. Everything else needs none.
+    /// Whether recordings a video switcher made (the videos under `Recordings/`) are in the
+    /// library's cloud backup, as every other item is (default on). Needs an
+    /// administrator's token ([`set_admin_token`](Self::set_admin_token)).
+    pub fn set_backup_switcher_recordings(&self, on: bool) -> io::Result<()> {
+        self.ask_admin(kinds::SETTINGS, json!({"backup_switcher_recordings": on}))
+    }
+
+    /// The site token every request to this library carries, by which it knows who asks: one
+    /// for the IDN Node engine (`node`), which the Site Manager gives who is signed in (`POST
+    /// /api/v1/token`). With `control` that is an administrator, who alone changes the
+    /// folders and settings ([`add_root`](Self::add_root), [`remove_root`](Self::remove_root),
+    /// [`set_trash_days`](Self::set_trash_days), [`set_previews`](Self::set_previews)); with
+    /// `read` a viewer, to whom every change is refused but of the sets that name it in their
+    /// `edit` rights. `None` takes it away: without one an operator asks, for whom all but the
+    /// folders and settings works.
     pub fn set_admin_token(&self, token: Option<&str>) {
         *self.admin_token.lock_ok() = token.map(str::to_owned);
     }
@@ -283,7 +294,10 @@ impl Library {
     }
 
     /// Asks the library's machine to download `url` (a preset, `1080p`, or a format id:
-    /// IDN Data's choices, idn-data.md §D.6) into `folder` of the library: its job.
+    /// IDN Data's choices, idn-data.md §D.6) into `folder` of the library: its job
+    /// ([`job`](Self::job)). Only an IDN Node's library downloads: one a program serves itself
+    /// refuses with [`server::NO_DOWNLOADS`]. A download asked so can't be cancelled from
+    /// here; IDN Data's own list on that machine cancels it.
     pub fn download(&self, url: &str, choice: &str, title: &str, folder: &str) -> io::Result<u64> {
         let v = self.ask_json(
             kinds::DOWNLOAD,

@@ -26,6 +26,7 @@
 
 mod sign;
 
+use idn_common::backoff::Backoff;
 use idn_common::epoch::rfc3339;
 use idn_web::httpc::{self, Answer, Ask, Kept, Opened, STEP};
 use std::fmt;
@@ -33,7 +34,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Where a store is and how it is signed in to.
 #[derive(Clone)]
@@ -57,6 +59,38 @@ pub struct Settings {
     /// The size of a part when a file is sent in parts, in MiB (5 at least, a store's
     /// rule; at most 64).
     pub part_mb: u32,
+    /// What one listing is held to.
+    pub listing: ListMost,
+}
+
+/// The most one listing takes in ([`Settings::listing`]): a store is asked for page after
+/// page for as long as it says there are more, and one that says so for ever held the caller,
+/// or filled its memory. Past any of them the listing is an error, never a short list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListMost {
+    /// Objects (or folders, uploads, parts).
+    pub entries: u64,
+    /// The bytes of their names.
+    pub name_bytes: u64,
+    /// Pages.
+    pub pages: u32,
+    /// Pages with nothing in them, one after the other (some stores give a few, for objects
+    /// that were deleted).
+    pub empty_pages: u32,
+    /// How long it may take in all, what the caller does with each entry included.
+    pub time: Duration,
+}
+
+impl Default for ListMost {
+    fn default() -> ListMost {
+        ListMost {
+            entries: 2_000_000,
+            name_bytes: 256 << 20,
+            pages: 20_000,
+            empty_pages: 50,
+            time: Duration::from_secs(2 * 3600),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -71,6 +105,7 @@ impl Default for Settings {
             ca: None,
             timeout: Duration::from_secs(60),
             part_mb: 8,
+            listing: ListMost::default(),
         }
     }
 }
@@ -88,6 +123,7 @@ impl fmt::Debug for Settings {
             .field("ca", &self.ca)
             .field("timeout", &self.timeout)
             .field("part_mb", &self.part_mb)
+            .field("listing", &self.listing)
             .finish()
     }
 }
@@ -175,6 +211,76 @@ fn ctx(e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("object store: {e}"))
 }
 
+/// How often one part of a large object is sent, or copied, before the whole is given up.
+const PART_TRIES: u32 = 5;
+/// The wait before a part is sent again; each after it is twice as long, up to
+/// [`PART_WAIT_MOST`].
+const PART_WAIT: Duration = Duration::from_secs(1);
+const PART_WAIT_MOST: Duration = Duration::from_secs(16);
+
+/// Whether what failed with `e` may work a moment later as it is: the store is busy or
+/// failing, or the connection broke. Not what it refused, nor a stop.
+fn passing(e: &io::Error) -> bool {
+    const CODES: &[&str] = &[
+        "RequestTimeout",
+        "InternalError",
+        "SlowDown",
+        "ServiceUnavailable",
+    ];
+    if let Some(r) = refusal(e) {
+        return matches!(r.status, 408 | 429 | 500..)
+            || r.code.as_deref().is_some_and(|c| CODES.contains(&c));
+    }
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+/// The tries of one part. (One part that failed threw away all sent before it: a file of
+/// many hours never arrived over a line that broke now and then.)
+struct Tries {
+    left: u32,
+    waits: Backoff,
+}
+
+impl Tries {
+    fn new() -> Tries {
+        Tries {
+            left: PART_TRIES,
+            waits: Backoff::new(PART_WAIT, PART_WAIT_MOST),
+        }
+    }
+
+    /// After the failure `e`: waited until the next try, `go_on` asked meanwhile (its error
+    /// ends the wait and is returned), or `e` when there is to be none.
+    fn again(&mut self, e: io::Error, go_on: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        const STEP: Duration = Duration::from_millis(100);
+        self.left = self.left.saturating_sub(1);
+        if self.left == 0 || !passing(&e) {
+            return Err(e);
+        }
+        let end = Instant::now() + self.waits.next();
+        loop {
+            go_on()?;
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(STEP));
+        }
+    }
+}
+
 /// The metadata header an object's SHA-256 is noted in ([`Client::put_file_with_sum`]).
 const SUM_HEADER: &str = "x-amz-meta-sha256";
 
@@ -208,6 +314,57 @@ pub struct Client {
     tls: Option<Arc<rustls::ClientConfig>>,
     /// Its connections between requests.
     kept: Kept,
+    /// Set by whoever stops its listings ([`Client::stopped_by`]).
+    stop: Arc<AtomicBool>,
+}
+
+/// How far a listing of many pages is, held to a [`ListMost`].
+struct Listing<'a> {
+    client: &'a Client,
+    began: Instant,
+    pages: u32,
+    empty: u32,
+    entries: u64,
+    name_bytes: u64,
+}
+
+impl Listing<'_> {
+    /// Asked before each page: an error when the listing is to stop, or took too long.
+    fn go_on(&self) -> io::Result<()> {
+        go_on(!self.client.stop.load(Ordering::Relaxed), "listing")?;
+        if self.began.elapsed() > self.client.set.listing.time {
+            return Err(endless("it took too long"));
+        }
+        Ok(())
+    }
+
+    /// A page came, with `entries` whose names have `name_bytes`; `again`: it says the next
+    /// one begins where it began itself.
+    fn page(&mut self, entries: usize, name_bytes: usize, again: bool) -> io::Result<()> {
+        let most = &self.client.set.listing;
+        self.pages = self.pages.saturating_add(1);
+        self.empty = if entries == 0 { self.empty + 1 } else { 0 };
+        self.entries = self.entries.saturating_add(entries as u64);
+        self.name_bytes = self.name_bytes.saturating_add(name_bytes as u64);
+        if again {
+            return Err(endless("a page says the next one is itself"));
+        }
+        if self.empty > most.empty_pages {
+            return Err(endless("too many empty pages one after the other"));
+        }
+        if self.pages > most.pages
+            || self.entries > most.entries
+            || self.name_bytes > most.name_bytes
+        {
+            return Err(endless("it is longer than one listing may be"));
+        }
+        Ok(())
+    }
+}
+
+/// The error for a listing given up because of `why`.
+fn endless(why: &str) -> io::Error {
+    io::Error::other(format!("object store: the listing was given up: {why}"))
 }
 
 impl fmt::Debug for Client {
@@ -285,8 +442,28 @@ impl Client {
             root,
             tls,
             kept: Kept::default(),
+            stop: Arc::default(),
             set,
         })
+    }
+
+    /// Its listings of more than one page end once `stop` is set, asked before each page: an
+    /// error of kind `Interrupted`. (A caller is asked for each entry only: a store that gave
+    /// empty pages couldn't be stopped.)
+    pub fn stopped_by(mut self, stop: Arc<AtomicBool>) -> Client {
+        self.stop = stop;
+        self
+    }
+
+    fn listing(&self) -> Listing<'_> {
+        Listing {
+            client: self,
+            began: Instant::now(),
+            pages: 0,
+            empty: 0,
+            entries: 0,
+            name_bytes: 0,
+        }
     }
 
     /// The settings it was made with.
@@ -571,8 +748,8 @@ impl Client {
     /// (nothing passes through here), replacing what was at `to_key`; its type and
     /// metadata go with it. Up to 512 MiB in one request; a larger object in parts of
     /// 128 MiB (larger when that would need more than 10,000), withdrawn when
-    /// one fails, and each copied only while the source is still the object first
-    /// asked for. No object at `from_key`: an error of kind `NotFound`.
+    /// one fails (tried again a few times when the store is busy or the line broke), and each
+    /// copied only while the source is still the object first asked for. No object at `from_key`: an error of kind `NotFound`.
     pub fn copy(&self, from_key: &str, to_key: &str) -> io::Result<()> {
         self.copy_with(from_key, to_key, COPY_MAX, COPY_PART_MB, &mut || false)
     }
@@ -659,12 +836,7 @@ impl Client {
         let mut tags: Vec<String> = Vec::new();
         let mut start = 0u64;
         while start < head.size {
-            if stop() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "object store: the copy was stopped",
-                ));
-            }
+            go_on(!stop(), "copy")?;
             let end = (start + part).min(head.size) - 1;
             let range = format!("bytes={start}-{end}");
             let number = (tags.len() + 1).to_string();
@@ -676,8 +848,17 @@ impl Client {
             if !head.etag.is_empty() {
                 extra.push(("x-amz-copy-source-if-match", quoted.as_str()));
             }
-            let a = Self::ok(self.send("PUT", to_key, &q, &extra, Some(&[]), 1 << 20)?)?;
-            Self::no_error_in(&a)?;
+            let mut tries = Tries::new();
+            let a = loop {
+                let copied = self
+                    .send("PUT", to_key, &q, &extra, Some(&[]), 1 << 20)
+                    .and_then(Self::ok)
+                    .and_then(|a| Self::no_error_in(&a).map(|()| a));
+                match copied {
+                    Ok(a) => break a,
+                    Err(e) => tries.again(e, &mut || go_on(!stop(), "copy"))?,
+                }
+            };
             let etag = tag(&String::from_utf8_lossy(&a.body), "ETag")
                 .map(unescape)
                 .ok_or_else(|| bad("the store's answer names no tag for a copied part"))?;
@@ -736,8 +917,15 @@ impl Client {
     pub fn list(&self, prefix: &str, limit: usize) -> io::Result<Vec<Object>> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
+        let mut far = self.listing();
         loop {
+            far.go_on()?;
             let (page, next) = self.list_page(prefix, token.as_deref(), 1000)?;
+            far.page(
+                page.len(),
+                key_bytes(&page),
+                next.is_some() && next == token,
+            )?;
             out.extend(page);
             if out.len() >= limit {
                 out.truncate(limit);
@@ -759,8 +947,15 @@ impl Client {
         each: &mut dyn FnMut(Object) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut token: Option<String> = None;
+        let mut far = self.listing();
         loop {
+            far.go_on()?;
             let (page, next) = self.list_page(prefix, token.as_deref(), 1000)?;
+            far.page(
+                page.len(),
+                key_bytes(&page),
+                next.is_some() && next == token,
+            )?;
             for o in page {
                 each(o)?;
             }
@@ -779,8 +974,15 @@ impl Client {
         let under = folder_prefix(prefix);
         let mut out = Vec::new();
         let mut token: Option<String> = None;
+        let mut far = self.listing();
         loop {
+            far.go_on()?;
             let page = self.list_request(&under, token.as_deref(), 1000, true)?;
+            far.page(
+                page.folders.len() + page.objects.len(),
+                page.folders.iter().map(String::len).sum(),
+                page.next.is_some() && page.next == token,
+            )?;
             out.extend(page.folders.iter().filter_map(|f| folder_name(&under, f)));
             match page.next {
                 Some(t) => token = Some(t),
@@ -791,14 +993,16 @@ impl Client {
 
     /// Puts the file at `path` at `key`: in one request when it is no larger than a part
     /// ([`Settings::part_mb`], larger when the file would need more than 10,000 of them),
-    /// else in parts, each read and sent in turn (an upload that fails is withdrawn, so no
-    /// parts are left to pay for). One part is held in memory at a time.
+    /// else in parts, each read and sent in turn, one that fails on the way or finds the store
+    /// busy sent again a few times (an upload that fails is withdrawn, so no parts are left to
+    /// pay for). One part is held in memory at a time.
     ///
     /// `progress` is told the bytes sent so far and the file's size, on this thread, as
     /// the bytes go: after every 64 KiB sent, and once more for an empty file. A caller
     /// that waits inside it slows the upload down by as much (the bytes since its last
-    /// call, over the time it allows for them, set the pace). Returning `false` stops the
-    /// upload: an error of kind `Interrupted`, and nothing is left at `key` from it.
+    /// call, over the time it allows for them, set the pace). A part sent again: the number goes
+    /// back to where the part begins, and is told again and again while it waits. Returning
+    /// `false` stops the upload: an error of kind `Interrupted`, and nothing is left at `key` from it.
     pub fn put_file(
         &self,
         key: &str,
@@ -915,7 +1119,9 @@ impl Client {
         each: &mut dyn FnMut(Upload) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut after: Option<(String, String)> = None;
+        let mut far = self.listing();
         loop {
+            far.go_on()?;
             let mut q = vec![("uploads", ""), ("max-uploads", "1000")];
             if !prefix.is_empty() {
                 q.push(("prefix", prefix));
@@ -933,6 +1139,8 @@ impl Client {
             if next.is_none() && truncated(&text) {
                 return Err(cut_short("the uploads not ended"));
             }
+            let names: usize = uploads.iter().map(|u| u.key.len() + u.id.len()).sum();
+            far.page(uploads.len(), names, false)?;
             for u in uploads {
                 each(u)?;
             }
@@ -950,7 +1158,9 @@ impl Client {
     pub fn last_part(&self, key: &str, id: &str) -> io::Result<Option<u64>> {
         let mut last = None;
         let mut after: Option<String> = None;
+        let mut far = self.listing();
         loop {
+            far.go_on()?;
             let mut q = vec![("uploadId", id), ("max-parts", "1000")];
             if let Some(n) = &after {
                 q.push(("part-number-marker", n.as_str()));
@@ -963,10 +1173,13 @@ impl Client {
             let text = String::from_utf8_lossy(&a.body);
             answers(&text, "ListPartsResult", "an upload's parts")?;
             let mut rest: &str = &text;
+            let mut parts = 0;
             while let Some((item, more)) = block(rest, "Part") {
                 last = last.max(tag(item, "LastModified").and_then(rfc3339));
                 rest = more;
+                parts += 1;
             }
+            far.page(parts, 0, false)?;
             if !truncated(&text) {
                 return Ok(last);
             }
@@ -997,12 +1210,23 @@ impl Client {
             file.read_exact(&mut buf[..n])?;
             let number = (tags.len() + 1).to_string();
             let q = [("partNumber", number.as_str()), ("uploadId", id)];
-            let mut moved = done;
-            let a = self.open("PUT", key, &q, &[], Some(&buf[..n]), &mut |m| {
-                moved += m as u64;
-                go_on(progress(moved, size), "upload")
-            })?;
-            let a = Self::ok(a.small(1 << 20).map_err(ctx)?)?;
+            let mut tries = Tries::new();
+            // (The same number again takes the place of what came of the part before.)
+            let a = loop {
+                let mut moved = done;
+                let sent = self
+                    .open("PUT", key, &q, &[], Some(&buf[..n]), &mut |m| {
+                        moved += m as u64;
+                        go_on(progress(moved, size), "upload")
+                    })
+                    .and_then(|a| a.small(1 << 20).map_err(ctx))
+                    .and_then(Self::ok);
+                match sent {
+                    Ok(a) => break a,
+                    // (Told what is there: the bytes of the try that failed don't count.)
+                    Err(e) => tries.again(e, &mut || go_on(progress(done, size), "upload"))?,
+                }
+            };
             let etag = a
                 .header("etag")
                 .ok_or_else(|| bad("the store's answer names no tag for a part"))?;
@@ -1295,6 +1519,11 @@ fn cut_short(what: &str) -> io::Error {
         "object store: the store doesn't support listing {what}: its answer was cut short, and \
          it didn't say where the rest begins"
     ))
+}
+
+/// The bytes of the names of a page's objects.
+fn key_bytes(page: &[Object]) -> usize {
+    page.iter().map(|o| o.key.len()).sum()
 }
 
 /// Whether a listing's answer says there is more after it.

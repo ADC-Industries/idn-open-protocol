@@ -260,12 +260,12 @@ impl Role {
 /// A password in front of a panel served on the network: login and logout requests,
 /// sessions in a cookie, failed logins rate-limited per address and over all addresses
 /// together ([`Logins::check_in_turn`] with the name ""), the password kept only
-/// as an Argon2id hash. Used by the switcher's and the mixing desk's network panels.
+/// as an Argon2id hash. Used by the switcher's, the mixing desk's and the IDN Node's
+/// network panels.
 /// With a [`TokenCheck`], site-signed tokens are taken too (idn-site-manager.md §SM.3.5), and a
 /// gate may have tokens and no password (a machine in a site).
 pub struct PasswordGate {
-    hash: Option<String>,
-    sessions: Arc<Sessions>,
+    door: Arc<Door>,
     logins: Logins,
     /// This gate's password checks running at once.
     checks: PasswordChecks,
@@ -273,6 +273,44 @@ pub struct PasswordGate {
     cookie: &'static str,
     header: &'static str,
     tokens: Option<Arc<TokenCheck>>,
+    /// Where logins and wrong passwords are written, beside the log.
+    audit: Option<Arc<audit::Audit>>,
+}
+
+/// A gate's password as it is now, and the sessions opened with it.
+struct Door {
+    /// The password's hash now (`None`: no password set).
+    hash: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    /// The hash the sessions were opened with.
+    seen: Mutex<Option<String>>,
+    sessions: Sessions,
+}
+
+impl Door {
+    /// The hash now, every session ended first when it isn't the one they were opened
+    /// with. `f` runs before the hash can be seen to change again.
+    fn with_hash<R>(&self, f: impl FnOnce(Option<&str>) -> R) -> R {
+        let mut seen = self.seen.lock_ok();
+        // (Read with `seen` held: one read earlier and compared later would end the
+        // sessions of the password after it.)
+        let now = (self.hash)();
+        if *seen != now {
+            self.sessions.end_all();
+            *seen = now;
+        }
+        f(seen.as_deref())
+    }
+
+    /// Whether session `id` is open, with the password as it is now.
+    fn valid(&self, id: Option<&str>) -> bool {
+        id.is_some() && self.with_hash(|_| self.sessions.valid(id))
+    }
+
+    /// A new session for a login checked against `hash`; `None` when the password was
+    /// changed meanwhile.
+    fn open(&self, hash: &str) -> Option<String> {
+        self.with_hash(|now| (now == Some(hash)).then(|| self.sessions.create()))
+    }
 }
 
 impl PasswordGate {
@@ -295,28 +333,42 @@ impl PasswordGate {
         // A new password meets the one minimum.
         check_password_rules(password)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        Ok(PasswordGate {
-            hash: Some(hash_password(password)?),
-            sessions: Arc::new(Sessions::new(ttl)),
+        let hash = hash_password(password)?;
+        Ok(Self::following(
+            move || Some(hash.clone()),
+            ttl,
+            cookie,
+            header,
+        ))
+    }
+
+    /// A gate whose password can change while it runs: `hash` gives its hash now
+    /// (`None`: none set, no logins), asked at each login and each request with a login's
+    /// cookie. A changed one ends every session opened before it.
+    pub fn following(
+        hash: impl Fn() -> Option<String> + Send + Sync + 'static,
+        ttl: Duration,
+        cookie: &'static str,
+        header: &'static str,
+    ) -> Self {
+        PasswordGate {
+            door: Arc::new(Door {
+                hash: Box::new(hash),
+                seen: Mutex::new(None),
+                sessions: Sessions::new(ttl),
+            }),
             logins: Logins::default(),
             checks: PasswordChecks::default(),
             cookie,
             header,
             tokens: None,
-        })
+            audit: None,
+        }
     }
 
     /// A gate that takes only site-signed tokens (no password; no logins).
     pub fn tokens_only(check: Arc<TokenCheck>, cookie: &'static str, header: &'static str) -> Self {
-        PasswordGate {
-            hash: None,
-            sessions: Arc::new(Sessions::new(Duration::from_secs(1))),
-            logins: Logins::default(),
-            checks: PasswordChecks::default(),
-            cookie,
-            header,
-            tokens: Some(check),
-        }
+        Self::following(|| None, Duration::from_secs(1), cookie, header).with_tokens(check)
     }
 
     /// This gate taking site-signed tokens too.
@@ -325,15 +377,34 @@ impl PasswordGate {
         self
     }
 
+    /// This gate writing logins and wrong passwords in `audit` too.
+    pub fn with_audit(mut self, audit: Arc<audit::Audit>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    /// A login of `r`'s in the audit, `error` when it was refused.
+    fn audit_login(&self, r: &Request, error: Option<&str>) {
+        if let Some(a) = &self.audit {
+            let mut who = Who::lan_password(r);
+            if error.is_some() {
+                // (No one's: it isn't the password's holder.)
+                who.user = String::new();
+            }
+            a.record(&who, "login", &serde_json::json!({}), error);
+        }
+    }
+
     /// Whether `r` comes from a logged-in session, or carries a valid token.
     pub fn allowed(&self, r: &Request) -> bool {
         self.who(r).is_ok_and(|w| w.ready())
     }
 
     /// Who sent `r`: a valid token's holder, a logged-in session (`lan-password`), or a
-    /// WebSocket that will give its token in its first message; else the answer: 401
-    /// either way, a token refused or no login (one "not logged in" status across the
-    /// programs, since 2026-12-02; 403 is for a caller who is in but may not).
+    /// WebSocket that will give its token in its first message (while tokens can be
+    /// checked here: refused at once otherwise, there is nothing to wait for); else the
+    /// answer: 401 either way, a token refused or no login (one "not logged in" status
+    /// across the programs; 403 is for a caller who is in but may not).
     pub fn who(&self, r: &Request) -> Result<Who, Response> {
         if let Some(t) = TokenCheck::carried(r) {
             let Some(check) = &self.tokens else {
@@ -347,22 +418,21 @@ impl PasswordGate {
                 .map(|c| Who::token(r, c, check.clone()))
                 .map_err(|e| auth::refused(&e));
         }
-        if self.sessions.valid(r.cookie(self.cookie)) {
+        if self.door.valid(r.cookie(self.cookie)) {
             return Ok(Who::lan_password(r));
         }
         match &self.tokens {
-            Some(check) if auth::is_upgrade(r) => Ok(Who::pending(r, check.clone())),
+            Some(check) if auth::is_upgrade(r) && check.available() => {
+                Ok(Who::pending(r, check.clone()))
+            }
             _ => Err(Response::json_err("401 Unauthorized", "not logged in")),
         }
     }
 
     /// Whether `r`'s session is still valid, asked later (a WebSocket's, while it runs).
     pub fn still_allowed(&self, r: &Request) -> StillAllowed {
-        let (sessions, cookie) = (
-            self.sessions.clone(),
-            r.cookie(self.cookie).map(str::to_owned),
-        );
-        Arc::new(move || sessions.valid(cookie.as_deref()))
+        let (door, cookie) = (self.door.clone(), r.cookie(self.cookie).map(str::to_owned));
+        Arc::new(move || door.valid(cookie.as_deref()))
     }
 
     /// What keeps `who`'s WebSocket going: its session, or its token (not expired, not
@@ -385,7 +455,8 @@ impl PasswordGate {
             ("POST", "/api/v1/login") => Some({
                 if let Some(why) = r.change_refused(self.header) {
                     err("403 Forbidden", &why)
-                } else if self.hash.is_none() {
+                } else if self.door.with_hash(|h| h.is_none()) {
+                    // (Not a try: there is no password to guess.)
                     Response::json_refused(
                         "403 Forbidden",
                         Code::NotSignedIn,
@@ -407,39 +478,40 @@ impl PasswordGate {
                     // LAN password is one account): guesses spread over many addresses
                     // can't pass the name's limit. (A few Argon2 checks at a time: each
                     // takes ~19 MiB.)
-                    let right = self
-                        .logins
-                        .check_in_turn(r.peer, Some(""), &self.checks, || {
-                            self.hash
-                                .as_deref()
-                                .is_some_and(|h| verify_password(h, &pw))
-                        });
-                    match right {
+                    let session: Result<String, LoginRefused> = self.logins.check_in_turn(
+                        r.peer,
+                        Some(""),
+                        &self.checks,
+                        || -> Option<String> {
+                            // The password as it is when this one's turn comes.
+                            let hash = self.door.with_hash(|h| h.map(str::to_owned))?;
+                            verify_password(&hash, &pw).then(|| self.door.open(&hash))?
+                        },
+                    );
+                    match session {
                         Err(LoginRefused::TooMany) => {
                             err("429 Too Many Requests", "too many tries; wait a minute")
                         }
                         Err(LoginRefused::Busy) => Response::login_busy(),
-                        Ok(()) => {
+                        Ok(sid) => {
                             log(&format!("network login from {}", r.peer));
-                            let sid = self.sessions.create();
+                            self.audit_login(r, None);
                             Response::json(r#"{"ok":true}"#).with(
                                 "Set-Cookie",
-                                &self.sessions.cookie(self.cookie, &sid, r.tls),
+                                &self.door.sessions.cookie(self.cookie, &sid, r.tls),
                             )
                         }
                         Err(LoginRefused::Wrong) => {
-                            log(&format!("wrong password from {}", r.peer));
-                            Response::json_refused(
-                                "403 Forbidden",
-                                Code::NotSignedIn,
-                                "wrong password",
-                            )
+                            let why = "wrong password";
+                            log(&format!("{why} from {}", r.peer));
+                            self.audit_login(r, Some(why));
+                            Response::json_refused("403 Forbidden", Code::NotSignedIn, why)
                         }
                     }
                 }
             }),
             ("POST", "/api/v1/logout") if r.may_change(self.header) => {
-                self.sessions.end(r.cookie(self.cookie));
+                self.door.sessions.end(r.cookie(self.cookie));
                 Some(Response::json(r#"{"ok":true}"#))
             }
             _ => None,
@@ -612,5 +684,174 @@ mod session_tests {
         assert!(s.valid(Some(&c)));
         assert_eq!(s.ids.lock_ok().len(), 1, "b dropped at the login");
         assert!(!s.valid(Some(&b)));
+    }
+}
+
+/// A gate that follows a password which can change while it runs.
+#[cfg(test)]
+mod following_gate_tests {
+    use super::*;
+
+    type Now = Arc<Mutex<Option<String>>>;
+
+    fn gate(password: Option<&str>) -> (PasswordGate, Now) {
+        let now: Now = Arc::new(Mutex::new(password.map(|p| hash_password(p).unwrap())));
+        let of = now.clone();
+        let g = PasswordGate::following(
+            move || of.lock_ok().clone(),
+            Duration::from_secs(60),
+            "t_cookie",
+            "X-T",
+        );
+        (g, now)
+    }
+
+    fn request(method: &str, path: &str, body: &str, cookie: Option<&str>) -> Request {
+        let mut headers = HashMap::from([("x-t".to_owned(), "1".to_owned())]);
+        if let Some(c) = cookie {
+            headers.insert("cookie".into(), c.into());
+        }
+        Request {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            headers,
+            body: body.as_bytes().to_vec(),
+            peer: "10.0.0.9".parse().unwrap(),
+            tls: true,
+        }
+    }
+
+    /// `POST /api/v1/login` with `password`: the answer, and the cookie it set.
+    fn login(g: &PasswordGate, password: &str) -> (&'static str, Option<String>) {
+        let body = serde_json::json!({ "password": password }).to_string();
+        let r = request("POST", "/api/v1/login", &body, None);
+        let a = g.handle(&r, &|_| {}).unwrap();
+        let set = a.headers.iter().find(|(k, _)| k == "Set-Cookie");
+        let cookie = set.map(|(_, v)| v.split(';').next().unwrap().to_owned());
+        (a.status, cookie)
+    }
+
+    /// A changed password ends the sessions before it at their next request, an open
+    /// channel's too; a login with the new one right after the change stays.
+    #[test]
+    fn a_changed_password_ends_the_sessions_before_it_and_no_other() {
+        let (g, now) = gate(Some("the first one"));
+        let old = login(&g, "the first one").1.unwrap();
+        let of_old = request("GET", "/api/v1/status", "", Some(&old));
+        assert!(g.allowed(&of_old));
+        let open = g.still_allowed(&of_old);
+        assert!(open());
+        *now.lock_ok() = Some(hash_password("the second one").unwrap());
+        // (No request came between the change and the login.)
+        let (status, new) = login(&g, "the second one");
+        assert_eq!(status, "200 OK");
+        let of_new = request("GET", "/api/v1/status", "", new.as_deref());
+        assert!(!g.allowed(&of_old));
+        assert!(!open());
+        assert!(g.allowed(&of_new) && g.allowed(&of_new));
+        assert_eq!(login(&g, "the first one").0, "403 Forbidden");
+        // Taken away: no session of it goes on, asked for by an open channel alone.
+        let open = g.still_allowed(&of_new);
+        assert!(open());
+        *now.lock_ok() = None;
+        assert!(!open());
+        assert!(!g.allowed(&of_new));
+    }
+
+    /// A password changed while a login with the one before was being checked opens
+    /// nothing.
+    #[test]
+    fn a_login_checked_against_the_password_before_opens_nothing() {
+        let (g, now) = gate(Some("the first one"));
+        let before = now.lock_ok().clone().unwrap();
+        assert!(g.door.open(&before).is_some());
+        *now.lock_ok() = Some("another hash".into());
+        assert_eq!(g.door.open(&before), None);
+    }
+
+    /// With no password set a login is refused at once and isn't counted as a try.
+    #[test]
+    fn a_login_with_no_password_set_is_no_try() {
+        let (g, now) = gate(None);
+        for _ in 0..20 {
+            let r = request("POST", "/api/v1/login", r#"{"password":"x"}"#, None);
+            let a = g.handle(&r, &|_| {}).unwrap();
+            assert_eq!(a.status, "403 Forbidden");
+            assert!(refusal_of(&a).text.starts_with("no password here"));
+        }
+        *now.lock_ok() = Some(hash_password("set just now").unwrap());
+        assert_eq!(login(&g, "set just now").0, "200 OK");
+    }
+
+    /// Logins and wrong passwords are written in the audit, never what was typed.
+    #[test]
+    fn logins_are_in_the_audit() {
+        let (g, _) = gate(Some("the right one"));
+        let audit = audit::Audit::new(None);
+        let g = g.with_audit(audit.clone());
+        assert_eq!(login(&g, "a wrong one").0, "403 Forbidden");
+        assert_eq!(login(&g, "the right one").0, "200 OK");
+        audit.flush();
+        // Newest first.
+        let lines = audit.newest(10);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["action"], "login");
+        assert_eq!(lines[0]["user"], "lan-password");
+        assert_eq!(lines[0]["ok"], true);
+        assert_eq!(lines[1]["action"], "login");
+        assert_eq!(lines[1]["user"], "");
+        assert_eq!(lines[1]["error"], "wrong password");
+        assert_eq!(lines[1]["peer"], "10.0.0.9");
+        assert!(!format!("{lines:?}").contains("a wrong one"));
+    }
+
+    /// A login is answered whatever token came with it: the token isn't looked at first.
+    #[test]
+    fn a_login_goes_before_a_token() {
+        let (g, _) = gate(Some("the right one"));
+        let g = g.with_tokens(TokenCheck::builder("node").build());
+        let body = r#"{"password":"the right one"}"#;
+        let mut r = request("POST", "/api/v1/login", body, None);
+        r.headers
+            .insert("authorization".into(), "Bearer not-a-token".into());
+        let a = crate::lan::front(Some(&g), r, &|_| {}, |_, _| Response::json("{}"));
+        assert_eq!(a.status, "200 OK");
+    }
+
+    /// A push channel opened with no login waits for a token only where one can be
+    /// checked; a token refused on it is in the log.
+    #[test]
+    fn a_channel_waits_for_a_token_only_where_one_can_be_checked() {
+        let in_site = Arc::new(AtomicBool::new(false));
+        let s = in_site.clone();
+        let check = TokenCheck::builder("node")
+            .keys(move || {
+                s.load(Ordering::Relaxed).then(|| SiteKeys {
+                    ca_public: [7; 32],
+                    site: "site".into(),
+                    machine: "machine".into(),
+                    options: Arc::default(),
+                })
+            })
+            .build();
+        let g = gate(None).0.with_tokens(check);
+        let mut r = request("GET", "/api/v1/events", "", None);
+        r.headers.insert("upgrade".into(), "websocket".into());
+        let refused = g.who(&r).unwrap_err();
+        assert!(refused.status.starts_with("401"));
+        in_site.store(true, Ordering::Relaxed);
+        assert!(!g.who(&r).unwrap().ready(), "waits for its token");
+        r.query = "token=not-a-token".into();
+        let said = Mutex::new(Vec::new());
+        let log = |l: &str| said.lock_ok().push(l.to_owned());
+        let a = crate::lan::front(Some(&g), r, &log, |_, _| Response::json("{}"));
+        assert!(a.status.starts_with("401"));
+        let said = said.into_inner().unwrap();
+        assert!(
+            said[0].starts_with("token refused from 10.0.0.9"),
+            "{said:?}"
+        );
+        assert!(!said[0].contains("not-a-token"));
     }
 }

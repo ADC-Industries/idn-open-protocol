@@ -65,6 +65,10 @@ pub struct SwitcherState {
     pub gpu_ms: Value,
     pub scene_gpu_ms: Value,
     pub late_frames: u64,
+    /// The preview output's frames not sent since the start: the one before was still being
+    /// made.
+    #[serde(default)]
+    pub preview_dropped_frames: u64,
     /// The latest a frame started after its time, the worst over 10 s, ms.
     pub start_late_ms_worst_10s: f64,
     /// What the frame clock follows: `site` (the site's time) or `own`.
@@ -77,8 +81,19 @@ pub struct SwitcherState {
     pub frame_sync: bool,
     pub clock_alive: bool,
     pub clock_restarts: u64,
+    /// It started without the IDN Node whose encryption it uses: its outputs take no
+    /// receiver until the Node answers.
+    #[serde(default)]
+    pub waiting_for_node: bool,
     /// Streams and recordings.
     pub streams: Vec<Stream>,
+    /// Where recordings go (the `recordings` command): `library` or `folder`.
+    #[serde(default)]
+    pub recordings_place: String,
+    /// The folder the next recording goes in: the library's `Recordings`, or the switcher's
+    /// own (with `folder`, or without a library on this machine).
+    #[serde(default)]
+    pub recordings_dir: String,
     /// The program's CPU use since the last look, % of one core.
     pub cpu_percent: f64,
     /// Its GPU use since the last look, % of the busiest engine; null where the system
@@ -205,8 +220,8 @@ pub struct InputDelay {
     /// allocated).
     pub held: u32,
     pub held_mb: f64,
-    /// The most memory its held pictures may take, MiB (`IDN_SWITCHER_HELD_MB`, each
-    /// input's own).
+    /// The most memory its held pictures may take, MiB (`SwitcherConfig::held_mb`, else
+    /// `IDN_SWITCHER_HELD_MB`; each input's own).
     #[serde(default)]
     pub held_mb_most: f64,
     /// How long its pictures are held as asked, ms: `picture_ms`, and `sound_ms` below
@@ -341,7 +356,7 @@ impl From<&crate::scene::Item> for Layer {
 /// A transition (the program's or a mix's).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Transition {
-    /// `cut`, `mix`, `dip`, a wipe, `luma`, `stinger1`…
+    /// `cut`, `mix`, `fade`, a wipe (`wipe-left`…), `luma`, `stinger-1` to `stinger-8`.
     pub kind: String,
     /// Seconds.
     pub duration: f64,
@@ -375,6 +390,9 @@ pub struct Mix {
     pub preview: Option<u32>,
     /// It takes the program's buses and transition (a vertical version of the program).
     pub follows_program: bool,
+    /// Its frames not sent since it was made: the one before was still being sent (the mix
+    /// is late; `late_frames` counts the program's).
+    pub dropped_frames: u64,
     pub transition: Transition,
 }
 
@@ -463,7 +481,12 @@ pub struct Feed {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Stream {
     pub id: u64,
+    /// The address sent to, or a recording's file (its full path).
     pub target: String,
+    /// Which place a recording's file is in: `library` (the media library's `Recordings`)
+    /// or `folder` (the switcher's own); not there for one written elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
     /// Its name for people.
     pub name: String,
     /// `stream` or `recording`.
@@ -488,7 +511,7 @@ pub struct Stream {
     pub video_kbps: f64,
     pub sent_kbps: f64,
     pub lag_ms: f64,
-    /// `good`, `warning` or `bad`, and why.
+    /// `ok`, `warning` or `error`, and why.
     pub health: String,
     pub why: String,
     /// Since when it is live (Unix seconds).
@@ -504,9 +527,18 @@ pub struct Stream {
     /// The stream this one backs up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_of: Option<Value>,
-    /// What this recording records (an ISO's input, a mix).
+    /// The id of the stream this recording is what was sent of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_of: Option<Value>,
+    /// The saved destination it was started from (`destinations[].id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<String>,
+    /// The input it records on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iso: Option<u32>,
+    /// The mix it streams or records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix: Option<u32>,
     /// The sent rate, recent: `{at, kbps}`.
     #[serde(default)]
     pub sent_history: Vec<Value>,

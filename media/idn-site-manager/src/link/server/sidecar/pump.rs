@@ -37,9 +37,7 @@ pub struct EventPump {
     stored: broadcast::Receiver<Event>,
     journal: tokio::sync::watch::Receiver<u64>,
     /// Voice's live notices from this stream's start ([`SiteManager::voice_notice`]).
-    voice: broadcast::Receiver<Arc<serde_json::Value>>,
-    /// A notice taken while waiting ([`EventPump::changed`]), sent with the next due.
-    voice_held: Option<Arc<serde_json::Value>>,
+    voice: notices::Reader,
     /// The last wait ended for Voice's notices alone: the next due reads nothing else
     /// (no journal or inbox read for each one).
     voice_only: bool,
@@ -106,7 +104,6 @@ impl SiteManager {
                 stored,
                 journal,
                 voice,
-                voice_held: None,
                 voice_only: false,
             },
         ))
@@ -129,13 +126,14 @@ impl EventPump {
         }
         let after = self.events_after;
         let events = blocking(&self.sm, move |sm| sm.journal_after(after, JOURNAL_BATCH)).await?;
-        let more_events = events.len() == JOURNAL_BATCH;
         for e in &events {
             self.events_after = e
                 .get("n")
                 .and_then(|n| n.as_u64())
                 .unwrap_or(self.events_after);
         }
+        // (Fewer than asked for when they are large: the rest at the next.)
+        let more_events = !events.is_empty() && self.events_after < self.sm.journal_last()?;
         out.extend(events);
         let room = self
             .window
@@ -168,7 +166,7 @@ impl EventPump {
     /// window, one of Voice's notices. The other items stored meanwhile are taken with it:
     /// a burst of N wakes the next [`due`](Self::due) once, not N times.
     pub async fn changed(&mut self) {
-        if self.voice_held.is_some() {
+        if self.voice.holds() {
             return;
         }
         let mut voice = None;
@@ -176,7 +174,7 @@ impl EventPump {
             _ = self.stored.recv() => {}
             _ = self.journal.changed() => {}
             () = self.handle.freed.notified() => {}
-            r = self.voice.recv() => voice = Some(r),
+            lost = self.voice.ready() => voice = Some(lost),
         }
         // Woken by a notice with nothing stored or journaled meanwhile: the next due sends
         // the notices alone. (Room freed meanwhile stays pending: the next wait ends at
@@ -184,11 +182,8 @@ impl EventPump {
         self.voice_only = voice.is_some()
             && self.stored.is_empty()
             && !self.journal.has_changed().unwrap_or(true);
-        match voice {
-            Some(Ok(v)) => self.voice_held = Some(v),
-            Some(Err(broadcast::error::RecvError::Lagged(n))) => self.sm.voice_notices_lost(n),
-            // (The sender lives as long as the Site Manager, which this holds.)
-            Some(Err(broadcast::error::RecvError::Closed)) | None => {}
+        if let Some(lost) = voice.filter(|n| *n > 0) {
+            self.sm.voice_notices_lost(lost);
         }
         while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = self.stored.try_recv() {}
     }
@@ -196,19 +191,11 @@ impl EventPump {
     /// Voice's notices that came since the last due, oldest first; those a slow reader
     /// let fall past the queue's room are counted as lost.
     fn voice_due(&mut self) -> Vec<serde_json::Value> {
-        let mut out: Vec<serde_json::Value> = self
-            .voice_held
-            .take()
-            .map(|v| (*v).clone())
-            .into_iter()
-            .collect();
-        loop {
-            match self.voice.try_recv() {
-                Ok(v) => out.push((*v).clone()),
-                Err(broadcast::error::TryRecvError::Lagged(n)) => self.sm.voice_notices_lost(n),
-                Err(_) => return out,
-            }
+        let (out, lost) = self.voice.take();
+        if lost > 0 {
+            self.sm.voice_notices_lost(lost);
         }
+        out
     }
 }
 

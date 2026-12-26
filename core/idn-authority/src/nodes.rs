@@ -84,7 +84,7 @@ impl Authority {
         }
         Ok(NodeReport {
             fingerprint: fingerprint.to_owned(),
-            report,
+            report: Arc::new(report),
             age: Duration::ZERO,
             address: None,
         })
@@ -354,10 +354,14 @@ impl Authority {
         {
             let fp = d.file_name().to_string_lossy().into_owned();
             for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                let name = f.file_name().to_string_lossy().into_owned();
+                if super::alerts::being_written(&name) {
+                    continue;
+                }
                 if let Ok(m) = f.metadata() {
                     out.push((
                         fp.clone(),
-                        f.file_name().to_string_lossy().into_owned(),
+                        name,
                         m.len(),
                         m.modified().unwrap_or(std::time::UNIX_EPOCH),
                     ));
@@ -559,7 +563,7 @@ mod site_tx_tests {
     fn the_sites_transmitters_with_their_channels() {
         let report = |machine: &str, txs: &[(&str, &str)]| crate::NodeReport {
             fingerprint: machine.into(),
-            report: txs.iter().fold(
+            report: std::sync::Arc::new(txs.iter().fold(
                 Element::new(idn_open_protocol::node::report::ELEMENT).with_attr("name", machine),
                 |e, (n, ch)| {
                     e.with_child(
@@ -568,7 +572,7 @@ mod site_tx_tests {
                             .with_attr("channels", ch),
                     )
                 },
-            ),
+            )),
             age: std::time::Duration::ZERO,
             address: None,
         };
@@ -593,7 +597,8 @@ mod site_tx_tests {
         );
         // A transmitter's origin (§A.16), where its program said it, goes with it.
         let mut with_origin = report("FOH", &[("FOH (Stage box)", "2")]);
-        with_origin.report.children[0] = with_origin.report.children[0]
+        let children = &mut std::sync::Arc::make_mut(&mut with_origin.report).children;
+        children[0] = children[0]
             .clone()
             .with_attr("origin_kind", "network_device")
             .with_attr(

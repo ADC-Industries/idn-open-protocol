@@ -39,7 +39,7 @@ usage: idn audio devices
        idn audio aes67 list [--seconds N (35)] [--interface IP] [--tsv]
        idn audio aes67 recv NAME|SDP-FILE [--name NAME] [--jitter-ms MS (4)] [--low-latency] [--interface IP]
                       [--seconds N] [--no-node]
-       idn audio aes67 send SOURCE --name NAME [--rate 44100|48000|96000 (the machine's)] [--channels N (2)] [--address 239.69.X.Y] [--port P (5004)]
+       idn audio aes67 send SOURCE --name NAME [--rate 44100|48000|96000 (48000)] [--channels N (2)] [--address 239.69.X.Y] [--port P (5004)]
                       [--ttl T (32)] [--latency MS (20)] [--interface IP] [--sdp-file FILE] [--no-sap]
                       [--seconds N] [--no-node]
 
@@ -225,6 +225,53 @@ where
     std::process::exit(0);
 }
 
+/// What a receiver says and shows (its lines, an identify request's), done in turn on a
+/// thread of its own: the threads that push sound hand it over and never wait. (Lines were
+/// written by the pushing thread, or with the routes' callback held: an output that blocks,
+/// a pipe nobody reads or a console with text selected, stopped the sound with it.)
+#[derive(Clone)]
+struct Aside(std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>);
+
+impl Aside {
+    /// What may wait: while the output blocks, what comes past this is dropped.
+    const WAITING: usize = 64;
+    /// How long the end waits for what was handed over.
+    const END: Duration = Duration::from_secs(1);
+
+    fn start() -> Aside {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(Self::WAITING);
+        let started = std::thread::Builder::new()
+            .name("idn-audio-say".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            });
+        if let Err(e) = started {
+            eprintln!("idn-audio: no thread for the status lines ({e}): none are written");
+        }
+        Aside(tx)
+    }
+
+    /// `job` done after those handed over before it; never waits.
+    fn run(&self, job: impl FnOnce() + Send + 'static) {
+        let _ = self.0.try_send(Box::new(job));
+    }
+
+    /// `line` written out, as `println!` does.
+    fn say(&self, line: String) {
+        self.run(move || println!("{line}"));
+    }
+
+    /// Waits until what was handed over so far is done, `within` at most.
+    fn wait(&self, within: Duration) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        self.run(move || drop(tx));
+        // (Ends too when it was dropped: nothing to wait for that would come in time.)
+        let _ = rx.recv_timeout(within);
+    }
+}
+
 /// A lane's level as the status lines say it. By site time the sound plays at its own
 /// time plus the target, so what it holds is the target less how late it arrived, not
 /// the level it holds otherwise ("35/63" read as a buffer far off target).
@@ -266,8 +313,53 @@ fn jumps(st: &idn_open_protocol::audio::LaneStats) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::jumps;
+    use super::{Aside, jumps};
     use idn_open_protocol::audio::LaneStats;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// What is handed over is done in order, and the end waits for it.
+    #[test]
+    fn what_is_said_aside_is_said_in_order() {
+        let aside = Aside::start();
+        let (tx, rx) = mpsc::channel();
+        for i in 0..10 {
+            let tx = tx.clone();
+            aside.run(move || {
+                let _ = tx.send(i);
+            });
+        }
+        aside.wait(Duration::from_secs(10));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            (0..10).collect::<Vec<_>>()
+        );
+    }
+
+    /// An output that blocks holds up nobody who hands something over, however much, and
+    /// the end no longer than its limit.
+    #[test]
+    fn a_blocked_output_holds_nobody_up() {
+        let aside = Aside::start();
+        let (go, blocked) = mpsc::channel::<()>();
+        aside.run(move || {
+            let _ = blocked.recv();
+        });
+        let (tx, rx) = mpsc::channel();
+        let handed = aside.clone();
+        std::thread::spawn(move || {
+            for _ in 0..Aside::WAITING * 3 {
+                handed.run(|| {});
+            }
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("handed over while the output blocks");
+        let start = Instant::now();
+        aside.wait(Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(go);
+    }
 
     /// The status line counts a lane's jumps, with the last one's ms once there was one,
     /// and its source's changes.

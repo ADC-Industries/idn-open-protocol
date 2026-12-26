@@ -28,7 +28,7 @@ fn a_copy_told_to_stop_doesnt_rest() {
     assert!(began.elapsed() < REST / 2);
     let d = idn_common::testing::TempDir::new("idn-cloud-backup-stop-rest");
     for n in 0..20 {
-        let b = Backup::start(d.join("work"), all_day(&d), storage(&d));
+        let b = Backup::start(d.join("work"), all_day(&d), storage(&d)).unwrap();
         std::thread::sleep(Duration::from_millis(n * 5));
         let began = Instant::now();
         drop(b);
@@ -117,6 +117,10 @@ fn machines_have_folders_of_their_own() {
 fn two_jobs_never_share_a_folder() {
     let f = job_folders(&[job("library"), job("Library"), job("library"), job("a/b")]);
     assert_eq!(f, ["library", "Library (2)", "library (3)", "a_b"]);
+    // A Windows device's name, which no share there can make a folder of.
+    let f = job_folders(&[job("CON"), job("_con"), job("nul.x"), job("console")]);
+    assert_eq!(f, ["_CON", "_con (2)", "_nul.x", "console"]);
+    assert!(f.iter().all(|f| folder_name_ok(f)));
 }
 
 #[test]
@@ -137,6 +141,30 @@ fn each_job_of_each_machine_in_its_own_folder() {
     assert_eq!(top.job_path("site"), "site/Stage PC (3fa9c1)");
 }
 
+/// When each folder was copied, in a file that can't be read (a folder in its place), is not
+/// written over with one folder's.
+#[test]
+fn done_that_cant_be_read_is_not_saved_over() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-unread");
+    let file = Kept::file(&d);
+    std::fs::create_dir(&file).unwrap();
+    let plan = Plan {
+        location: folder("/mnt/nas"),
+        jobs: vec![job("library")],
+        ..Default::default()
+    };
+    let done = JobState {
+        last_ok: 5,
+        folder: "IDN/library/box".into(),
+        ..Default::default()
+    };
+    Kept::keep(&d, &plan, &plan.jobs[0], &done);
+    assert!(file.is_dir() && Kept::load(&d).is_err());
+    std::fs::remove_dir(&file).unwrap();
+    Kept::keep(&d, &plan, &plan.jobs[0], &done);
+    assert_eq!(Kept::load(&d).unwrap().0.len(), 1);
+}
+
 #[test]
 fn a_plan_names_its_machine() {
     let plan = Plan {
@@ -152,7 +180,7 @@ fn a_plan_names_its_machine() {
     assert_eq!(read(&plan.to_json_whole()).unwrap(), plan);
     let mut v = plan.to_json();
     assert!(v["at"].is_null());
-    assert!(read(&v).unwrap_err().starts_with("location:"));
+    assert!(read(&v).is_err_and(|e| e.code == Code::NotFound && e.text.starts_with("location:")));
     storage.locations().add(plan.location.clone()).unwrap();
     assert_eq!(read(&v).unwrap(), plan);
     v["machine"] = json!("");
@@ -223,7 +251,7 @@ fn a_round_passes_over_an_odd_name_and_says_so() {
         }],
         ..Default::default()
     };
-    let b = Backup::start(d.join("work"), plan, storage(&d));
+    let b = Backup::start(d.join("work"), plan, storage(&d)).unwrap();
     let round = |after: u64| {
         b.run_now();
         let end = Instant::now() + Duration::from_secs(20);
@@ -407,7 +435,7 @@ fn a_now_outside_the_hours_goes_on_until_its_location_is_back() {
     storage.locations().add(plan.location.clone()).unwrap();
     let id = plan.location.id.clone();
     let wait = Duration::from_secs(20);
-    let start = || Backup::start(d.join("work"), plan.clone(), storage.clone());
+    let start = || Backup::start(d.join("work"), plan.clone(), storage.clone()).unwrap();
     let retry_at = |b: &Backup| b.status()["jobs"][0]["retry_at"].as_u64().unwrap();
     let next = || storage.health(&id).next_retry;
 
@@ -536,7 +564,7 @@ fn a_round_to_a_folder_runs_without_rclone() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    let b = Backup::start(d.join("work"), plan(&dest), storage(&d));
+    let b = Backup::start(d.join("work"), plan(&dest), storage(&d)).unwrap();
     let j = round(&b, 0);
     assert_eq!(j["last_error"], "", "{j}");
     // (Not its counts: where the hours allow, the night's own round follows a "now" at
@@ -585,7 +613,7 @@ fn a_round_to_a_folder_runs_without_rclone() {
     drop(b);
     // A folder that isn't there: the job's error, and nothing made there.
     let gone = d.join("gone");
-    let b = Backup::start(d.join("work2"), plan(&gone), storage(&d));
+    let b = Backup::start(d.join("work2"), plan(&gone), storage(&d)).unwrap();
     let j = round(&b, 0);
     assert!(j["last_error"].as_str().unwrap().contains("gone"), "{j}");
     assert!(!gone.exists());
@@ -657,7 +685,7 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
         let v: Value = serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
         v["files"].as_object().unwrap().len()
     };
-    let b = Backup::start(d.join("work"), plan(""), storage(&d));
+    let b = Backup::start(d.join("work"), plan(""), storage(&d)).unwrap();
     b.run_now();
     let j = finished(&b, 0);
     assert_eq!(j["last_error"], "", "{j}");
@@ -683,7 +711,7 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
     std::thread::sleep(Duration::from_millis(1100));
     // A new large file, sent slowly: stopped while it is on its way.
     std::fs::write(src.join("lab/stopx1.bin"), vec![9u8; 4_000_000]).unwrap();
-    let b = Backup::start(d.join("work"), plan("500k"), storage(&d));
+    let b = Backup::start(d.join("work"), plan("500k"), storage(&d)).unwrap();
     b.run_now();
     let end = Instant::now() + Duration::from_secs(30);
     while job(&b)["bytes"].as_u64().unwrap_or(0) == 0 && Instant::now() < end {
@@ -693,7 +721,7 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
     drop(b);
     assert_eq!(remembered(), 5);
     // The next round: only the file cut off goes.
-    let b = Backup::start(d.join("work"), plan(""), storage(&d));
+    let b = Backup::start(d.join("work"), plan(""), storage(&d)).unwrap();
     b.run_now();
     let j = finished(&b, first_ok);
     assert_eq!(j["last_error"], "", "{j}");
@@ -736,7 +764,7 @@ fn a_night_copied_is_not_copied_again_after_a_restart() {
     let last_ok = |b: &Backup| b.status()["jobs"][0]["last_ok"].as_u64().unwrap();
     let night = || night(0, 0, &idn_open_protocol::localtime::now());
     let tonight = night();
-    let b = Backup::start(d.join("work"), plan.clone(), storage(&d));
+    let b = Backup::start(d.join("work"), plan.clone(), storage(&d)).unwrap();
     idn_common::testing::wait_for("the night's copy", Duration::from_secs(20), || {
         last_ok(&b) > 0
     });
@@ -752,11 +780,12 @@ fn a_night_copied_is_not_copied_again_after_a_restart() {
             plan,
             Arc::new(move |_: &Job| {
                 *runs.lock_ok() += 1;
-                Ok(Vec::new())
+                Ok(LeftOut::default())
             }),
             storage(&d),
             Arc::default(),
         )
+        .unwrap()
     };
     let b = start(plan.clone());
     assert_eq!(last_ok(&b), ok);
@@ -794,10 +823,11 @@ fn a_copy_waits_for_a_restore() {
         None,
         d.join("work"),
         plan,
-        Arc::new(|_: &Job| Ok(Vec::new())),
+        Arc::new(|_: &Job| Ok(LeftOut::default())),
         storage(&d),
         gate.clone(),
-    );
+    )
+    .unwrap();
     b.run_now();
     let job = || b.status()["jobs"][0].clone();
     assert!(!idn_common::testing::wait_until(
@@ -830,10 +860,11 @@ fn a_copy_under_way_is_said_to_be_held_by_a_restore() {
         None,
         d.join("work"),
         plan,
-        Arc::new(|_: &Job| Ok(Vec::new())),
+        Arc::new(|_: &Job| Ok(LeftOut::default())),
         storage.clone(),
         gate.clone(),
-    );
+    )
+    .unwrap();
     let said = || {
         let j = b.status()["jobs"][0].clone();
         (j["running"] == true, j["held"] == true)
@@ -881,6 +912,7 @@ fn a_job_is_copied_through_rclone_one_file_a_call() {
     let run = |stamp: &str| {
         copy(
             &place,
+            None,
             &limit,
             &String::new,
             &d.join("work"),
@@ -910,4 +942,118 @@ fn a_job_is_copied_through_rclone_one_file_a_call() {
     assert!(!r.methods().iter().any(|m| m.starts_with("sync/")));
     stop.store(true, Ordering::Relaxed);
     assert!(matches!(run("2030-01-04/030405"), Err(Fail::Stopped)));
+}
+
+#[test]
+fn a_clock_far_off_deletes_nothing_old() {
+    let day = 86_400;
+    let last = 20_000 * day;
+    assert!(clock_holds(0, last));
+    assert!(clock_holds(last, last) && clock_holds(last, last + 30 * day));
+    assert!(!clock_holds(last, last + 3_650 * day));
+    assert!(!clock_holds(last, last - day));
+}
+
+/// `plan` copied with `before` done before each run.
+fn begun(d: &idn_common::testing::TempDir, plan: Plan, before: BeforeRun) -> Backup {
+    let gate = Arc::default();
+    Backup::start_after(None, d.join("work"), plan, before, storage(d), gate).unwrap()
+}
+
+/// A panic in what is done before a run ends the copy, which says so and is known to have
+/// ended.
+#[test]
+fn a_copy_that_breaks_off_is_dead_and_says_so() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-broke");
+    let b = begun(
+        &d,
+        all_day(&d),
+        Arc::new(|_: &Job| -> io::Result<LeftOut> { panic!("a fault") }),
+    );
+    idn_common::testing::wait_for("its end", Duration::from_secs(20), || b.is_dead());
+    let j = b.status()["jobs"][0].clone();
+    assert_eq!(j["running"], false, "{j}");
+    assert!(j["last_error"].as_str().unwrap().contains("fault"), "{j}");
+}
+
+/// What a run leaves out that is to be done about is the job's warning, though it ended well.
+#[test]
+fn what_a_run_leaves_out_is_said() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-left-out");
+    let left = LeftOut {
+        rules: vec!["/b.txt".into()],
+        warning: "a file is owed".into(),
+    };
+    let b = begun(&d, all_day(&d), Arc::new(move |_: &Job| Ok(left.clone())));
+    let job = || b.status()["jobs"][0].clone();
+    idn_common::testing::wait_for("the copy", Duration::from_secs(20), || {
+        job()["last_ok"].as_u64() > Some(0)
+    });
+    assert_eq!(job()["warning"], "a file is owed");
+}
+
+/// The site's backups all replaced since the last copy: not taken for a disk that is gone.
+#[test]
+fn the_sites_backups_may_all_be_replaced() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-site");
+    let mut plan = all_day(&d);
+    plan.jobs[0].name = SITE_JOB.into();
+    let src = d.join("media");
+    for n in 0..12 {
+        std::fs::write(src.join(format!("old-{n}")), "x").unwrap();
+    }
+    let copy = d.join("dest").join(plan.job_path(SITE_JOB)).join("current");
+    let b = Backup::start(d.join("work"), plan, storage(&d)).unwrap();
+    let most = Duration::from_secs(20);
+    idn_common::testing::wait_for("the first copy", most, || {
+        b.status()["jobs"][0]["last_ok"].as_u64() > Some(0)
+    });
+    assert!(copy.join("old-11").exists());
+    std::fs::remove_file(src.join("a.txt")).unwrap();
+    for n in 0..12 {
+        std::fs::remove_file(src.join(format!("old-{n}"))).unwrap();
+        std::fs::write(src.join(format!("new-{n}")), "y").unwrap();
+    }
+    b.run_now();
+    idn_common::testing::wait_for("the next copy", most, || {
+        copy.join("new-11").exists() && !copy.join("old-11").exists()
+    });
+}
+
+/// A copy before this one that doesn't end is said, and a stop is seen while it is waited
+/// for: it is left to whoever waits next.
+#[test]
+fn a_copy_that_waits_for_one_that_hangs_says_so_and_stops() {
+    let end = Arc::new(AtomicBool::new(false));
+    let e = end.clone();
+    let hangs = std::thread::spawn(move || {
+        while !e.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let behind: Behind = Arc::new(Mutex::new(Some(Stopping {
+        thread: Some(hangs),
+        behind: Behind::default(),
+    })));
+    let state: Shared = Arc::default();
+    state.0.lock_ok().jobs.push(JobState::default());
+    let stop = AtomicBool::new(false);
+    let error = || state.0.lock_ok().jobs[0].last_error.clone();
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| wait_behind(&behind, &state, &stop, Duration::ZERO));
+        let said =
+            idn_common::testing::wait_until(Duration::from_secs(20), || error() == OLD_HANGS);
+        stop.store(true, Ordering::Relaxed);
+        assert!(!waits.join().unwrap());
+        assert!(said);
+    });
+    // The next that waits for this one waits for that one too.
+    let this = Stopping {
+        thread: None,
+        behind,
+    };
+    let left = this.wait_for(Duration::from_millis(20));
+    assert!(left.is_some());
+    end.store(true, Ordering::Relaxed);
+    assert!(left.unwrap().wait_for(Duration::from_secs(20)).is_none());
 }

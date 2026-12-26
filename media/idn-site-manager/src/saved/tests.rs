@@ -6,21 +6,10 @@ use serde_json::json;
 fn started(d: &TempDir) -> crate::host::Handle {
     crate::host::start(
         crate::host::Config {
-            dir: d.join("site"),
-            passphrase: None,
             discovery_port: test_port(),
             api_port: Some(test_port()),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
-            link: None,
+            ..crate::host::Config::new(d.join("site"))
         },
         |_| {},
     )
@@ -119,5 +108,44 @@ fn a_backup_schedule_that_cant_be_read_is_not_switched_off() {
     state.backups_state();
     assert_eq!(failed(), 1);
     assert_eq!(idn_common::fsutil::set_aside_copies(&file).len(), 1);
+    site.stop();
+}
+
+/// While the schedule's file can't be written, a failed backup counts all the same: said
+/// once and shown in the status; a change a person makes later keeps it.
+#[cfg(unix)]
+#[test]
+fn a_failed_backup_counts_while_the_schedule_cant_be_written() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = TempDir::new("idn-sm-schedule-unwritten");
+    let site = started(&d);
+    let state = site.state_of_tests();
+    // (On, with no passphrase: each run fails.)
+    let file = state.dir.join("backup-schedule.json");
+    std::fs::write(&file, b"{\"on\": true, \"every_hours\": 12}").unwrap();
+    let mode = |m: u32| {
+        std::fs::set_permissions(&state.dir, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o500);
+    if std::fs::write(state.dir.join("probe"), b"").is_ok() {
+        // (Run as root, which may write anywhere.)
+        mode(0o700);
+        site.stop();
+        return;
+    }
+    let made = [state.backup_now(), state.backup_now()];
+    let shown = state.backups_state();
+    let (events, _, _) = state.watch.events.since(0);
+    let kept = std::fs::read_to_string(&file).unwrap();
+    mode(0o700);
+    assert!(made.iter().all(Result::is_err));
+    let said = |e: &serde_json::Value| e["event"] == "site_backup_failed";
+    assert_eq!(events.iter().filter(|(_, e)| said(e)).count(), 1);
+    let why = shown["last_error"].as_str().unwrap();
+    assert!(why.contains("no passphrase"), "{why}");
+    assert!(!kept.contains("no passphrase"), "{kept}");
+    state.backup_schedule(&json!({"keep": 3})).unwrap();
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!((&kept["tries"], &kept["keep"]), (&json!(2), &json!(3)));
     site.stop();
 }

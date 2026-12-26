@@ -59,15 +59,21 @@ typedef struct IdnIemReceiver IdnIemReceiver;
 typedef void (*IdnIemEventCallback)(void *user, const char *json);
 
 /*
- * Connects (blocks up to connect_timeout_ms, 5 s by default).
+ * Connects (blocks up to connect_timeout_ms in all, 5 s by default).
  * config_json: {"desk": "HOST[:PORT]", "token": "idn1...", "mix": "drums",
  *               "transport": "auto"|"unicast"|"multicast",
  *               "buffer_ms": 15, "min_buffer_ms": 10, "max_buffer_ms": 100,
  *               "multicast_wait_ms": 1500, "multicast_interface": "192.168.1.30",
  *               "udp_port": 29224, "connect_timeout_ms": 5000,
- *               "ca_sha256": "AB:CD:..."}
+ *               "ca_sha256": "AB:CD:...", "machine": "ab12...", "plain": false}
  * ca_der/ca_len: a certificate to pin over HTTPS (the desk's own or the site CA's, DER);
- * NULL with no "ca_sha256": plain HTTP (the desk's own machine only).
+ * NULL with no "ca_sha256": plain HTTP, to the desk's own machine only; another address is
+ * refused (IDN_IEM_CONFIG) unless "plain" is true. UNSAFE: the token and the session's keys
+ * then cross the network in clear. For a network of your own under test, or a tunnel that
+ * encrypts.
+ * "machine", with the site CA pinned: the fingerprint of the desk's machine as the site
+ * lists it. Give it: without it any machine of the site can answer in the desk's place, and
+ * is sent the token.
  * On failure: NULL; *err_code and err (when not NULL) say why.
  */
 IdnIemReceiver *idn_iem_connect(const char *config_json, const uint8_t *ca_der,
@@ -110,7 +116,8 @@ char *idn_iem_status_json(const IdnIemReceiver *h);   /* {"connected","transport
 int32_t idn_iem_set_meters(const IdnIemReceiver *h, int32_t on);
 char *idn_iem_meters_json(const IdnIemReceiver *h);
 
-/* The next event, waiting up to timeout_ms; NULL for none. */
+/* The next event, waiting up to timeout_ms; NULL for none. Every event with its fields:
+   README.md, "Events". */
 char *idn_iem_next_event(const IdnIemReceiver *h, uint32_t timeout_ms);
 /* Events to cb instead (on the library's threads); NULL back to the queue. On return the
    callback replaced is no longer running and won't be called again (calls in flight on
@@ -129,7 +136,10 @@ int32_t idn_iem_set_mix(const IdnIemReceiver *h, const char *id);
 /* 0 auto, 1 unicast, 2 multicast. */
 int32_t idn_iem_set_transport(const IdnIemReceiver *h, int32_t transport);
 
-/* The library's own sound output (built with feature "play"; else IDN_IEM_UNSUPPORTED). */
+/* The library's own sound output (built with feature "play"; else IDN_IEM_UNSUPPORTED).
+   One that doesn't start, or is lost while it plays, is said with its reason: an event
+   {"type": "error", "error": "output", "message"} and the status's "error". Lost, start it
+   again (not from inside the event callback). */
 int32_t idn_iem_play_start(const IdnIemReceiver *h, const char *device);
 int32_t idn_iem_play_stop(const IdnIemReceiver *h);
 
@@ -137,8 +147,8 @@ int32_t idn_iem_play_stop(const IdnIemReceiver *h);
  * Talkback through IDN Voice (feature "talkback"). Returns at once; the session starts
  * in the background.
  * config_json: {"voice": {the Site Manager's GET /api/v1/voice answer: "urls", "https",
- *               "cert_sha256", "link": {"port", "addrs", "cert_sha256"}, "latency",
- *               "talkback": [names]},
+ *               "cert_sha256", "link": {"port", "addrs", "cert_sha256", "server_name"},
+ *               "latency", "talkback": [names]},
  *               "token": "idn1..." (POST /api/v1/token, {"aud": {"engine": "app:voice"}, "scope": "read"} or "control"),
  *               "channel": "Band talkback" (left out: the site's only talkback channel),
  *               "password": "..." (a password channel's; else left out),

@@ -233,7 +233,11 @@ pub(crate) fn start(
             // every quarter hour or so; the drift servo takes that difference.
             let mut last_sound = Instant::now();
             let mut padded: u64 = 0;
-            let silence = vec![0f32; 480 * CHANNELS];
+            let silence = vec![0f32; crate::SILENCE as usize * CHANNELS];
+            // Calls failed in a row: the loopback itself has gone (Windows' audio service
+            // started again), while the program runs on. (It was silence from then on, with
+            // nothing said.)
+            let mut fails = 0u32;
             while !stop_thread.load(Ordering::Relaxed) {
                 let _ = WaitForSingleObject(ready, 20);
                 if program.is_some_and(|p| WaitForSingleObject(p, 0) == WAIT_OBJECT_0) {
@@ -243,9 +247,12 @@ pub(crate) fn start(
                 }
                 loop {
                     let Ok(n) = capture.GetNextPacketSize() else {
+                        state.error();
+                        fails += 1;
                         break;
                     };
                     if n == 0 {
+                        fails = 0;
                         break;
                     }
                     let mut data = std::ptr::null_mut();
@@ -255,8 +262,10 @@ pub(crate) fn start(
                         .is_err()
                     {
                         state.error();
+                        fails += 1;
                         break;
                     }
+                    fails = 0;
                     let samples = frames as usize * CHANNELS;
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                         let z = vec![0f32; samples];
@@ -268,14 +277,17 @@ pub(crate) fn start(
                     padded = 0;
                     let _ = capture.ReleaseBuffer(frames);
                 }
+                if fails >= crate::FAILS {
+                    state.stats.lock_ok().ended = Some(format!(
+                        "Windows gives no more sound of the program (process {pid})"
+                    ));
+                    break;
+                }
                 // Quiet for more than 30 ms: silence up to 10 ms behind the clock.
                 let due = (last_sound.elapsed().as_secs_f64() * RATE as f64) as u64;
-                while due > padded + RATE as u64 * 30 / 1000 {
+                for _ in 0..crate::silence_due(due, padded) {
                     work.feed(&silence);
-                    padded += 480;
-                    if due <= padded + RATE as u64 / 100 {
-                        break;
-                    }
+                    padded += crate::SILENCE;
                 }
             }
             let _ = client.Stop();

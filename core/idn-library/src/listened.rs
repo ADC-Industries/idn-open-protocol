@@ -4,12 +4,14 @@
 //! JSON line each in the library's [`META_DIR`] ([`FILE`]), kept for its days. Read per
 //! item and per time range, a page at a time ([`Log::read`]): a small index in memory
 //! (where every [`MARK_EVERY`]th line starts) lets a read begin near the first entry it
-//! wants rather than at the top of a file that grows by a line per play.
+//! wants rather than at the top of a file that grows by a line per play. An entry's fields,
+//! a read and its answer are [`idn_common::listened`]'s, IDN Voice's too.
 
 use crate::META_DIR;
 use crate::server::Caller;
+pub use idn_common::listened::{Listened, ListenedPage, ListenedPick};
 use idn_common::sync::LockOk as _;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::io::{BufRead as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -68,20 +70,15 @@ impl Seek {
             return s;
         };
         let mut r = std::io::BufReader::new(f);
-        let (mut offset, mut line) = (0u64, String::new());
+        let (mut offset, mut line) = (0u64, Vec::new());
         loop {
             line.clear();
-            let n = match r.read_line(&mut line) {
+            let n = match r.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n as u64,
             };
             match entry(&line) {
-                Some(v) => s.add(
-                    offset,
-                    n,
-                    v["seq"].as_u64().unwrap_or(0),
-                    v["at"].as_u64().unwrap_or(0),
-                ),
+                Some(e) => s.add(offset, n, e.seq, e.at),
                 None => s.len = offset + n,
             }
             offset += n;
@@ -97,7 +94,8 @@ impl Seek {
             return 0;
         };
         lines_from(path, from)
-            .filter_map(|v| v["seq"].as_u64())
+            .map_while(Result::ok)
+            .map(|e| e.seq)
             .fold(seq, u64::max)
     }
 
@@ -112,10 +110,8 @@ impl Seek {
 }
 
 /// Line `l` as an entry, when it is one.
-fn entry(l: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(l.trim_end())
-        .ok()
-        .filter(|v| v["seq"].is_u64())
+fn entry(l: &[u8]) -> Option<Listened> {
+    serde_json::from_slice(l.trim_ascii_end()).ok()
 }
 
 /// The log's state: on or off, its days, the last entry's number.
@@ -133,6 +129,8 @@ struct State {
     /// When entries were last let go of.
     pruned: Option<Instant>,
     seek: Seek,
+    /// Why entries can't be written now (`None`: they can), said once.
+    failing: Option<String>,
 }
 
 impl State {
@@ -161,19 +159,27 @@ fn file(dir: &Path) -> PathBuf {
 }
 
 /// The entries of the log's file from byte `offset` (a line's start), as they are (lines
-/// that aren't one left out), read as they are asked for.
-fn lines_from(path: &Path, offset: u64) -> impl Iterator<Item = Value> + use<> {
+/// that aren't one left out, whatever bytes they hold), read as they are asked for; an error
+/// once the file can't be read on. (One damaged byte hid every entry after it, and the next
+/// prune removed them.)
+fn lines_from(path: &Path, offset: u64) -> impl Iterator<Item = std::io::Result<Listened>> + use<> {
     let r = std::fs::File::open(path).and_then(|mut f| {
         f.seek(SeekFrom::Start(offset))?;
         Ok(std::io::BufReader::new(f))
     });
-    r.into_iter()
-        .flat_map(|r| r.lines().map_while(Result::ok))
-        .filter_map(|l| entry(&l))
+    let (lines, failed) = match r {
+        Ok(r) => (Some(r.split(b'\n')), None),
+        Err(e) => (None, Some(Err(e))),
+    };
+    lines
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.map(|l| entry(&l)).transpose())
+        .chain(failed)
 }
 
-/// All the entries of the log's file.
-fn entries(dir: &Path) -> Vec<Value> {
+/// All the entries of the log's file; an error when it can't be read to its end.
+fn entries(dir: &Path) -> std::io::Result<Vec<Listened>> {
     lines_from(&file(dir), 0).collect()
 }
 
@@ -201,8 +207,15 @@ impl Log {
         };
         let seq = last + 1;
         let at = idn_common::epoch::secs();
-        let line = json!({"seq": seq, "at": at, "id": id,
-            "user": who.user, "machine": who.machine, "how": how})
+        let line = json!(Listened {
+            seq,
+            at,
+            id: id.to_owned(),
+            user: who.user.clone(),
+            machine: who.machine.clone(),
+            how: how.to_owned(),
+            ms: None,
+        })
         .to_string();
         let wrote = std::fs::OpenOptions::new()
             .create(true)
@@ -213,12 +226,20 @@ impl Log {
             Ok(()) => {
                 st.last = Some(seq);
                 st.seek.add(offset, line.len() as u64 + 1, seq, at);
+                st.failing = None;
             }
+            // (Its entry is lost. Said once while it stays so: with the library's disk away,
+            // each play said it again.)
             Err(e) => {
-                st.last = Some(last);
+                // (A number read from a file that isn't there is not kept: the numbers
+                // would begin again once it is back.)
                 // (Part of a line may be there: the index built again at its next use.)
                 st.seek.built = false;
-                idn_open_protocol::log::log(&format!("library: the listened-to log: {e}"));
+                let why = e.to_string();
+                if st.failing.as_ref() != Some(&why) {
+                    idn_open_protocol::log::log(&format!("library: the listened-to log: {why}"));
+                    st.failing = Some(why);
+                }
             }
         }
         drop(st);
@@ -227,36 +248,21 @@ impl Log {
         self.prune(dir);
     }
 
-    /// The entries (of item `id` only, when given) from `from` to `to` (Unix seconds),
-    /// after entry `after`, at most `limit`: `{"entries", "next"}`.
-    pub(crate) fn read(
-        &self,
-        dir: &Path,
-        id: Option<&str>,
-        from: u64,
-        to: u64,
-        after: u64,
-        limit: usize,
-    ) -> Value {
+    /// The page of entries `pick` asks for (its `id` an item's own).
+    pub(crate) fn read(&self, dir: &Path, pick: &ListenedPick) -> ListenedPage {
         let path = file(dir);
         // (Read under the hold: never half a line being written.)
         let mut st = self.state.lock_ok();
         let seek = st.seek(&path);
-        let (start, sorted) = (seek.start(after, from), seek.at_sorted);
-        let mut out: Vec<Value> = lines_from(&path, start)
+        let (start, sorted) = (seek.start(pick.after, pick.from), seek.at_sorted);
+        let mut page = ListenedPage::new(self.on());
+        for e in lines_from(&path, start).map_while(Result::ok) {
             // (Times in order: none after one past the range is in it.)
-            .take_while(|v| !sorted || v["at"].as_u64().is_none_or(|t| t <= to))
-            .filter(|v| v["seq"].as_u64().is_some_and(|s| s > after))
-            .filter(|v| v["at"].as_u64().is_some_and(|t| (from..=to).contains(&t)))
-            .filter(|v| id.is_none_or(|i| v["id"].as_str() == Some(i)))
-            .take(limit + 1)
-            .collect();
-        let more = out.len() > limit;
-        out.truncate(limit);
-        let next = more
-            .then(|| out.last().and_then(|v| v["seq"].as_u64()))
-            .flatten();
-        json!({"entries": out, "next": next})
+            if (sorted && e.at > pick.to) || !page.take(pick, e) {
+                break;
+            }
+        }
+        page
     }
 
     /// Entries past their days let go of (the file written again), at most once a day.
@@ -272,21 +278,23 @@ impl Log {
         }
         let keep = u64::from(self.keep_days.load(Ordering::Relaxed)) * 86_400;
         let old = idn_common::epoch::secs().saturating_sub(keep);
-        let all = entries(dir);
-        if all.iter().all(|v| v["at"].as_u64().unwrap_or(0) >= old) {
+        let all = match entries(dir) {
+            Ok(all) => all,
+            // (Not written again from the part that could be read.)
+            Err(e) => {
+                idn_open_protocol::log::log(&format!("library: the listened-to log: {e}"));
+                return;
+            }
+        };
+        if all.iter().all(|e| e.at >= old) {
             return;
         }
         if st.last.is_none() {
-            st.last = Some(
-                all.iter()
-                    .filter_map(|v| v["seq"].as_u64())
-                    .max()
-                    .unwrap_or(0),
-            );
+            st.last = Some(all.iter().map(|e| e.seq).max().unwrap_or(0));
         }
         let mut text = String::new();
-        for v in all.iter().filter(|v| v["at"].as_u64().unwrap_or(0) >= old) {
-            text.push_str(&v.to_string());
+        for e in all.iter().filter(|e| e.at >= old) {
+            text.push_str(&json!(e).to_string());
             text.push('\n');
         }
         if let Err(e) = idn_common::fsutil::write_atomic(&path, text.as_bytes()) {
@@ -300,6 +308,74 @@ impl Log {
 mod tests {
     use super::*;
 
+    /// With the library's disk away its entries are lost, said once; back, the numbers go
+    /// on, also in a run that began while it was away.
+    #[test]
+    fn a_disk_away_is_said_once_and_the_numbers_go_on() {
+        let base = idn_common::testing::TempDir::new("lib-listened-away");
+        let (dir, away) = (base.join("library"), base.join("away"));
+        std::fs::create_dir_all(dir.join(META_DIR)).unwrap();
+        let who = Caller::default();
+        let (log, later) = (Log::default(), Log::default());
+        for l in [&log, &later] {
+            l.set(true, KEEP_DAYS);
+        }
+        log.record(&dir, &who, "a", "link");
+        std::fs::rename(&dir, &away).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        for l in [&log, &later] {
+            l.record(&dir, &who, "b", "link");
+            let said = l.state.lock_ok().failing.clone();
+            assert!(said.is_some());
+            l.record(&dir, &who, "c", "link");
+            assert_eq!(l.state.lock_ok().failing, said, "the same: not news");
+        }
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::rename(&away, &dir).unwrap();
+        log.record(&dir, &who, "d", "link");
+        later.record(&dir, &who, "e", "link");
+        let kept: Vec<(u64, String)> = entries(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.seq, e.id))
+            .collect();
+        assert_eq!(kept, [(1, "a".into()), (2, "d".into()), (3, "e".into())]);
+        assert!(log.state.lock_ok().failing.is_none());
+    }
+
+    /// A damaged byte in the log hides its own line only, and a prune keeps what comes after
+    /// it.
+    #[test]
+    fn a_damaged_line_hides_no_other() {
+        let base = idn_common::testing::TempDir::new("lib-listened-damaged");
+        std::fs::create_dir_all(base.join(META_DIR)).unwrap();
+        let log = Log::default();
+        log.set(true, 1);
+        let now = idn_common::epoch::secs();
+        let line = |seq: u64, at: u64| {
+            let e = Listened {
+                seq,
+                at,
+                id: "a".into(),
+                user: String::new(),
+                machine: String::new(),
+                how: "link".into(),
+                ms: None,
+            };
+            format!("{}\n", json!(e)).into_bytes()
+        };
+        let mut b = line(1, now - 3 * 86_400);
+        b.extend_from_slice(b"\xff\xfe damaged\n");
+        b.extend(line(3, now));
+        std::fs::write(file(&base), b).unwrap();
+        let seqs = || -> Vec<u64> { entries(&base).unwrap().iter().map(|e| e.seq).collect() };
+        assert_eq!(seqs(), [1, 3]);
+        log.prune(&base);
+        assert_eq!(seqs(), [3]);
+        log.record(&base, &Caller::default(), "b", "link");
+        assert_eq!(seqs(), [3, 4]);
+    }
+
     /// Reads through the index give what a read of the whole file gives: pages after any
     /// entry, one item's; a file written again under it is indexed again.
     #[test]
@@ -311,6 +387,7 @@ mod tests {
         log.set(true, KEEP_DAYS);
         let who = Caller {
             machine: "BOOTH".into(),
+            fingerprint: String::new(),
             user: String::new(),
             role: "operator".into(),
         };
@@ -318,8 +395,20 @@ mod tests {
         for i in 0..n {
             log.record(&dir, &who, if i % 3 == 0 { "a" } else { "b" }, "link");
         }
-        let all = entries(&dir);
+        let all = entries(&dir).unwrap();
         assert_eq!(all.len() as u64, n);
+        let read = |id: Option<&str>, from: u64, after: u64, limit: usize| {
+            log.read(
+                &dir,
+                &ListenedPick {
+                    id: id.map(str::to_owned),
+                    from,
+                    after,
+                    limit,
+                    ..ListenedPick::default()
+                },
+            )
+        };
         for after in [
             0,
             1,
@@ -330,41 +419,32 @@ mod tests {
             n - 1,
             n,
         ] {
-            let v = log.read(&dir, None, 0, u64::MAX, after, 100);
+            let v = read(None, 0, after, 100);
             let want: Vec<u64> = all
                 .iter()
-                .filter_map(|e| e["seq"].as_u64())
+                .map(|e| e.seq)
                 .filter(|s| *s > after)
                 .take(100)
                 .collect();
-            let got: Vec<u64> = v["entries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|e| e["seq"].as_u64())
-                .collect();
+            let got: Vec<u64> = v.entries.iter().map(|e| e.seq).collect();
             assert_eq!(got, want, "after {after}");
         }
-        let a = log.read(&dir, Some("a"), 0, u64::MAX, MARK_EVERY, 1000);
-        let a = a["entries"].as_array().unwrap();
+        let a = read(Some("a"), 0, MARK_EVERY, 1000).entries;
         assert_eq!(a.len() as u64, (n - MARK_EVERY).div_ceil(3));
-        assert!(a.iter().all(|e| e["id"] == "a"));
+        assert!(a.iter().all(|e| e.id == "a"));
         let now = idn_common::epoch::secs();
-        assert!(
-            log.read(&dir, None, now + 3600, u64::MAX, 0, 10)["entries"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(read(None, now + 3600, 0, 10).is_empty());
 
         // Written again from outside: indexed again.
-        let text: String = all.iter().skip(10).map(|e| format!("{e}\n")).collect();
+        let text: String = all
+            .iter()
+            .skip(10)
+            .map(|e| json!(e).to_string() + "\n")
+            .collect();
         std::fs::write(file(&dir), text).unwrap();
-        let v = log.read(&dir, None, 0, u64::MAX, 0, 5);
-        assert_eq!(v["entries"][0]["seq"], 11);
+        assert_eq!(read(None, 0, 0, 5).entries[0].seq, 11);
         log.record(&dir, &who, "a", "fetch");
-        assert_eq!(entries(&dir).last().unwrap()["seq"], n + 1);
-        let v = log.read(&dir, None, 0, u64::MAX, n, 5);
-        assert_eq!(v["entries"][0]["how"], "fetch");
+        assert_eq!(entries(&dir).unwrap().last().unwrap().seq, n + 1);
+        assert_eq!(read(None, 0, n, 5).entries[0].how, "fetch");
     }
 }

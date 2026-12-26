@@ -3,7 +3,7 @@
 //! router (the socket is connected), only of the opcode asked, and only for the internal
 //! port asked.
 
-use super::{RESEND, ROUTER_WITHIN, exchange};
+use super::{Granted, RESEND, ROUTER_WITHIN, exchange};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
@@ -13,13 +13,6 @@ const OP_ADDRESS: u8 = 0;
 const OP_MAP_UDP: u8 = 1;
 /// An answer's opcode is the request's plus this.
 const ANSWER: u8 = 128;
-
-/// What the router granted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Granted {
-    pub external: SocketAddrV4,
-    pub lease: Duration,
-}
 
 /// A result code's meaning (RFC 6886 §3.5).
 pub fn result_text(code: u16) -> String {

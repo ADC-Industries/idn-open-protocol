@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock, TryLockError};
 
+/// What every error of a store itself begins with, not a caller's own ([`super::Failing`]).
+pub(super) const OWN_ERROR: &str = "database: ";
+
 pub(super) fn db_err(e: impl std::fmt::Display) -> io::Error {
     idn_common::err::other(format!("database: {e}"))
 }
@@ -26,6 +29,34 @@ pub(super) fn db_err(e: impl std::fmt::Display) -> io::Error {
 /// What redb answers to everything once a read or a write of its file failed (a full
 /// disk, a disk gone for a moment): the file must be closed and opened again.
 const NEEDS_REOPEN: &str = "Previous I/O error";
+
+/// What redb's own word for a damaged file begins with, in whatever error it comes.
+const DAMAGED: &str = "DB corrupted";
+
+/// Why a file couldn't be opened. One whose content isn't a database's (redb calls it
+/// damaged, or it isn't redb's at all, or it ends before what it says it holds) is
+/// `InvalidData`; one in use, out of reach or on a failing disk never is.
+fn open_err(e: ::redb::DatabaseError) -> io::Error {
+    use ::redb::{DatabaseError, StorageError};
+    let damaged = match &e {
+        DatabaseError::Storage(StorageError::Corrupted(_)) => true,
+        DatabaseError::Storage(StorageError::Io(e)) => matches!(
+            e.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    };
+    if damaged {
+        idn_common::err::invalid_data(format!("database: {e}"))
+    } else {
+        db_err(e)
+    }
+}
+
+/// Whether `e`, from opening a file or making its tables, says that the file is damaged.
+pub(super) fn is_damaged(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::InvalidData || e.to_string().contains(DAMAGED)
+}
 
 /// A redb file, opened again by itself after a disk error: redb takes nothing more on a
 /// database whose file failed once, so the first read or write after such an answer
@@ -41,9 +72,17 @@ pub(super) struct File {
 }
 
 impl File {
-    /// Opens the file, making it if missing.
+    /// Opens the file, making it if missing. It is this user's alone (Unix): made so, and
+    /// one there that others may read is made private again
+    /// ([`idn_common::fsutil::make_private`]).
     pub(super) fn open(path: &Path) -> io::Result<File> {
-        let db = ::redb::Database::create(path).map_err(db_err)?;
+        if is_new(path) {
+            make(path)?;
+        } else {
+            // (One that can't be looked at: the opening says why.)
+            let _ = idn_common::fsutil::make_private(path);
+        }
+        let db = ::redb::Database::create(path).map_err(open_err)?;
         Ok(File {
             path: path.to_owned(),
             db: RwLock::new(Some(db)),
@@ -98,7 +137,9 @@ impl File {
         }
         // Closed first: the file's lock is let go of.
         *db = None;
-        match ::redb::Database::create(&self.path) {
+        // (Opened, never made: with the file out of reach, its disk gone from under it, a
+        // new one would be an empty store that answers as if nothing had ever been kept.)
+        match ::redb::Database::open(&self.path) {
             Ok(new) => {
                 *db = Some(new);
                 self.failed.store(false, Ordering::Release);
@@ -111,6 +152,52 @@ impl File {
             Err(e) => Err(self.closed(format!("opening it again failed ({e})"))),
         }
     }
+}
+
+/// Whether there is no database at `path` yet: nothing there, or an empty file. (A link, or
+/// anything else there, is opened as it is.)
+fn is_new(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => m.is_file() && m.len() == 0,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Makes a new database at `path`: whole under another name beside it first
+/// (`NAME.new.tmp`, one left by a making cut short removed), then put in its place, so what
+/// is at `path` was always a whole database once. (Made in place, one a full disk cut short
+/// was taken for a damaged one at the next opening.)
+fn make(path: &Path) -> io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".new.tmp");
+    let part = path.with_file_name(name);
+    let failed = |e: io::Error| db_err(format!("making {}: {e}", path.display()));
+    match std::fs::remove_file(&part) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(failed(e)),
+        _ => {}
+    }
+    let made = (|| {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            o.mode(0o600);
+        }
+        drop(o.open(&part)?);
+        // (Closed again before it is renamed.)
+        drop(::redb::Database::create(&part).map_err(open_err)?);
+        // (Another opening made it meanwhile: that one is used.)
+        if is_new(path) {
+            idn_common::fsutil::put_in_place(&part, path)
+        } else {
+            std::fs::remove_file(&part)
+        }
+    })();
+    made.map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        failed(e)
+    })
 }
 
 fn def<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
@@ -139,10 +226,30 @@ fn open_w<'t, K: KeyCodec + ?Sized, V: Codec + ?Sized>(
     w.open_table(def(t)).map_err(db_err)
 }
 
-/// The tables a write transaction has been seen to hold, so a table's reads in it list the
-/// file's tables once, not at every read. Only grows: the store removes
-/// no table.
-pub(super) type Made = std::sync::Mutex<std::collections::HashSet<&'static str>>;
+/// What is known of a write transaction while it runs.
+#[derive(Default)]
+pub(super) struct Made {
+    /// The tables it has been seen to hold, so a table's reads in it list the file's tables
+    /// once, not at every read. Only grows: the store removes no table.
+    tables: std::sync::Mutex<std::collections::HashSet<&'static str>>,
+    /// A call of the database's failed: the transaction isn't committed, even when its
+    /// code passed over the failure, as on Postgres. (The rest of it was kept.)
+    failed: AtomicBool,
+}
+
+impl Made {
+    /// `r`, a call's outcome in the transaction, noted.
+    pub(super) fn noted<T>(&self, r: io::Result<T>) -> io::Result<T> {
+        if r.is_err() {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        r
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+}
 
 /// A table in a write transaction for a read; `None`: never made (read as empty, and not
 /// made by the read, as on Postgres).
@@ -152,7 +259,7 @@ fn open_w_existing<'t, K: KeyCodec + ?Sized, V: Codec + ?Sized>(
     t: Table<K, V>,
 ) -> io::Result<Option<::redb::Table<'t, K::Redb, V::Redb>>> {
     use idn_common::sync::LockOk as _;
-    if !made.lock_ok().contains(t.name()) {
+    if !made.tables.lock_ok().contains(t.name()) {
         let listed = w
             .list_tables()
             .map_err(db_err)?
@@ -160,7 +267,7 @@ fn open_w_existing<'t, K: KeyCodec + ?Sized, V: Codec + ?Sized>(
         if !listed {
             return Ok(None);
         }
-        made.lock_ok().insert(t.name());
+        made.tables.lock_ok().insert(t.name());
     }
     open_w(w, t).map(Some)
 }
@@ -400,6 +507,67 @@ mod tests {
         );
     }
 
+    /// Damage is told apart from a file that is in use or can't be reached now.
+    #[test]
+    fn a_damaged_file_is_known_from_one_out_of_reach() {
+        let d = TempDir::new("kv-damaged");
+        let p = d.join("a.redb");
+        std::fs::write(&p, vec![b'x'; 8192]).unwrap();
+        assert!(is_damaged(&File::open(&p).err().unwrap()));
+        assert!(is_damaged(&db_err(::redb::StorageError::Corrupted(
+            "a page".into()
+        ))));
+        std::fs::remove_file(&p).unwrap();
+        let held = File::open(&p).unwrap();
+        assert!(!is_damaged(&File::open(&p).err().unwrap()), "in use");
+        drop(held);
+        let dir = d.join("dir.redb");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!is_damaged(&File::open(&dir).err().unwrap()), "no file");
+    }
+
+    /// A database whose making was cut short is made anew, never taken for a damaged one, and
+    /// one that can't be made leaves nothing in its place.
+    #[test]
+    fn a_making_cut_short_is_no_damage() {
+        let d = TempDir::new("kv-made-half");
+        let (p, part) = (d.join("a.redb"), d.join("a.redb.new.tmp"));
+        // (A folder in the way: it can't be made now.)
+        std::fs::create_dir(&part).unwrap();
+        for _ in 0..2 {
+            assert!(!is_damaged(&File::open(&p).err().unwrap()));
+            assert!(!p.exists());
+        }
+        std::fs::remove_dir(&part).unwrap();
+        // What a full disk left of the last try, and an empty file in its place.
+        std::fs::write(&part, vec![0u8; 4096]).unwrap();
+        std::fs::write(&p, b"").unwrap();
+        let f = File::open(&p).unwrap();
+        assert!(!part.exists());
+        put(&f, 1).unwrap();
+        drop(f);
+        assert_eq!(len(&File::open(&p).unwrap()).unwrap(), 1);
+    }
+
+    /// A database is its user's alone from the start, and one others may read is made so at
+    /// its opening, with what it holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = TempDir::new("kv-private");
+        let p = d.join("a.redb");
+        let mode = || std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        let f = File::open(&p).unwrap();
+        assert_eq!(mode(), 0o600);
+        put(&f, 1).unwrap();
+        drop(f);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let f = File::open(&p).unwrap();
+        assert_eq!(mode(), 0o600);
+        assert_eq!(len(&f).unwrap(), 1);
+    }
+
     #[test]
     fn a_file_that_failed_is_opened_again_at_the_next_use() {
         let d = TempDir::new("kv-reopen");
@@ -417,6 +585,22 @@ mod tests {
         // Any other error leaves it open as it is.
         let _ = f.with(|_| Err::<(), _>(db_err("no")));
         assert!(!f.failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_not_made_anew() {
+        let d = TempDir::new("kv-reopen-gone");
+        let (at, aside) = (d.join("a.redb"), d.join("aside"));
+        let f = File::open(&at).unwrap();
+        put(&f, 1).unwrap();
+        f.failed.store(true, Ordering::Release);
+        std::fs::rename(&at, &aside).unwrap();
+        for _ in 0..2 {
+            assert!(len(&f).is_err());
+            assert!(!at.exists());
+        }
+        std::fs::rename(&aside, &at).unwrap();
+        assert_eq!(len(&f).unwrap(), 1);
     }
 
     #[test]

@@ -392,11 +392,10 @@ pub fn polkit_check(args: &[String]) -> ! {
     // A service named by an alias: its unit's own name, as systemd says (only the names
     // in root's file are looked up; `--` so a name can't be an option).
     let canonical = |name: &str| {
+        use idn_common::cmd::RunWithin as _;
         std::process::Command::new("systemctl")
             .args(["show", "-p", "Id", "--value", "--", name])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
+            .output_within(Duration::from_secs(10))
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())

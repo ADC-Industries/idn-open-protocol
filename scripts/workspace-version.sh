@@ -4,7 +4,8 @@
 #
 # --check: also fails when a copy that must name it doesn't: the napi package.json, the
 # AAR in docs/ANDROID.md, the release line in README.md and docs/INTEGRATION.md
-# (scripts/package.sh checks this for a release build, not a lab one).
+# (scripts/package.sh checks this for a release build, not a lab one); and when the build
+# files, or the two texts that name it, don't all have the same Rust version.
 set -euo pipefail
 IMPL="$(cd "$(dirname "$0")/.." && pwd)"
 VER="$(awk '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 }
@@ -25,5 +26,22 @@ if [ "${1:-}" = --check ]; then
     echo "workspace-version: $VER isn't named in: ${missing[*]}" >&2
     exit 1
   fi
+  # The Rust version, FILE:WHAT STANDS BEFORE IT; the first is what the others must say.
+  RUST=
+  for at in \
+    "scripts/build-napi.sh:TOOLCHAIN=" \
+    "installer/linux/build/Dockerfile:ARG RUST=" \
+    "installer/docker/site-manager/Dockerfile:install-rust.sh " \
+    "installer/docker/site-manager-sidecar/Dockerfile:install-rust.sh " \
+    "installer/docker/build-stage.txt:Rust " \
+    "docs/LINUX-COMPONENTS.md:Rust "; do
+    f="${at%%:*}"
+    is="$(sed -nE "s/.*${at#*:}([0-9]+\.[0-9]+\.[0-9]+).*/\1/p" "$IMPL/$f")"
+    : "${RUST:=$is}"
+    if [ -z "$is" ] || [ "$is" != "$RUST" ]; then
+      echo "workspace-version: Rust ${is:-(none found)} in $f, $RUST in scripts/build-napi.sh" >&2
+      exit 1
+    fi
+  done
 fi
 echo "$VER"

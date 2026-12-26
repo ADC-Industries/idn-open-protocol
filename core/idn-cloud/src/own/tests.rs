@@ -1,3 +1,4 @@
+use super::copies::Copier;
 use super::*;
 use idn_rclone::testing::Stand;
 use idn_rclone::{FolderPlace, RclonePlace, Remote};
@@ -17,12 +18,7 @@ fn temp(name: &str) -> PathBuf {
 }
 
 fn write(dir: &Path, rel: &str, body: &str, modified: u64) {
-    let p = under(dir, rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(&p, body).unwrap();
-    let f = std::fs::File::options().write(true).open(&p).unwrap();
-    f.set_modified(UNIX_EPOCH + Duration::from_secs(modified))
-        .unwrap();
+    idn_common::testing::put_file(dir, rel, body, Some(modified));
 }
 
 fn read(dir: &Path, rel: &str) -> Option<String> {
@@ -43,6 +39,7 @@ fn run(place: &dyn Place, src: &Path, rules: &[&str], stamp: &str, sent: &mut Se
     let mut last = Progress::default();
     sync(
         place,
+        None,
         &Limiter::new(""),
         src,
         &Filter::new(rules),
@@ -199,6 +196,7 @@ fn a_copy_cut_at_a_look_ends_there_and_goes_on_next_time() {
     let mut sent = Sent::default();
     let end = sync(
         &place,
+        None,
         &Limiter::new(""),
         &src,
         &Filter::default(),
@@ -355,6 +353,42 @@ struct Store {
     /// The time the next file is put at.
     clock: Mutex<u64>,
     puts: Mutex<Vec<String>>,
+    /// How many files it takes at once (0: one), those on their way, and the most there were.
+    takes: usize,
+    busy: AtomicUsize,
+    most: AtomicUsize,
+    /// It refuses a file whose path ends so.
+    refuses: Option<&'static str>,
+    /// What it answers a copy of its own with instead of making it, and those it made.
+    no_copies: Option<u16>,
+    copied: Mutex<Vec<(String, String)>>,
+    /// How many copies it was asked for.
+    asked: AtomicUsize,
+    /// Its copies come out empty, as from a store that takes one for a file put there.
+    empties: bool,
+}
+
+impl Copier for Arc<Store> {
+    fn copy(&self, from: &str, to: &str, _stop: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if let Some(status) = self.no_copies {
+            return Err(io::Error::other(idn_s3::Refusal {
+                status,
+                code: None,
+                key_refused: false,
+            }));
+        }
+        let at = *self.clock.lock().unwrap();
+        let mut files = self.files.lock().unwrap();
+        let mut body = files[from].0.clone();
+        if self.empties {
+            body.clear();
+        }
+        files.insert(to.to_owned(), (body, at));
+        let made = (from.to_owned(), to.to_owned());
+        self.copied.lock().unwrap().push(made);
+        Ok(())
+    }
 }
 
 impl Place for Store {
@@ -404,8 +438,18 @@ impl Place for Store {
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
         let body = std::fs::read(from)?;
-        if !moved(body.len() as u64, body.len() as u64) {
+        let busy = self.busy.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(busy, Ordering::SeqCst);
+        if self.takes > 1 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let goes_on = moved(body.len() as u64, body.len() as u64);
+        self.busy.fetch_sub(1, Ordering::SeqCst);
+        if !goes_on {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        if self.refuses.is_some_and(|end| path.ends_with(end)) {
+            return Err(io::Error::other("refused"));
         }
         let at = *self.clock.lock().unwrap();
         self.files
@@ -467,6 +511,65 @@ impl Place for Store {
     fn keeps_times(&self) -> bool {
         false
     }
+
+    fn kept_sha256(&self, path: &str) -> io::Result<Option<String>> {
+        let files = self.files.lock().unwrap();
+        let sum = |b: &Vec<u8>| idn_open_protocol::hash::sha256_hex(b);
+        Ok(files.get(path).map(|(b, _)| sum(b)))
+    }
+
+    fn at_once(&self) -> usize {
+        self.takes.max(1)
+    }
+}
+
+/// Files sent several at once to a store: one that fails takes nothing from the others, which
+/// are remembered as sent, and the next copy sends that one alone. The speed limit is for all
+/// of them together.
+#[test]
+fn several_files_sent_at_once_to_a_store_are_each_kept_track_of() {
+    let src = temp("src-several");
+    for n in 0..12 {
+        write(&src, &format!("{n:02}.txt"), &"x".repeat(100), 1_000);
+    }
+    let mut store = Store {
+        takes: 4,
+        refuses: Some("current/05.txt"),
+        ..Default::default()
+    };
+    *store.clock.lock().unwrap() = 9_000;
+    let mut sent = Sent::default();
+    let mut copy = |store: &Store, limit: &str, stamp: &str| {
+        sync(
+            store,
+            None,
+            &Limiter::new(limit),
+            &src,
+            &Filter::default(),
+            "site/job/box",
+            stamp,
+            50,
+            &mut sent,
+            &mut |_| false,
+        )
+    };
+    let began = Instant::now();
+    // (1200 bytes at 2000 a second.)
+    let Err(End::Failed(e)) = copy(&store, "2000B", "2030-01-02/030405") else {
+        panic!("one was refused");
+    };
+    let took = began.elapsed();
+    assert!(e.to_string().starts_with("05.txt: refused"), "{e}");
+    assert!(took >= Duration::from_millis(550), "{took:?}");
+    let most = store.most.load(Ordering::SeqCst);
+    assert!((2..=4).contains(&most), "{most}");
+    assert_eq!(store.puts.lock().unwrap().len(), 11);
+    store.puts.lock().unwrap().clear();
+    store.refuses = None;
+    copy(&store, "", "2030-01-03/030405").unwrap();
+    assert_eq!(*store.puts.lock().unwrap(), ["site/job/box/current/05.txt"]);
+    assert_eq!(sent.files.len(), 12);
+    let _ = std::fs::remove_dir_all(&src);
 }
 
 #[test]
@@ -588,6 +691,7 @@ fn a_file_that_cant_be_sent_fails_the_copy_after_the_others_went() {
     }
     let end = sync(
         &store,
+        None,
         &Limiter::new(""),
         &src,
         &Filter::default(),
@@ -619,6 +723,7 @@ fn the_speed_limit_slows_a_copy_and_a_look_still_comes() {
     let mut looks = 0;
     sync(
         &place,
+        None,
         // 2 KiB a second: 3000 bytes take about a second and a half.
         &Limiter::new("2"),
         &src,
@@ -639,6 +744,145 @@ fn the_speed_limit_slows_a_copy_and_a_look_still_comes() {
     assert!(looks >= 4, "{looks}");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&dest);
+}
+
+/// A time (Unix seconds) after noon of the day `n` of January 2030 in every time zone, and before
+/// the day after the next.
+fn january(n: u64) -> u64 {
+    (crate::backup::days_since_1970("2030-01-01").unwrap() + n) * 86_400 + 7_200
+}
+
+/// A copy of `src` into `store` by a run on the day `n` of January 2030, renamed files copied
+/// by the store itself.
+fn run_copying(store: &Arc<Store>, src: &Path, n: u64, sent: &mut Sent) -> Progress {
+    *store.clock.lock().unwrap() = january(n);
+    let mut last = Progress::default();
+    let copies = Copies::by(Box::new(store.clone()));
+    sync(
+        store.as_ref(),
+        Some(&copies),
+        &Limiter::new(""),
+        src,
+        &Filter::default(),
+        "site/job/box",
+        &format!("2030-01-{n:02}/120000"),
+        50,
+        sent,
+        &mut |p| {
+            last = p.clone();
+            false
+        },
+    )
+    .unwrap();
+    last
+}
+
+/// A renamed file is copied by the store from the one under its old path, which goes to
+/// `removed`; one of the same size and time that holds something else is sent.
+#[test]
+fn a_renamed_file_is_copied_by_the_store_itself() {
+    let src = temp("src-renamed");
+    write(&src, "old.wav", "the song", 1_000);
+    write(&src, "other.wav", "whatever", 1_000);
+    write(&src, "stays.txt", "here", 1_000);
+    let store = Arc::new(Store::default());
+    let mut sent = Sent::default();
+    let p = run_copying(&store, &src, 2, &mut sent);
+    assert_eq!((p.files, p.copied), (3, 0));
+    store.puts.lock().unwrap().clear();
+    std::fs::create_dir(src.join("songs")).unwrap();
+    std::fs::rename(src.join("old.wav"), src.join("songs/new.wav")).unwrap();
+    std::fs::remove_file(src.join("other.wav")).unwrap();
+    write(&src, "another.wav", "not that", 1_000);
+    let p = run_copying(&store, &src, 5, &mut sent);
+    assert_eq!((p.files, p.bytes, p.copied, p.copied_bytes), (1, 8, 1, 8));
+    let at = |path: &str| format!("site/job/box/{path}");
+    assert_eq!(*store.puts.lock().unwrap(), [at("current/another.wav")]);
+    assert_eq!(
+        *store.copied.lock().unwrap(),
+        [(at("current/old.wav"), at("current/songs/new.wav"))]
+    );
+    let held: Vec<String> = store.files.lock().unwrap().keys().cloned().collect();
+    assert_eq!(
+        held,
+        [
+            at("current/another.wav"),
+            at("current/songs/new.wav"),
+            at("current/stays.txt"),
+            at("removed/2030-01-05/120000/old.wav"),
+            at("removed/2030-01-05/120000/other.wav"),
+        ]
+    );
+    // As of the day before, it has its old name.
+    let day = Some("2030-01-04");
+    let was = crate::restore::copy_as_of(store.as_ref(), "site/job/box", day, &|| false).unwrap();
+    let names: Vec<&str> = was.keys().map(String::as_str).collect();
+    assert_eq!(names, ["old.wav", "other.wav", "stays.txt"]);
+    // And nothing is left to do.
+    let p = run_copying(&store, &src, 6, &mut sent);
+    assert_eq!((p.files, p.copied), (0, 0));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A file renamed over another: that one's copy is kept in `removed`.
+#[test]
+fn a_file_renamed_over_another_keeps_that_ones_copy() {
+    for no_copies in [None, Some(501)] {
+        let src = temp("src-renamed-over");
+        write(&src, "a.wav", "take one", 1_000);
+        write(&src, "b.wav", "take two!", 2_000);
+        let store = Arc::new(Store {
+            no_copies,
+            ..Default::default()
+        });
+        let mut sent = Sent::default();
+        run_copying(&store, &src, 2, &mut sent);
+        std::fs::rename(src.join("b.wav"), src.join("a.wav")).unwrap();
+        let p = run_copying(&store, &src, 5, &mut sent);
+        let copied = u64::from(no_copies.is_none());
+        assert_eq!((p.files, p.copied), (1 - copied, copied));
+        let files = store.files.lock().unwrap();
+        let body = |path: &str| files[&format!("site/job/box/{path}")].0.clone();
+        assert_eq!(body("current/a.wav"), b"take two!");
+        assert_eq!(body("removed/2030-01-05/120000/a.wav"), b"take one");
+        assert_eq!(body("removed/2030-01-05/120000/b.wav"), b"take two!");
+        assert_eq!(files.len(), 3);
+        drop(files);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}
+
+/// A store that makes no such copy is asked once in a round, and sent the files; so is one
+/// whose copy isn't the file.
+#[test]
+fn a_store_that_makes_no_copies_is_sent_renamed_files() {
+    let odd = [(Some(501), false), (Some(405), false), (None, true)];
+    for (no_copies, empties) in odd {
+        let src = temp("src-renamed-sent");
+        write(&src, "a.wav", "one", 1_000);
+        write(&src, "b.wav", "three", 1_000);
+        let store = Arc::new(Store {
+            no_copies,
+            empties,
+            ..Default::default()
+        });
+        let mut sent = Sent::default();
+        run_copying(&store, &src, 2, &mut sent);
+        std::fs::create_dir(src.join("songs")).unwrap();
+        for name in ["a.wav", "b.wav"] {
+            std::fs::rename(src.join(name), src.join("songs").join(name)).unwrap();
+        }
+        let p = run_copying(&store, &src, 5, &mut sent);
+        assert_eq!((p.files, p.bytes, p.copied), (2, 8, 0), "{no_copies:?}");
+        assert_eq!(store.asked.load(Ordering::SeqCst), 1, "{no_copies:?}");
+        let files = store.files.lock().unwrap();
+        let body = |path: &str| files[&format!("site/job/box/{path}")].0.clone();
+        assert_eq!(body("current/songs/a.wav"), b"one");
+        assert_eq!(body("current/songs/b.wav"), b"three");
+        assert_eq!(body("removed/2030-01-05/120000/a.wav"), b"one");
+        drop(files);
+        let _ = std::fs::remove_dir_all(&src);
+    }
 }
 
 /// A copy into a real S3 store and back, when `IDN_TEST_S3` names one
@@ -684,6 +928,31 @@ fn a_real_store_takes_a_copy_keeps_what_was_removed_and_reads_back() {
         &mut Sent::default(),
     );
     assert_eq!(p.files, 0);
+    // One renamed, copied by the store itself; and back.
+    let copies = Copies::of(&remote).unwrap();
+    let there = [("songs/c.txt", "c2.txt"), ("c2.txt", "songs/c.txt")];
+    for (n, (from, to)) in there.into_iter().enumerate() {
+        std::fs::rename(under(&src, from), under(&src, to)).unwrap();
+        let mut p = Progress::default();
+        sync(
+            place.as_ref(),
+            Some(&copies),
+            &Limiter::new(""),
+            &src,
+            &Filter::default(),
+            "site/job/box",
+            &format!("2001-02-03/03050{n}"),
+            50,
+            &mut sent,
+            &mut |now| {
+                p = now.clone();
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!((p.files, p.copied, p.copied_bytes), (0, 1, 5), "{to}");
+    }
+    place.remove_all("site/job/box/removed/2001-02-03").unwrap();
     // One changed, one deleted.
     write(&src, "a.txt", "ONE", 5_000);
     std::fs::remove_file(under(&src, "songs/b é+#.txt")).unwrap();
@@ -748,6 +1017,7 @@ fn an_empty_folder_never_moves_its_whole_copy_away() {
     let empty = temp("src12-empty");
     let end = sync(
         &place,
+        None,
         &Limiter::new(""),
         &empty,
         &Filter::default(),
@@ -769,6 +1039,7 @@ fn an_empty_folder_never_moves_its_whole_copy_away() {
     write(&empty, ".library/index.cbor", "new", 9_000);
     let end = sync(
         &place,
+        None,
         &Limiter::new(""),
         &empty,
         &Filter::default(),
@@ -871,6 +1142,7 @@ fn refused(
 ) -> Option<String> {
     match sync(
         place,
+        None,
         &Limiter::new(""),
         src,
         &Filter::new(rules),
@@ -1126,6 +1398,7 @@ fn through_rclone_as(
     let place = RclonePlace::new(&r, &remote, &root.join("../tmp"), &stop);
     let done = sync(
         &place,
+        None,
         &Limiter::default(),
         src,
         &Filter::default(),
@@ -1175,6 +1448,7 @@ fn a_changed_files_copy_ended_anywhere_leaves_the_old_or_the_new() {
                 let mut looks = 0;
                 let end = sync(
                     &folder(&root),
+                    None,
                     &Limiter::default(),
                     &src,
                     &Filter::default(),
@@ -1718,6 +1992,7 @@ fn a_folder_named_anew_going_wrong_anywhere_loses_no_file() {
                 let share = share.going_wrong(wrong, at);
                 let done = sync(
                     &share,
+                    None,
                     &Limiter::default(),
                     &new,
                     &Filter::default(),
@@ -1907,4 +2182,75 @@ fn a_file_whose_name_a_copy_cant_keep_is_passed_over_and_named() {
         base.join("removed/2030-01-03/030405/songs/gone.txt")
             .exists()
     );
+}
+
+/// A file that is here and can't be looked at isn't deleted: the copy keeps it, the others are
+/// sent, and the run fails naming it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_cant_be_looked_at_stays_in_the_copy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = idn_common::testing::TempDir::new("idn-own-unread");
+    let (src, dest) = (d.join("src"), d.join("dest"));
+    std::fs::create_dir_all(&dest).unwrap();
+    write(&src, "a.txt", "one", 1_000);
+    write(&src, "shut/b.txt", "two", 1_000);
+    write(&src, "gone.txt", "three", 1_000);
+    let (place, mut sent) = (folder(&dest), Sent::default());
+    run(&place, &src, &[], "2030-01-02/030405", &mut sent);
+    write(&src, "new.txt", "four", 2_000);
+    std::fs::remove_file(src.join("gone.txt")).unwrap();
+    let mode = |m: u32| {
+        std::fs::set_permissions(src.join("shut"), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o400);
+    if std::fs::metadata(src.join("shut/b.txt")).is_ok() {
+        mode(0o700);
+        return idn_common::testing::skip("host", "this user may read everything");
+    }
+    let why = refused(&place, &src, &[], 50, &mut sent);
+    mode(0o700);
+    let why = why.expect("said");
+    assert!(why.contains("shut/b.txt: can't be read"), "{why}");
+    let cur = dest.join("site/job/box/current");
+    assert_eq!(read(&cur, "shut/b.txt").as_deref(), Some("two"));
+    assert_eq!(read(&cur, "new.txt").as_deref(), Some("four"));
+    // (Nothing is moved away in such a run.)
+    assert!(cur.join("gone.txt").exists());
+    run(&place, &src, &[], "2030-01-04/030405", &mut sent);
+    assert!(cur.join("shut/b.txt").exists() && !cur.join("gone.txt").exists());
+}
+
+/// The folder gone after it was listed: its files weren't deleted, the run fails.
+#[test]
+fn a_folder_that_goes_away_during_its_copy_fails_it() {
+    let d = idn_common::testing::TempDir::new("idn-own-gone");
+    let (src, dest) = (d.join("src"), d.join("dest"));
+    std::fs::create_dir_all(&dest).unwrap();
+    write(&src, "a.txt", "one", 1_000);
+    write(&src, "b.txt", "two", 1_000);
+    let mut looks = 0;
+    let end = sync(
+        &folder(&dest),
+        None,
+        &Limiter::new(""),
+        &src,
+        &Filter::new::<&str>(&[]),
+        "site/job/box",
+        "2030-01-02/030405",
+        50,
+        &mut Sent::default(),
+        &mut |_| {
+            looks += 1;
+            // (The first look comes before the folder is listed.)
+            if looks == 2 {
+                std::fs::rename(&src, d.join("away")).unwrap();
+            }
+            false
+        },
+    );
+    match end {
+        Err(End::Failed(e)) => assert!(e.to_string().contains("went away"), "{e}"),
+        other => panic!("{other:?}"),
+    }
 }

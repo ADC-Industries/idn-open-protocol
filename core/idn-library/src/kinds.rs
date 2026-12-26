@@ -1,6 +1,7 @@
 //! The channel's request types (§E.12.11).
 
-/// `{}` → `{"name", "items", "version"}`: is this the library.
+/// `{}` → `{"name", "items", "version", "away"?, "unsaved"?}`: is this the library (`away`,
+/// `unsaved`: as [`SPACE`]).
 pub const HELLO: &str = "idn.library.hello";
 /// `{"kinds"?, "archived"?, "coming"?, "protected"?, "pinned"?}` → the [`Catalog`](super::Catalog)
 /// as JSON (only items of those kinds when given; only those archived or not, being
@@ -51,20 +52,23 @@ pub const DELETE: &str = "idn.library.delete";
 /// "holders", "merged"}]}` (`merged`: the id it was merged into, else `null`).
 pub const TRASH: &str = "idn.library.trash";
 /// `{"id", "as"?}` → `{"id", "path"}`: back from the trash. A copy merged into another
-/// needs `as`: `"new"` (a new id) or `"unmerge"` (its old id, sets and marks back).
+/// needs `as`: `"new"` (a new id) or `"unmerge"` (its old id, sets and marks back). (The
+/// same word as `"how"`: for a program on the library's machine, whose `"as"` says who asks.)
 pub const RESTORE: &str = "idn.library.restore";
 /// `{"holder", "how": "set"|"add"|"remove", "ids"}` → `{"count"}`.
 pub const MARKS: &str = "idn.library.marks";
 /// `{}` → `{"library_bytes", "free_bytes", "total_bytes", "items", "trash",
-/// "trash_days", "keep_free", "previews"}`, and `"thumbnails": {"made_here": true,
-/// "error"?}` from a library a program serves itself that makes its thumbnails.
+/// "trash_days", "keep_free", "previews", "backup_switcher_recordings"}`, and `"thumbnails": {"made_here": true,
+/// "error"?}` from a library a program serves itself that makes its thumbnails. `"away"`: why
+/// its folder is out of reach, `"unsaved"`: why its index can't be written, while so (nothing
+/// is changed then).
 pub const SPACE: &str = "idn.library.space";
-/// `{"trash_days"?, "previews"?: {"on"?, "height"?, "kbps"?}}` → the space and
-/// settings.
+/// `{"trash_days"?, "previews"?: {"on"?, "height"?, "kbps"?},
+/// "backup_switcher_recordings"?}` → the space and settings.
 pub const SETTINGS: &str = "idn.library.settings";
 /// `{"add": NAME, "path"}` / `{"remove": NAME}` / `{"share": NAME, "write"?,
 /// "all_files"?}` / `{}` → `{"roots": {NAME: path}, "shares": {NAME: {"path", "write",
-/// "all_files", "shared_index"}}}`: folders indexed in place (a NAS share; items
+/// "all_files", "shared_index", "away"?}}}` (`away`: why it is out of reach now): folders indexed in place (a NAS share; items
 /// `@NAME/…`; read-only to the library unless its `write` switch is on).
 pub const ROOTS: &str = "idn.library.roots";
 /// `{"id", "title", "tags", "rev"?, "overwrite"?}` → the item: its title ("" its
@@ -208,9 +212,9 @@ pub const UNPIN: &str = "idn.library.unpin";
 pub const PROTECT: &str = "idn.library.protect";
 /// `{"id"}` → the item: no longer protected (an administrator, or who protected it).
 pub const UNPROTECT: &str = "idn.library.unprotect";
-/// `{"id"?, "from"?, "to"?, "after"?, "limit"?}` → `{"on", "entries": [{"seq", "at",
-/// "id", "user", "machine", "how"}], "next"}`: the listened-to log, a page at a time
-/// (administrators only).
+/// `{"id"?, "user"?, "from"?, "to"?, "after"?, "limit"?}` → `{"on", "entries": [{"seq",
+/// "at", "id", "user", "machine", "how"}], "next"}`: the listened-to log, a page at a time
+/// ([`idn_common::listened`], IDN Voice's too; administrators only).
 pub const LISTENED: &str = "idn.library.listened";
 // Transcripts, made on request only ([`crate::transcripts`]).
 /// `{"id", "track"?, "language"?, "model"?, "again"?}` → `{"id", "track"?,
@@ -234,3 +238,172 @@ pub const TRANSCRIPT_CANCEL: &str = "idn.library.transcript_cancel";
 /// `{"hits": [{"id", "track"?, "path", "title", "language", "model", "duration_ms",
 /// "segments": [{"start_ms", "end_ms", "text"}]}], "next"}`.
 pub const TRANSCRIPT_SEARCH: &str = "idn.library.transcript_search";
+
+/// The requests that only read, or only stop work under way: answered while the library's
+/// disk is away.
+const READS: &[&str] = &[
+    HELLO,
+    CATALOG,
+    THUMB,
+    PROXY,
+    LINK,
+    JOB,
+    ITEM,
+    CHANGES,
+    UPLOAD_STATE,
+    TRASH,
+    SPACE,
+    SETS,
+    SET_ENTRIES,
+    SET_CHANGES,
+    DUPLICATES,
+    FONTS,
+    REPLACED,
+    RECORDING,
+    RECORDING_LINK,
+    RECORDING_PLAY,
+    RECORDING_PEAKS,
+    ARCHIVE_STOP,
+    ARCHIVE_STATUS,
+    LISTENED,
+    TRANSCRIPT,
+    TRANSCRIPT_JOBS,
+    TRANSCRIPT_CANCEL,
+    TRANSCRIPT_SEARCH,
+];
+
+/// The requests that change the index or the library's files, or queue work that does.
+const CHANGING: &[&str] = &[
+    DOWNLOAD,
+    UPLOAD,
+    REPLACE,
+    DELETE,
+    RESTORE,
+    MARKS,
+    SETTINGS,
+    ROOTS,
+    SET,
+    MOVE,
+    SET_MAKE,
+    SET_CHANGE,
+    SET_ITEMS,
+    SET_DELETE,
+    SET_ENTRY_MAKE,
+    SET_ENTRY_CHANGE,
+    SET_ENTRY_DELETE,
+    SET_FOLDER_MAKE,
+    SET_FOLDER_CHANGE,
+    SET_FOLDER_DELETE,
+    SET_LAYOUT,
+    MERGE,
+    ATTACH,
+    DETACH,
+    ITEM_DATA,
+    KIND,
+    REPLACED_RESTORE,
+    RECORDING_PUT,
+    RECORDING_HOLD,
+    CHECK,
+    ARCHIVE,
+    ARCHIVE_RESTORE,
+    PIN,
+    UNPIN,
+    PROTECT,
+    UNPROTECT,
+    TRANSCRIBE,
+    TRANSCRIPT_REMOVE,
+];
+
+/// Whether request `v` of `kind` changes the index or the library's files (or queues work
+/// that does): refused while the library's disk is away. A kind in neither list doesn't: it
+/// is no request of the library's.
+pub(crate) fn changes(kind: &str, v: &serde_json::Value) -> bool {
+    debug_assert!(!(READS.contains(&kind) && CHANGING.contains(&kind)));
+    match kind {
+        // (Those that also only tell, by what they carry.)
+        MARKS => v["how"] != "list",
+        CHECK => v["how"] == "start",
+        ROOTS => ["add", "remove", "share"].iter().any(|k| v[k].is_string()),
+        SETTINGS => ["trash_days", "previews", "backup_switcher_recordings"]
+            .iter()
+            .any(|k| !v[k].is_null()),
+        _ => CHANGING.contains(&kind),
+    }
+}
+
+/// The changing requests that look at the caller's rights themselves: a viewer is let through
+/// to them. A set's rights may name a viewer; a viewer lets go of a recording's lists; the
+/// file put into a recording comes with who asks in its own form.
+const OWN_RIGHTS: &[&str] = &[
+    SET_MAKE,
+    SET_CHANGE,
+    SET_ITEMS,
+    SET_DELETE,
+    SET_ENTRY_MAKE,
+    SET_ENTRY_CHANGE,
+    SET_ENTRY_DELETE,
+    SET_FOLDER_MAKE,
+    SET_FOLDER_CHANGE,
+    SET_FOLDER_DELETE,
+    SET_LAYOUT,
+    REPLACED_RESTORE,
+    RECORDING_PUT,
+    RECORDING_HOLD,
+];
+
+/// Whether a request of `kind` that only tells is refused with a site token that isn't good:
+/// each of the library's, but an upload's state (its token is the upload's own) and a play link
+/// (the token only names who plays: what plays goes on when it runs out).
+pub(crate) fn token_looked_at(kind: &str) -> bool {
+    !matches!(kind, UPLOAD_STATE | LINK) && (READS.contains(&kind) || CHANGING.contains(&kind))
+}
+
+/// Whether a changing request of `kind` is refused to every viewer.
+pub(crate) fn not_for_viewers(kind: &str) -> bool {
+    !OWN_RIGHTS.contains(&kind)
+}
+
+#[cfg(test)]
+pub(crate) fn changing() -> &'static [&'static str] {
+    CHANGING
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Every request is said to read or to change: a new one can't be left out.
+    #[test]
+    fn every_kind_is_marked_once() {
+        let named: Vec<&str> = include_str!("kinds.rs")
+            .lines()
+            .filter(|l| l.starts_with("pub const "))
+            .filter_map(|l| l.split('"').nth(1))
+            .collect();
+        assert!(named.len() > 60, "{}", named.len());
+        for kind in &named {
+            assert!(
+                READS.contains(kind) != CHANGING.contains(kind),
+                "{kind}: in one of the two lists"
+            );
+        }
+        assert_eq!(named.len(), READS.len() + CHANGING.len());
+    }
+
+    /// Those that tell and change by what they carry.
+    #[test]
+    fn some_change_only_when_they_say_so() {
+        let some = [
+            (MARKS, json!({"how": "list"}), json!({"how": "add"})),
+            (CHECK, json!({"how": "stop"}), json!({"how": "start"})),
+            (ROOTS, json!({}), json!({"share": "NAS", "write": true})),
+            (SETTINGS, json!({}), json!({"trash_days": 3})),
+        ];
+        for (kind, reads, writes) in some {
+            assert!(!changes(kind, &reads), "{kind}");
+            assert!(changes(kind, &writes), "{kind}");
+        }
+        assert!(!changes("idn.library.other", &json!({})));
+    }
+}

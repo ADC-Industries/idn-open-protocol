@@ -14,9 +14,11 @@ pub const UPLOAD_RETRY_WAIT_MOST: Duration = Duration::from_secs(8);
 
 /// The wait before push again number `n` (from 0).
 pub(super) fn retry_wait(n: u32) -> Duration {
-    UPLOAD_RETRY_WAIT
-        .saturating_mul(1 << n.min(16))
-        .min(UPLOAD_RETRY_WAIT_MOST)
+    idn_common::backoff::after(
+        UPLOAD_RETRY_WAIT,
+        UPLOAD_RETRY_WAIT_MOST,
+        n.saturating_add(1),
+    )
 }
 
 /// The library's word on an upload.
@@ -37,13 +39,25 @@ pub(super) fn upload_done(s: &Value) -> (String, bool) {
 
 /// An upload's state, failed: why.
 pub(super) fn upload_failed(s: &Value) -> io::Error {
-    io::Error::other(
+    refusal(
         s["error"]
             .as_str()
             .filter(|e| !e.is_empty())
-            .unwrap_or("the upload failed")
-            .to_owned(),
+            .unwrap_or("the upload failed"),
     )
+}
+
+/// How long an upload of `size` bytes may show no progress with `done` of them in: all in, the
+/// library checks it and may copy it to a slow share, longer the bigger it is. (A big file was
+/// given up on while it was being taken in, and was there all the same.)
+fn quiet_for(done: u64, size: u64) -> Duration {
+    /// The slowest the library's side is reckoned to be, in bytes a second.
+    const TAKEN_IN: u64 = 20_000_000;
+    if done < size {
+        server::UPLOAD_STALLED
+    } else {
+        server::UPLOAD_STALLED + Duration::from_secs(size / TAKEN_IN)
+    }
 }
 
 impl Library {
@@ -114,7 +128,7 @@ impl Library {
             let file = self.way.describe(&file_id, path)?;
             match self.way.push(&self.host, &file, path) {
                 Ok(Reply::Ok(_)) => {}
-                Ok(Reply::Error(e)) => return Err(io::Error::other(e)),
+                Ok(Reply::Error(e)) => return Err(refusal(e)),
                 Ok(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -198,11 +212,8 @@ impl Library {
             }
             if done != last {
                 (last, quiet) = (done, Instant::now());
-            } else if quiet.elapsed() > server::UPLOAD_STALLED {
-                let e = io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the upload made no progress for a minute",
-                );
+            } else if quiet.elapsed() > quiet_for(done, size) {
+                let e = io::Error::new(io::ErrorKind::TimedOut, "the upload made no progress");
                 // Bytes still to come and none arriving: pushed again (the push stalled
                 // gives way to the new one). All in and being checked: not.
                 if done < size {

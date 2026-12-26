@@ -235,15 +235,7 @@ impl SiteRecv {
                 _ => r.read_exact(&mut len[1..]).await?,
             };
             let n = message_len(len)?;
-            let mut buf = Vec::new();
-            (&mut *r).take(n as u64).read_to_end(&mut buf).await?;
-            if buf.len() < n {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "the stream ended",
-                ));
-            }
-            Ok(Some(buf))
+            Ok(Some(idn_common::body::read_async(r, n).await?))
         })
     }
 }
@@ -259,6 +251,46 @@ fn message_len(len: [u8; 4]) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// idn-node.md §N.14.2, idn-link.md §L.4.7: a stream's first byte, 0 both ways and 1 one
+    /// way, then each message after its length (u32, little-endian).
+    #[test]
+    fn a_stream_has_the_spec_s_bytes() {
+        let (a, b) = {
+            let _g = crate::quic::runtime().enter();
+            tokio::io::duplex(1 << 16)
+        };
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let near = SiteConn::over(a, true, "far".into(), "f".into(), addr);
+        let far = {
+            let _g = crate::quic::runtime().enter();
+            Mux::start(b, yamux::Mode::Server)
+        };
+        let heard = |n: usize| -> Vec<u8> {
+            crate::quic::runtime().block_on(async {
+                let wait = Duration::from_secs(5);
+                let mut s = tokio::time::timeout(wait, far.accept())
+                    .await
+                    .expect("a stream")
+                    .unwrap()
+                    .stream;
+                let mut got = vec![0u8; n];
+                tokio::time::timeout(wait, s.read_exact(&mut got))
+                    .await
+                    .expect("its bytes")
+                    .unwrap();
+                got
+            })
+        };
+        let (mut s, _r) = near.open_bi().unwrap();
+        s.send(b"abc").unwrap();
+        assert_eq!(heard(8), *b"\x00\x03\x00\x00\x00abc");
+        let mut u = near.open_uni().unwrap();
+        u.send(&[9; 258]).unwrap();
+        let got = heard(5 + 258);
+        assert_eq!(got[..5], [1, 2, 1, 0, 0]);
+        assert_eq!(got[5..], [9; 258]);
+    }
 
     /// Both kinds of stream cross a byte stream, messages whole, ends seen.
     #[test]

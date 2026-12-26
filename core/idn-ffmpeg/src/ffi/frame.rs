@@ -578,6 +578,12 @@ impl FrameRef {
         unsafe { (*self.0).nb_samples.max(0) as usize }
     }
 
+    /// An audio frame's channels.
+    pub fn channels(&self) -> usize {
+        // SAFETY: as in `samples`.
+        unsafe { (*self.0).ch_layout.nb_channels.max(0) as usize }
+    }
+
     /// A packed 8-bit RGB picture (RGB0/RGBA, BGR0/BGRA): its bytes, the stride and
     /// whether it is BGR. Valid while the frame is.
     pub fn packed_rgb(&self) -> Option<(&[u8], usize, bool)> {

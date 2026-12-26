@@ -841,8 +841,12 @@ pub enum Command {
     EndpointAdd {
         /// Its name (1 to 40 characters).
         name: String,
-        /// The desk outputs it carries, from 1, in order.
-        outputs: Vec<usize>,
+        /// The desk outputs it carries, from 1, in order; needed unless `bus` is given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outputs: Option<Vec<usize>>,
+        /// A desk bus to carry instead: `"main"`, or an aux bus from 1 (the outputs the output patch has it on, else two free ones patched to it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bus: Option<BusRef>,
     },
     /// Changes an endpoint's name and/or outputs (its IDN output is made again).
     Endpoint {
@@ -852,6 +856,9 @@ pub enum Command {
         name: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         outputs: Option<Vec<usize>>,
+        /// A desk bus to carry instead, as `endpoint_add`'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bus: Option<BusRef>,
     },
     /// Removes an endpoint.
     EndpointRemove {
@@ -958,25 +965,56 @@ pub enum Command {
     },
 }
 
-/// The JSON schema of [`Command`].
 /// `cmd` with `body` as its typed [`Command`], or why it isn't one (an unknown name, a
-/// field of the wrong kind, one missing).
+/// field of the wrong kind, one missing, one the command doesn't have). A field the
+/// command doesn't have but given as null is let through: it asks for nothing.
 pub fn parse(cmd: &str, body: &Value) -> Result<Command, String> {
     let body = if body.is_null() {
         json!({})
     } else {
         body.clone()
     };
-    serde_json::from_value(json!({"cmd": cmd, "body": body})).map_err(|e| {
+    let given = json!({"cmd": cmd, "body": body});
+    let c = Command::deserialize(&given).map_err(|e| {
         let e = e.to_string();
         if e.starts_with("unknown variant") {
             format!("no such command {cmd:?}")
         } else {
             format!("{cmd}: {e}")
         }
-    })
+    })?;
+    // (A misspelled field was passed over: the command did nothing, or more than asked.)
+    let taken = serde_json::to_value(&c).map_err(|e| format!("{cmd}: {e}"))?;
+    match not_taken(&given["body"], &taken["body"]) {
+        Some(field) => Err(format!("{cmd}: no such field {field:?}")),
+        None => Ok(c),
+    }
 }
 
+/// The first field of `given` (not null) that `taken`, what was read of it, doesn't have:
+/// its path (`eq.2.gian`; a list's elements from 1). Compared only where both are objects,
+/// or both lists: a value may be taken in another form (a number as text).
+pub(super) fn not_taken(given: &Value, taken: &Value) -> Option<String> {
+    let below = |k: &str, g: &Value, t: &Value| not_taken(g, t).map(|p| format!("{k}.{p}"));
+    match (given, taken) {
+        (Value::Object(g), Value::Object(t)) => {
+            g.iter()
+                .filter(|(_, v)| !v.is_null())
+                .find_map(|(k, v)| match t.get(k) {
+                    None => Some(k.clone()),
+                    Some(x) => below(k, v, x),
+                })
+        }
+        (Value::Array(g), Value::Array(t)) => g
+            .iter()
+            .zip(t)
+            .enumerate()
+            .find_map(|(i, (g, t))| below(&(i + 1).to_string(), g, t)),
+        _ => None,
+    }
+}
+
+/// The JSON schema of [`Command`].
 pub fn schema() -> Value {
     serde_json::to_value(schemars::schema_for!(Command)).unwrap_or(Value::Null)
 }

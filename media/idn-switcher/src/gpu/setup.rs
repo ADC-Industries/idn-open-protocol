@@ -143,6 +143,25 @@ impl Gpu {
         ))
     }
 
+    /// The compositor's picture regions made now for the largest picture it takes (the
+    /// program's size, with alpha), by composing one: made when a full-size picture first
+    /// came (a scene, a camera going from its tile to full size), about 300 MB at 2160p
+    /// held that frame for 110 ms.
+    pub(crate) fn warm_up(&mut self, w: usize, h: usize) -> Result<(), String> {
+        let mut keyed = Frame::black(w, h);
+        keyed.a = Some(vec![255; w * h]);
+        self.compose(&Scene {
+            width: w,
+            height: h,
+            program: Layer::fitted(Arc::new(keyed), w, h),
+            transition: None,
+            ftb: 0.0,
+            pattern: None,
+            stinger: None,
+        })
+        .map(|_| ())
+    }
+
     /// The common setup once a device exists: pipeline, buffers and state.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build(

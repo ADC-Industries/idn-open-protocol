@@ -9,6 +9,7 @@
 //!                [--port N] [--preview] [--multiview] [--input SOURCE]... [--no-node] [--cpu]
 //!                [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
 //!                [--local-feeds] [--local-cue-web] [--recordings DIR]
+//!   idn-switcher prepare
 
 use crate::SwitcherConfig;
 use crate::service::{Service, ServiceConfig, parse_format};
@@ -22,6 +23,30 @@ use std::time::Duration;
 
 /// How often a Node that wasn't running at the start is looked for.
 const NODE_RETRY: Duration = Duration::from_secs(5);
+
+/// How long the switcher waits at its start for a Node that doesn't answer yet (both
+/// started with the machine, the switcher first).
+const NODE_WAIT: Duration = Duration::from_secs(10);
+
+/// The machine's Node, asked again with growing waits for `wait` at the most, why it
+/// didn't answer said once. `None` at once where the Node is turned off for the program
+/// (`IDN_NODE=off`).
+fn connect_node(wait: Duration) -> Option<idn_open_protocol::node::Node> {
+    use idn_open_protocol::cli;
+    let until = std::time::Instant::now() + wait;
+    cli::node_to_send_with(
+        "idn-switcher",
+        |why| eprintln!("{}", cli::waiting_for_node("idn-switcher", why)),
+        || std::time::Instant::now() >= until,
+    )
+}
+
+/// The outputs' encryption of a switcher that `uses` the Node when it hasn't `found` it:
+/// every connection is refused, none is left unencrypted. `None`: the Node's, or none
+/// asked for. (Its outputs went out unencrypted for as long as it ran.)
+fn waiting_config(uses: bool, found: bool) -> Option<idn_open_protocol::secure::SecureConfig> {
+    (uses && !found).then(idn_open_protocol::secure::SecureConfig::refusing)
+}
 
 /// How often a Node that answered and refused this program is asked again.
 const NODE_REFUSED_RETRY: Duration = Duration::from_secs(60);
@@ -50,8 +75,8 @@ fn node_refusal_to_say(e: &std::io::Error, said: &mut Option<String>) -> Option<
 
 /// Looks for the machine's Node every [`NODE_RETRY`] on a thread of its own until it is
 /// reached, then hands it to the service ([`Service::attach_node`]): the site clock, the
-/// routable receiver, the desks' feeds, the site's tokens, and its encryption for what is
-/// opened from then on.
+/// routable receiver, the desks' feeds, the site's tokens, and its encryption for the
+/// outputs and what is opened from then on.
 fn look_for_node_later(svc: Arc<Service>) {
     let spawned = std::thread::Builder::new()
         .name("idn-switcher-node".into())
@@ -62,7 +87,11 @@ fn look_for_node_later(svc: Arc<Service>) {
                 match idn_open_protocol::node::Node::connect("idn-switcher") {
                     Ok(n) => {
                         svc.attach_node(Arc::new(n));
-                        return;
+                        if !svc.switcher().waits_for_node() {
+                            return;
+                        }
+                        // (Its outputs couldn't take the encryption, said in the log.)
+                        wait = NODE_REFUSED_RETRY;
                     }
                     Err(e) => {
                         wait = node_retry_after(&e);
@@ -86,6 +115,7 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
                     [--port N] [--preview] [--multiview] [--input SOURCE]... [--no-node] [--cpu]
                     [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
                     [--local-feeds] [--local-cue-web] [--recordings DIR]
+       idn-switcher prepare
 
   A video switcher for livestreaming: IDN and NDI-Compatible inputs (no fixed limit; each
   received only while in use), scenes of layers (global layers such as a logo in every
@@ -106,25 +136,33 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
   On a machine in a site, the network port also opens without a password and takes the
   Site Manager's tokens (Authorization: Bearer idn1…; read-only or full control); the
   same machine needs none. --no-lan keeps it closed. Every change is written in
-  audit.jsonl in its folder (GET /api/v1/audit). Uses this machine's IDN Node for encryption unless --no-node.
+  audit.jsonl in its folder (GET /api/v1/audit). Uses this machine's IDN Node for encryption,
+  which it waits for up to 10 s; without one after that its outputs take no receiver until
+  the Node answers, as they would be unencrypted. --no-node: no Node is asked, and they are.
   The program is composited on the GPU where there is one (2160p60), else, or with
   --cpu, on the CPU (1080p60, 2160p30).
   --rate: its sound's sample rate (default: the machine's, from its IDN Node, else 48000),
   taken at start (a change of the machine's applies at its next start).
   A title's own data source (not an IDN Data feed) is an http(s) address, or a file in
   the switcher's folder or the machine's media folder; an address (and each of its
-  redirects) is never read from this machine itself unless --local-feeds.
+  redirects) is never read from this machine itself, nor from a link-local address
+  (169.254.x.x), unless --local-feeds.
   A cue's web request and OSC message (the show's http and osc actions) never go to this
   machine itself unless --local-cue-web (a presentation program on the same PC).
   Local files and folders (file inputs, lists, slideshows, title pictures, recordings)
   only in the switcher's folder, the machine's media folder or the recordings folder;
   network addresses (rtsp://, srt://, http(s)://, …) as before.
-  --recordings: the folder recordings go in (default: Videos/IDN Recordings in the
-  user's home), on this machine; the machine's cloud backup copies it.
+  --recordings: the switcher's own folder for recordings (default: Videos/IDN Recordings
+  in the user's home), on this machine; the machine's cloud backup copies it. Used when
+  there is no media library on this machine, or recordings_place is set to folder.
   On this machine a request carrying a site token runs as its holder, with its scope;
   the saved-destination and Planning Center settings, and address_whole (an address with
   its stream key or password), need this machine (no token) or the network password, not
-  a site token.";
+  a site token.
+  prepare: starts no switcher; compiles the compositor's shaders on this machine's GPU, so
+  that the driver has them in its cache and the first start is as quick as any other. Run
+  it once after an install or an update (of IDN or of the GPU's driver), as the account
+  the switcher runs as. It prints the GPU and the time; status 1 without a usable GPU.";
 
 /// The service behind HTTP, with the network's logins (with a password).
 struct App {
@@ -224,10 +262,60 @@ pub fn main() -> ExitCode {
 /// name (`idn_common::paths::set_helper_program`), never inside a process that has other
 /// work. It may end the process itself (`std::process::exit`: a bad argument, the API's
 /// port taken); it returns only for `--help` and `--version`, and otherwise runs until the
-/// process is stopped.
+/// process is stopped. With `prepare` first it starts no switcher, makes the GPU ready
+/// (`idn_switcher::prepare_gpu`) and returns: status 0, 1 without a usable GPU.
 pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
-    run(args.into_iter().collect());
+    let args: Vec<String> = args.into_iter().collect();
+    if let Some(("prepare", rest)) = args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
+        let (status, text) = prepare_command(rest, prepare);
+        if status == 0 {
+            println!("{text}");
+        } else {
+            eprintln!("{text}");
+        }
+        return ExitCode::from(status);
+    }
+    run(args);
     ExitCode::SUCCESS
+}
+
+/// The command `prepare` with the arguments after it, `prepare` doing the work: its exit
+/// status, and what it prints (to standard error unless 0).
+fn prepare_command(
+    rest: &[String],
+    prepare: impl FnOnce() -> Result<String, String>,
+) -> (u8, String) {
+    match rest.first().map(String::as_str) {
+        Some("-h" | "--help") => (0, USAGE.to_owned()),
+        Some(other) => (
+            2,
+            format!("idn-switcher: prepare: unknown argument {other:?}\n{USAGE}"),
+        ),
+        None => match prepare() {
+            Ok(line) => (0, format!("idn-switcher: {line}")),
+            Err(e) => (1, format!("idn-switcher: nothing prepared: {e}")),
+        },
+    }
+}
+
+/// The GPU made ready; the line that says so.
+#[cfg(feature = "gpu")]
+fn prepare() -> Result<String, String> {
+    // Freed memory given back to the system, and the library's diagnostics to standard
+    // error, as for a switcher.
+    let _ = idn_common::memory::tune();
+    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    let report = crate::prepare_gpu()?;
+    for what in &report.left_out {
+        eprintln!("idn-switcher: not on this GPU: {what}");
+    }
+    Ok(report.to_string())
+}
+
+/// Without the GPU compositor there is nothing to make ready.
+#[cfg(not(feature = "gpu"))]
+fn prepare() -> Result<String, String> {
+    Err("this build has no GPU compositor".into())
 }
 
 fn run(args: Vec<String>) {
@@ -339,29 +427,29 @@ fn run(args: Vec<String>) {
         std::process::exit(1)
     });
     // The machine's site encryption, the site clock and the desks' feeds, through its
-    // Node. Not running yet: looked for again until it is (below; not with `IDN_NODE=off`).
+    // Node: waited for a moment, then looked for again until it is there (below; not with
+    // `IDN_NODE=off`).
     let node_off = idn_open_protocol::node::endpoints().is_empty();
-    let node = if use_node {
-        match idn_open_protocol::node::Node::connect("idn-switcher") {
-            Ok(n) => Some(Arc::new(n)),
-            Err(e) => {
-                eprintln!(
-                    "idn-switcher: no IDN Node ({e}): no site encryption, no site clock, no desks' sound feeds{}",
-                    if node_off {
-                        String::new()
-                    } else {
-                        format!("; looking for it every {} s", NODE_RETRY.as_secs())
-                    }
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let node = use_node
+        .then(|| connect_node(NODE_WAIT))
+        .flatten()
+        .map(Arc::new);
+    if use_node && node_off {
+        eprintln!(
+            "idn-switcher: the IDN Node is turned off: no site encryption, no site clock, no desks' sound feeds"
+        );
+    }
     // (A token check for one still to come too: the network port opens once it is there.)
     let with_node = node.is_some();
-    let look_for_node = use_node && node.is_none() && !node_off;
+    let waiting = waiting_config(use_node && !node_off, with_node);
+    let look_for_node = waiting.is_some();
+    if look_for_node {
+        eprintln!(
+            "idn-switcher: its outputs take no receiver until the IDN Node answers (--no-node: without one, and unencrypted); looking for it every {} s",
+            NODE_RETRY.as_secs()
+        );
+        cfg.secure = waiting;
+    }
     // The format set from the API (`format`), unless given here.
     if !format_given
         && let Some((w, h, fps, _)) =
@@ -374,6 +462,7 @@ fn run(args: Vec<String>) {
         dir: None,
         inputs,
         node,
+        no_node: !use_node,
         rate: own_rate,
         machine_rate,
         recordings,
@@ -382,6 +471,7 @@ fn run(args: Vec<String>) {
         eprintln!("idn-switcher: {e}");
         std::process::exit(1)
     });
+    svc.ends_for_a_format();
     // Its settings copied once a day, 14 days kept (idn-node.md §N.42).
     idn_common::fsutil::keep_daily_settings_copies(svc.dir());
     // The network's front: the password's logins, and the site's tokens (with a Node).
@@ -474,6 +564,43 @@ mod tests {
         assert_eq!(it.value::<u16>("--port"), 29300);
         assert_eq!(it.next().as_deref(), Some("--cpu"));
         assert_eq!(it.next(), None);
+    }
+
+    /// `prepare`: its line with status 0, why not with status 1, and the usage for an
+    /// argument it doesn't have (status 2) or `--help`, with nothing prepared.
+    #[test]
+    fn prepare_answers_with_a_line_and_a_status() {
+        let done = || Ok("GPU X prepared in 0.2 s".to_owned());
+        let no_gpu = || Err("no GPU: none found".to_owned());
+        let never = || -> Result<String, String> { panic!("nothing is prepared") };
+        assert_eq!(
+            prepare_command(&[], done),
+            (0, "idn-switcher: GPU X prepared in 0.2 s".to_owned())
+        );
+        assert_eq!(
+            prepare_command(&[], no_gpu),
+            (
+                1,
+                "idn-switcher: nothing prepared: no GPU: none found".to_owned()
+            )
+        );
+        let (status, text) = prepare_command(&["--port".to_owned()], never);
+        assert_eq!(status, 2);
+        assert!(
+            text.contains("\"--port\"") && text.contains(USAGE),
+            "{text}"
+        );
+        let help = prepare_command(&["--help".to_owned()], never);
+        assert_eq!(help, (0, USAGE.to_owned()));
+        assert!(USAGE.contains("idn-switcher prepare"));
+    }
+
+    /// Only a switcher that uses the Node and didn't find it refuses its receivers.
+    #[test]
+    fn outputs_wait_only_for_a_node_that_is_used() {
+        assert!(waiting_config(true, false).is_some_and(|s| s.is_refusing()));
+        assert!(waiting_config(true, true).is_none());
+        assert!(waiting_config(false, false).is_none());
     }
 
     /// A Node not running is looked for often; one that refused this program is asked

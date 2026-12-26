@@ -123,6 +123,12 @@ pub type LinkState = std::sync::Arc<dyn Fn() -> Option<LinkNow> + Send + Sync>;
 /// status (`link`, §N.46): `None` while the link isn't running.
 pub type LinkStatus = std::sync::Arc<dyn Fn() -> Option<serde_json::Value> + Send + Sync>;
 
+/// Asks the Site Manager of the site in a slot (`site-N`) about the link itself: the slot,
+/// the request's type and payload; its answer's status and payload
+/// (`LinkClient::ask_site`). Blocks until answered, for some seconds at most.
+pub type SiteAsk =
+    std::sync::Arc<dyn Fn(&str, &str, Vec<u8>) -> io::Result<(u8, Vec<u8>)> + Send + Sync>;
+
 /// Joins a site by an `IDNJ1-…` token through the link (`LinkClient::enrol`): `None`
 /// while the link isn't running.
 pub type TokenJoin = std::sync::Arc<dyn Fn(&str) -> Option<io::Result<()>> + Send + Sync>;
@@ -135,6 +141,9 @@ pub type PushedSettings = std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync
 /// Ends a token join that still waits to be admitted (`LinkClient::cancel_waiting`): this
 /// machine asks that site no more.
 pub type CancelJoin = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// Takes up the machine's settings, read at last ([`SiteStore::set_on_settings_read`]).
+pub type SettingsRead = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// Where the link's site comes from and goes to.
 pub trait SiteStore: Send + Sync {
@@ -168,6 +177,11 @@ pub trait SiteStore: Send + Sync {
     /// it has those; a slot with neither is left as it is. Blocks (disk, and the Node's
     /// lock on its settings): not on a runtime's thread.
     fn keep_urls(&self, _slot: &str, _urls: &[String]) {}
+    /// `site`'s Site Manager said over the link that it revoked this machine: the membership
+    /// ends, as after a revocation list that names it. Blocks (disk, and the Node's lock on
+    /// its settings): not on a runtime's thread. A store that keeps the site is asked for it
+    /// again, and the link refused again.
+    fn revoked(&self, site: &LinkSite);
     /// Leaves the active site (its slot forgotten), calling the [`OnLeave`] set first.
     fn leave(&self) -> io::Result<()>;
     /// Whether this machine may join the site whose CA has the fingerprint
@@ -185,6 +199,9 @@ pub trait SiteStore: Send + Sync {
     fn set_link_state(&self, _f: LinkState) {}
     /// How to read the link client's whole status, for the Node's status (`link`).
     fn set_link_status(&self, _f: LinkStatus) {}
+    /// How to ask the site's Site Manager over the link, for the Node's alerts while the
+    /// machine has no trust connection to it.
+    fn set_site_ask(&self, _f: SiteAsk) {}
     /// How to join a site by token through the link, for the Node's own join (one join
     /// taking a code or a token, §N.46).
     fn set_token_join(&self, _f: TokenJoin) {}
@@ -194,6 +211,9 @@ pub trait SiteStore: Send + Sync {
     /// How to take settings the Site Manager pushes over the LAN trust connection (one
     /// push, two ways: idn-site-manager.md §SM.5.3).
     fn set_pushed_settings(&self, _f: PushedSettings) {}
+    /// What to call once the machine's settings are read at last, after a start that couldn't
+    /// read them: the modules and the local MQTT endpoint take theirs up then.
+    fn set_on_settings_read(&self, _f: SettingsRead) {}
     /// The Node's status as its panel and API give it (`NodeStatus` as JSON), for the
     /// local API's `GET /status` (§N.46); `None` without one here (a link on its own, or
     /// a Node whose panel isn't running).
@@ -321,8 +341,9 @@ pub fn ca_id(ca: &[u8]) -> Option<String> {
 }
 
 /// Reads the link's view of slot folder `dir` (named `slot`): `None` without a
-/// certificate; an error when a file that is there can't be read now (never taken for no
-/// site). `fallback_urls`: the addresses when the slot has no `link.json` (a LAN
+/// certificate; an error when a file that is there can't be read now, or the site's
+/// certificate is damaged (never taken for no site: nobody can tell which site it is, and
+/// joining it again writes it anew). `fallback_urls`: the addresses when the slot has no `link.json` (a LAN
 /// membership the site gave link addresses by its pushed settings).
 pub fn read_slot(
     dir: &Path,
@@ -335,6 +356,16 @@ pub fn read_slot(
     let Some(cert) = read_there(&dir.join("device.crt"))? else {
         return Ok(None);
     };
+    // (Read as a site with no id, the outbox was emptied as another one's.)
+    if ca_id(&ca).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: the site's certificate is damaged; joining the site again brings it back",
+                dir.join("ca.crt").display()
+            ),
+        ));
+    }
     let crl = read_there(&dir.join("crl.der"))?.unwrap_or_default();
     let (urls, name, tags) = match read_link_file(dir)? {
         Some(f) => (
@@ -444,30 +475,90 @@ pub fn write_crl(dir: &Path, der: &[u8]) {
 
 /// A link client with no Node around it (tests, `idn-fake-machine`): its folder laid out
 /// as a Node's state with one remembered site, always active once joined (`device.key`,
-/// `sites/site-1/`). A token join replaces that site.
+/// `sites/site-1/`). A token join replaces that site; one that revokes the machine is let go
+/// of.
 pub struct Standalone {
     dir: PathBuf,
+    /// Held while the slot is changed whole: a join, a leave, a revocation.
+    changing: std::sync::Mutex<()>,
     key: KeyFile,
     on_leave: std::sync::Mutex<Option<OnLeave>>,
 }
 
 /// The one slot of a [`Standalone`].
 const STANDALONE_SLOT: &str = "site-1";
+/// A join's slot while it is written, and the slot before it until the new one is in its
+/// place: beside the slot, never read as one.
+const SLOT_NEW: &str = "site-1.new";
+const SLOT_OLD: &str = "site-1.old";
+
+/// Removes folder `d` and what is in it; none there is fine.
+fn remove_folder(d: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(d) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
 
 impl Standalone {
     /// On folder `dir` (made if missing; its key made on first use).
     pub fn open(dir: &Path) -> io::Result<Standalone> {
         std::fs::create_dir_all(dir)?;
         let key = KeyFile::load_or_create(&dir.join("device.key"))?;
-        Ok(Standalone {
+        let s = Standalone {
             dir: dir.to_owned(),
+            changing: std::sync::Mutex::new(()),
             key,
             on_leave: std::sync::Mutex::new(None),
-        })
+        };
+        if let Err(e) = s.finish_join() {
+            idn_open_protocol::log::log(&format!(
+                "link: a join cut short isn't put right yet: {}: {e}",
+                dir.display()
+            ));
+        }
+        Ok(s)
+    }
+
+    /// A join cut short (a power cut) while it changed the slots: finished when the old one
+    /// was moved aside already (the new one was whole by then), else what it wrote goes.
+    fn finish_join(&self) -> io::Result<()> {
+        let sites = self.dir.join("sites");
+        let (slot, new, old) = (self.slot_dir(), sites.join(SLOT_NEW), sites.join(SLOT_OLD));
+        if !slot.try_exists()? && old.try_exists()? {
+            let whole = matches!(read_slot(&new, STANDALONE_SLOT, Vec::new()), Ok(Some(_)));
+            std::fs::rename(if whole { &new } else { &old }, &slot)?;
+        }
+        for d in [&new, &old] {
+            if let Err(e) = remove_folder(d) {
+                idn_open_protocol::log::log(&format!("link: {}: {e}", d.display()));
+            }
+        }
+        Ok(())
     }
 
     fn slot_dir(&self) -> PathBuf {
         self.dir.join("sites").join(STANDALONE_SLOT)
+    }
+
+    /// Removes the slot, and what a join left beside it first: found alone, the old slot
+    /// would come back. (`changing` is held.)
+    fn remove_slot(&self) -> io::Result<()> {
+        let sites = self.dir.join("sites");
+        for d in [SLOT_NEW, SLOT_OLD] {
+            remove_folder(&sites.join(d))?;
+        }
+        remove_folder(&self.slot_dir())
+    }
+
+    /// Removes what is left of a site whose certificate is gone (one that revoked this
+    /// machine); a site held stays.
+    pub fn clear_without_certificate(&self) -> io::Result<()> {
+        let _one = idn_common::sync::LockOk::lock_ok(&self.changing);
+        match self.active_checked()? {
+            Some(_) => Ok(()),
+            None => self.remove_slot(),
+        }
     }
 }
 
@@ -485,9 +576,30 @@ impl SiteStore for Standalone {
     }
 
     fn join(&self, j: &Joined) -> io::Result<String> {
-        let d = self.slot_dir();
-        let _ = std::fs::remove_dir_all(&d);
-        write_slot(&d, &self.dir.join("device.key"), j)?;
+        // Written whole beside the last site's slot, then put in its place. (The last one was
+        // removed first: a write that failed left the machine with no site at all.)
+        let _one = idn_common::sync::LockOk::lock_ok(&self.changing);
+        let sites = self.dir.join("sites");
+        let (slot, new, old) = (self.slot_dir(), sites.join(SLOT_NEW), sites.join(SLOT_OLD));
+        remove_folder(&new)?;
+        if let Err(e) = write_slot(&new, &self.dir.join("device.key"), j) {
+            let _ = remove_folder(&new);
+            return Err(e);
+        }
+        remove_folder(&old)?;
+        let had = match std::fs::rename(&slot, &old) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = std::fs::rename(&new, &slot) {
+            if had {
+                let _ = std::fs::rename(&old, &slot);
+            }
+            return Err(e);
+        }
+        let _ = idn_common::fsutil::sync_dir(&sites);
+        let _ = remove_folder(&old);
         Ok(STANDALONE_SLOT.to_owned())
     }
 
@@ -503,6 +615,27 @@ impl SiteStore for Standalone {
         }
     }
 
+    fn revoked(&self, site: &LinkSite) {
+        let _one = idn_common::sync::LockOk::lock_ok(&self.changing);
+        // (Only of the certificate it was refused with: joined again since, the machine has a
+        // new one.)
+        if !matches!(self.active_checked(), Ok(Some(now)) if now.same_link(site)) {
+            return;
+        }
+        // (Its certificate first: without it nothing left there is a site.)
+        let r = std::fs::remove_file(self.slot_dir().join("device.crt"))
+            .and_then(|()| self.remove_slot());
+        idn_open_protocol::log::log(&match r {
+            Ok(()) => {
+                "link: the site revoked this machine: it is let go of; join again to come back"
+                    .to_owned()
+            }
+            Err(e) => format!(
+                "link: the site revoked this machine, and what is kept of it can't be removed: {e}"
+            ),
+        });
+    }
+
     fn set_on_leave(&self, f: OnLeave) {
         *idn_common::sync::LockOk::lock_ok(&self.on_leave) = Some(f);
     }
@@ -515,17 +648,110 @@ impl SiteStore for Standalone {
         {
             f();
         }
-        match std::fs::remove_dir_all(self.slot_dir()) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        }
+        let _one = idn_common::sync::LockOk::lock_ok(&self.changing);
+        self.remove_slot()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A join keeps the last site until the new one is whole in its place, also when it is cut
+    /// short at any point.
+    #[test]
+    fn a_join_that_fails_keeps_the_last_site() {
+        use idn_open_protocol::trust::pki::Ca;
+        let d = idn_common::testing::TempDir::new("link-standalone-join");
+        let s = Standalone::open(&d).unwrap();
+        let site = |name: &str| {
+            let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+            let (cert, _) = ca.issue(&s.key().spki(), name, "app").unwrap();
+            Joined {
+                ca: ca.cert_der(),
+                cert,
+                crl: Vec::new(),
+                urls: vec!["wss://sm.example/l".into()],
+                name: name.into(),
+                name_given: true,
+                site_name: None,
+                tags: BTreeMap::new(),
+            }
+        };
+        let name = |s: &Standalone| s.active().map(|a| a.name);
+        s.join(&site("first")).unwrap();
+        // Not written: a certificate that isn't from that CA.
+        let mut bad = site("bad");
+        bad.ca = site("other").ca;
+        assert!(s.join(&bad).is_err());
+        assert_eq!(name(&s).as_deref(), Some("first"));
+        s.join(&site("second")).unwrap();
+        assert_eq!(name(&s).as_deref(), Some("second"));
+        let sites = d.join("sites");
+        let left = || std::fs::read_dir(&sites).unwrap().count();
+        assert_eq!(left(), 1, "nothing beside it");
+        // Cut short while the new one was written: the last one stays.
+        std::fs::create_dir(sites.join(SLOT_NEW)).unwrap();
+        assert_eq!(
+            name(&Standalone::open(&d).unwrap()).as_deref(),
+            Some("second")
+        );
+        assert_eq!(left(), 1);
+        // Between the two moves, with the new one not whole: the last one comes back.
+        std::fs::rename(sites.join(STANDALONE_SLOT), sites.join(SLOT_OLD)).unwrap();
+        std::fs::create_dir(sites.join(SLOT_NEW)).unwrap();
+        assert_eq!(
+            name(&Standalone::open(&d).unwrap()).as_deref(),
+            Some("second")
+        );
+        // The same with the new one whole: it takes its place.
+        std::fs::rename(sites.join(STANDALONE_SLOT), sites.join(SLOT_OLD)).unwrap();
+        write_slot(&sites.join(SLOT_NEW), &d.join("device.key"), &site("third")).unwrap();
+        assert_eq!(
+            name(&Standalone::open(&d).unwrap()).as_deref(),
+            Some("third")
+        );
+        assert_eq!(left(), 1);
+        s.leave().unwrap();
+        assert_eq!(name(&Standalone::open(&d).unwrap()), None);
+    }
+
+    /// A site that revoked this machine is let go of, also after a restart; said of another
+    /// certificate (one from before a new join), nothing is.
+    #[test]
+    fn a_site_that_revoked_the_machine_is_let_go() {
+        use idn_open_protocol::trust::pki::Ca;
+        let d = idn_common::testing::TempDir::new("link-standalone-revoked");
+        let s = Standalone::open(&d).unwrap();
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let join = || {
+            let (cert, _) = ca.issue(&s.key().spki(), "PC", "app").unwrap();
+            s.join(&Joined {
+                ca: ca.cert_der(),
+                cert,
+                crl: Vec::new(),
+                urls: vec!["wss://sm.example/l".into()],
+                name: "PC".into(),
+                name_given: true,
+                site_name: None,
+                tags: BTreeMap::new(),
+            })
+            .unwrap();
+            s.active().unwrap()
+        };
+        let site = join();
+        s.revoked(&LinkSite {
+            cert: vec![1],
+            ..site.clone()
+        });
+        s.clear_without_certificate().unwrap();
+        assert_eq!(s.active().as_ref(), Some(&site));
+        s.revoked(&site);
+        assert!(s.active().is_none() && !s.slot_dir().exists());
+        assert!(Standalone::open(&d).unwrap().active().is_none());
+        // The machine keeps its key, and may join again.
+        assert!(join().cert != site.cert);
+    }
 
     /// A file of the slot that can't be read now is an error, never "no site" or "no link
     /// addresses"; it stays where it is, and the slot reads as before once it can.
@@ -535,8 +761,13 @@ mod tests {
         let read = || read_slot(&d, "site-1", vec!["wss://lan.example/l".into()]);
         assert_eq!(read().unwrap(), None, "an empty slot");
         let link = br#"{"urls": ["wss://sm.example/l"], "name": "Booth"}"#;
+        let ca = {
+            use idn_open_protocol::trust::pki::{Ca, KeyFile};
+            let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+            ca.cert_der()
+        };
         let files: [(&str, &[u8]); 4] = [
-            ("ca.crt", b"ca"),
+            ("ca.crt", &ca),
             ("device.crt", b"cert"),
             ("crl.der", b"crl"),
             (LINK_FILE, link),
@@ -557,6 +788,16 @@ mod tests {
             std::fs::write(&p, bytes).unwrap();
             assert_eq!(read().unwrap().as_ref(), Some(&whole), "{name}");
         }
+        // The site's certificate damaged: not known which site it is, never none, and left
+        // where it is.
+        let p = d.join("ca.crt");
+        for bad in [&b""[..], b"not a certificate", &ca[..ca.len() / 2]] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(read().is_err());
+            assert_eq!(std::fs::read(&p).unwrap(), bad);
+        }
+        std::fs::write(&p, &ca).unwrap();
+        assert_eq!(read().unwrap().as_ref(), Some(&whole));
         // Damaged: set aside, and from then on as with none at all: a membership of the
         // LAN's, at the addresses its site gave.
         let p = d.join(LINK_FILE);

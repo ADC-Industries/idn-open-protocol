@@ -9,6 +9,8 @@
 //! password does that.
 
 use crate::node::Node;
+use idn_common::code::{Code, Refusal};
+use idn_common::fsutil::{Saved, Unread, read_saved};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::io;
@@ -38,6 +40,41 @@ type AskedNode = (Instant, Result<Option<NodeLock>, String>);
 struct Local {
     on: bool,
     pin: Option<String>,
+    /// The file couldn't be read: simple mode is on, and its PIN isn't known.
+    unread: Unread,
+}
+
+impl Local {
+    /// What `file` keeps. A damaged one is set aside and said, and simple mode is on: a
+    /// volunteer's station isn't opened up by a file it can't read. `Err`
+    /// ([`Code::Busy`]): it can't be read now, and stays.
+    fn read(file: &Path) -> Result<Option<Local>, Refusal> {
+        let say = |why: &str| crate::log::log(&format!("simple mode: {why}; on until set again"));
+        let v = match read_saved(file, |b| serde_json::from_slice::<Value>(b).ok()) {
+            Saved::Read(v) => v.unwrap_or_default(),
+            Saved::Damaged(why) => {
+                say(&why);
+                json!({"on": true})
+            }
+            Saved::Unread(why) => {
+                if idn_common::log::file_trouble(file, Some(&why)) {
+                    say(&why);
+                }
+                return Err(Code::Busy.why(format!(
+                    "simple mode's settings can't be read now, so nothing is changed: {why}"
+                )));
+            }
+        };
+        idn_common::log::file_trouble(file, None);
+        Ok(Some(Local {
+            on: v["on"].as_bool().unwrap_or(false),
+            pin: v["pin"]
+                .as_str()
+                .filter(|h| h.starts_with("$argon2"))
+                .map(str::to_owned),
+            unread: Unread::default(),
+        }))
+    }
 }
 
 impl SimpleMode {
@@ -45,35 +82,37 @@ impl SimpleMode {
     /// `node` if the program has one.
     pub fn open(dir: &Path, node: Option<Arc<Node>>) -> SimpleMode {
         let file = dir.join("simple.json");
-        // (Unreadable: set aside and said, and simple mode ON — a volunteer's station isn't
-        // opened up by a file it can't read.)
-        let v: Value = match idn_common::fsutil::load_saved(&file, |b| {
-            serde_json::from_slice::<Value>(b).ok()
-        }) {
-            Ok(v) => v.unwrap_or_default(),
-            Err(why) => {
-                crate::log::log(&format!("simple mode: {why}; on until set again"));
-                serde_json::json!({"on": true})
-            }
-        };
+        // (While it can't be read: on, and nothing changed.)
+        let (mut local, unread) = Unread::start(Local::read(&file));
+        local.on |= unread.is();
+        local.unread = unread;
         SimpleMode {
             file,
             node,
-            local: Mutex::new(Local {
-                on: v["on"].as_bool().unwrap_or(false),
-                pin: v["pin"]
-                    .as_str()
-                    .filter(|h| h.starts_with("$argon2"))
-                    .map(str::to_owned),
-            }),
+            local: Mutex::new(local),
             asked: Mutex::default(),
             fails: crate::access::limits::PinLock::default(),
         }
     }
 
-    /// In simple mode.
+    /// In simple mode (also while its file can't be read, which is tried again now and
+    /// then).
     pub fn is_on(&self) -> bool {
-        self.local.lock_ok().on
+        let mut l = self.local.lock_ok();
+        if let Some(read) = l.unread.look(|| Local::read(&self.file)) {
+            *l = read;
+        }
+        l.on
+    }
+
+    /// Before a change: a file that couldn't be read tried again and taken up. The error
+    /// ([`Code::Busy`]): it still can't be, and nothing is changed.
+    fn known(&self) -> Result<(), Refusal> {
+        let mut l = self.local.lock_ok();
+        if let Some(read) = l.unread.again(|| Local::read(&self.file))? {
+            *l = read;
+        }
+        Ok(())
     }
 
     /// The Node's PIN: (one is set, only the site changes it); `None` without a Node, or
@@ -95,37 +134,42 @@ impl SimpleMode {
     }
 
     /// For the panel: `{"on", "pin": a PIN is needed to leave, "site": the Site Manager
-    /// holds it, "where": "node" or "here"}`; with `"error"` when the Node can't be asked
-    /// (leaving and setting the PIN are refused then).
+    /// holds it, "where": "node" or "here"}`; with `"error"` when the Node can't be asked, or
+    /// the program's own file can't be read (leaving and setting the PIN are refused then).
     pub fn state(&self) -> Value {
         let on = self.is_on();
         match self.node_lock() {
             Ok(Some((pin, site))) => json!({"on": on, "pin": pin, "site": site, "where": "node"}),
-            Ok(None) => json!({"on": on, "pin": self.local.lock_ok().pin.is_some(),
-                               "site": false, "where": "here"}),
+            Ok(None) => {
+                let l = self.local.lock_ok();
+                let mut v = json!({"on": on, "pin": l.pin.is_some() || l.unread.is(),
+                                   "site": false, "where": "here"});
+                if l.unread.is() {
+                    v["error"] = json!("simple mode's settings can't be read now");
+                }
+                v
+            }
             Err(e) => json!({"on": on, "pin": true, "site": false, "where": "node", "error": e}),
         }
     }
 
     /// Into simple mode (a button; no PIN).
     pub fn enter(&self) -> io::Result<()> {
+        self.known()?;
         self.local.lock_ok().on = true;
         self.save()
     }
 
     /// Out of simple mode, with the PIN if one is set.
-    pub fn leave(&self, pin: &str) -> Result<(), String> {
+    pub fn leave(&self, pin: &str) -> Result<(), Refusal> {
+        self.known()?;
         if self.node_lock()?.is_some() {
-            self.node
-                .as_ref()
-                .expect("a Node")
-                .panel_unlock(pin)
-                .map_err(|e| e.to_string())?;
+            self.node.as_ref().expect("a Node").panel_unlock(pin)?;
         } else {
             self.check_local(pin)?;
         }
         self.local.lock_ok().on = false;
-        self.save().map_err(|e| e.to_string())
+        self.save().map_err(Refusal::from)
     }
 
     fn check_local(&self, pin: &str) -> Result<(), String> {
@@ -139,7 +183,8 @@ impl SimpleMode {
 
     /// Sets the PIN (`None` or empty wipes it), from the full panel only; refused while the
     /// site holds it. 4 to 32 characters.
-    pub fn set_pin(&self, pin: Option<&str>) -> Result<(), String> {
+    pub fn set_pin(&self, pin: Option<&str>) -> Result<(), Refusal> {
+        self.known()?;
         if self.is_on() {
             return Err("leave simple mode first".into());
         }
@@ -156,15 +201,15 @@ impl SimpleMode {
                 .as_ref()
                 .expect("a Node")
                 .set_panel_pin(pin)
-                .map_err(|e| e.to_string());
+                .map_err(Refusal::from);
         }
         let hash = match pin {
-            Some(p) => Some(crate::access::hash_password(p).map_err(|e| e.to_string())?),
+            Some(p) => Some(crate::access::hash_password(p)?),
             None => None,
         };
         let wiped = hash.is_none();
         self.local.lock_ok().pin = hash;
-        self.save().map_err(|e| e.to_string())?;
+        self.save()?;
         // Wiped: its hash gone from any copy of the file set aside as damaged too.
         if wiped {
             idn_common::fsutil::remove_set_asides(&self.file);
@@ -248,6 +293,26 @@ mod tests {
         for _ in 0..5 {
             assert!(s.leave("0000").is_err());
         }
-        assert!(s.leave("2468").unwrap_err().contains("wait"));
+        assert!(s.leave("2468").unwrap_err().text.contains("wait"));
+    }
+
+    /// A file that can't be read (a folder where it is): on, not left and no PIN set, the
+    /// file as it was; then what it says again.
+    #[test]
+    fn simple_mode_isnt_changed_while_its_file_cant_be_read() {
+        let dir = idn_common::testing::TempDir::new("simple-unread");
+        let p = dir.join("simple.json");
+        std::fs::create_dir(&p).unwrap();
+        let s = SimpleMode::open(&dir, None);
+        assert!(s.is_on());
+        assert_eq!(s.leave("").unwrap_err().code, Code::Busy);
+        assert_eq!(s.set_pin(None).unwrap_err().code, Code::Busy);
+        let e = s.enter().unwrap_err();
+        assert_eq!(idn_common::code::code_of(&e), Code::Busy);
+        assert!(s.is_on() && p.is_dir());
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::write(&p, br#"{"on": false, "pin": null}"#).unwrap();
+        s.set_pin(Some("2468")).unwrap();
+        assert!(!s.is_on());
     }
 }

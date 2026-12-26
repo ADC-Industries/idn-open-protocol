@@ -4,9 +4,9 @@
 //! door's settings aren't a site's.
 
 use crate::common;
-use common::{dir, wait};
+use common::{dir, link_config, wait};
 
-use idn_node::link::client::{LinkClient, LinkConfig};
+use idn_node::link::client::LinkClient;
 use idn_site_manager::link::server::{
     Config, Door, DoorOptions, Listen, OffSite, SharedDoor, SiteManager,
 };
@@ -53,15 +53,7 @@ fn on_door(dir: &Path, door: &Arc<SharedDoor>) -> Config {
 }
 
 fn node(d: &Path, name: &str) -> LinkClient {
-    LinkClient::start(LinkConfig {
-        state_dir: d.join(name),
-        name: name.into(),
-        version: "test".into(),
-        sites: None,
-        settings: None,
-        carrier: None,
-    })
-    .unwrap()
+    LinkClient::start(link_config(d.join(name), name)).unwrap()
 }
 
 fn token(sm: &SiteManager) -> String {
@@ -101,9 +93,14 @@ fn two_sites_on_one_door_each_get_their_own_machines() {
     let nb = node(&d, "node-b");
     nb.enrol(&token(&b)).unwrap();
     for (sm, n, name) in [(&a, &na, "node-a"), (&b, &nb, "node-b")] {
+        // (Both ends: the machine knows of its link a moment before its site does.)
         wait("linked over QUIC", 20, || {
             let s = n.status();
-            s.connected && s.transport == Some("quic")
+            s.connected
+                && s.transport == Some("quic")
+                && sm
+                    .machines()
+                    .is_ok_and(|m| m.first().is_some_and(|m| m.online.is_some()))
         });
         let m = sm.machines().unwrap();
         assert_eq!(m.len(), 1, "{m:?}");
@@ -232,6 +229,59 @@ fn a_sites_rush_is_turned_away_as_busy_not_the_door() {
 
     rt.block_on(a.shutdown());
     rt.block_on(door.shutdown());
+    rt.shutdown_timeout(Duration::from_secs(2));
+}
+
+/// A door shut down with a machine's connection on it lets its port go: opened again on
+/// the same port at once, in the same runtime.
+#[test]
+fn a_door_shut_down_can_be_opened_again_at_once() {
+    let d = dir("shared-door-again");
+    let rt = runtime();
+    let door = open_door(&rt, DoorOptions::default(), &[]);
+    let at = door.local_addr().unwrap();
+    let c = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: d.join("c"),
+        passphrase: None,
+    })
+    .unwrap();
+    let fp: [u8; 32] = idn_common::hex::unhex(&c.ca_fingerprint())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let name = idn_link::tls::site_name(&fp);
+    let service = {
+        let _in = rt.enter();
+        idn_link::transport::QuicServer::on_door(
+            door.door(),
+            c.server_creds(),
+            c.ca_der(),
+            Some(name.clone()),
+        )
+    };
+    let tls = idn_link::tls::join_config(fp, Arc::default()).unwrap();
+    // (Held to the end: the client doesn't close its side first.)
+    let client = rt
+        .block_on(idn_link::transport::connect_quic(
+            &at.to_string(),
+            tls,
+            &name,
+        ))
+        .expect("connected");
+    let again = rt.block_on(async {
+        door.shutdown().await;
+        drop(service);
+        drop(door);
+        let off_site = OffSite {
+            stun: Vec::new(),
+            ..OffSite::default()
+        };
+        SharedDoor::open(at, off_site, DoorOptions::default())
+    });
+    let again = again.expect("the port is free once the door has shut down");
+    assert_eq!(again.local_addr().unwrap(), at);
+    drop(client);
+    rt.block_on(again.shutdown());
     rt.shutdown_timeout(Duration::from_secs(2));
 }
 

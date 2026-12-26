@@ -16,7 +16,7 @@
 //! desk stops). The desk says there which transmit channels it writes ([`Claim`]); the
 //! device steps aside from those alone, and its routes keep the rest.
 //!
-//! Samples are `i32`, left-justified (a full-scale float is `i32::MAX`), as the device's
+//! Samples are `i32`, left-justified ([`crate::pcm::to_i32`]), as the device's
 //! network code takes them.
 
 use crate::err::invalid_data as invalid;
@@ -314,13 +314,12 @@ impl Rings {
     }
 }
 
-/// A float sample as the rings hold it; a non-number is silence.
+/// A float sample as the rings hold it ([`crate::pcm::to_i32`]); one that is no number, or
+/// infinite, is silence. (Cut instead of rounded, every positive 24-bit or 16-bit value
+/// went out a step low.)
+#[inline]
 pub fn to_sample(x: f32) -> i32 {
-    if x.is_nan() {
-        0
-    } else {
-        (x.clamp(-1.0, 1.0) as f64 * 2_147_483_647.0) as i32
-    }
+    crate::pcm::to_i32(x)
 }
 
 /// Media time (samples of site time, wrapping) at site time `site_ns` (TAI, ns), at `rate`
@@ -510,6 +509,17 @@ mod tests {
         assert_eq!(tx[100].load(Ordering::Relaxed), to_sample(0.5));
         assert_eq!(tx[101].load(Ordering::Relaxed), i32::MAX);
         assert_eq!(tx[102].load(Ordering::Relaxed), 0);
+        // Infinity too; 24-bit sound is as it was.
+        seen.write(2, 200, &[f32::INFINITY, f32::NEG_INFINITY, -1.0]);
+        for (i, want) in [0, 0, i32::MIN].into_iter().enumerate() {
+            assert_eq!(tx[200 + i].load(Ordering::Relaxed), want);
+        }
+        let v: Vec<i32> = (-8_388_608i32..8_388_608).step_by(1009).collect();
+        let x: Vec<f32> = v.iter().map(|&v| v as f32 / 8_388_608.0).collect();
+        seen.write(2, 1000, &x);
+        for (i, v) in v.iter().enumerate() {
+            assert_eq!(tx[1000 + i].load(Ordering::Relaxed), v << 8);
+        }
         seen.silence(100, 2);
         assert_eq!(tx[100].load(Ordering::Relaxed), 0);
         // A channel there isn't: silence read, nothing written, no ring.

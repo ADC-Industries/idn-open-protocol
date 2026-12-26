@@ -9,14 +9,7 @@ const BLOCK: usize = 256;
 
 /// A recording of mono float tracks (`01.wav`, `02.wav`…: desk inputs 1, 2…).
 fn recording(name: &str, tracks: &[Vec<f32>]) -> idn_common::testing::TempDir {
-    let dir = idn_common::testing::TempDir::new(&format!("mixer-section-{name}"));
-    for (k, t) in tracks.iter().enumerate() {
-        let path = dir.join(format!("{:02}.wav", k + 1));
-        let mut w = wav_out(&path, RATE, Format::Float32).unwrap();
-        w.write(t).unwrap();
-        w.sync().unwrap();
-    }
-    dir
+    crate::testkit::tracks_alone(&format!("mixer-section-{name}"), RATE, tracks)
 }
 
 /// A ramp, `len` frames: every sample different and exact in f32.

@@ -105,7 +105,7 @@ pub(in crate::engine) fn monitor_frame(
     if listening {
         for i in 0..n {
             for c in &ch {
-                out.ring.push_back((c[i].clamp(-1.0, 1.0) * 32767.0) as i16);
+                out.ring.push_back(idn_common::pcm::to_i16(c[i]));
             }
         }
         let extra = out.ring.len().saturating_sub(listen_ring(sh.rate()) * 2);

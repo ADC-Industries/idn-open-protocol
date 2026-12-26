@@ -288,7 +288,9 @@ fn write_boot(b: Boot, old: &[String], new: &[String]) -> io::Result<()> {
             // fails.
             let backup = format!("{GRUB_DEFAULT}.idn-backup");
             if !Path::new(&backup).exists() {
-                std::fs::write(&backup, &text)?;
+                // (On the disk before the original changes: an empty one left by a power cut
+                // was taken for the backup from then on.)
+                idn_common::fsutil::write(&backup, &text)?;
             }
             // (Whole and synced, as fsutil writes: a power cut after a plain rename could
             // leave it empty.)
@@ -315,7 +317,7 @@ fn write_boot(b: Boot, old: &[String], new: &[String]) -> io::Result<()> {
 fn update_initramfs(any: bool) -> io::Result<()> {
     if Path::new("/usr/sbin/update-initramfs").exists() {
         if any {
-            std::fs::write(
+            idn_common::fsutil::write(
                 INITRAMFS_HOOK,
                 format!(
                     "#!/bin/sh\n# The IDN Node's virtual screens: their EDID files (idn-node virtual-screen).\n\
@@ -337,7 +339,7 @@ fn update_initramfs(any: bool) -> io::Result<()> {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect();
-            std::fs::write(
+            idn_common::fsutil::write(
                 DRACUT_CONF,
                 format!("install_items+=\" {} \"\n", files.join(" ")),
             )?;
@@ -456,7 +458,7 @@ fn add(mode: &str, connector: Option<String>) -> io::Result<()> {
     let serial = all.iter().position(|x| x.name == c).unwrap_or(0) as u32 + 1;
     let edid = idn_common::edid::edid(&t, "IDN Virtual", serial).map_err(io::Error::other)?;
     std::fs::create_dir_all(EDID_DIR)?;
-    std::fs::write(Path::new(EDID_DIR).join(&file), edid)?;
+    idn_common::fsutil::write(Path::new(EDID_DIR).join(&file), edid)?;
     forced.set(&c, &file);
     let new = forced.apply(&old);
     update_initramfs(true)?;

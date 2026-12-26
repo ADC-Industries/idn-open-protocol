@@ -578,6 +578,7 @@ mod tests {
             position: 0.0,
             running: false,
             follow,
+            dropped: Default::default(),
         };
         let (scenes, facts) = setup();
         for on_gpu in [false, true] {

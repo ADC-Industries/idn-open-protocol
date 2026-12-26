@@ -101,12 +101,14 @@ pub struct CaptureStats {
     pub problem: Option<String>,
 }
 
-/// A capture delivering more than this much faster than its rate over a whole
-/// [`FAST_WINDOW_S`] has no clock (ALSA's `null` hands out sound as fast as it is read)
-/// or a broken one, not drift: real cards are within a few hundred ppm. It is said (the
+/// A capture delivering more than this much faster than its rate over two
+/// [`FAST_WINDOW_S`] in a row has no clock (ALSA's `null` hands out sound as fast as it is
+/// read) or a broken one, not drift: real cards are within a few hundred ppm. It is said (the
 /// log, [`CaptureStats::problem`], [`Capture::status`]) and what is sent is paced to the
 /// rate (a sender on `null` sent many times real time at 99% CPU, its
-/// receivers dropping seconds of sound a second, nothing said).
+/// receivers dropping seconds of sound a second, nothing said). Sound that an ASIO driver
+/// or Windows' low-latency mode delivers is judged and said, not paced: a wait there would
+/// hold up the driver itself.
 pub const TOO_FAST: f64 = 0.02;
 /// The device's rate is judged over windows this long, in seconds, back to back ...
 pub const FAST_WINDOW_S: f64 = 3.0;
@@ -162,6 +164,29 @@ impl State {
 
     pub(crate) fn error(&self) {
         self.live.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The device found too fast (`held`: its blocks held to its rate from here), or back
+    /// within its rate: kept as the capture's problem (its stats, its status) while it
+    /// lasts; the log's line.
+    pub(crate) fn rate_judged(&self, v: Verdict, held: bool) -> String {
+        let (text, line) = {
+            let mut s = self.stats.lock_ok();
+            let (text, line) = match v {
+                Verdict::Fast(ratio) => {
+                    let t = too_fast_text(&s.device, ratio, s.device_rate, held);
+                    (Some(t.clone()), t)
+                }
+                Verdict::Back => (
+                    None,
+                    format!("the device '{}' delivers sound at its rate again", s.device),
+                ),
+            };
+            s.problem = text.clone();
+            (text, line)
+        };
+        self.health.set_problem(text);
+        line
     }
 }
 
@@ -224,6 +249,7 @@ impl Capture {
         cfg: &CaptureConfig,
         sink: impl FnMut(&mut AudioBlock, i64, Duration) + Send + 'static,
     ) -> io::Result<Capture> {
+        crate::said::ready();
         if let Some(app) = &cfg.app {
             return Capture::start_app(cfg, app, Box::new(sink));
         }
@@ -282,21 +308,8 @@ impl Capture {
                 ..Default::default()
             }),
         });
-        let mut rate = Rate::new(
-            dev_rate,
-            out_rate,
-            send_ch as usize,
-            chunk,
-            0.002 + cfg.max_correction_ppm * 1e-6,
-        )?;
-        // The card at the rate asked and no drift correction (the consumer corrects, or
-        // the card is its clock): its samples pass through, not through a filter that
-        // changes nothing but costs time and a 1.4 ms delay.
-        if dev_rate == out_rate && cfg.max_correction_ppm == 0.0 {
-            rate.allow_through(true);
-            rate.set_through(true);
-        }
-        let work = Work::new(
+        let rate = chain(cfg, dev_rate, out_rate, send_ch as usize, chunk)?;
+        let mut work = Work::new(
             rate,
             Servo::new(cfg.max_correction_ppm),
             dev_ch as usize,
@@ -305,6 +318,9 @@ impl Capture {
             Box::new(sink),
             state.clone(),
         );
+        if crate::by_asio() {
+            work.never_waits();
+        }
         let buffer = crate::fixed_buffer(default.buffer_size(), period);
         let work = Arc::new(Mutex::new(work));
         // Windows: a card's input under the shared engine's 10 ms in its low-latency mode
@@ -323,11 +339,16 @@ impl Capture {
                     name.as_deref(),
                     period,
                     move |d: &[f32]| w.lock_ok().feed(d),
-                    move || st.error(),
+                    move |why| {
+                        st.error();
+                        st.health.error(why);
+                    },
                 )
             });
             match low {
                 Ok(l) => {
+                    // (Nothing waits before its first second is over.)
+                    work.lock_ok().never_waits();
                     return Ok(Capture {
                         _feed: Feed::Low { _l: l },
                         state,
@@ -352,40 +373,65 @@ impl Capture {
                 sample_rate: dev_rate,
                 buffer_size: size,
             };
-            let err_state = state.clone();
-            // The first error said, then at most one line every 10 s with the count, as
-            // playback's: a card overrunning at 128 frames (about 30 a second) wrote a
-            // line each time from the stream's own thread.
-            let mut said =
-                idn_open_protocol::log::Throttle::new(std::time::Duration::from_secs(10));
+            let timing = Arc::new(crate::playback::Timing::default());
+            let frames = match size {
+                cpal::BufferSize::Fixed(n) => Some(n),
+                cpal::BufferSize::Default => None,
+            };
+            // Counted here, on the stream's own thread; its words into the health and the
+            // log on another ([`crate::said`]).
+            let (err_state, noted) = (state.clone(), state.clone());
+            let faults = crate::said::Faults::new(
+                "audio capture",
+                (frames, dev_rate),
+                String::new(),
+                timing.clone(),
+                move |e| noted.health.error_of(e),
+            );
             let on_err = move |e: cpal::Error| {
                 err_state.error();
-                err_state.health.error_of(&e);
-                said.log(&format!("audio capture: {e}"), "errors");
+                faults.tell(e);
             };
             let w = work.clone();
+            let mut called = crate::playback::Called::new(&timing);
             let r = match fmt {
                 cpal::SampleFormat::I16 => device.build_input_stream::<i16, _, _>(
                     config,
-                    move |d, _| w.lock_ok().feed(d),
+                    move |d, _| {
+                        let began = called.begin();
+                        w.lock_ok().feed(d);
+                        called.end(began);
+                    },
                     on_err,
                     None,
                 ),
                 cpal::SampleFormat::I32 => device.build_input_stream::<i32, _, _>(
                     config,
-                    move |d, _| w.lock_ok().feed(d),
+                    move |d, _| {
+                        let began = called.begin();
+                        w.lock_ok().feed(d);
+                        called.end(began);
+                    },
                     on_err,
                     None,
                 ),
                 cpal::SampleFormat::U16 => device.build_input_stream::<u16, _, _>(
                     config,
-                    move |d, _| w.lock_ok().feed(d),
+                    move |d, _| {
+                        let began = called.begin();
+                        w.lock_ok().feed(d);
+                        called.end(began);
+                    },
                     on_err,
                     None,
                 ),
                 _ => device.build_input_stream::<f32, _, _>(
                     config,
-                    move |d, _| w.lock_ok().feed(d),
+                    move |d, _| {
+                        let began = called.begin();
+                        w.lock_ok().feed(d);
+                        called.end(began);
+                    },
                     on_err,
                     None,
                 ),
@@ -397,7 +443,7 @@ impl Capture {
                 }
                 Err(e) if matches!(size, cpal::BufferSize::Fixed(_)) => {
                     idn_open_protocol::log::log(&format!(
-                        "audio capture: device buffer of {chunk} frames refused ({e}); using the default"
+                        "audio capture: device buffer of {period} frames refused ({e}); using the default"
                     ));
                 }
                 Err(e) => return Err(crate::cpal_err(e)),
@@ -453,13 +499,7 @@ impl Capture {
                 }),
             });
             let work = Work::new(
-                Rate::new(
-                    dev_rate,
-                    out_rate,
-                    send_ch,
-                    chunk,
-                    0.002 + cfg.max_correction_ppm * 1e-6,
-                )?,
+                chain(cfg, dev_rate, out_rate, send_ch, chunk)?,
                 Servo::new(cfg.max_correction_ppm),
                 dev_ch,
                 send_ch,
@@ -504,18 +544,7 @@ impl Capture {
                 ..Default::default()
             }),
         });
-        let mut rate = Rate::new(
-            dev_rate,
-            out_rate,
-            send_ch as usize,
-            chunk,
-            0.002 + cfg.max_correction_ppm * 1e-6,
-        )?;
-        // No drift correction: the samples pass through (the rates are the same).
-        if cfg.max_correction_ppm == 0.0 {
-            rate.allow_through(true);
-            rate.set_through(true);
-        }
+        let rate = chain(cfg, dev_rate, out_rate, send_ch as usize, chunk)?;
         let work = Work::new(
             rate,
             Servo::new(cfg.max_correction_ppm),
@@ -555,6 +584,31 @@ impl Capture {
 fn status_of(st: &State) -> crate::DeviceStatus {
     let s = st.stats();
     st.health.status(s.frames_in, s.errors, s.ended.as_deref())
+}
+
+/// The rate conversion from the device's `dev_rate` to the `out_rate` sent, for blocks of
+/// `chunk` frames, with room for the drift correction. The device at the rate asked and no
+/// drift correction (the consumer corrects, or the card is its clock): its samples pass
+/// through, not through a filter that changes nothing but costs time and a 1.4 ms delay.
+fn chain(
+    cfg: &CaptureConfig,
+    dev_rate: u32,
+    out_rate: u32,
+    channels: usize,
+    chunk: usize,
+) -> io::Result<Rate> {
+    let mut rate = Rate::new(
+        dev_rate,
+        out_rate,
+        channels,
+        chunk,
+        0.002 + cfg.max_correction_ppm * 1e-6,
+    )?;
+    if dev_rate == out_rate && cfg.max_correction_ppm == 0.0 {
+        rate.allow_through(true);
+        rate.set_through(true);
+    }
+    Ok(rate)
 }
 
 /// The device period and the blocks sent, in frames at `dev_rate`. A device period of
@@ -669,6 +723,13 @@ impl Work {
         }
     }
 
+    /// The device's own clock calls [`feed`](Self::feed) (an ASIO driver's buffer switch,
+    /// Windows' low-latency mode): it never waits there, however fast the device is found.
+    /// (A wait held up the driver, and what it plays with it.)
+    pub(crate) fn never_waits(&mut self) {
+        self.pacer.waits = false;
+    }
+
     pub(crate) fn feed<T: cpal::SizedSample + 'static>(&mut self, data: &[T])
     where
         f32: cpal::FromSample<T>,
@@ -683,36 +744,13 @@ impl Work {
         let mono = idn_open_protocol::ptp::mono_ns() as f64 / 1e9;
         let (wait, verdict) = self.pacer.block(frames, mono);
         if let Some(v) = verdict {
-            self.say(v);
+            crate::said::rate(&self.state, v, self.pacer.waits);
         }
         if wait > 0.0 {
             std::thread::sleep(std::time::Duration::from_secs_f64(wait));
         }
         let now = self.clock.elapsed().as_secs_f64();
         self.feed_at(data, now);
-    }
-
-    /// The device found too fast, or back within its rate: said once in the log, and
-    /// kept as the capture's problem (its stats, its status) while it lasts.
-    fn say(&self, v: Verdict) {
-        let st = &self.state;
-        let (text, line) = {
-            let mut s = st.stats.lock_ok();
-            let (text, line) = match v {
-                Verdict::Fast(ratio) => {
-                    let t = too_fast_text(&s.device, ratio, s.device_rate);
-                    (Some(t.clone()), t)
-                }
-                Verdict::Back => (
-                    None,
-                    format!("the device '{}' delivers sound at its rate again", s.device),
-                ),
-            };
-            s.problem = text.clone();
-            (text, line)
-        };
-        st.health.set_problem(text);
-        idn_open_protocol::log::log(&format!("audio capture: {line}"));
     }
 
     /// [`feed`](Self::feed) with the time the samples came, in seconds on the clock they
@@ -831,8 +869,8 @@ pub(crate) enum Verdict {
     Back,
 }
 
-/// Whether a capture delivers faster than its rate ([`TOO_FAST`] over a whole
-/// [`FAST_WINDOW_S`], the first after [`FAST_SETTLE_S`]), and the waits that hold what is
+/// Whether a capture delivers faster than its rate ([`TOO_FAST`] over two whole
+/// [`FAST_WINDOW_S`] in a row, the first after [`FAST_SETTLE_S`]), and the waits that hold what is
 /// sent to the rate: none while it is within it (unless [`MAX_AHEAD_S`] ahead), and every
 /// block's own length, from the moment it is found too fast. Nothing is dropped: the
 /// device is read more slowly. Pure: the caller gives the times (monotonic, seconds) and
@@ -851,8 +889,12 @@ pub(crate) struct Pacer {
     /// asked in it (time the device didn't spend delivering: a device with no clock
     /// stays found out while it is paced), less what its blocks came late while held.
     window: Option<(f64, u64, f64)>,
-    /// Found too fast.
+    /// The last window was over the limit, and found too fast (two in a row).
+    over: bool,
     fast: bool,
+    /// Whether blocks are held to the rate at all, or only judged
+    /// ([`Work::never_waits`]).
+    waits: bool,
 }
 
 impl Pacer {
@@ -863,7 +905,9 @@ impl Pacer {
             first: None,
             anchor: (0.0, 0),
             window: None,
+            over: false,
             fast: false,
+            waits: true,
         }
     }
 
@@ -892,7 +936,11 @@ impl Pacer {
         }
         if let Some(r) = ratio {
             let too = r > 1.0 + TOO_FAST;
-            verdict = match (too, self.fast) {
+            // Two windows in a row, or not at all: a device that stalled just as a window
+            // began brings what it kept in it, and is over the limit that once.
+            let fast = too && (self.over || self.fast);
+            self.over = too;
+            verdict = match (fast, self.fast) {
                 (true, false) => Some(Verdict::Fast(r)),
                 (false, true) => Some(Verdict::Back),
                 _ => None,
@@ -903,10 +951,13 @@ impl Pacer {
             if !too || verdict.is_some() {
                 self.anchor = (now, self.total);
             }
-            self.fast = too;
+            self.fast = fast;
             self.window = Some((now, 0, 0.0));
         } else if self.window.is_none() && now - first >= FAST_SETTLE_S {
             self.window = Some((now, 0, 0.0));
+        }
+        if !self.waits {
+            return (0.0, verdict);
         }
         let due = self.anchor.0 + (self.total - self.anchor.1) as f64 / self.rate;
         let late = (now - due).max(0.0);
@@ -939,9 +990,14 @@ fn faster(ratio: f64) -> String {
 }
 
 /// The problem said of a device found too fast.
-fn too_fast_text(device: &str, ratio: f64, rate: u32) -> String {
+fn too_fast_text(device: &str, ratio: f64, rate: u32, held: bool) -> String {
+    let what = if held {
+        format!("(no clock?): paced to {rate} Hz here")
+    } else {
+        format!("of {rate} Hz: open it again at the rate it has")
+    };
     format!(
-        "the device '{device}' delivers sound {} faster than its rate (no clock?): paced to {rate} Hz here",
+        "the device '{device}' delivers sound {} faster than its rate {what}",
         faster(ratio)
     )
 }

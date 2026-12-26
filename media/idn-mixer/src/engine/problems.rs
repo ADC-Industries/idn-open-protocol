@@ -8,12 +8,14 @@
 //! - Plugins: `plugin_failed` (the plugin host stopped and started again; a strip's
 //!   plugins failing, with the plugin's `index`, `name` and `key` where it is one), `over`
 //!   when that error clears.
-//! - The multitrack recorder: `recorder_failed`, `disk_low` (`over` with room again).
+//! - The multitrack recorder: `recorder_failed` (it stopped at an error, or a recording was
+//!   refused as its folder's disk isn't there), `disk_low` (`over` with room again).
 //! - The X32's control link: `x32_unreachable` (`over` once it answers).
 //! - The desk's sound card (or network-audio device): `card_lost` (`over`).
 //! - The DSP: `overloaded` (blocks skipped, or taking longer than their time; `over`).
 //! - The desk's own files: `state_not_saved` (a problem only): one couldn't be written,
-//!   until it is saved.
+//!   until it is saved. `state_set_aside` (a problem only): one was damaged as the desk
+//!   started, and kept beside the new one; until its next start.
 //! - The clock: `behind` (blocks started past the desk's `behind_ms`; once a second at
 //!   most, no `over`).
 //! - The clock: `clock_device_missing` (the transmitter chosen as the desk's clock isn't
@@ -111,6 +113,8 @@ pub struct Look {
     /// `None`: not one plugin, or not known): the state's `plugins.errors` entries.
     pub plugin_errors: BTreeMap<(String, Option<u64>), Value>,
     pub record: Option<RecordLook>,
+    /// The folder a recording was refused in, its disk not there, and why.
+    pub record_away: Option<(String, String)>,
     pub x32: Option<X32Look>,
     pub cards: Vec<CardLook>,
     /// The transmitter chosen as the desk's clock (`clock` "device"), and whether the
@@ -438,9 +442,24 @@ impl Watcher {
     fn recorder(&mut self, l: &Look, out: &mut Vec<Ev>) {
         let Some(r) = &l.record else {
             // Stopped: what it had is over with it.
-            self.record_error = None;
             self.disk = "";
             self.disk_problem = None;
+            // Refused, its folder's disk not there: until it is back.
+            let Some((path, e)) = &l.record_away else {
+                self.record_error = None;
+                return;
+            };
+            let f = json!({"folder": "", "path": path, "error": e});
+            let text = format!("nothing can be recorded: {e}");
+            let p = problem("recorder_failed", "error", &text, f.clone());
+            if self
+                .record_error
+                .as_ref()
+                .is_none_or(|o| o["error"] != *e || o["path"] != *path)
+            {
+                self.record_error = Some(p);
+                out.push(("recorder_failed", "error", text, f));
+            }
             return;
         };
         match &r.error {
@@ -651,19 +670,24 @@ pub(super) fn look(sh: &Shared) -> Look {
     let mut l = Look::default();
     // Routed transmitters, and when each was last heard.
     if let Some(rx) = sh.receiver.lock_ok().clone() {
-        let heard = sh.heard.lock_ok();
-        for r in rx.routes() {
+        let routes = rx.routes();
+        for (r, heard) in routes.iter().zip(heard_at(sh, &routes)) {
             let e = l.sources.entry(r.tx.clone()).or_default();
             e.inputs.push(r.ch as usize + 1);
-            e.heard_ago = heard.get(&r.tx).map(Instant::elapsed);
+            e.heard_ago = heard.map(|t| t.elapsed());
         }
     }
     l.listed = sh.listed.lock_ok().clone();
     let x32_address = {
-        let d = sh.desk.lock_ok();
-        let s = d.settings_arc();
+        // (Only which inputs play is asked of the desk; the rest with it let go.)
+        let (s, on_b) = {
+            let d = sh.desk.lock_ok();
+            let s = d.settings_arc();
+            let on_b: Vec<bool> = (0..s.channels.len()).map(|i| d.uses_b(i)).collect();
+            (s, on_b)
+        };
         for (i, c) in s.channels.iter().enumerate() {
-            if d.uses_b(i) && !c.use_b {
+            if on_b[i] && !c.use_b {
                 l.failover.insert(
                     i + 1,
                     FailoverLook {
@@ -714,6 +738,12 @@ pub(super) fn look(sh: &Shared) -> Look {
             std::path::Path::new(&r.path),
             std::time::Duration::from_secs(2),
         );
+    }
+    if l.record.is_none() {
+        l.record_away = sh
+            .places
+            .away(&recording::recordings_dir(sh))
+            .map(|(dir, e)| (dir.to_string_lossy().into_owned(), e));
     }
     let cards = sh.cards_status.lock_ok().clone();
     if let Some(st) = cards.map(|c| c.lock_ok().clone()) {
@@ -776,11 +806,11 @@ pub(super) fn watch(sh: &Shared) {
 /// The desk's outputs' origin (idn-routing.md §A.16): a desk, its name, each output's
 /// bus or channel; said again when a name changes.
 pub(super) fn tell_origin(sh: &Shared) {
-    let labels: Vec<String> = {
+    let (s, outputs) = {
         let d = sh.desk.lock_ok();
-        let s = d.settings_arc();
-        (0..d.io().1).map(|o| s.output_label(o)).collect()
+        (d.settings_arc(), d.io().1)
     };
+    let labels: Vec<String> = (0..outputs).map(|o| s.output_label(o)).collect();
     let mut sent = sh.origin.lock_ok();
     if *sent == labels {
         return;
@@ -803,10 +833,35 @@ impl Console {
     /// What is wrong now (§M.27): the state's `problems`.
     pub fn problems(&self) -> Vec<Value> {
         let mut out = self.shared.watcher.lock_ok().problems();
-        out.extend(self.shared.unsaved.lock_ok().iter().map(|(file, e)| {
-            let text = format!("{file} couldn't be saved: {e}");
+        // (One that couldn't be read isn't saved over: the same problem, told as that.)
+        let unread = self.shared.unread.lock_ok().clone();
+        let mut files = unread.clone();
+        files.extend(self.shared.unsaved.lock_ok().clone());
+        out.extend(files.iter().map(|(file, e)| {
+            // (`e` of an unread one says when it comes back.)
+            let text = match unread.get(file) {
+                Some(why) => format!("{file} couldn't be read, so it isn't written: {why}"),
+                None => format!("{file} couldn't be saved: {e}"),
+            };
             let f = json!({"file": file, "error": e});
             problem("state_not_saved", "error", &text, f)
+        }));
+        out.extend(self.shared.files.aside().iter().map(|(file, kept)| {
+            let text = format!(
+                "{file} was damaged, or has a part this version can't read: that was left out \
+                 as the desk started, and the file kept as {kept}"
+            );
+            problem(
+                "state_set_aside",
+                "warning",
+                &text,
+                json!({"file": file, "kept": kept}),
+            )
+        }));
+        out.extend(moves::unwritten(&self.shared).into_iter().map(|(name, e)| {
+            let text = format!("the mix moves made by hand on {name} aren't written yet: {e}");
+            let f = json!({"recording": name, "error": e});
+            problem("moves_failed", "warning", &text, f)
         }));
         out
     }

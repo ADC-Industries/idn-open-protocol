@@ -34,7 +34,7 @@ impl Sync {
     /// One round: the floors to send, then sent (each answer waited for, briefly).
     pub fn tick(&mut self, a: &Authority) {
         let reports = a.node_reports();
-        let members = sync_members(reports.iter().map(|r| (r.fingerprint.as_str(), &r.report)));
+        let members = sync_members(reports.iter().map(|r| (r.fingerprint.as_str(), &*r.report)));
         let floors = group_floors(&members);
         let now = Instant::now();
         let mut keep = std::collections::BTreeSet::new();

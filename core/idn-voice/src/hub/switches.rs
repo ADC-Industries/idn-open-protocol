@@ -378,6 +378,8 @@ mod tests {
     fn site(h: &Hub, voice: bool, messaging: bool) {
         let mut s = h.settings();
         (s.voice_on, s.messaging_on) = (voice, messaging);
+        // (Every alert of these rounds is told: none held back for its minute.)
+        s.sos_per_min = 600;
         h.put_settings(s).unwrap();
     }
 
@@ -648,7 +650,28 @@ mod tests {
         let e = h.connect(user("bob"), tx).map(|_| ()).unwrap_err();
         assert_eq!(e.code, Code::Internal);
         // (Someone else's are read.)
-        connect(&h, user("ann"), &[]);
+        let (ann, _ann_rx) = connect(&h, user("ann"), &[]);
+        // Whom he lets talk to him straight away isn't known: nobody for now, not anyone.
+        let to_bob = Target::User("bob".into());
+        let e = h.talk_start(ann, to_bob, 1).unwrap_err();
+        assert_eq!(e.code, Code::Busy);
+        // A person given again while theirs can't be read keeps the switches it is on with.
+        let put = |name: &str| {
+            let p = serde_json::from_value(json!({"id": "K1", "name": name})).unwrap();
+            h.person_put(p, false, None, true, "test").unwrap()
+        };
+        let r = put("Kim");
+        h.set_switches("person:K1", given(json!({"voice": false})), "test")
+            .unwrap();
+        let p = h
+            .person_by_credential(r["credential"].as_str().unwrap())
+            .unwrap();
+        let (kim, _kim_rx) = connect(&h, h.person_who(&p), &[]);
+        h.store.damage_user_settings("person:K1");
+        put("Kim B");
+        let st = h.st.lock_ok();
+        assert_eq!(st.sessions[&kim].who.name, "Kim B");
+        assert!(!st.sessions[&kim].features.voice);
     }
 
     /// Switches given with an assignment are its person's own; left out, they stay.

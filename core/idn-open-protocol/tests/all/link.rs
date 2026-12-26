@@ -119,10 +119,10 @@ fn watch(input: &Input, secs: u64) -> (usize, Vec<String>) {
 fn the_same_passphrase_gives_an_authenticated_link() {
     let _g = serial();
     let port = free_port();
-    let _src = source(port, Some(SecureConfig::new("St Mark").unwrap()));
+    let _src = source(port, Some(SecureConfig::new("St Mark's AV team").unwrap()));
     let rx = input(
         port,
-        Some(SecureConfig::new("St Mark").unwrap()),
+        Some(SecureConfig::new("St Mark's AV team").unwrap()),
         LinkConfig::ephemeral(),
     );
     assert!(pictures(&rx, 20));
@@ -141,7 +141,7 @@ fn the_same_passphrase_gives_an_authenticated_link() {
 fn different_passphrases_give_an_unauthenticated_link() {
     let _g = serial();
     let port = free_port();
-    let _src = source(port, Some(SecureConfig::new("St Mark").unwrap()));
+    let _src = source(port, Some(SecureConfig::new("St Mark's AV team").unwrap()));
     let rx = input(
         port,
         Some(SecureConfig::new("another site").unwrap()),
@@ -186,15 +186,23 @@ fn a_sticky_source_is_not_accepted_on_an_unauthenticated_link() {
     };
     // First an authenticated link with the source: remembered as encrypted.
     {
-        let _src = source(port, Some(SecureConfig::new("St Mark").unwrap()));
-        let rx = input(port, Some(with_sticky("St Mark")), LinkConfig::ephemeral());
+        let _src = source(port, Some(SecureConfig::new("St Mark's AV team").unwrap()));
+        let rx = input(
+            port,
+            Some(with_sticky("St Mark's AV team")),
+            LinkConfig::ephemeral(),
+        );
         assert!(pictures(&rx, 20));
         assert_eq!(rx.stats().link_mode, Some("s1"));
     }
     // Then the same name without the passphrase: only mode open is possible, refused.
     std::thread::sleep(Duration::from_millis(500));
     let _src = source(port, None);
-    let rx = input(port, Some(with_sticky("St Mark")), LinkConfig::ephemeral());
+    let rx = input(
+        port,
+        Some(with_sticky("St Mark's AV team")),
+        LinkConfig::ephemeral(),
+    );
     let (n, texts) = watch(&rx, 3);
     assert_eq!(n, 0, "no frames from a downgraded source");
     assert!(

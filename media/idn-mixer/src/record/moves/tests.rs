@@ -199,7 +199,7 @@ fn the_settings_at_a_time() {
         at: 50_000,
         set: json!({"channels": {"2": {"mute": true}}}),
     }]);
-    let p = Player::new(base.clone(), &log);
+    let p = Player::new(base.clone(), log.clone());
     assert_eq!(p.len(), 1001);
     assert!(!p.checkpoints.is_empty(), "checkpoints kept");
     let by_hand = |t: u64| {
@@ -225,6 +225,110 @@ fn the_settings_at_a_time() {
         "a whole it is part of"
     );
     assert!(!p.automated(&keys(&["channels", "1", "fader"])));
+}
+
+/// However many moves there are, few whole desks are kept, and the settings at any
+/// sample are the base with each move up to it; the same when the moves come bit by bit,
+/// a few of them late.
+#[test]
+fn few_whole_desks_are_kept() {
+    let base = serde_json::to_value(Settings::new(2)).unwrap();
+    let n = 40 * CHECKPOINT_MOVES as u64 + 7;
+    let mut log = Log::new(1000);
+    log.add((1..=n).map(|i| fader(i * 10, (i % 2) as usize, -(i as f64) / 100.0)));
+    let whole = Player::new(base.clone(), log.clone());
+    assert!(whole.checkpoints.len() <= CHECKPOINTS_MAX);
+    assert_eq!(whole.step, 2 * CHECKPOINT_MOVES);
+    let mut bits = Player::new(base.clone(), Log::new(1000));
+    for part in log.moves.chunks(100) {
+        bits.append(part.to_vec());
+        assert!(bits.checkpoints.len() <= CHECKPOINTS_MAX);
+    }
+    bits.append(Vec::new());
+    assert_eq!(bits.moves, whole.moves);
+    assert_eq!(bits.checkpoints, whole.checkpoints);
+    assert_eq!(bits.automated, whole.automated);
+    let same = |p: &Player, log: &Log| {
+        for t in [0, 10, 25_555, 51_200, 51_205, 80_000, n * 10, n * 20] {
+            let mut v = base.clone();
+            for m in log.moves.iter().filter(|m| m.at <= t) {
+                apply(&mut v, &m.set);
+            }
+            assert_eq!(p.at(t), v, "at {t}");
+        }
+    };
+    same(&whole, &log);
+    // Late ones: at a sample that has one already (after it), and between two.
+    let late = [fader(51_200, 0, -70.0), fader(60_005, 1, -71.0)];
+    bits.append(late.to_vec());
+    log.add(late);
+    assert_eq!(bits.moves, log.moves);
+    same(&bits, &log);
+    assert_eq!(bits.at(51_205)["channels"][0]["fader"], -70.0);
+}
+
+/// A file being written is read on from where it was read to: whole lines only, a half
+/// one once its rest is there; a file that got shorter is another one.
+#[test]
+fn a_growing_file_is_read_on() {
+    let dir = TempDir::new("mixer-moves-read-on");
+    let path = dir.join(FILE);
+    assert_eq!(Log::read_on(dir.path(), 0).unwrap(), None);
+    let mut a = Appender::new(dir.path(), 48_000);
+    a.put(&fader(10, 0, -1.0)).unwrap();
+    a.sync().unwrap();
+    let size = || std::fs::metadata(&path).unwrap().len();
+    let (log, read) = Log::load_to(dir.path(), 0).unwrap().unwrap();
+    assert_eq!((log.moves.len(), read), (1, size()));
+    let none = Log::read_on(dir.path(), read).unwrap();
+    assert_eq!(none, Some((Vec::new(), read)));
+    a.put(&fader(20, 0, -2.0)).unwrap();
+    a.put(&fader(30, 1, -3.0)).unwrap();
+    a.sync().unwrap();
+    let (more, read) = Log::read_on(dir.path(), read).unwrap().unwrap();
+    assert_eq!(more, [fader(20, 0, -2.0), fader(30, 1, -3.0)]);
+    assert_eq!(read, size());
+    // Half a line, left for the next time, by a whole load too.
+    let write = |t: &str| {
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(t.as_bytes()).unwrap();
+    };
+    let line = fader(40, 0, -4.0).line();
+    let (one, two) = line.split_at(line.len() / 2);
+    write(one);
+    let half = Log::read_on(dir.path(), read).unwrap();
+    assert_eq!(half, Some((Vec::new(), read)));
+    assert_eq!(Log::load_to(dir.path(), 0).unwrap().unwrap().1, read);
+    // (Whole but for its line end: a line, and not read twice.)
+    write(two);
+    let (more, read) = Log::read_on(dir.path(), read).unwrap().unwrap();
+    assert_eq!(more, [fader(40, 0, -4.0)]);
+    write("\n");
+    let (more, read) = Log::read_on(dir.path(), read).unwrap().unwrap();
+    assert!(more.is_empty());
+    assert_eq!(read, size());
+    std::fs::write(&path, header(48_000, BASE)).unwrap();
+    assert_eq!(Log::read_on(dir.path(), read).unwrap(), None);
+}
+
+/// Of the desk but its channels, only what differs is in a move.
+#[test]
+fn only_the_sections_that_differ_are_in_a_move() {
+    let a = Settings::new(2);
+    let mut b = a.clone();
+    b.main.fader = -5.0;
+    b.automix = !a.automix;
+    b.clock = "own".into();
+    b.channels[1].fader = -3.0;
+    assert_eq!(
+        change(&a, &b),
+        Some(json!({
+            "main": {"fader": -5.0},
+            "automix": b.automix,
+            "channels": {"1": {"fader": -3.0}},
+        }))
+    );
+    assert_eq!(change(&a, &a), None);
 }
 
 /// A channel, a control on every channel, a control on one, a path from the top.

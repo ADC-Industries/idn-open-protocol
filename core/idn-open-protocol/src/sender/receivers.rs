@@ -179,20 +179,6 @@ fn write_text(w: &mut TcpStream, k: u16, xml: &str) -> io::Result<()> {
     r
 }
 
-/// Why one more session is refused, with `total` open and `mine` of them from its
-/// address (`local`: this machine's own): `None` when it is taken. One address is held to
-/// 16 so a single machine can't take a sender's every place; this machine's own programs
-/// (a multiview, displays, a recorder beside the sender) only to the total (20 receivers
-/// on the sender's machine: the last 4 were refused).
-pub(super) fn session_refused(total: usize, mine: usize, local: bool) -> Option<String> {
-    if total >= MAX_SESSIONS {
-        Some(format!("too many connections ({total} in all)"))
-    } else if !local && mine >= MAX_SESSIONS_PER_ADDRESS {
-        Some(format!("too many connections from that address ({mine})"))
-    } else {
-        None
-    }
-}
 /// A refused TCP receiver told why, by one thread for them all: its first
 /// message read (within a second), and an IDN receiver's (it offers `x_idn_ext`) answered
 /// with `x_idn_refused` (§E.8.5; an NDI receiver gets nothing it doesn't know). At most

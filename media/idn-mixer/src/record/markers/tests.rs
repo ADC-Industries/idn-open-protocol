@@ -62,6 +62,59 @@ fn cue(id: u32, at: u32, label: &str) -> WavCue {
     }
 }
 
+/// [`super::change`], the WAVs given it at once: why they couldn't be, if they couldn't.
+fn change<T>(
+    dir: &Path,
+    live: Option<(&Store, u64)>,
+    f: impl FnOnce(&mut MarkerList, u64) -> Result<T, String>,
+) -> Result<(T, Option<String>), String> {
+    super::change(dir, live, f).map(|(out, wavs)| (out, wavs.now()))
+}
+
+/// Changes left for later: the WAVs get all of them in one write, when the recording is
+/// settled or once it is quiet; a failure is told, but not of a folder gone.
+#[test]
+fn the_wavs_get_a_row_of_changes_together() {
+    let root = dir("later");
+    let rec = Recorder::start(&root, Some("Row"), tracks(), 48_000, 96).unwrap();
+    feed(&rec, 100);
+    let folder = rec.dir.clone();
+    rec.stop();
+    let wav = folder.join("01 Vox.wav");
+    let (tx, told) = std::sync::mpsc::channel();
+    let add = |at: u64| {
+        let (_, wavs) = super::change(&folder, None, |l, _| l.add(at, named("M"), None)).unwrap();
+        let tx = tx.clone();
+        wavs.later(move |e| tx.send(e).unwrap());
+    };
+    add(100);
+    add(200);
+    assert_eq!(listing(&folder).len(), 2, "on disk at once");
+    settle(&folder);
+    assert_eq!(
+        wav_cues(&wav).unwrap(),
+        [cue(1, 100, "M"), cue(2, 200, "M")]
+    );
+    // By itself, once quiet.
+    add(300);
+    let end = Instant::now() + Duration::from_secs(20);
+    while wav_cues(&wav).map_or(0, |c| c.len()) < 3 {
+        assert!(Instant::now() < end, "not written");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(told.try_recv().is_err(), "nothing failed");
+    // (A track's file gone: said. The whole folder gone: nothing to say.)
+    add(400);
+    std::fs::remove_file(&wav).unwrap();
+    settle(&folder);
+    assert!(told.try_recv().unwrap().contains("01 Vox.wav"));
+    let (tx, told) = std::sync::mpsc::channel();
+    Wavs(Some(folder.clone())).later(move |e| tx.send(e).unwrap());
+    std::fs::remove_dir_all(&folder).unwrap();
+    settle(&folder);
+    assert!(told.try_recv().is_err());
+}
+
 /// Markers are on disk as they are placed: a recording cut off (its recorder dropped,
 /// never stopped) keeps them, and its WAVs get them at the next change.
 #[test]
@@ -77,7 +130,7 @@ fn markers_survive_a_crash() {
         Some("Booth".into()),
     )
     .unwrap();
-    assert_eq!(wav, None);
+    assert_eq!(wav, Wavs(None), "its stop gives them to its WAVs");
     assert_eq!(
         (m.id, m.at_samples, m.name.as_str(), m.by.as_deref()),
         (1, 9600, "Verse", Some("Booth"))
@@ -326,7 +379,7 @@ fn a_finished_recordings_markers_are_edited() {
         kind: Some("sermon".into()),
         data: Some(json!({"item": 7})),
     };
-    place(&rec.markers, rec.position(), fields, 100, None).unwrap();
+    let _ = place(&rec.markers, rec.position(), fields, 100, None).unwrap();
     let st = rec.stop();
     assert_eq!(st["markers"][0]["kind"], "sermon");
     for f in ["01 Vox.wav", "02 Keys.wav"] {

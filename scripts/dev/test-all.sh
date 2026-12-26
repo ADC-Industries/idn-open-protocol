@@ -1,7 +1,8 @@
 #!/bin/bash
 # The full test run, debug and release: cargo-nextest (every test in a process of its own,
 # the programs side by side; .config/nextest.toml) and the doc tests (`cargo test --doc`,
-# which nextest doesn't run). Builds first, one profile at a time (the build is what needs
+# which nextest doesn't run), and the browser Voice library's own tests (Node.js, once).
+# Builds first, one profile at a time (the build is what needs
 # the memory and the CPU), then runs.
 #   test-all.sh [seq|par]   seq (default, reliable): debug's tests, then release's; par: both at
 #   once (half the time; a doubled load still upsets a test now and then)
@@ -26,6 +27,10 @@ cap=$S/capped.sh
 cd "$ROOT"
 command -v cargo-nextest >/dev/null || {
   echo "no cargo-nextest (build-kit/nextest: the prebuilt one from get.nexte.st, linked into ~/.cargo/bin)" >&2
+  exit 2
+}
+command -v node >/dev/null || {
+  echo "no node (Node.js 22 or later: the browser Voice library's tests)" >&2
   exit 2
 }
 : > "$out/summary.txt"
@@ -85,7 +90,25 @@ run() { # profile
   return $rc
 }
 
+# The browser Voice library's tests (plain JavaScript: nothing to build, neither debug nor
+# release).
+voice_web() {
+  local t rc=0
+  t=$(date +%s)
+  (cd "$ROOT/media/idn-voice-web" \
+    && node --test --test-force-exit --test-reporter=tap "tests/*.test.js") > "$out/voice-web.log" 2>&1 || rc=1
+  # (No test found is no pass.)
+  grep -qE "^# pass [1-9]" "$out/voice-web.log" || rc=1
+  {
+    echo "== the browser Voice library ($(( $(date +%s) - t )) s)"
+    echo "  $(grep -E "^# (pass|fail|skipped) " "$out/voice-web.log" | sed 's/^# //' | paste -sd, | sed 's/,/, /g')"
+    grep -E "^ *not ok " "$out/voice-web.log"
+  } > "$out/part-voice-web.txt"
+  return $rc
+}
+
 rc=0
+voice_web || rc=1
 if [ "$mode" = par ]; then
   run debug & d=$!
   run release & r=$!
@@ -95,6 +118,6 @@ else
   run debug || rc=1
   run release || rc=1
 fi
-cat "$out/part-debug.txt" "$out/part-release.txt" | tee -a "$out/summary.txt"
+cat "$out/part-voice-web.txt" "$out/part-debug.txt" "$out/part-release.txt" | tee -a "$out/summary.txt"
 say "all: $(( $(date +%s) - start )) s, $([ $rc = 0 ] && echo passed || echo FAILED)"
 exit $rc

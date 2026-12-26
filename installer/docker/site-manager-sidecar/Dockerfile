@@ -12,7 +12,8 @@
 FROM alpine:3.22 AS build
 RUN apk add --no-cache build-base cmake curl ca-certificates
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
-RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1
+COPY scripts/install-rust.sh /tmp/install-rust.sh
+RUN sh /tmp/install-rust.sh 1.99.1
 WORKDIR /src
 COPY . .
 ARG IDN_BUILD=docker

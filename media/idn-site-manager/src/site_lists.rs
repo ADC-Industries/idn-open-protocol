@@ -23,6 +23,10 @@ pub(crate) const STORE_FILE: &str = "site.redb";
 /// may have this one open).
 const BROKER_FILE: &str = "mqtt.redb";
 
+/// Beside a staged restore while it is put in place ([`idn_open_protocol::backup`]'s): the
+/// tries so far.
+const APPLYING: &str = "restore-pending.applying";
+
 /// How long a start waits for the databases of a folder with a staged restore to be closed,
 /// before it is refused (a Site Manager that just stopped may hold one a moment longer).
 const HELD_MOST: Duration = Duration::from_secs(1);
@@ -222,6 +226,18 @@ pub(crate) fn apply_staged(dir: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     refuse_running(dir)?;
+    // The count of the tries so far, which says the last one was cut off partway: when it
+    // can't be read now, nothing is decided without it. (Taken for none, the half-restored
+    // folder's machine list didn't match, and the restore was set aside halfway.)
+    let tries = dir.join(APPLYING);
+    if let Err(e) = std::fs::read(&tries)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(io::Error::new(
+            e.kind(),
+            format!("{}: {e}", tries.display()),
+        ));
+    }
     let devices = devices_or_damaged(dir)?;
     // (Without them the site starts all the same: they are entered again.)
     if let Err(e) = crate::backups::keep_locations(dir) {
@@ -269,6 +285,24 @@ mod tests {
             std::fs::read(dir.join("ca.key")).unwrap(),
             b"the site's own"
         );
+    }
+
+    /// Whether the last try was cut off can't be read: the start fails, the restore stays.
+    #[test]
+    fn a_staged_restore_waits_for_its_count_of_tries() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-staged-tries");
+        let files = [("ca.key".to_owned(), b"from a backup".to_vec())];
+        idn_open_protocol::backup::stage_with(&files, &dir, b"").unwrap();
+        std::fs::create_dir(dir.join(APPLYING)).unwrap();
+        let e = apply_staged(&dir).unwrap_err();
+        assert!(e.to_string().contains(APPLYING), "{e}");
+        assert!(dir.join(idn_open_protocol::backup::STAGED).is_dir());
+        std::fs::remove_dir(dir.join(APPLYING)).unwrap();
+        // (The library's own name for it: a count there means another try, whatever the
+        // machine list.)
+        idn_open_protocol::backup::stage_with(&files, &dir, b"another list").unwrap();
+        std::fs::write(dir.join(APPLYING), "1").unwrap();
+        assert!(apply_staged(&dir).unwrap());
     }
 
     /// A damaged store doesn't stop the restore that replaces it.

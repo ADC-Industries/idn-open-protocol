@@ -56,20 +56,23 @@ impl Intake {
             squic: None,
         };
         let want = |t: Transport| cfg.transports.contains(&t);
+        // For sound alone: the threads that read it ask for real-time priority, as the
+        // input's own does (which doesn't pass it on).
+        let sound_only = !cfg.receive_video;
         if want(Transport::Udp) {
-            intake.open_udp(queue)?;
+            intake.open_udp(queue, sound_only)?;
         }
         if want(Transport::Tcp) {
-            intake.open_tcp(queue)?;
+            intake.open_tcp(queue, sound_only)?;
         }
         if want(Transport::Quic) {
-            intake.open_quic(cfg.quic_port, queue, stop, tx)?;
+            intake.open_quic(cfg.quic_port, queue, stop, tx, sound_only)?;
         }
         Ok(intake)
     }
 
     /// UDP unicast (§6.3).
-    fn open_udp(&mut self, queue: &Queue) -> io::Result<()> {
+    fn open_udp(&mut self, queue: &Queue, sound_only: bool) -> io::Result<()> {
         let u = trx::UdpUnicast::start(
             0,
             0,
@@ -77,6 +80,7 @@ impl Intake {
             self.sender_ip.clone(),
             self.sink.clone(),
             queue.media_lost.clone(),
+            sound_only,
         )?;
         queue.push(InputEvent::Log(format!(
             "UDP unicast on ports {} / {} (ids {} / {})",
@@ -90,13 +94,14 @@ impl Intake {
     }
 
     /// Multi-TCP (§6.2).
-    fn open_tcp(&mut self, queue: &Queue) -> io::Result<()> {
+    fn open_tcp(&mut self, queue: &Queue, sound_only: bool) -> io::Result<()> {
         let t = trx::MultiTcp::start(
             0,
             0,
             Limits::default(),
             self.sender_ip.clone(),
             self.sink.clone(),
+            sound_only,
         )?;
         queue.push(InputEvent::Log(format!(
             "multi-TCP on ports {} / {}",
@@ -114,6 +119,7 @@ impl Intake {
         queue: &Arc<Queue>,
         stop: &Arc<AtomicBool>,
         tx: &Inbox,
+        sound_only: bool,
     ) -> io::Result<()> {
         let vid = u32::from_le_bytes(crate::random::secure_random::<4>());
         let aid = u32::from_le_bytes(crate::random::secure_random::<4>());
@@ -130,31 +136,42 @@ impl Intake {
         self.stream_ids[1] = Some(server.ids());
         let (tx, stop, epoch) = (tx.clone(), stop.clone(), self.media_epoch.clone());
         let events = queue.clone();
-        self.threads.push(std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                // The endpoint is gone and will never deliver again: end this thread
-                // (the input carries on over its other transports).
-                if server.ended() {
-                    events.push(InputEvent::Log(
-                        "QUIC media endpoint ended; no more QUIC media".into(),
-                    ));
-                    return;
-                }
-                for e in server.poll() {
-                    // Media marked with the session they came in under.
-                    let m = match e {
-                        QEvent::Message(k, f) => {
-                            Incoming::Media(k, "quic", Ok(f), epoch.load(Ordering::Acquire))
-                        }
-                        e => Incoming::Quic(e),
-                    };
-                    if tx.send(m).is_err() {
-                        return;
+        self.threads.push(
+            std::thread::Builder::new()
+                .name("idn-quic-in".into())
+                .spawn(move || {
+                    if sound_only {
+                        idn_common::rt::audio_this_thread_quick();
                     }
-                }
-            }
-            server.close_all();
-        }));
+                    let mut pause = idn_common::pause::Pause::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        if sound_only {
+                            pause.turn();
+                        }
+                        // The endpoint is gone and will never deliver again: end this thread
+                        // (the input carries on over its other transports).
+                        if server.ended() {
+                            events.push(InputEvent::Log(
+                                "QUIC media endpoint ended; no more QUIC media".into(),
+                            ));
+                            return;
+                        }
+                        for e in server.poll() {
+                            // Media marked with the session they came in under.
+                            let m = match e {
+                                QEvent::Message(k, f) => {
+                                    Incoming::Media(k, "quic", Ok(f), epoch.load(Ordering::Acquire))
+                                }
+                                e => Incoming::Quic(e),
+                            };
+                            if tx.send(m).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    server.close_all();
+                })?,
+        );
         self.ports.quic = Some((port, vid, aid));
         Ok(())
     }

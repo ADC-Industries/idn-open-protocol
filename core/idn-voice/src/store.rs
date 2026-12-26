@@ -5,6 +5,8 @@
 
 use crate::model::{Channel, Handset, Person, Settings, UserSettings};
 use crate::transcripts::Transcript;
+use ended::Ended;
+pub use idn_common::listened::{Listened, ListenedPage, ListenedPick};
 use idn_common::sync::LockOk as _;
 use idn_store::Table;
 use serde::{Deserialize, Serialize};
@@ -13,8 +15,9 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use writer::{ENTRY_SIZE, Entry, Job, Recorded, Shared};
+use writer::{DISK_AWAY, ENTRY_SIZE, Entry, Job, Recorded, Shared};
 
+mod ended;
 mod writer;
 pub use writer::{WAITING_FILE, WriteSettings, WriteStatus};
 
@@ -320,7 +323,8 @@ pub struct Transmission {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transcripts: Vec<String>,
     /// Its file couldn't be written to the end (a full disk, the program ended during the
-    /// talk): it holds the talk up to its last whole packet, where `end_ms` is.
+    /// talk): it holds the talk up to its last whole packet, where `end_ms` is. Or packets
+    /// of the talk were left out of it (the disk too slow, the recording at its largest).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_short: bool,
     /// In a dispatch line (§V.4): the driver's key whose conversation it is in, and their
@@ -329,32 +333,6 @@ pub struct Transmission {
     pub conversation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_name: Option<String>,
-}
-
-/// One time a person listened to a recording, as the site's program reported it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Listened {
-    /// Its number in the log.
-    pub seq: u64,
-    /// The recording (which may be gone since).
-    pub id: u64,
-    pub who: String,
-    pub at_ms: i64,
-    /// How much of it was played, ms, when the program said.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ms: Option<u64>,
-}
-
-/// Which listens [`Store::listened`] gives: newest first.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ListenedPick {
-    pub id: Option<u64>,
-    pub who: Option<String>,
-    pub since_ms: Option<i64>,
-    pub until_ms: Option<i64>,
-    /// Only numbers below this (paging back).
-    pub before: Option<u64>,
-    pub limit: usize,
 }
 
 /// What an SOS came from: a handset, or a person the site's program signed in.
@@ -481,6 +459,8 @@ pub struct Pick {
     pub limit: usize,
     /// Newest first; else oldest first.
     pub newest_first: bool,
+    /// At most this many entries looked at, the newest, matching or not.
+    pub look_at: usize,
 }
 
 impl Default for Pick {
@@ -491,6 +471,7 @@ impl Default for Pick {
             before_id: None,
             limit: usize::MAX,
             newest_first: false,
+            look_at: usize::MAX,
         }
     }
 }
@@ -522,7 +503,40 @@ impl Transmission {
             ..self
         }
     }
+
+    /// [`for_members`](Self::for_members) for a guest, who is told names alone: without the
+    /// lasting ids of who talked, and of whose conversation it is.
+    pub fn for_guests(self) -> Transmission {
+        Transmission {
+            from_id: None,
+            handset_id: None,
+            conversation: None,
+            ..self.for_members()
+        }
+    }
 }
+
+impl Message {
+    /// As a guest is given it, who is told names alone: without the lasting ids of who sent
+    /// it, and of whose conversation it is.
+    pub fn for_guests(self) -> Message {
+        Message {
+            from_id: None,
+            handset_id: None,
+            conversation: None,
+            ..self
+        }
+    }
+}
+
+/// What a removed site user's name becomes where it was who someone is, so whoever has the
+/// name next isn't them.
+fn former(name: &str) -> String {
+    format!("{FORMER_PREFIX}{name}")
+}
+
+/// What the key of a site user who was removed starts with ([`Store::forget_user`]).
+pub const FORMER_PREFIX: &str = "former:";
 
 /// The conversation key of two users' messages.
 pub fn direct(a: &str, b: &str) -> String {
@@ -599,6 +613,10 @@ pub struct Store {
     /// take is kept and tried again, in order ([`WriteSettings`]).
     writer: Mutex<Option<mpsc::Sender<Job>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The recordings that ended, waited for on a thread of their own until their files are
+    /// closed; their entries go to the writer from there.
+    ended: Mutex<Option<mpsc::Sender<Ended>>>,
+    ended_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Told each recording the writer indexed, once written ([`Store::on_recorded`]).
     recorded: Recorded,
     /// Told it too, whatever the store of the sound ([`Store::on_indexed`]).
@@ -609,6 +627,12 @@ pub struct Store {
     shared: Arc<Shared>,
     /// [`WriteSettings::waiting_max`].
     waiting_max: u64,
+    /// [`WriteSettings::flush_wait`].
+    flush_wait: std::time::Duration,
+    /// Which of the next writes of a handset's or a person's record fails, counted down
+    /// (0: none).
+    #[cfg(test)]
+    fail_record: std::sync::atomic::AtomicU32,
     log_name: Option<String>,
 }
 
@@ -683,7 +707,7 @@ impl Store {
                 Entry::Sos(r) => next_sos = next_sos.max(r.key + 1),
             }
         }
-        let waiting_max = writes.waiting_max;
+        let (waiting_max, flush_wait) = (writes.waiting_max, writes.flush_wait);
         let w = writer::Writer::new(
             kv.clone(),
             writes,
@@ -697,6 +721,11 @@ impl Store {
         let thread = std::thread::Builder::new()
             .name("idn-voice-store".into())
             .spawn(move || w.run(rx))?;
+        let (ended, ended_rx) = mpsc::channel();
+        let (to_writer, counted) = (tx.clone(), shared.clone());
+        let ended_thread = std::thread::Builder::new()
+            .name("idn-voice-ended".into())
+            .spawn(move || ended::run(&ended_rx, &to_writer, &counted))?;
         Ok(Store {
             kv,
             next_message: AtomicU64::new(next_message),
@@ -704,11 +733,16 @@ impl Store {
             next_sos: AtomicU64::new(next_sos),
             writer: Mutex::new(Some(tx)),
             thread: Mutex::new(Some(thread)),
+            ended: Mutex::new(Some(ended)),
+            ended_thread: Mutex::new(Some(ended_thread)),
             recorded,
             indexed,
             here,
             shared,
             waiting_max,
+            flush_wait,
+            #[cfg(test)]
+            fail_record: Default::default(),
             log_name,
         })
     }
@@ -764,14 +798,36 @@ impl Store {
     }
 
     /// Waits until what was handed to the writer is written; `Err` when it can't be now
-    /// (it is kept and tried again). A change to what is kept needs it written first; a
-    /// read goes on without what waits.
+    /// (it is kept and tried again), or not within [`WriteSettings::flush_wait`]. A change
+    /// to what is kept needs it written first; a read goes on without what waits.
+    ///
+    /// A recording whose file is still being closed counts as handed in: it is waited for.
+    /// Once the recordings' disk was found not to answer, only the rest is, and the answer
+    /// is an error at once, until it does.
     pub fn flush(&self) -> io::Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.hand(Job::Flush(tx));
-        match rx.recv() {
+        let away = self.shared.disk_away();
+        let files = self.shared.files_open() && !away;
+        if files {
+            if let Some(ended) = self.ended.lock_ok().as_ref() {
+                let _ = ended.send(Ended::Flush(tx));
+            }
+        } else {
+            self.hand(Job::Flush(tx));
+        }
+        match rx.recv_timeout(self.flush_wait) {
+            Ok(Ok(())) if away => Err(db_err(format!("not written yet: {DISK_AWAY}"))),
             Ok(r) => r.map_err(|e| db_err(format!("not written yet: {e}"))),
-            Err(_) => Err(db_err("the store is closing")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(db_err("the store is closing")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if files && self.shared.disk_is_away() {
+                    crate::log_as(
+                        self.log_name.as_deref(),
+                        &format!("voice: {DISK_AWAY}: the recordings that ended wait for it"),
+                    );
+                }
+                Err(db_err("not written yet: no answer in time"))
+            }
         }
     }
 
@@ -881,6 +937,84 @@ impl Store {
         self.kv.write(|w| w.insert(USERS, name, v.as_slice()))
     }
 
+    /// Site user `name` was removed: their direct messages and settings go, and what was
+    /// said to, by or with them is a former user's ([`FORMER_PREFIX`]; the name shown
+    /// stays). (Whoever was given the name next had all of it.) In small writes, as the
+    /// clean-up's.
+    pub fn forget_user(&self, name: &str) -> io::Result<()> {
+        self.flush()?;
+        let mut mine: Vec<Vec<u8>> = Vec::new();
+        let mut said: Vec<Vec<u8>> = Vec::new();
+        let mut talks: Vec<u64> = Vec::new();
+        let is = |k: Option<&str>| k == Some(name);
+        self.kv.read(|r| {
+            r.scan(MESSAGES, .., false, |k, v| {
+                if let Ok(m) = serde_json::from_slice::<Message>(&v) {
+                    let pair = m.conv.strip_prefix("d:").and_then(|p| p.split_once('\n'));
+                    if pair.is_some_and(|(a, b)| a == name || b == name) {
+                        mine.push(k);
+                    } else if is(m.conversation.as_deref()) {
+                        said.push(k);
+                    }
+                }
+                Ok(true)
+            })?;
+            r.scan(TRANSMISSIONS, .., false, |k, v| {
+                if serde_json::from_slice::<Transmission>(&v).is_ok_and(|t| {
+                    t.from_key() == name
+                        || is(t.conversation.as_deref())
+                        || t.to.iter().any(|x| x == name)
+                }) {
+                    talks.push(k);
+                }
+                Ok(true)
+            })
+        })?;
+        for batch in mine.chunks(PRUNE_BATCH) {
+            self.kv.write(|w| {
+                for k in batch {
+                    w.remove(MESSAGES, k.as_slice())?;
+                }
+                Ok(())
+            })?;
+        }
+        for batch in said.chunks(PRUNE_BATCH) {
+            self.kv.write(|w| {
+                for k in batch {
+                    let Some(mut m) = w
+                        .get(MESSAGES, k.as_slice())?
+                        .and_then(|v| serde_json::from_slice::<Message>(&v).ok())
+                    else {
+                        continue;
+                    };
+                    m.conversation = Some(former(name));
+                    let v = serde_json::to_vec(&m).map_err(db_err)?;
+                    w.insert(MESSAGES, k.as_slice(), v.as_slice())?;
+                }
+                Ok(())
+            })?;
+        }
+        for batch in talks.chunks(PRUNE_BATCH) {
+            self.kv.write(|w| {
+                for id in batch {
+                    change(w, *id, |t| {
+                        if t.from_key() == name {
+                            t.from_id = Some(former(name));
+                        }
+                        if t.conversation.as_deref() == Some(name) {
+                            t.conversation = Some(former(name));
+                        }
+                        for x in t.to.iter_mut().filter(|x| x.as_str() == name) {
+                            *x = former(name);
+                        }
+                    })?;
+                }
+                Ok(())
+            })?;
+        }
+        self.kv.write(|w| w.remove(USERS, name).map(|_| ()))
+    }
+
     // ---- handsets (§V.13)
 
     pub fn handsets(&self) -> io::Result<Vec<Handset>> {
@@ -897,13 +1031,40 @@ impl Store {
     }
 
     pub fn put_handset(&self, h: &Handset) -> io::Result<()> {
-        let v = serde_json::to_vec(h).map_err(db_err)?;
-        self.kv
-            .write(|w| w.insert(HANDSETS, h.id.as_str(), v.as_slice()))
+        self.put_handsets([h])
+    }
+
+    /// These records in one write: all of them kept, or none.
+    pub fn put_handsets<'a>(&self, list: impl IntoIterator<Item = &'a Handset>) -> io::Result<()> {
+        self.kv.write(|w| {
+            for h in list {
+                let v = serde_json::to_vec(h).map_err(db_err)?;
+                self.record_ok()?;
+                w.insert(HANDSETS, h.id.as_str(), v.as_slice())?;
+            }
+            Ok(())
+        })
     }
 
     pub fn remove_handset(&self, id: &str) -> io::Result<()> {
-        self.kv.write(|w| w.remove(HANDSETS, id).map(|_| ()))
+        self.kv.write(|w| {
+            self.record_ok()?;
+            w.remove(HANDSETS, id).map(|_| ())
+        })
+    }
+
+    /// Whether a record's write may go on: always, but in this crate's tests
+    /// (`fail_record`).
+    fn record_ok(&self) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            let left = &self.fail_record;
+            let was = left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if was == Ok(1) {
+                return Err(db_err("the disk is full"));
+            }
+        }
+        Ok(())
     }
 
     // ---- people the site's program signed in (§V.13)
@@ -923,12 +1084,17 @@ impl Store {
 
     pub fn put_person(&self, p: &Person) -> io::Result<()> {
         let v = serde_json::to_vec(p).map_err(db_err)?;
-        self.kv
-            .write(|w| w.insert(PEOPLE, p.assigned.id.as_str(), v.as_slice()))
+        self.kv.write(|w| {
+            self.record_ok()?;
+            w.insert(PEOPLE, p.assigned.id.as_str(), v.as_slice())
+        })
     }
 
     pub fn remove_person(&self, id: &str) -> io::Result<()> {
-        self.kv.write(|w| w.remove(PEOPLE, id).map(|_| ()))
+        self.kv.write(|w| {
+            self.record_ok()?;
+            w.remove(PEOPLE, id).map(|_| ())
+        })
     }
 
     // ---- messages
@@ -1057,10 +1223,11 @@ impl Store {
         Ok(())
     }
 
-    /// A transmission whose recording is still being written: `wait` runs on the writer
-    /// (never under the hub's lock), waits for the file and gives the transmission to keep,
-    /// or none (its file couldn't be made). What reads transmissions waits for it as for
-    /// every write handed in before, so a recording is listed only once its file is.
+    /// A transmission whose recording is still being written: `wait` runs on a thread of its
+    /// own (never under the hub's lock, nor on the store's writer), waits for the file and
+    /// gives the transmission to keep, or none (its file couldn't be made). What reads
+    /// transmissions waits for it as for every write handed in before, so a recording is
+    /// listed only once its file is.
     pub fn put_transmission_when_recorded(
         &self,
         wait: impl FnOnce() -> Option<Transmission> + Send + 'static,
@@ -1069,7 +1236,10 @@ impl Store {
         let size = self
             .room_kept(ENTRY_SIZE, "a recording's entry")
             .then_some(ENTRY_SIZE);
-        self.hand(Job::Recorded(Box::new(wait), size));
+        if let Some(ended) = self.ended.lock_ok().as_ref() {
+            self.shared.file_ends();
+            let _ = ended.send(Ended::Recorded(Box::new(wait), size));
+        }
     }
 
     /// Transmission `id`; `Err` too when there is none written while entries still wait to
@@ -1172,7 +1342,12 @@ impl Store {
             .as_ref()
             .map_or(Bound::Unbounded, Bound::Excluded);
         self.kv.read(|r| {
+            let mut looked = 0;
             r.scan(TRANSMISSIONS, (Bound::Unbounded, below), true, |_, v| {
+                if looked >= pick.look_at {
+                    return Ok(false);
+                }
+                looked += 1;
                 let Ok(x) = serde_json::from_slice::<Transmission>(&v) else {
                     return Ok(true);
                 };
@@ -1451,12 +1626,12 @@ impl Store {
 
     // ---- who listened to what
 
-    /// `who` listened to recording `id` (`ms` of it, when said) at `at_ms`: numbered and
+    /// `user` listened to recording `id` (`ms` of it, when said) at `at_ms`: numbered and
     /// written at once.
     pub fn add_listened(
         &self,
         id: u64,
-        who: &str,
+        user: &str,
         at_ms: i64,
         ms: Option<u64>,
     ) -> io::Result<Listened> {
@@ -1464,9 +1639,11 @@ impl Store {
             let seq = meta_u64(w.get(META, "next_listened")?).max(1);
             let l = Listened {
                 seq,
-                id,
-                who: who.to_owned(),
-                at_ms,
+                at: at_ms.max(0) as u64 / 1000,
+                id: id.to_string(),
+                user: user.to_owned(),
+                machine: String::new(),
+                how: idn_common::listened::PLAY.to_owned(),
                 ms,
             };
             let v = serde_json::to_vec(&l).map_err(db_err)?;
@@ -1476,32 +1653,30 @@ impl Store {
         })
     }
 
-    /// The listens `pick` names, newest first (numbers grow with time).
-    pub fn listened(&self, pick: &ListenedPick) -> io::Result<Vec<Listened>> {
+    /// The page of listens `pick` asks for, oldest first (numbers grow with time).
+    pub fn listened(&self, pick: &ListenedPick) -> io::Result<ListenedPage> {
         use std::ops::Bound;
-        let below = pick.before.map_or(Bound::Unbounded, Bound::Excluded);
-        let mut out = Vec::new();
-        if pick.limit == 0 {
-            return Ok(out);
-        }
+        let read = |v: &[u8]| serde_json::from_slice::<Listened>(v).ok();
+        let mut page = ListenedPage::new(true);
         self.kv.read(|r| {
-            r.scan(LISTENED, (Bound::Unbounded, below), true, |_, v| {
-                let Ok(l) = serde_json::from_slice::<Listened>(&v) else {
-                    return Ok(true);
-                };
-                if pick.since_ms.is_some_and(|s| l.at_ms < s) {
-                    return Ok(false);
-                }
-                let keep = pick.until_ms.is_none_or(|u| l.at_ms < u)
-                    && pick.id.is_none_or(|id| l.id == id)
-                    && pick.who.as_deref().is_none_or(|who| l.who == who);
-                if keep {
-                    out.push(l);
-                }
-                Ok(out.len() < pick.limit)
+            let mut after = pick.after;
+            if after == 0 && pick.from > 0 {
+                // (Looked for from the newest back: a read of the last days doesn't go
+                // through the years before them. A later page starts past them anyway.)
+                r.scan(LISTENED, .., true, |seq, v| {
+                    let older = read(&v).is_some_and(|l| l.at < pick.from);
+                    if older {
+                        after = seq;
+                    }
+                    Ok(!older)
+                })?;
+            }
+            let above = (Bound::Excluded(&after), Bound::Unbounded);
+            r.scan(LISTENED, above, false, |_, v| {
+                Ok(read(&v).is_none_or(|l| page.take(pick, l)))
             })
         })?;
-        Ok(out)
+        Ok(page)
     }
 
     /// Forgets listens before `before_ms`; how many went.
@@ -1516,8 +1691,11 @@ impl Store {
         before_ms: i64,
         go: &mut dyn FnMut() -> bool,
     ) -> io::Result<u64> {
-        let old =
-            |v: &[u8]| serde_json::from_slice::<Listened>(v).map_or(true, |x| x.at_ms < before_ms);
+        let before = before_ms.max(0) as u64;
+        let old = |v: &[u8]| {
+            serde_json::from_slice::<Listened>(v)
+                .map_or(true, |x| x.at.saturating_mul(1000) < before)
+        };
         self.prune_table(LISTENED, old, go)
     }
 
@@ -1922,6 +2100,12 @@ impl Store {
         self.shared.refuse.store(on, Ordering::SeqCst);
     }
 
+    /// The `nth` write of a handset's or a person's record from now fails (1: the next),
+    /// that one alone.
+    pub(crate) fn fail_record(&self, nth: u32) {
+        self.fail_record.store(nth, Ordering::SeqCst);
+    }
+
     /// `v` in place of the settings' record.
     pub(crate) fn damage_settings(&self, v: &[u8]) {
         self.kv.write(|w| w.insert(META, "settings", v)).unwrap();
@@ -1936,6 +2120,16 @@ impl Store {
 impl Drop for Store {
     /// What was handed in is written before the database closes.
     fn drop(&mut self) {
+        // (A recordings' disk that doesn't answer holds up its own recordings alone: the rest
+        // is written, and each of them is listed from its note at the next start.)
+        self.ended.lock_ok().take();
+        let ended = self.ended_thread.lock_ok().take();
+        if ended.is_some_and(|t| !idn_common::worker::join_within(t, self.flush_wait)) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.hand(Job::Flush(tx));
+            let _ = rx.recv_timeout(self.flush_wait);
+            return;
+        }
         self.writer.lock_ok().take();
         idn_common::worker::join_taken(&self.thread);
     }
@@ -2160,6 +2354,12 @@ mod tests {
         assert_eq!(ids(window.clone(), false), [3, 4, 5, 6]);
         assert_eq!(ids(window, true), [4, 6]);
         assert_eq!(ids(three, true), [6, 8, 10]);
+        // The newest few looked at, matching or not.
+        let few = Pick {
+            look_at: 3,
+            ..Pick::default()
+        };
+        assert_eq!(ids(few, true), [8, 10]);
         drop(s);
     }
 
@@ -2225,14 +2425,37 @@ mod tests {
             limit: 10,
             ..Default::default()
         };
-        assert_eq!(s.listened(&all).unwrap(), [l2.clone(), l.clone()]);
+        assert_eq!(s.listened(&all).unwrap().entries, [l.clone(), l2.clone()]);
+        // By recording, by time, and a page at a time.
+        let of = |id: Option<&str>, from, to| ListenedPick {
+            id: id.map(str::to_owned),
+            from,
+            to,
+            ..Default::default()
+        };
+        let one = s.listened(&of(Some("7"), 0, u64::MAX)).unwrap();
+        assert_eq!(one.entries, std::slice::from_ref(&l));
+        let late = s.listened(&of(None, 2, u64::MAX)).unwrap();
+        assert_eq!(late.entries, std::slice::from_ref(&l2));
+        let early = s.listened(&of(None, 0, 1)).unwrap();
+        assert_eq!(early.entries, std::slice::from_ref(&l));
+        assert!(s.listened(&of(None, 5, u64::MAX)).unwrap().is_empty());
+        let mut paged = ListenedPick {
+            limit: 1,
+            ..Default::default()
+        };
+        let first = s.listened(&paged).unwrap();
+        assert_eq!((first.entries[0].seq, first.next), (l.seq, Some(l.seq)));
+        paged.after = l.seq;
+        let second = s.listened(&paged).unwrap();
+        assert_eq!((second.entries[0].seq, second.next), (l2.seq, None));
         // Before 2500: the SOS (acknowledged at 3000) stays, the note and messages go.
         s.prune(2500).unwrap();
         assert_eq!(s.sos_records(0, i64::MAX).unwrap().len(), 1);
         assert!(s.notes(0, i64::MAX).unwrap().is_empty());
         assert!(s.messages_between(0, i64::MAX, None).unwrap().is_empty());
         assert_eq!(s.prune_listened(2000).unwrap(), 1);
-        assert_eq!(s.listened(&all).unwrap(), [l2]);
+        assert_eq!(s.listened(&all).unwrap().entries, [l2]);
         assert!(s.remove_note(n.id).is_ok_and(|gone| !gone));
         drop(s);
         let s = Store::open(&d, None).unwrap();
@@ -2291,6 +2514,30 @@ mod tests {
             ack_ms: None,
             by: None,
         }
+    }
+
+    /// An acknowledged SOS stays so, whatever open record of it comes after (a press that
+    /// was overtaken by the acknowledgement): it isn't opened again at the next start.
+    #[test]
+    fn an_acknowledged_sos_stays_acknowledged() {
+        let d = idn_common::testing::TempDir::new("voice-store-sos-ack");
+        let s = Store::open(d.path(), None).unwrap();
+        s.put_sos(&SosRecord {
+            ack_ms: Some(2000),
+            by: Some("ann".into()),
+            ..sos(1)
+        });
+        s.put_sos(&SosRecord { count: 2, ..sos(1) });
+        s.put_sos(&sos(2));
+        s.flush().unwrap();
+        // One of a later write too.
+        s.put_sos(&SosRecord { count: 3, ..sos(1) });
+        s.flush().unwrap();
+        let open: Vec<u64> = s.open_sos(0).unwrap().0.iter().map(|r| r.key).collect();
+        assert_eq!(open, [2]);
+        let all = s.sos_records(0, i64::MAX).unwrap();
+        let first = all.iter().find(|r| r.key == 1).unwrap();
+        assert_eq!(first.by.as_deref(), Some("ann"));
     }
 
     /// An SOS record is a handset's or a person's, and reads back as what it was written.
@@ -2358,6 +2605,34 @@ mod tests {
         assert_eq!(*told.lock_ok(), [id]);
         assert_eq!(s.sos_records(0, i64::MAX).unwrap().len(), 1);
         assert!(!d.join(WAITING_FILE).exists());
+    }
+
+    /// A recording whose file isn't closed (its disk doesn't answer) holds up nothing else:
+    /// messages are written and read, the status says why it waits, and once the disk
+    /// answers it is listed.
+    #[test]
+    fn a_disk_that_doesnt_answer_holds_up_its_recordings_alone() {
+        let d = dir("disk-away");
+        let writes = WriteSettings {
+            flush_wait: std::time::Duration::from_millis(200),
+            ..quick()
+        };
+        let s = Store::open_with(&d, None, writes).unwrap();
+        let (go, answers) = mpsc::channel::<()>();
+        let id = s.next_transmission().unwrap();
+        s.put_transmission_when_recorded(move || {
+            let _ = answers.recv();
+            Some(entry(id))
+        });
+        s.add_message("c:1", "ann", "meanwhile", 1).unwrap();
+        assert!(s.flush().is_err());
+        assert_eq!(texts(&s), ["meanwhile"]);
+        assert!(s.transmission(id).is_err(), "not known to be missing");
+        assert_eq!(s.write_status().last_error.as_deref(), Some(DISK_AWAY));
+        go.send(()).unwrap();
+        written(&s);
+        assert_eq!(s.transmission(id).unwrap(), Some(entry(id)));
+        assert_eq!(s.write_status(), WriteStatus::default());
     }
 
     /// A stop while the store takes no writes: what waited is written at the next start,

@@ -69,6 +69,16 @@ pub fn channel_list(list: &[u16]) -> String {
         .join(",")
 }
 
+/// The channels a receiver wants, as it asks for them (§E.21.1): `None` every one (an empty
+/// list); of an empty choice none, by a channel no source has, for which a source sends no
+/// sound. (Sent as the empty list it is, it asked for every channel.)
+pub(crate) fn channels_wanted(list: Option<&[u16]>) -> String {
+    match list {
+        Some([]) => channel_list(&[u16::MAX]),
+        list => channel_list(list.unwrap_or_default()),
+    }
+}
+
 /// The block metadata saying which source channels an audio block holds (§E.21.2).
 #[doc(hidden)]
 pub fn channels_metadata(list: &[u16], of: usize) -> String {
@@ -704,6 +714,11 @@ mod tests {
         assert_eq!(parse_channel_list("2, 0,7"), Some(vec![2, 0, 7]));
         assert_eq!(parse_channel_list(""), None);
         assert_eq!(parse_channel_list("1,x"), None);
+        // Every channel, some, and none (a list of one no source has).
+        let asks = |l: Option<&[u16]>| parse_channel_list(&channels_wanted(l));
+        assert_eq!(asks(None), None);
+        assert_eq!(asks(Some(&[2, 0])), Some(vec![2, 0]));
+        assert_eq!(asks(Some(&[])), Some(vec![u16::MAX]));
         assert_eq!(parse_channel_list(&vec!["1"; 257].join(",")), None);
         let m = channels_metadata(&[2, 0], 4);
         assert_eq!(m, r#"<x_idn_ch list="2,0" of="4"/>"#);

@@ -6,8 +6,6 @@
 // server said that voice is on; without one the control side works alone.
 
 import {
-  DATA_MAX_BYTES,
-  DATA_PIECE_BYTES,
   DATA_TIMEOUT_MS,
   PieceJoiner,
   cutPieces,
@@ -18,6 +16,7 @@ import {
   validTopic,
 } from './appdata.js';
 import { createBrowserAudio, detectCapabilities } from './audio.js';
+import { VoiceError } from './error.js';
 import { Emitter } from './events.js';
 import { Outbox } from './outbox.js';
 import {
@@ -25,8 +24,13 @@ import {
   BYE_RECONNECT,
   LIVED_MS,
   TALK_INTERRUPTED,
+  Uplink,
   backoffMs,
+  deadAt,
+  defaultLink,
+  frameMsOf,
   isSiteSettings,
+  learnLink,
   nextTalkNumber,
   parseFrame,
   parseMessage,
@@ -37,9 +41,13 @@ import {
 } from './protocol.js';
 import { watchWake } from './wake.js';
 
-/** Library defaults where `hello` hasn't said yet. */
-const DEFAULT_LINK = { ping_s: 10, idle_timeout_s: 30, jitter_start_ms: 200, jitter_max_ms: 2000, link_connect_ms: 3000 };
+export { VoiceError };
+
 const OPEN = 1;
+/** How often a dead link is looked for, ms. */
+const WATCH_MS = 500;
+/** While sound goes out, a `ping` this often: its pong confirms what was sent before it, ms. */
+const CONFIRM_MS = 1000;
 /** Woken, a connection that answers no ping within this is given up, ms. */
 const WAKE_PONG_MS = 3000;
 /** The socket still has more than a piece to send: the next piece looks again after this, ms. */
@@ -55,16 +63,6 @@ export const REJOIN_TRIES = 4;
  * tries are counted over a minute). Each next wait is twice as long.
  */
 const REJOIN_FIRST_MS = new Map([['busy', 1000], ['too_many', 30_000]]);
-
-/** An error of the client, with a short `code`. */
-export class VoiceError extends Error {
-  constructor(message, code, extra) {
-    super(message);
-    this.name = 'VoiceError';
-    this.code = code;
-    if (extra) Object.assign(this, extra);
-  }
-}
 
 /**
  * How long to wait before joining a channel again whose joining again was refused with
@@ -124,7 +122,7 @@ export class VoiceClient extends Emitter {
     this.joined = new Map();
     this.users = [];
     this.presence = null;
-    this.link = { ...DEFAULT_LINK };
+    this.link = defaultLink();
     this.latency = 'standard';
     this.frameMs = 20;
     this.instantFrom = null;
@@ -170,9 +168,12 @@ export class VoiceClient extends Emitter {
     this._timers = new Set();
     this._pingTimer = null;
     this._watchTimer = null;
+    this._confirmTimer = null; // the ping that confirms the sound sent
     this._retryTimer = null;
+    this._holdTimer = null; // the earliest hold among the commands not sent
     this._pingsSent = 0;
     this._pongs = 0;
+    /** Each `ping` not yet answered, oldest first: Uplink.ping's (deadAt). */
     this._pingAt = [];
     this._lastRecv = 0;
     this._n = 0;
@@ -256,6 +257,8 @@ export class VoiceClient extends Emitter {
     this._retryTimer = null;
     if (this._closed) return;
     const conn = { id: ++this._connSeq, ws: null, hello: false, openedAt: 0, helloAt: 0, ended: false, waking: false, atOnce: false };
+    // What is given to the socket, and what of it is confirmed.
+    conn.uplink = new Uplink(this._now());
     // App data's pieces are counted and joined per connection.
     conn.dataN = 0;
     conn.parts = new PieceJoiner();
@@ -291,37 +294,48 @@ export class VoiceClient extends Emitter {
       const c = this.options.signIn.credential;
       credential = typeof c === 'function' ? await c() : c;
     } catch (e) {
-      this._final = { why: `no credential: ${e && e.message ? e.message : e}`, code: 'credential' };
-      this._drop(conn, this._final.why);
+      this._noCredential(conn, `no credential: ${e && e.message ? e.message : e}`);
       return;
     }
     if (conn !== this._conn || conn.ended) return;
     if (typeof credential !== 'string' || credential.length === 0) {
-      this._final = { why: 'no credential', code: 'credential' };
-      this._drop(conn, this._final.why);
+      this._noCredential(conn, 'no credential');
       return;
     }
     this._sendText(conn, { t: 'auth', credential });
   }
 
+  /**
+   * The application gave no credential. At the first try connect() rejects. After that it is
+   * a failed try as any other, asked again after the wait: the application's own server may
+   * be starting again too. (One failed fetch ended the client for good.)
+   */
+  _noCredential(conn, why) {
+    if (conn !== this._conn || conn.ended) return;
+    if (this._first) this._final = { why, code: 'credential' };
+    this._drop(conn, why);
+  }
+
   _sendText(conn, m) {
     if (!conn || conn.ended || !conn.ws || conn.ws.readyState !== OPEN) return false;
+    return this._give(conn, JSON.stringify(m));
+  }
+
+  /** `data` given to the socket, its bytes counted. Whether it took it. */
+  _give(conn, data) {
     try {
-      conn.ws.send(JSON.stringify(m));
-      return true;
+      conn.ws.send(data);
     } catch {
       return false;
     }
+    // (What the system took is no longer in `bufferedAmount`, sent or not: counted here.)
+    conn.uplink.wrote(typeof data === 'string' ? utf8Length(data) : data.byteLength, this._now());
+    return true;
   }
 
   _sendBinary(conn, bytes) {
     if (!conn || conn.ended || !conn.hello || !conn.ws || conn.ws.readyState !== OPEN) return false;
-    try {
-      conn.ws.send(bytes);
-      return true;
-    } catch {
-      return false;
-    }
+    return this._give(conn, bytes);
   }
 
   /** Ends a try or a session from this side (a dead link, a timeout). */
@@ -343,7 +357,7 @@ export class VoiceClient extends Emitter {
     this._conn = null;
     this._stopKeepAlive();
     const wasOnline = conn.hello;
-    this._outbox.dropped();
+    const tooMany = this._outbox.dropped();
     // App data is never sent again.
     this._failData(new VoiceError('the link was lost before an answer', 'machine_offline', { what: 'data' }));
     this._pingsSent = 0;
@@ -354,6 +368,7 @@ export class VoiceClient extends Emitter {
     this._lastDriver.clear();
     for (const id of [...this._rejoining.keys()]) this._rejoinOver(id);
     if (this._talk) this._talkLinkLost();
+    for (const e of tooMany) this._tooMany(e);
     if (this._closed) return;
     if (this._first) {
       // The first try failed: connect() rejects; nothing more is tried.
@@ -376,6 +391,7 @@ export class VoiceClient extends Emitter {
     const delayMs = Math.max(0, this.options.reconnectDelay(this._failures));
     this._setState('reconnecting', { why, attempt: this._failures, delayMs });
     this._retryTimer = this._timeout(() => this._open(), delayMs);
+    this._armHolds();
   }
 
   _failAll(err) {
@@ -387,13 +403,9 @@ export class VoiceClient extends Emitter {
 
   // ------------------------------------------------------------------ keep-alive
 
-  _deadMs() {
-    return Math.max(2000, Number(this.link.link_connect_ms) || 3000);
-  }
-
   _startKeepAlive() {
     this._stopKeepAlive();
-    const every = Math.max(0.01, Number(this.link.ping_s) || 10) * 1000;
+    const every = this.link.ping_s * 1000;
     const tick = () => {
       this._pingTimer = this._timeout(tick, every);
       this._ping();
@@ -405,22 +417,34 @@ export class VoiceClient extends Emitter {
   _stopKeepAlive() {
     this._clear(this._pingTimer);
     this._clear(this._watchTimer);
+    this._clear(this._confirmTimer);
     this._pingTimer = null;
     this._watchTimer = null;
+    this._confirmTimer = null;
   }
 
   _ping() {
     const conn = this._conn;
     if (!conn || !conn.hello) return;
+    const ping = conn.uplink.ping(this._now());
     if (this._sendText(conn, { t: 'ping' })) {
       this._pingsSent++;
-      this._pingAt.push(this._now());
+      this._pingAt.push(ping);
     }
   }
 
+  /** Sound was sent: a ping goes within CONFIRM_MS, to confirm it. */
+  _confirmSoon() {
+    if (this._confirmTimer) return;
+    this._confirmTimer = this._timeout(() => {
+      this._confirmTimer = null;
+      this._ping();
+    }, CONFIRM_MS);
+  }
+
   /**
-   * The link is dead when a ping goes unanswered for link_connect_ms (2 s at least) with
-   * nothing else from the server meanwhile, or nothing at all came for idle_timeout_s.
+   * The link is dead when the oldest ping is unanswered for too long (deadAt), or nothing at
+   * all came for idle_timeout_s.
    */
   _watch() {
     const conn = this._conn;
@@ -429,18 +453,17 @@ export class VoiceClient extends Emitter {
       if (conn !== this._conn || !conn.hello) return;
       const now = this._now();
       const oldest = this._pingAt[0];
-      const idleMs = Math.max(1, Number(this.link.idle_timeout_s) || 30) * 1000;
-      if (oldest !== undefined && now - oldest >= this._deadMs() && this._lastRecv < oldest) {
+      if (oldest !== undefined && now >= deadAt(oldest, conn.uplink, this._lastRecv, this.link.link_connect_ms)) {
         this._drop(conn, 'no answer to a ping');
         return;
       }
-      if (now - this._lastRecv >= idleMs) {
+      if (now - this._lastRecv >= this.link.idle_timeout_s * 1000) {
         this._drop(conn, 'nothing from the server');
         return;
       }
-      this._watchTimer = this._timeout(check, Math.min(500, this._deadMs() / 4));
+      this._watchTimer = this._timeout(check, WATCH_MS);
     };
-    this._watchTimer = this._timeout(check, Math.min(500, this._deadMs() / 4));
+    this._watchTimer = this._timeout(check, WATCH_MS);
   }
 
   /**
@@ -528,8 +551,8 @@ export class VoiceClient extends Emitter {
       this.instantFixed = !!m.settings.instant_fixed;
     }
     if (m.latency) this.latency = m.latency;
-    if (m.frame_ms) this.frameMs = m.frame_ms;
-    if (m.link && typeof m.link === 'object') this.link = { ...DEFAULT_LINK, ...m.link };
+    if (m.frame_ms) this.frameMs = frameMsOf(m.frame_ms);
+    if (m.link && typeof m.link === 'object') this.link = this._learnLink(defaultLink(), m.link);
     this.talkDefault = this.me && this.me.talk_default !== undefined && this.me.talk_default !== null ? this.me.talk_default : null;
     const switched = this._setFeatures(m.features);
     this._pushLimits();
@@ -562,7 +585,6 @@ export class VoiceClient extends Emitter {
     const ids = new Set(this.channels.map((c) => c.id));
     const again = [];
     const joins = [];
-    const pushedOut = [];
     for (const [id, password] of this._remembered) {
       if (!ids.has(id)) {
         this._remembered.delete(id);
@@ -571,16 +593,12 @@ export class VoiceClient extends Emitter {
       if (this.joined.has(id)) continue;
       again.push(id);
       this._rejoining.set(id, { refused: 0, timer: null });
-      const { entry, dropped } = this._addRejoin(id, password);
-      joins.push(entry);
-      pushedOut.push(...dropped);
+      joins.push(this._addRejoin(id, password));
     }
     // Those the server put this session in are remembered too.
     for (const id of this.joined.keys()) if (!this._remembered.has(id)) this._remembered.set(id, undefined);
     // Ahead of commands still waiting: they may need the channel.
     this._outbox.entries = [...joins, ...this._outbox.entries.filter((e) => !joins.includes(e))];
-    // (Told once the joins are in front: the application may send from there.)
-    for (const e of pushedOut) this._droppedCmd(e);
     if (again.length) this.emit('rejoin', { channels: again });
     this._flush();
     if (this._talk) this._talkResume();
@@ -590,9 +608,10 @@ export class VoiceClient extends Emitter {
   _addRejoin(id, password) {
     const msg = { t: 'join', channel: id, ref: ++this._ref };
     if (password) msg.password = password;
-    const r = this._outbox.add(msg, this._now(), (x) => x.t === 'joined' && x.channel === id);
-    r.entry.rejoin = true;
-    return r;
+    // (A join is not counted among the commands waiting: none goes for it.)
+    const { entry } = this._outbox.add(msg, this._now(), (x) => x.t === 'joined' && x.channel === id);
+    entry.rejoin = true;
+    return entry;
   }
 
   /** Channel `id` is in, left or given up: it isn't tried again. */
@@ -626,8 +645,7 @@ export class VoiceClient extends Emitter {
         r.timer = this._timeout(() => {
           r.timer = null;
           if (conn !== this._conn || !conn.hello) return;
-          const { dropped } = this._addRejoin(id, this._remembered.get(id));
-          for (const d of dropped) this._droppedCmd(d);
+          this._addRejoin(id, this._remembered.get(id));
           this._flush();
         }, ms);
         return;
@@ -708,8 +726,9 @@ export class VoiceClient extends Emitter {
         return;
       case 'pong':
         this._pongs++;
-        this._pingAt.shift();
+        if (this._pingAt.length) conn.uplink.pong(this._pingAt.shift(), this._now());
         this._outbox.pong(this._pongs);
+        if (this._talk) this._soundConfirmed(this._talk);
         break;
       case 'features':
         if (this._setFeatures(m)) {
@@ -763,9 +782,9 @@ export class VoiceClient extends Emitter {
       case 'settings':
         if (isSiteSettings(m)) {
           if (m.latency) this.latency = m.latency;
-          if (m.frame_ms) this.frameMs = m.frame_ms;
+          if (m.frame_ms) this.frameMs = frameMsOf(m.frame_ms);
           if (m.link && typeof m.link === 'object') {
-            this.link = { ...this.link, ...m.link };
+            this.link = this._learnLink(this.link, m.link);
             this._startKeepAlive();
           }
           this._pushLimits();
@@ -776,7 +795,7 @@ export class VoiceClient extends Emitter {
         break;
       case 'link':
         if (m.link && typeof m.link === 'object') {
-          this.link = { ...this.link, ...m.link };
+          this.link = this._learnLink(this.link, m.link);
           this._startKeepAlive();
           this._pushLimits();
         }
@@ -834,10 +853,15 @@ export class VoiceClient extends Emitter {
     this._drop(conn, why);
   }
 
+  /** `link` with what the server sent (learnLink); in tests of the timings, as it is sent. */
+  _learnLink(link, given) {
+    return this.options.linkAsSent ? { ...link, ...given } : learnLink(link, given);
+  }
+
   _pushLimits() {
     if (!this.audio || !this.audio.setLimits) return;
     const l = this.link;
-    const site = { startMs: Number(l.jitter_start_ms) || 200, maxMs: Number(l.jitter_max_ms) || 2000 };
+    const site = { startMs: l.jitter_start_ms, maxMs: l.jitter_max_ms };
     const channels = new Map();
     for (const c of this.channels) {
       if (c.jitter_start_ms || c.jitter_max_ms) {
@@ -849,10 +873,39 @@ export class VoiceClient extends Emitter {
 
   // ------------------------------------------------------------------ commands
 
+  /** Drops the commands not sent within their hold, each told to the application. */
+  _expire() {
+    for (const e of this._outbox.expire(this._now())) this._droppedCmd(e);
+  }
+
+  /**
+   * The next hold to run out is looked at then, link or no link. (With the link down nothing
+   * looked: the application heard that its command wasn't sent only once the link was back.)
+   */
+  _armHolds() {
+    this._clear(this._holdTimer);
+    this._holdTimer = null;
+    if (this._closed) return;
+    const at = this._outbox.nextExpiry();
+    if (at === Infinity) return;
+    // (setTimeout takes no more than 2^31 - 1 ms.)
+    const ms = Math.min(2 ** 31 - 1, Math.max(1, at - this._now()));
+    this._holdTimer = this._timeout(() => {
+      this._holdTimer = null;
+      this._expire();
+      this._armHolds();
+    }, ms);
+  }
+
   /** Sends what waits, on the current session. */
   _flush() {
+    this._expire();
+    this._sendWaiting();
+    this._armHolds();
+  }
+
+  _sendWaiting() {
     const conn = this._conn;
-    for (const e of this._outbox.expire(this._now())) this._droppedCmd(e);
     if (!conn || !conn.hello) return;
     let any = false;
     for (const e of this._outbox.toSend(conn.id)) {
@@ -864,9 +917,14 @@ export class VoiceClient extends Emitter {
     if (any) this._ping();
   }
 
-  _droppedCmd(e) {
+  /** One the count limit dropped. */
+  _tooMany(e) {
+    this._droppedCmd(e, `more than ${this._outbox.max} commands were waiting`);
+  }
+
+  _droppedCmd(e, why = 'waited too long') {
     this.stats.commandsDropped++;
-    const err = new VoiceError(`not sent: waited too long (${e.msg.t})`, 'not-sent', { what: e.msg.t });
+    const err = new VoiceError(`not sent: ${why} (${e.msg.t})`, 'not-sent', { what: e.msg.t });
     e.reject(err);
     this.emit('error', { t: 'error', what: e.msg.t, error: err.message, code: err.code });
   }
@@ -879,7 +937,7 @@ export class VoiceClient extends Emitter {
     if (this._closed) return Promise.reject(new VoiceError('this client was closed', 'closed'));
     return new Promise((resolve, reject) => {
       const { dropped } = this._outbox.add({ ...msg, ref: ++this._ref }, this._now(), answer, resolve, reject);
-      for (const e of dropped) this._droppedCmd(e);
+      for (const e of dropped) this._tooMany(e);
       this._flush();
     });
   }
@@ -905,7 +963,7 @@ export class VoiceClient extends Emitter {
     return this._command(msg, (m) => m.t === 'joined' && m.channel === channel);
   }
 
-  /** Leaves a channel; resolves with the server's `left`. */
+  /** Leaves a channel; resolves with the server's `left` (also when not in it any more). */
   leave(channel) {
     this._remembered.delete(channel);
     this._rejoinOver(channel);
@@ -922,7 +980,10 @@ export class VoiceClient extends Emitter {
     return this._command({ t: 'answer', call, accept: !!accept }, (m) => m.t === 'call' && m.call === call);
   }
 
-  /** Hangs up a call; resolves with the `call` message (`ended`). */
+  /**
+   * Hangs up a call; resolves with the `call` message (`ended`), rejects with the code
+   * `not_found` when there is no such call of yours any more.
+   */
   hangup(call) {
     return this._command({ t: 'hangup', call }, (m) => m.t === 'call' && m.call === call && m.state === 'ended');
   }
@@ -1006,7 +1067,7 @@ export class VoiceClient extends Emitter {
     if (!validPayload(payload)) return no('a payload is a text', 'bad_request');
     if (id !== undefined && !validId(id)) return no('an id is a text of 1 to 64 bytes', 'bad_request');
     if (this._dataWaiting.has(id)) return no('a request with this id is still waiting', 'bad_request');
-    if (utf8Length(payload) > this._dataLimit('data_max_bytes', DATA_MAX_BYTES)) return no('the payload is too large', 'too_large');
+    if (utf8Length(payload) > this.link.data_max_bytes) return no('the payload is too large', 'too_large');
     const conn = this._conn;
     if (!conn || !conn.hello) return no('not connected', 'machine_offline');
     const wire = id ?? ++this._dataId;
@@ -1028,10 +1089,6 @@ export class VoiceClient extends Emitter {
     return this.on('data', (d) => handler(d.topic, d.payload));
   }
 
-  _dataLimit(name, fallback) {
-    return Number(this.link[name]) || fallback;
-  }
-
   /**
    * Sends the app data that waits, in order. A long message goes in pieces, each a task of
    * its own, so sound and other messages (an SOS) go between them.
@@ -1043,13 +1100,10 @@ export class VoiceClient extends Emitter {
       // (One given up while it waited is not sent.)
       const wanted = () => this._dataWaiting.get(job.id) === job.waiting;
       if (!wanted()) continue;
-      const max = this._dataLimit('data_piece_bytes', DATA_PIECE_BYTES);
+      const max = this.link.data_piece_bytes;
       if (utf8Length(job.text) <= max) {
-        try {
-          conn.ws.send(job.text);
-        } catch {
-          return; // the connection is going: the request fails with it
-        }
+        // (Not taken: the connection is going, and the request fails with it.)
+        if (!this._give(conn, job.text)) return;
         continue;
       }
       const pieces = cutPieces(job.text, max);
@@ -1167,9 +1221,9 @@ export class VoiceClient extends Emitter {
   _frameMsFor(target) {
     if (target.channel !== undefined) {
       const c = this.channels.find((x) => x.id === target.channel);
-      if (c && c.frame_ms) return c.frame_ms;
+      if (c && c.frame_ms) return frameMsOf(c.frame_ms);
     }
-    return this.frameMs || 20;
+    return this.frameMs;
   }
 
   /**
@@ -1220,6 +1274,7 @@ export class VoiceClient extends Emitter {
       held: true,
       frameMs,
       queue: [],
+      sent: [], // sound sent and not yet confirmed: {bytes, ping}, the ping that will
       conn: null,
       replaces,
       ending: false,
@@ -1298,15 +1353,51 @@ export class VoiceClient extends Emitter {
   _micPacket(talk, bytes) {
     if (this._talk !== talk || !talk.held) return;
     if (talk.state === 'on' && talk.queue.length === 0 && this._conn && talk.conn === this._conn.id) {
-      if (this._sendBinary(this._conn, uplinkFrame(bytes))) return;
+      if (this._sendSound(talk, bytes)) return;
     }
-    // Held until the server's `talking` on (and through a drop), the oldest going past holdMicS.
+    // Held until the server's `talking` on (and through a drop).
     talk.queue.push(bytes);
-    const most = Math.max(1, Math.ceil((this.options.holdMicS * 1000) / talk.frameMs));
-    while (talk.queue.length > most) {
-      talk.queue.shift();
-      this.stats.micDropped++;
-    }
+    this._trimHeld(talk);
+  }
+
+  /** The most packets of `talk` held, and the most kept unconfirmed. */
+  _mostHeld(talk) {
+    return Math.max(1, Math.ceil((this.options.holdMicS * 1000) / talk.frameMs));
+  }
+
+  /** Of what `talk` holds, the oldest goes past holdMicS. */
+  _trimHeld(talk) {
+    const over = talk.queue.length - this._mostHeld(talk);
+    if (over <= 0) return;
+    talk.queue.splice(0, over);
+    this.stats.micDropped += over;
+  }
+
+  /**
+   * A packet of `talk` sent, and kept until a pong confirms it: what is written into a link
+   * that died without a word never arrives, and goes again. Whether the socket took it.
+   */
+  _sendSound(talk, bytes) {
+    if (!this._sendBinary(this._conn, uplinkFrame(bytes))) return false;
+    talk.sent.push({ bytes, ping: this._pingsSent + 1 });
+    // (A link stalled that long: the oldest is let go; it was sent.)
+    if (talk.sent.length > this._mostHeld(talk)) talk.sent.shift();
+    this._confirmSoon();
+    return true;
+  }
+
+  /** A pong came: what `talk` sent before its ping arrived. */
+  _soundConfirmed(talk) {
+    const left = talk.sent.findIndex((s) => s.ping > this._pongs);
+    talk.sent.splice(0, left < 0 ? talk.sent.length : left);
+  }
+
+  /** What `talk` sent and nothing confirmed goes again, before what waits. */
+  _takeBackSound(talk) {
+    if (!talk.sent.length) return;
+    talk.queue = [...talk.sent.map((s) => s.bytes), ...talk.queue];
+    talk.sent = [];
+    this._trimHeld(talk);
   }
 
   _talking(m) {
@@ -1319,9 +1410,10 @@ export class VoiceClient extends Emitter {
     if (!talk || m.n !== talk.n) return; // another (older) talk's
     if (m.on) {
       talk.state = 'on';
-      if (m.frame_ms && m.frame_ms !== talk.frameMs) {
-        talk.frameMs = m.frame_ms;
-        if (this.audio && this.audio.setFrameMs) this.audio.setFrameMs(m.frame_ms);
+      const frameMs = m.frame_ms ? frameMsOf(m.frame_ms) : talk.frameMs;
+      if (frameMs !== talk.frameMs) {
+        talk.frameMs = frameMs;
+        if (this.audio && this.audio.setFrameMs) this.audio.setFrameMs(frameMs);
       }
       if (!talk.settled) {
         talk.settled = true;
@@ -1332,8 +1424,10 @@ export class VoiceClient extends Emitter {
       return;
     }
     const why = m.why || 'ended';
-    if (TALK_INTERRUPTED.has(why) && (talk.held || talk.queue.length) && !talk.offSent) {
-      // Cut off, not ended: started again, what waits going first.
+    if (TALK_INTERRUPTED.has(why)) this._takeBackSound(talk);
+    if (TALK_INTERRUPTED.has(why) && (talk.held || talk.queue.length)) {
+      // Cut off, not ended: started again, what waits going first (then its end, sent again).
+      talk.offSent = false;
       talk.state = 'starting';
       talk.conn = null;
       this._stopDrain();
@@ -1362,6 +1456,7 @@ export class VoiceClient extends Emitter {
     this._talk = null;
     this._stopDrain();
     talk.queue = [];
+    talk.sent = [];
     if (!replaced && this.audio && this.audio.stopMic) this.audio.stopMic();
     // It never started, so the talk it replaced is still on at the server: ended now.
     // (That one kept the channel's floor, without sound, until the server ended it.)
@@ -1380,6 +1475,7 @@ export class VoiceClient extends Emitter {
     const talk = this._talk;
     talk.conn = null;
     this._stopDrain();
+    this._takeBackSound(talk);
     if (talk.state === 'on' || talk.state === 'starting') {
       const wasOn = talk.state === 'on';
       talk.state = 'starting';
@@ -1413,7 +1509,11 @@ export class VoiceClient extends Emitter {
       this._drainTimer = null;
       if (this._talk !== talk || talk.state !== 'on' || !this._conn || talk.conn !== this._conn.id) return;
       const b = talk.queue.shift();
-      if (b) this._sendBinary(this._conn, uplinkFrame(b));
+      if (b && !this._sendSound(talk, b)) {
+        // (The socket is closing: it goes on the next session.)
+        talk.queue.unshift(b);
+        return;
+      }
       if (talk.queue.length) {
         this._drainTimer = this._timeout(step, Math.max(1, talk.frameMs / 4));
       } else if (talk.ending && !talk.offSent) {

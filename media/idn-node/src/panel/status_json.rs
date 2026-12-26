@@ -187,6 +187,7 @@ fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
             switcher: s.apps.switcher,
             mixer: s.apps.mixer,
             display: s.apps.display,
+            display_boot: s.apps.display_boot,
         },
         routers: s.routers.text(),
         router_states: router_states(p),
@@ -216,6 +217,7 @@ fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
             domain: s.clock.domain,
             protocol: s.clock.protocol.name().to_owned(),
             priority: s.clock.priority1,
+            leader: s.clock.leaders_text(),
         },
         sites: p
             .sites_found
@@ -228,6 +230,8 @@ fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
             .collect(),
         remembered_sites: p.sites.remembered.clone(),
         sites_auto_switch: p.sites.auto_switch,
+        sites_switch_after: s.sites.switch_after,
+        sites_max: s.sites.max,
         sites_holds: sites_holds(p),
         audio: matrix,
         uptime_s: p.uptime_s,
@@ -311,13 +315,10 @@ fn site_link_of(s: &crate::server::Settings) -> ps::SiteLink {
     let sitelink = &s.sitelink;
     ps::SiteLink {
         mode: sitelink.mode.name().unwrap_or("").to_owned(),
-        // Not settings (the site link has neither; never in its element): kept empty
-        // for the panel's JSON as it was.
-        address: String::new(),
-        port: String::new(),
         limit: sitelink.limit_text().unwrap_or_default(),
         groups: or_empty(&sitelink.groups),
         sound: or_empty(&sitelink.sound),
+        direct: or_empty(&sitelink.direct),
     }
 }
 
@@ -372,6 +373,8 @@ fn net_audio_of(s: &crate::server::Settings) -> ps::NetAudio {
         desk_block: netaudio.desk_block_text(),
         desk_outputs: netaudio.desk_outputs_text(),
         read_only: netaudio.read_only,
+        locked: netaudio.locked,
+        controllers: netaudio.controllers_text(),
     }
 }
 
@@ -554,7 +557,7 @@ fn displays_json(d: &Element) -> Value {
                 "id": x.attr("id"), "name": x.attr("name"), "width": n("width"),
                 "height": n("height"), "hz": n("hz").filter(|h| *h > 0),
                 "primary": x.attr("primary") == Some("true"), "position": n("position"),
-                "connector": x.attr("connector"),
+                "connector": x.attr("connector"), "adapter": n("adapter").unwrap_or(0),
             })
         }).collect::<Vec<_>>(),
     })

@@ -5,6 +5,7 @@
 //! with alpha. Sizes are fractions of the canvas, so a title looks the same at any size.
 
 use crate::frame::{Frame, Ycc};
+use crate::json_num::{self, Rgb, num, r4};
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight,
     Wrap,
@@ -33,17 +34,8 @@ impl Rgba {
     pub const BLACK: Rgba = Rgba(0, 0, 0, 255);
 
     pub fn parse(s: &str) -> Option<Rgba> {
-        let h = s.strip_prefix('#')?;
-        if !h.is_ascii() || (h.len() != 6 && h.len() != 8) {
-            return None;
-        }
-        let b = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
-        Some(Rgba(
-            b(0)?,
-            b(2)?,
-            b(4)?,
-            if h.len() == 8 { b(6)? } else { 255 },
-        ))
+        let (Rgb(r, g, b), a) = json_num::hex(s)?;
+        Some(Rgba(r, g, b, a.unwrap_or(255)))
     }
 
     pub fn to_hex(self) -> String {
@@ -201,17 +193,6 @@ pub fn is_moving(key: &str) -> bool {
     matches!(k, "clock" | "date" | "timer")
 }
 
-fn num(v: &Value, what: &str, d: f32, lo: f32, hi: f32) -> Result<f32, String> {
-    match v {
-        Value::Null => Ok(d),
-        v => v
-            .as_f64()
-            .filter(|x| x.is_finite())
-            .map(|x| (x as f32).clamp(lo, hi))
-            .ok_or(format!("{what}: a number")),
-    }
-}
-
 fn colour(v: &Value, what: &str, d: Rgba) -> Result<Rgba, String> {
     match v {
         Value::Null => Ok(d),
@@ -228,11 +209,6 @@ fn pair(v: &Value, what: &str, d: (f32, f32)) -> Result<(f32, f32), String> {
         }
         _ => Err(format!("{what}: two numbers")),
     }
-}
-
-/// A fraction for the JSON: four places (not an f32's float noise).
-fn r4(x: f32) -> f64 {
-    (x as f64 * 1e4).round() / 1e4
 }
 
 impl Layer {
@@ -996,7 +972,8 @@ pub fn render(title: &Title, width: usize, height: usize, fonts: &mut Fonts) -> 
     )
 }
 
-/// Draws a title, its placeholders and pictures from `look`.
+/// Draws a title, its placeholders and pictures from `look` (a placeholder it doesn't know:
+/// the title's field of that name).
 pub fn render_with(
     title: &Title,
     width: usize,
@@ -1004,7 +981,7 @@ pub fn render_with(
     fonts: &mut Fonts,
     look: &Lookups,
 ) -> Frame {
-    let value = |k: &str| title.fields.get(k).cloned().or_else(|| (look.value)(k));
+    let value = |k: &str| (look.value)(k).or_else(|| title.fields.get(k).cloned());
     let mut c = Canvas {
         w: width,
         h: height,
@@ -1207,6 +1184,34 @@ mod tests {
         let want = Ycc::from_rgb(255, 0, 0);
         assert!((f.y()[40 * 320 + 40] as i32 - want.0 as i32).abs() <= 2);
         assert!((f.cr()[40 * 160 + 20] as i32 - want.2 as i32).abs() <= 2);
+    }
+
+    /// What the title's data says of a placeholder comes before its field of the same name,
+    /// which shows where the data has none. (The field was drawn, and the state said the
+    /// data's.)
+    #[test]
+    fn data_comes_before_a_field() {
+        let title = |text: &str| Title {
+            layers: vec![
+                Layer::from_json(&json!({"type": "text", "text": text, "size": 0.3})).unwrap(),
+            ],
+            fields: [("Name", "WWWW"), ("Role", "ii")]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into(),
+            data: None,
+        };
+        let mut fonts = Fonts::new();
+        let mut drawn = |text: &str| {
+            let look = Lookups {
+                value: &|k| (k == "Name").then(|| "Ann".to_owned()),
+                picture: &|_| None,
+            };
+            let f = render_with(&title(text), 320, 180, &mut fonts, &look);
+            f.a.as_ref().unwrap().to_vec()
+        };
+        assert!(drawn("{Name}") == drawn("Ann"));
+        assert!(drawn("{Role}") == drawn("ii"));
+        assert!(drawn("{Name}") != drawn("WWWW"));
     }
 
     /// A picture's samples are premultiplied once, and each size it is fitted to is

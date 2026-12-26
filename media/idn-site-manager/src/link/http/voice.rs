@@ -47,11 +47,15 @@ pub(crate) fn notices(sm: &SiteManager) -> crate::voice::Notices {
     })
 }
 
-/// Starts Voice and gives its routes; `None` if it can't start (logged).
+/// Starts Voice and gives its routes, which answer `not_running` while it couldn't start and is
+/// tried again; `None` when there is none to run. Routes built again are the same Voice's.
 pub(super) fn start(app: &App) -> Option<axum::Router> {
     let sm = &app.sm;
+    if let Some(routes) = sm.voice_routes() {
+        return Some(routes);
+    }
     let (caller, audit) = hooks(sm, app.key.clone());
-    let running = crate::voice::start(crate::voice::Parts {
+    let parts = crate::voice::Parts {
         dir: sm.data_dir().to_owned(),
         users: sm.site_users().clone(),
         authority: sm.authority().clone(),
@@ -74,12 +78,22 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
         recordings: sm.voice_recordings().store.clone(),
         transcripts: sm.voice_recordings().transcripts.clone(),
         options: sm.voice_options(),
+        journal: Some(sm.journal_log().clone()),
         public_urls: Some({
             let w = sm.downgrade();
             Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())
         }),
-    })?;
-    let routes = running.router();
-    sm.hold_voice(running);
-    routes
+    };
+    let w = sm.downgrade();
+    let told: crate::voice::Told = Box::new(move |now| {
+        let Some(sm) = w.upgrade() else { return };
+        if let Some(p) = now.ok().and_then(|v| v.store.clone()) {
+            sm.watch_database(p);
+        }
+        sm.voice_is(now);
+    });
+    let kept = crate::voice::Kept::start(parts, told)?;
+    let routes = kept.router();
+    sm.hold_voice(kept);
+    Some(routes)
 }

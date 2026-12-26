@@ -20,9 +20,12 @@ pub mod plugins;
 pub mod program;
 pub mod record;
 pub mod render;
+mod said;
 pub mod stretch;
 pub mod surface;
 pub mod switchers;
+#[cfg(test)]
+mod testkit;
 pub mod x32;
 
 pub use desk::{Desk, Settings};

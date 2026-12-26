@@ -336,3 +336,64 @@ fn scopes_parse_and_print() {
     assert_eq!(not_before(&o, "fp", "Alice Smith"), Some(1_763_450_000));
     assert_eq!(not_before(&o, "fp", "Bob"), None);
 }
+
+/// §SM.3.5: a token put together by hand (the label before the claims' bytes, base64url
+/// without padding, the claims' names) is taken, and ours has the same form.
+#[test]
+fn a_token_has_the_spec_s_form() {
+    let s = site();
+    let json = format!(
+        r#"{{"v": 1, "site": "{}", "sub": "alice", "name": "Alice", "aud": {{"engine": "desk", "machine": "*"}}, "scope": "read", "iat": 1763450000, "exp": 1763493200, "jti": "0123456789abcdef"}}"#,
+        s.id
+    );
+    let url = |b: &[u8]| {
+        let b = idn_common::text::base64(b);
+        b.replace('+', "-").replace('/', "_").replace('=', "")
+    };
+    let sig = s
+        .key
+        .sign(format!("IDN token v1{json}").as_bytes())
+        .unwrap();
+    let token = format!("idn1.{}.{}", url(json.as_bytes()), url(&sig));
+    let none = &SiteOptions::default();
+    let c = verify(&token, &expect(&s, "desk", "fp1", 1_763_450_100), none).unwrap();
+    assert_eq!(
+        (c.sub.as_str(), c.name.as_str(), c.scope, c.iat, c.exp),
+        ("alice", "Alice", Scope::Read, 1_763_450_000, 1_763_493_200)
+    );
+    assert_eq!(c.jti, "0123456789abcdef");
+    // Signed without the label: another use of the same key.
+    let bare = s.key.sign(json.as_bytes()).unwrap();
+    let token = format!("idn1.{}.{}", url(json.as_bytes()), url(&bare));
+    assert_eq!(
+        verify(&token, &expect(&s, "desk", "fp1", 1_763_450_100), none).unwrap_err(),
+        TokenError::Forged
+    );
+    // Ours, taken apart by hand.
+    let ours = sign(
+        &claims(&s, "desk", "*", Scope::Control, 1_763_450_000),
+        &s.key,
+    )
+    .unwrap();
+    let parts: Vec<&str> = ours.split('.').collect();
+    assert_eq!((parts.len(), parts[0]), (3, "idn1"));
+    let back = |t: &str| {
+        let mut t = t.replace('-', "+").replace('_', "/");
+        while !t.len().is_multiple_of(4) {
+            t.push('=');
+        }
+        idn_common::text::unbase64(t).unwrap()
+    };
+    let (body, sig) = (back(parts[1]), back(parts[2]));
+    let signed = [&b"IDN token v1"[..], &body].concat();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, s.key.public)
+        .verify(&signed, &sig)
+        .unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["v"], 1);
+    assert_eq!(v["site"], s.id.as_str());
+    assert_eq!(v["aud"], json!({"engine": "desk", "machine": "*"}));
+    assert_eq!(v["scope"], "control");
+    assert_eq!(v["iat"], 1_763_450_000u64);
+    assert_eq!(v["exp"], 1_763_453_600u64);
+}

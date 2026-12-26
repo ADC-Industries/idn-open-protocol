@@ -89,8 +89,11 @@ pub fn run(_cfg: receive::Config, _cam: Camera) -> Result<(), String> {
 /// Shows the source as the webcam until the process is stopped.
 #[cfg(target_os = "linux")]
 pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
-    use idn_open_protocol::input::{InputConfig, InputEvent};
+    use idn_open_protocol::input::{Input, InputConfig, InputEvent, Reopen};
     use std::time::{Duration, Instant};
+    /// Let go this long after the last app closed the camera (one looking at the
+    /// machine's cameras opens and closes each).
+    const LET_GO: Duration = Duration::from_secs(5);
     let (w, h) = ((cam.width.max(2) & !1) as usize, cam.height.max(2) as usize);
     let mut dev = v4l2::Loopback::open(cam.device.as_deref(), w as u32, h as u32)?;
     {
@@ -98,8 +101,6 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             "idn-display: virtual camera {} ({}) at {w}x{h}",
             dev.path, dev.card
         );
-        // Tried again while it can't open (the camera exited before), until the process
-        // is stopped.
         let make = || InputConfig {
             receiver_name: cfg.receiver_name.clone(),
             secure: cfg.secure.clone(),
@@ -110,29 +111,61 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             identify: true,
             ..InputConfig::new(&cfg.source)
         };
-        let never = std::sync::atomic::AtomicBool::new(false);
-        let input = receive::open_kept(&cfg.source, make, &never, |_| {})
-            .ok_or_else(|| format!("{}: not opened", cfg.source))?;
+        // The source is received and decoded only while an app reads the camera, where
+        // the device tells of its readers ([`v4l2::Loopback::is_read`]); black is written
+        // all the time, so the apps find a camera.
+        let mut input: Option<Input> = None;
+        let mut read_at: Option<Instant> = None;
+        // A source that can't be opened is tried again, as a screen's.
+        let mut again = Reopen::default();
         let mut black = Vec::new();
         pack_yuyv(&[], w, h, &mut black);
         let mut frame = black.clone();
         let mut newest = None;
-        let mut last_picture = Instant::now()
-            .checked_sub(Duration::from_secs(60))
-            .unwrap_or_else(Instant::now);
+        let mut last_picture: Option<Instant> = None;
         let period = Duration::from_secs_f64(1.0 / cam.fps.clamp(1, 60) as f64);
         let mut next = Instant::now();
         loop {
+            if dev.is_read() {
+                read_at = Some(Instant::now());
+            }
+            if read_at.is_none_or(|t| t.elapsed() > LET_GO) {
+                if input.take().is_some() {
+                    eprintln!("idn-display: no app reads the virtual camera: the source let go");
+                    (newest, last_picture) = (None, None);
+                }
+            } else if input.is_none() && again.due() {
+                match Input::open(make()) {
+                    Ok(i) => {
+                        if again.opened() {
+                            eprintln!("idn-display: {}: opened", cfg.source);
+                        }
+                        input = Some(i);
+                    }
+                    Err(e) => {
+                        if again.failed(&e) {
+                            eprintln!("idn-display: {}: {e}; trying again", cfg.source);
+                        }
+                    }
+                }
+            }
             // Pictures as they come; the camera at its own steady rate.
             let wait = next.saturating_duration_since(Instant::now());
-            if let Some(i) = input.take_identify() {
+            if let Some(i) = input.as_ref().and_then(Input::take_identify) {
                 receive::identify(&cfg.source, i);
             }
             // The newest kept; converted and packed only when it is written (a 60 fps source for a
             // 30 fps camera packed every picture before).
-            if let Some(InputEvent::Video(v)) = input.recv(wait) {
+            let event = match &input {
+                Some(i) => i.recv(wait),
+                None => {
+                    std::thread::sleep(wait);
+                    None
+                }
+            };
+            if let Some(InputEvent::Video(v)) = event {
                 newest = Some((v.picture, v.rgb));
-                last_picture = Instant::now();
+                last_picture = Some(Instant::now());
             }
             if Instant::now() < next {
                 continue;
@@ -147,7 +180,7 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
                 planes.into_iter().for_each(Plane::recycle);
             }
             // Gone for a second: black, not the last picture frozen.
-            let shown = if last_picture.elapsed() > Duration::from_secs(1) {
+            let shown = if last_picture.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
                 &black
             } else {
                 &frame
@@ -162,7 +195,7 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
 #[cfg(windows)]
 mod mf {
     use super::{Camera, camera_planes, receive};
-    use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+    use idn_open_protocol::input::{Input, InputConfig, InputEvent, Reopen};
     use idn_vcam::shm;
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -308,15 +341,14 @@ mod mf {
                 identify: true,
                 ..InputConfig::new(&cfg.source)
             })
-            .map_err(|e| format!("{}: {e}", cfg.source))
         };
         let mut input: Option<Input> = None;
         let mut shared: Option<Shared> = None;
         let mut looked: Option<Instant> = None;
         // The picture as the camera takes it, its buffer kept.
         let mut nv12 = Vec::new();
-        // The last failure to open the source (said once, not at every look).
-        let mut open_failed: Option<String> = None;
+        // A source that can't be opened is tried again, as a screen's.
+        let mut again = Reopen::default();
         loop {
             let every = if shared.is_some() {
                 Duration::from_secs(5)
@@ -337,22 +369,33 @@ mod mf {
                 continue;
             }
             if input.is_none() {
-                match open_input() {
-                    Ok(i) => {
-                        input = Some(i);
-                        open_failed = None;
-                    }
-                    // Not the camera's end: the shared memory let go too, and both tried
-                    // again at the next look.
-                    Err(e) => {
-                        if open_failed.as_deref() != Some(e.as_str()) {
-                            eprintln!("idn-display: IDN Camera: {e}; trying again");
-                            open_failed = Some(e);
+                let opened = if again.due() {
+                    match open_input() {
+                        Ok(i) => {
+                            if again.opened() {
+                                eprintln!("idn-display: IDN Camera: {}: opened", cfg.source);
+                            }
+                            input = Some(i);
+                            true
                         }
-                        drop(shared.take());
-                        std::thread::sleep(Duration::from_millis(100));
-                        continue;
+                        Err(e) => {
+                            if again.failed(&e) {
+                                eprintln!(
+                                    "idn-display: IDN Camera: {}: {e}; trying again",
+                                    cfg.source
+                                );
+                            }
+                            false
+                        }
                     }
+                } else {
+                    false
+                };
+                // Not the camera's end: the shared memory let go too until it opens.
+                if !opened {
+                    drop(shared.take());
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
                 }
             }
             let Some(s) = &shared else {
@@ -433,6 +476,39 @@ mod v4l2 {
     const QUANTIZATION_LIM_RANGE: u32 = 2;
     const XFER_FUNC_709: u32 = 1;
 
+    // struct v4l2_event_subscription: 32 bytes.
+    #[repr(C)]
+    struct Subscription {
+        kind: u32,
+        id: u32,
+        flags: u32,
+        reserved: [u32; 5],
+    }
+
+    // struct v4l2_event: its union is 64 bytes, 8-aligned.
+    #[repr(C)]
+    struct Event {
+        kind: u32,
+        data: [u64; 8],
+        pending: u32,
+        sequence: u32,
+        timestamp: libc::timespec,
+        id: u32,
+        reserved: [u32; 8],
+    }
+
+    const VIDIOC_SUBSCRIBE_EVENT: libc::c_ulong = 0x4020_565A;
+    /// `_IOR('V', 89, struct v4l2_event)`.
+    const VIDIOC_DQEVENT: libc::c_ulong =
+        0x8000_5659 | ((std::mem::size_of::<Event>() as libc::c_ulong) << 16);
+    /// v4l2loopback's own event (0.13 and newer): its data starts with a u32, how many
+    /// read the camera (0 none).
+    const EVENT_CLIENT_USAGE: u32 = 0x10E0_0001;
+    const EVENT_SEND_INITIAL: u32 = 1;
+
+    const _: () = assert!(std::mem::size_of::<Subscription>() == 32);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<Event>() == 136);
     const _: () = assert!(std::mem::size_of::<Capability>() == 104);
     const _: () = assert!(std::mem::size_of::<Format>() == 208);
 
@@ -445,6 +521,43 @@ mod v4l2 {
         pub path: String,
         pub card: String,
         size: usize,
+        /// Whether an app reads the camera, as the device last said; `None`: it doesn't
+        /// say (an older v4l2loopback, a pipe, a file).
+        read: Option<bool>,
+    }
+
+    /// Asks the device to tell when an app begins and stops reading it, beginning with how
+    /// it is now. Whether it does.
+    fn tells_of_readers(f: &std::fs::File) -> bool {
+        let sub = Subscription {
+            kind: EVENT_CLIENT_USAGE,
+            id: 0,
+            flags: EVENT_SEND_INITIAL,
+            reserved: [0; 5],
+        };
+        // SAFETY: VIDIOC_SUBSCRIBE_EVENT reads a v4l2_event_subscription of the size
+        // asserted.
+        unsafe { libc::ioctl(f.as_raw_fd(), VIDIOC_SUBSCRIBE_EVENT as _, &sub) == 0 }
+    }
+
+    /// Whether an event says an app reads the camera; `None`: another event.
+    fn read_in(e: &Event) -> Option<bool> {
+        let first = e.data[0].to_ne_bytes();
+        let count = u32::from_ne_bytes([first[0], first[1], first[2], first[3]]);
+        (e.kind == EVENT_CLIENT_USAGE).then_some(count > 0)
+    }
+
+    #[test]
+    fn an_event_says_whether_the_camera_is_read() {
+        // SAFETY: Event is integers; all zeros is valid.
+        let mut e: Event = unsafe { std::mem::zeroed() };
+        assert_eq!(read_in(&e), None);
+        e.kind = EVENT_CLIENT_USAGE;
+        assert_eq!(read_in(&e), Some(false));
+        let mut data = [0u8; 8];
+        data[..4].copy_from_slice(&2u32.to_ne_bytes());
+        e.data[0] = u64::from_ne_bytes(data);
+        assert_eq!(read_in(&e), Some(true));
     }
 
     /// The device's driver, card and whether it takes pictures (a video output).
@@ -484,6 +597,7 @@ mod v4l2 {
                     path: p.to_owned(),
                     card: "raw YUYV".into(),
                     size: (w * h * 2) as usize,
+                    read: None,
                 });
             }
             let candidates: Vec<String> = match path {
@@ -552,11 +666,13 @@ mod v4l2 {
                         fmt.pix.width, fmt.pix.height
                     ));
                 }
+                let read = tells_of_readers(&file).then_some(false);
                 return Ok(Loopback {
                     file,
                     path: p.clone(),
                     card,
                     size: (w * h * 2) as usize,
+                    read,
                 });
             }
             Err(format!(
@@ -567,6 +683,32 @@ mod v4l2 {
                     format!(" among {}", seen.join(", "))
                 }
             ))
+        }
+
+        /// Whether an app reads the camera now; `true` where the device doesn't say.
+        pub fn is_read(&mut self) -> bool {
+            while self.read.is_some() {
+                let mut p = libc::pollfd {
+                    fd: self.file.as_raw_fd(),
+                    events: libc::POLLPRI,
+                    revents: 0,
+                };
+                // (Asked first: taking an event waits for one.)
+                // SAFETY: one pollfd of ours; no wait.
+                if unsafe { libc::poll(&mut p, 1, 0) } <= 0 || p.revents & libc::POLLPRI == 0 {
+                    break;
+                }
+                // SAFETY: Event is integers; all zeros is valid.
+                let mut e: Event = unsafe { std::mem::zeroed() };
+                // SAFETY: VIDIOC_DQEVENT fills a v4l2_event, whose size is in its number.
+                if unsafe { libc::ioctl(self.file.as_raw_fd(), VIDIOC_DQEVENT as _, &mut e) } < 0 {
+                    // Not to be known after all: received all the time, as without it.
+                    self.read = None;
+                } else if let Some(read) = read_in(&e) {
+                    self.read = Some(read);
+                }
+            }
+            self.read.unwrap_or(true)
         }
 
         /// One picture (YUYV, the size set).

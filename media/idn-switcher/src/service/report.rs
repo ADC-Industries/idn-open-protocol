@@ -40,12 +40,16 @@ impl Service {
     /// The whole state (`GET /api/v1/state`): the engine's, the streams', media's,
     /// the show's, setups' and undo's.
     pub fn state(&self) -> Value {
-        let show_v = self.show_version.load(std::sync::atomic::Ordering::Relaxed);
+        // The count the long poll compares with ([`Self::quick_version`]): the engine's
+        // version (the timers' seconds count), the show's changes and the streams'. Taken
+        // before the rest is read: what changes meanwhile is a newer version. (Without the
+        // streams', every poll was answered at once after the first stream or recording.)
+        let version = self.quick_version();
         let mut s = self.sw.state();
-        // The engine's version (the timers' seconds count) and the show's changes together
-        // (see the long poll): a client showing timers sees a new version each second.
-        s["version"] = json!(s["version"].as_u64().unwrap_or(0) + show_v);
+        s["version"] = json!(version);
         s["streams"] = self.streams.state();
+        s["recordings_place"] = json!(self.streams.recordings_place());
+        s["recordings_dir"] = json!(self.streams.recordings_dir().to_string_lossy());
         // This program's CPU use since the last look, % of one core (a client UI's footer).
         s["cpu_percent"] = json!(self.cpu_percent());
         // Its GPU use since the last look, % of the busiest engine (null: not known here).

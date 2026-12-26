@@ -34,8 +34,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+mod alerts;
 mod background;
 mod settings_file;
+pub use alerts::Alert;
+use alerts::queue_alert;
 use background::*;
 pub use settings_file::{
     DOCUMENT, NODE_FIXED_KEYS, NODE_KEYS, NODE_SECRET_KEYS, OWN_SETTINGS_FILE, SETTINGS_FILE,
@@ -211,8 +214,8 @@ pub struct Reg {
     /// An output's latest levels for the matrix's meters (dBFS, `-12,-90,…`), and when
     /// they came (§A.15).
     pub levels: Option<(Instant, String)>,
-    /// A status the program keeps up to date (a site link's, JSON: idn-remote.md
-    /// X.12.5), carried in the report to the Site Manager.
+    /// A status the program keeps up to date (a site link's, JSON: idn-node.md
+    /// §N.14.2), carried in the report to the Site Manager.
     pub status: Option<String>,
     /// What a receiver is, as its program said (idn-routing.md §A.16; "" not said).
     pub rx_kind: String,
@@ -226,28 +229,6 @@ pub struct Reg {
     pub cost: BTreeMap<u16, idn_open_protocol::audio::LaneCost>,
 }
 
-/// An alert for the Site Manager (idn-site-manager.md §SM.7.1), with the typed event it carries (§N.41).
-#[derive(Debug, Clone, Default)]
-pub struct Alert {
-    /// When (Unix seconds).
-    pub at: u64,
-    pub app: String,
-    pub level: String,
-    pub text: String,
-    /// The event's name ("" for a plain alert) and its fields as JSON ("" for none).
-    pub event: String,
-    pub detail: String,
-}
-
-/// Keeps an alert for the Site Manager (the newest 200).
-fn queue_alert(q: &Mutex<VecDeque<Alert>>, a: Alert) {
-    let mut q = q.lock_ok();
-    if q.len() >= 200 {
-        q.pop_front();
-    }
-    q.push_back(a);
-}
-
 /// Who is on the other end of a connection, from the operating system (§N.3).
 #[derive(Debug, Clone, Default)]
 pub struct Peer {
@@ -255,8 +236,9 @@ pub struct Peer {
     pub user: String,
     /// Its executable's full path, when the system says (§N.8.1).
     pub exe: Option<String>,
-    /// Run as root (Linux) or elevated (Windows: an administrator's, or SYSTEM): may
-    /// change who may use the Node (§N.8.1).
+    /// Run as root (Linux) or elevated (an administrator's, or SYSTEM): may change who may
+    /// use the Node (§N.8.1). On Windows `false` here: asked of `pipe` once the program has
+    /// written.
     pub admin: bool,
     /// Its account's number (Linux, macOS).
     pub uid: Option<u32>,
@@ -293,6 +275,13 @@ pub type StatusJson = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
 pub struct NodeCore {
     dir: PathBuf,
     settings: Mutex<Settings>,
+    /// Why the settings document (`node.toml`) can't be read, since the start: the Node runs
+    /// on [`Settings::while_unread`] and changes nothing until it can
+    /// ([`NodeCore::take_up_settings`]).
+    settings_unread: Mutex<Option<String>>,
+    /// What became of the settings document, when it was damaged or gone at the start
+    /// ([`NodeCore::settings_lost`]).
+    settings_lost: Mutex<Option<String>>,
     /// Held through each change of the settings: a change starts from a copy and writes
     /// it back, so two at once (the panel's Switch and the Site Manager) would lose one.
     changing: Mutex<()>,
@@ -340,6 +329,8 @@ pub struct NodeCore {
     clock_auto: Mutex<(bool, std::time::Instant)>,
     /// Where the clock running joined its multicast group.
     clock_joined: Mutex<site_clock::JoinedAt>,
+    /// What the log said last of the clock.
+    clock_said: Mutex<site_clock::ClockSaid>,
     /// The clock's offset sampled once a second while it is locked, the last minute's:
     /// its jitter (N5, idn-site-manager.md §SM.7.2).
     offsets: Mutex<std::collections::VecDeque<(std::time::Instant, f64)>>,
@@ -363,7 +354,7 @@ pub struct NodeCore {
     /// Programs' alerts not yet passed to the Site Manager (idn-site-manager.md §SM.7.1): when (Unix seconds),
     /// the program, the level, the text, and a typed event's name and fields (§N.41; ""
     /// for a plain alert). The newest 200.
-    alerts: Arc<Mutex<VecDeque<Alert>>>,
+    alerts: Arc<alerts::Queue>,
     /// Typed failure events (§N.41): this Node's own and its programs', for its push
     /// channel; its own and the programs' go on to the Site Manager rate-limited.
     pub(crate) problem_events: Arc<idn_web::problems::Events>,
@@ -410,6 +401,17 @@ pub struct NodeCore {
     /// address its machines reach it on): this machine is that site's own
     /// ([`NodeCore::set_own_site_manager`]).
     own_site_manager: Mutex<Option<(PathBuf, String)>>,
+    /// The host's choice of the site search ([`NodeCore::set_auto_site_override`]): 0 none,
+    /// 1 off, 2 on.
+    auto_site_override: std::sync::atomic::AtomicU8,
+    /// Whether the site clock runs beside the standard ports for want of them: another
+    /// program holds them.
+    clock_ports_held: AtomicBool,
+    /// The active site's address as last looked up: its server, when, and what was found.
+    address_looked: Mutex<Option<(String, Instant, Option<String>)>>,
+    /// The slots whose site was said to have revoked this machine, until it lets it in
+    /// again (their records may not be saved).
+    revoked_said: Mutex<std::collections::BTreeSet<String>>,
     /// The slots whose record was said to be damaged.
     damaged_said: Mutex<std::collections::BTreeSet<String>>,
     /// The slot joined by a token last, and when: the certificate its site took back before
@@ -419,9 +421,16 @@ pub struct NodeCore {
     link_state: Mutex<Option<crate::link::sites::LinkState>>,
     /// Reads the link client's whole status (the status's `link`), once the link started.
     link_status: Mutex<Option<crate::link::sites::LinkStatus>>,
+    /// Asks the active site's Site Manager over the link, once the link's start began.
+    site_ask: Mutex<Option<crate::link::sites::SiteAsk>>,
     /// Reads the SQL module's queries and their states (the status's `<sql>`), once the
     /// link's modules started.
     sql_states: Mutex<Option<crate::link::service::SqlStates>>,
+    /// Reads what of the link isn't as it should be, once its start began.
+    link_troubles: Mutex<Option<crate::link::service::TroublesReader>>,
+    /// Told once the settings are read at last ([`NodeCore::take_up_settings`]): the link's
+    /// modules and local MQTT endpoint, once its start began.
+    on_settings_read: Mutex<Option<crate::link::sites::SettingsRead>>,
     /// Joins a site by token through the link, once the link started.
     token_join: Mutex<Option<crate::link::sites::TokenJoin>>,
     /// Ends a token join still waiting to be admitted, once the link started.

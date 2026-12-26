@@ -221,33 +221,57 @@ The JNI side is the app's: a small shim over the C ABI. A sketch:
 ```kotlin
 object Voice {
     init { System.loadLibrary("idn_voice_client") }
-    external fun connect(configJson: String, listener: Listener): Long   // 0: refused
-    external fun sendJson(h: Long, json: String): Int
+    // Text goes as UTF-8 bytes: configJson.toByteArray(Charsets.UTF_8).
+    external fun connect(configJson: ByteArray, listener: Listener): Long   // 0: refused
+    external fun sendJson(h: Long, json: ByteArray): Int
     external fun talk(h: Long, channel: Int, on: Boolean): Int
     external fun pushMic(h: Long, pcm: ShortArray, n: Int, rate: Int): Int
     external fun pullSpeaker(h: Long, out: ShortArray, n: Int): Int
     external fun networkChanged(h: Long): Int
     external fun close(h: Long)
-    interface Listener { fun onEvent(json: String) }
+    interface Listener { fun onEvent(json: ByteArray) }   // String(json, Charsets.UTF_8)
 }
 ```
 
 ```c
-// connect: keep a global ref to the listener; the callback attaches its thread.
-static JavaVM *vm;
-static void on_event(void *ud, const char *json) {
-    JNIEnv *env;
-    (*vm)->AttachCurrentThreadAsDaemon(vm, (void **)&env, NULL);  // library threads
-    jobject listener = (jobject)ud;                                // a NewGlobalRef
-    jstring s = (*env)->NewStringUTF(env, json);
-    (*env)->CallVoidMethod(env, listener, on_event_method, s);    // post to the UI thread
-    (*env)->DeleteLocalRef(env, s);
+// connect: keep a global ref to the listener; the callback attaches its thread, once,
+// and the thread is detached when it ends.
+static JavaVM *vm;                     // set in JNI_OnLoad
+static jmethodID on_event_method;      // Listener.onEvent, "([B)V", looked up in JNI_OnLoad
+static pthread_key_t attached;         // set (not null) on a thread this file attached
+static void detach(void *unused) { (*vm)->DetachCurrentThread(vm); }
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *v, void *reserved) {
+    vm = v;
+    pthread_key_create(&attached, detach);  // detach runs as an attached thread ends
+    // … on_event_method = GetMethodID(…, "onEvent", "([B)V")
+    return JNI_VERSION_1_6;
 }
-JNIEXPORT jlong JNICALL Java_..._connect(JNIEnv *env, jobject self, jstring cfg, jobject l) {
-    const char *c = (*env)->GetStringUTFChars(env, cfg, NULL);
+static JNIEnv *env_here(void) {
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) return env;
+    if ((*vm)->AttachCurrentThreadAsDaemon(vm, &env, NULL) != JNI_OK) return NULL;
+    pthread_setspecific(attached, env);
+    return env;
+}
+static void on_event(void *ud, const char *json) {
+    JNIEnv *env = env_here();
+    if (!env) return;
+    jsize n = (jsize)strlen(json);
+    jbyteArray b = (*env)->NewByteArray(env, n);                   // UTF-8, as it is
+    if (!b) { (*env)->ExceptionClear(env); return; }
+    (*env)->SetByteArrayRegion(env, b, 0, n, (const jbyte *)json);
+    (*env)->CallVoidMethod(env, (jobject)ud, on_event_method, b);  // post to the UI thread
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, b);
+}
+JNIEXPORT jlong JNICALL Java_..._connect(JNIEnv *env, jobject self, jbyteArray cfg, jobject l) {
+    jsize n = (*env)->GetArrayLength(env, cfg);
+    char *c = calloc((size_t)n + 1, 1);                            // UTF-8, ended with a 0
+    if (!c) return 0;
+    (*env)->GetByteArrayRegion(env, cfg, 0, n, (jbyte *)c);
     jobject g = (*env)->NewGlobalRef(env, l);
     IdnVoiceClient *h = idn_voice_connect(c, on_event, g);
-    (*env)->ReleaseStringUTFChars(env, cfg, c);
+    free(c);                                                       // (it holds the credential)
     if (!h) (*env)->DeleteGlobalRef(env, g);
     return (jlong)(intptr_t)h;
 }
@@ -256,8 +280,13 @@ JNIEXPORT jlong JNICALL Java_..._connect(JNIEnv *env, jobject self, jstring cfg,
 // callback. close: idn_voice_close(h), then DeleteGlobalRef the listener.
 ```
 
-- `AttachCurrentThreadAsDaemon` once per library thread (attaching again is cheap); the
-  library's threads are named `idn-voice-client`.
+- **Detach every thread you attach**, as the sketch does (`pthread_key_create` with a
+  destructor that calls `DetachCurrentThread`). Android ends the whole app when a native
+  thread ends still attached, "as daemon" or not, and the library's threads (named
+  `idn-voice-client`) end at `idn_voice_close`.
+- **No `NewStringUTF` or `GetStringUTFChars`** for the JSON: they take Java's own form of
+  UTF-8, in which an emoji (in anybody's message or name) is written another way. Pass
+  bytes and make the `String` in Kotlin.
 - Android audio: record with `AudioRecord` (or Oboe) at 48000 Hz mono 16-bit
   (`VOICE_COMMUNICATION` source for echo cancellation); play with Oboe/AAudio or
   `AudioTrack` at 48000 Hz mono, pulling 10–20 ms a callback.
@@ -303,7 +332,7 @@ uses nothing Linux-only (no desktop audio, no `/proc`, no Linux socket options).
 
 ```json
 {"credential": "idnv1.h4kq2x7ma.n3…",
- "link": ["192.168.1.5:29203"], "link_cert_sha256": "3F:1A:…",
+ "link": ["192.168.1.5:29206"], "link_cert_sha256": "3F:1A:…",
  "link_server_name": "3f1a…(32 hex).site.idn",
  "urls": ["https://192.168.1.5:29203/voice", "https://voice.example.com/voice"],
  "cert_sha256": "3F:1A:…",
@@ -316,6 +345,9 @@ uses nothing Linux-only (no desktop audio, no `/proc`, no Linux socket options).
  "link_busy_first_ms": [1000, 5000], "link_busy_then_ms": [2000, 10000],
  "link_busy_tries": 5}
 ```
+
+`transport`: `auto` (QUIC first, then the WebSocket), `quic` or `websocket`.
+`ws_connect_ms`: 1000–120000. `retry_overlap_ms`: 500–60000, or 0 for no overlap.
 
 The enrolment or provisioning answer's fields keep their names: pass it with the
 credential. `urls` may be base addresses (`https://…/voice`) or WebSocket ones
@@ -495,7 +527,6 @@ resumed; revoked and unknown credentials); the outbox (held, confirmed, sent aga
 after a drop or a quiet end, one start per talk, the right talk restarted or ended,
 bounded); against
 a QUIC server of the tests' own (the pin, a client certificate when asked, sound both
-ways, a wrong pin refused before the credential goes). `--features quic-server-tests`
-adds Voice's own QUIC listener (`tests/all/quic_server.rs`: QUIC and WebSocket handsets
-hearing each other, a network change kept by connection migration, the link learnt
+ways, a wrong pin refused before the credential goes); against Voice's own QUIC listener
+(`tests/all/quic_server.rs`: QUIC and WebSocket handsets hearing each other, a network change kept by connection migration, the link learnt
 only from a pinned server and used when configured, a move after QUIC first failed).

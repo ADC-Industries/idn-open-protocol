@@ -111,8 +111,7 @@ pub(crate) use feed::OpusFeed;
 mod feed {
     use super::To48k;
     use crate::failures::FailureRun;
-    use crate::ffi::AudioDec;
-    use ffmpeg_sys_next as ff;
+    use idn_open_protocol::codec::{AacError, AacIn};
     use idn_open_protocol::input::InputEvent;
     use idn_open_protocol::log::log;
     use idn_voice_audio::{EncoderConfig, StreamEncoder};
@@ -125,8 +124,7 @@ mod feed {
         /// The first channel taken (0-based).
         first: usize,
         to48: To48k,
-        /// The open AAC decoder and its AudioSpecificConfig.
-        aac: Option<(Vec<u8>, AudioDec)>,
+        aac: AacIn,
         failures: FailureRun,
         enc: Option<StreamEncoder>,
         kbps: u32,
@@ -141,7 +139,7 @@ mod feed {
                 name: name.to_owned(),
                 first,
                 to48: To48k::default(),
-                aac: None,
+                aac: AacIn::default(),
                 failures: FailureRun::default(),
                 enc: None,
                 kbps,
@@ -182,30 +180,20 @@ mod feed {
                     Ok(self.to48.stereo(ch, a.header.sample_rate))
                 }
                 InputEvent::CompressedAudio(c) => {
-                    if self.aac.as_ref().is_none_or(|a| a.0 != c.config) {
-                        match AudioDec::open(ff::AVCodecID::AV_CODEC_ID_AAC, &c.config) {
-                            Ok(d) => self.aac = Some((c.config.clone(), d)),
-                            Err(e) => {
-                                if self.failures.failed(&e)? {
-                                    log(&format!("{}: opening the AAC decoder: {e}", self.name));
-                                }
-                                return Ok(Vec::new());
-                            }
-                        }
-                    }
-                    let Some((_, dec)) = self.aac.as_mut() else {
-                        return Ok(Vec::new());
-                    };
-                    let decoded = match dec.decode(&c.data) {
+                    let decoded = match self.aac.decode(&c.config, &c.data, crate::decode::open_aac)
+                    {
                         Ok(ch) => {
                             self.failures.ok();
                             ch
                         }
                         Err(e) => {
+                            let (what, e) = match e {
+                                AacError::Open(e) => ("opening the AAC decoder", e),
+                                AacError::Decode(e) => ("AAC decode", e),
+                            };
                             if self.failures.failed(&e)? {
-                                log(&format!("{}: AAC decode: {e}", self.name));
+                                log(&format!("{}: {what}: {e}", self.name));
                             }
-                            self.aac = None;
                             return Ok(Vec::new());
                         }
                     };

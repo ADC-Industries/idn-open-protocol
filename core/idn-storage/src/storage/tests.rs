@@ -7,7 +7,9 @@ use crate::{SITE_MANAGER, Scope};
 use idn_common::testing::{TempDir, wait_until};
 use idn_rclone::place::Calls;
 use idn_rclone::testing::Stand;
+use std::fs::File;
 use std::sync::atomic::AtomicUsize;
+use std::time::Instant;
 
 const SOON: Duration = Duration::from_secs(10);
 
@@ -165,15 +167,24 @@ fn a_location_through_rclone_is_used_like_any_other() {
     assert_eq!(started.lock_ok().len(), 1, "one for both");
     let from = d.join("clip");
     std::fs::write(&from, b"a clip").unwrap();
-    a.send("a/clip.mov", &from, PutAs::default(), &mut |_, _| true)
-        .unwrap();
+    a.send(
+        "a/clip.mov",
+        &from,
+        PutAs::default(),
+        &|| true,
+        &mut |_, _| true,
+    )
+    .unwrap();
     assert_eq!(
         std::fs::read(top.join("IDN/site/library/a/clip.mov")).unwrap(),
         b"a clip"
     );
     assert_eq!(b.size("a/clip.mov").unwrap(), None);
     let to = d.join("back");
-    assert!(a.bring("a/clip.mov", &to, &mut |_, _| true).unwrap());
+    assert!(
+        a.bring("a/clip.mov", &to, &|| true, &mut |_, _| true)
+            .unwrap()
+    );
     assert_eq!(std::fs::read(&to).unwrap(), b"a clip");
     // A new limit reaches the one that runs, and is no reason to open again; a new place is.
     s.locations()
@@ -454,6 +465,75 @@ fn a_location_in_use_isnt_removed() {
     assert_eq!(s.worst(), State::Ok);
 }
 
+/// In use, here or on another machine: another place only when that is said to be meant.
+#[test]
+fn a_location_in_use_isnt_taken_to_another_place() {
+    let d = TempDir::new("storage-change-in-use");
+    let (s, _) = storage(&d);
+    let l = folder("Disk", &d.join("a"));
+    s.locations().add(l.clone()).unwrap();
+    let to = |at: &str, moved: Value| json!({"remote": {"path": d.join(at)}, "moved": moved});
+    let change =
+        |v: &Value, others: &[String]| s.change(&l.id, v, &Allowed::ANY, others).map(|_| ());
+    change(&to("b", Value::Null), &[]).unwrap();
+    let there = vec!["Booth PC: media library".to_owned()];
+    s.set_use("cloud copy", Some(&l.id));
+    for (others, says) in [(Vec::new(), "cloud copy"), (there.clone(), "Booth PC")] {
+        for no in [Value::Null, json!(false)] {
+            let e = change(&to("c", no), &others).unwrap_err();
+            assert_eq!(crate::code_of(&e), Code::InUse, "{e}");
+            assert!(e.to_string().contains(says), "{e}");
+        }
+        assert!(s.may_change(&l.id, &to("c", Value::Null), &others).is_err());
+        assert!(s.may_change(&l.id, &to("b", Value::Null), &others).is_ok());
+    }
+    // `moved` is true or false, and nothing else is taken for one of them.
+    let e = change(&to("c", json!("yes")), &[]).unwrap_err();
+    assert_eq!(crate::code_of(&e), Code::BadRequest, "{e}");
+    change(&json!({"name": "Disk 2"}), &there).unwrap();
+    change(&to("c", json!(true)), &there).unwrap();
+}
+
+/// The list can't be read, then can again: a change or a removal is held to the same rules at
+/// once, not only after the next look at the list. (It was made with nothing asked.)
+#[test]
+fn a_change_right_after_an_unread_list_is_checked_all_the_same() {
+    let d = TempDir::new("storage-unread");
+    let state = d.join("state");
+    let l = folder("Disk", &d.join("own"));
+    let (file, away) = (state.join(crate::locations::FILE), state.join("away"));
+    Locations::load(&state).add(l.clone()).unwrap();
+    let own = [d.join("own")];
+    let by = Allowed {
+        folders: Some(&own),
+        ..Allowed::NO_RAW
+    };
+    let outside = json!({"remote": {"path": "/etc"}});
+    let raw = json!({"remote": {"kind": "rclone", "fs": "nas:media"}});
+    let moves = json!({"remote": {"path": d.join("own/b")}});
+    // A list that was unread a moment ago each time: the look at it says there is none.
+    let again = || {
+        std::fs::rename(&file, &away).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let (s, _) = storage(&d);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&away, &file).unwrap();
+        s.set_use("cloud copy", Some(&l.id));
+        assert!(s.locations().listed(&l.id).is_none());
+        s
+    };
+    for v in [outside, raw] {
+        let e = again().change(&l.id, &v, &by, &[]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+    }
+    let e = again().change(&l.id, &moves, &by, &[]).unwrap_err();
+    assert_eq!(crate::code_of(&e), Code::InUse, "{e}");
+    let e = again().may_change(&l.id, &moves, &[]).unwrap_err();
+    assert_eq!(crate::code_of(&e), Code::InUse, "{e}");
+    assert!(again().remove(&l.id, &[]).is_err());
+    assert_eq!(again().remove_in_use(&l.id).unwrap(), ["cloud copy"]);
+}
+
 /// Removed though in use: not while something is on its way there; who uses it is said, what
 /// is in the place stays, and one entered again under its id is theirs again.
 #[test]
@@ -520,7 +600,7 @@ fn every_use_of_a_location_shares_its_speed_and_a_pause_holds_them() {
         let n = pieces.clone();
         let from = &from;
         let sent = t.spawn(move || {
-            c.send("x", from, PutAs::default(), &mut |_, _| {
+            c.send("x", from, PutAs::default(), &|| true, &mut |_, _| {
                 n.fetch_add(1, Ordering::SeqCst);
                 true
             })
@@ -540,6 +620,44 @@ fn every_use_of_a_location_shares_its_speed_and_a_pause_holds_them() {
     s.set_live(None).unwrap();
     assert!(s.live().is_none() && storage(&d).0.live().is_none());
     assert!(wait_until(SOON, || b.limiter().owe(1 << 20).is_zero()));
+}
+
+/// A file on its way keeps to its location's limit, what an earlier try fetched left out, and
+/// is given up when its caller says so while it waits.
+#[test]
+fn a_file_on_its_way_keeps_to_the_limit() {
+    let d = TempDir::new("storage-pace");
+    let (s, _) = storage(&d);
+    let dest = d.join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let mut l = folder("Disk", &dest);
+    l.limit = "100K".into();
+    s.locations().add(l.clone()).unwrap();
+    let a = s.open(&l.id, "", never()).unwrap();
+    // 50 KiB at 100 KiB a second.
+    let from = d.join("small");
+    std::fs::write(&from, vec![7u8; 50 << 10]).unwrap();
+    let began = Instant::now();
+    a.send("small", &from, PutAs::default(), &|| true, &mut |_, _| true)
+        .unwrap();
+    assert!(began.elapsed() >= Duration::from_millis(200));
+    // Gone on from 10 MiB fetched before: only what is new counts.
+    let sized = |at: &Path, n: u64| File::create(at).unwrap().set_len(n).unwrap();
+    sized(&dest.join("big"), (10 << 20) + 1);
+    let to = d.join("back");
+    sized(&d.join("back.part"), 10 << 20);
+    let began = Instant::now();
+    assert!(a.bring("big", &to, &|| true, &mut |_, _| true).unwrap());
+    assert!(began.elapsed() < Duration::from_secs(20));
+    assert_eq!(std::fs::metadata(&to).unwrap().len(), (10 << 20) + 1);
+    // Told to stop: a wait of minutes ends at once.
+    let began = Instant::now();
+    let go_on = || began.elapsed() < Duration::from_millis(200);
+    let e = a
+        .send("again", &to, PutAs::default(), &go_on, &mut |_, _| true)
+        .unwrap_err();
+    assert_eq!(idn_rclone::place::trouble(&e), Trouble::Stopped);
+    assert!(began.elapsed() < Duration::from_secs(2));
 }
 
 #[test]

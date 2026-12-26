@@ -88,6 +88,8 @@ struct Window {
     files: Option<Files>,
     start: u64,
     lanes: Vec<Vec<f32>>,
+    /// Its files were just opened and read: an error before is over.
+    read_well: bool,
 }
 
 /// A cut in the queue: where, and the block it fell in (its frames before the cut kept).
@@ -147,6 +149,7 @@ impl Reader {
                 files: None,
                 start: 0,
                 lanes: vec![Vec::new(); lanes],
+                read_well: false,
             },
             xf: vec![vec![0.0; xfade]; lanes],
             xf_len: 0,
@@ -378,8 +381,16 @@ impl Reader {
     }
 
     fn play(&mut self, track: Option<usize>, section: Option<String>) -> Result<(), String> {
+        // (A stop's fade just ended: back to the start first, and then played. Done after,
+        // it stopped what this starts.)
+        self.settle();
         if track.is_none() && section.is_none() {
             let mut g = self.inner.live.lock_ok();
+            while g.after.is_some() {
+                drop(g);
+                self.settle();
+                g = self.inner.live.lock_ok();
+            }
             if g.playing {
                 // A fade to a pause or a stop under way: back up.
                 if g.then.take().is_some() {
@@ -388,7 +399,11 @@ impl Reader {
                 return Ok(());
             }
             if self.plan.done && g.queue.is_empty() {
-                return Err("nothing to play: the track has ended".into());
+                if self.plan.ended {
+                    return Err("nothing to play: the track has ended".into());
+                }
+                // (Stopped by an error: tried again from where it was.)
+                self.plan.done = false;
             }
             g.playing = true;
             g.awaiting = g.queue.is_empty();
@@ -424,7 +439,14 @@ impl Reader {
         self.finish(c);
         let mut g = self.inner.live.lock_ok();
         g.awaiting = g.queue.is_empty() || !playing;
-        (g.gain, g.step, g.then) = (1.0, 0.0, None);
+        if g.playing && g.gain < 1.0 {
+            // In a fade: up from where it is. (At once back to full, the rest of what was
+            // fading out jumped in level.)
+            g.step = 1.0 / self.xfade as f32;
+        } else {
+            (g.gain, g.step) = (1.0, 0.0);
+        }
+        (g.then, g.after) = (None, None);
         g.playing = true;
         self.paused = false;
         Ok(())
@@ -608,6 +630,7 @@ impl Reader {
         if self.playing() {
             return Err("already playing: count in from a stop or a pause".into());
         }
+        self.settle();
         let (slot, src) = self.here();
         let info = self.tracks[slot].clone();
         if info.count_in == CountIn::Own {
@@ -654,7 +677,7 @@ impl Reader {
         self.queued = None;
         self.finish(c);
         let mut g = self.inner.live.lock_ok();
-        (g.gain, g.step, g.then) = (1.0, 0.0, None);
+        (g.gain, g.step, g.then, g.after) = (1.0, 0.0, None, None);
         g.awaiting = true;
         g.playing = true;
         self.paused = false;
@@ -845,6 +868,10 @@ impl Reader {
                     continue;
                 }
                 self.mix_tail(b, off, n);
+                if self.window.read_well {
+                    self.window.read_well = false;
+                    self.inner.status.lock_ok().error = None;
+                }
                 self.plan.src += n as u64;
                 off += n;
             }
@@ -917,6 +944,9 @@ impl Reader {
     /// A read failed: said, and the player stops there.
     fn fail(&mut self, info: &TrackInfo, e: &str) {
         self.plan.done = true;
+        // (Opened again at the next play: files opened before a disk went and came back may
+        // fail for ever.)
+        self.window.files = None;
         self.inner.status.lock_ok().error = Some(e.to_owned());
         self.event(
             "player_failed",
@@ -948,7 +978,8 @@ impl Reader {
             return Ok(());
         }
         let w = &mut self.window;
-        if w.slot != slot || w.files.is_none() {
+        let opened = w.slot != slot || w.files.is_none();
+        if opened {
             w.files = Some(Files::open(&p.paths)?);
             w.slot = slot;
             w.start = at;
@@ -978,6 +1009,7 @@ impl Reader {
             }
             have += chunk as u64;
         }
+        w.read_well |= opened;
         let k = (at - w.start) as usize;
         for (d, s) in dst.iter_mut().zip(&w.lanes) {
             d[off..off + n].copy_from_slice(&s[k..k + n]);
@@ -1030,23 +1062,10 @@ impl Reader {
         }
     }
 
-    /// What the clock did: a fade ended (a stop goes back to the track's start), a track
-    /// played to its end (the next one cued); where it is, told as events. `false`: the
-    /// player is stopping.
-    fn follow(&mut self) -> bool {
-        let (stop, after, ended, played, playing) = {
-            let mut g = self.inner.live.lock_ok();
-            (
-                g.stop,
-                g.after.take(),
-                std::mem::take(&mut g.ended),
-                g.played,
-                g.playing,
-            )
-        };
-        if stop {
-            return false;
-        }
+    /// What a fade's end asked for, done: a stop goes back to the track's start, a pause is
+    /// played on from with a fade.
+    fn settle(&mut self) {
+        let after = self.inner.live.lock_ok().after.take();
         match after {
             Some(After::Stop) => {
                 let (slot, _) = self.here();
@@ -1054,6 +1073,23 @@ impl Reader {
             }
             Some(After::Pause) => self.paused = true,
             None => {}
+        }
+    }
+
+    /// What the clock did: a fade ended (a stop goes back to the track's start), a track
+    /// played to its end (the next one cued); where it is, told as events. `false`: the
+    /// player is stopping.
+    fn follow(&mut self) -> bool {
+        if self.inner.live.lock_ok().stop {
+            return false;
+        }
+        self.settle();
+        let (stop, ended, played, playing) = {
+            let mut g = self.inner.live.lock_ok();
+            (g.stop, std::mem::take(&mut g.ended), g.played, g.playing)
+        };
+        if stop {
+            return false;
         }
         if ended {
             let slot = self.plan.slot;

@@ -5,9 +5,9 @@
 //! starts again.
 
 use crate::common;
-use common::{dir, free_tcp, wait};
+use common::{dir, free_tcp, link_config, serve_http, wait};
 
-use idn_node::link::client::{LinkClient, LinkConfig};
+use idn_node::link::client::LinkClient;
 use idn_site_manager::link::server::{Config, Listen, OffSite, SiteManager};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,20 +39,7 @@ impl Hub {
             ..Config::default()
         };
         let sm = rt.block_on(SiteManager::start(cfg)).unwrap();
-        let router = sm.router("test-key".into());
-        // Bound before anything may connect: a listener bound inside the task can come
-        // after the first caller.
-        let l = rt
-            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", http)))
-            .unwrap();
-        rt.spawn(async move {
-            axum::serve(
-                l,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
+        serve_http(&rt, &sm, http);
         let token = sm
             .mint_token(None, BTreeMap::new(), Duration::from_secs(60))
             .unwrap()
@@ -88,15 +75,7 @@ impl Hub {
 }
 
 fn start_node(state: &Path, name: &str) -> LinkClient {
-    LinkClient::start(LinkConfig {
-        state_dir: state.to_owned(),
-        name: name.into(),
-        version: "test".into(),
-        sites: None,
-        settings: None,
-        carrier: None,
-    })
-    .unwrap()
+    LinkClient::start(link_config(state.to_owned(), name)).unwrap()
 }
 
 /// 20 MiB that differ along their length.
@@ -179,15 +158,7 @@ fn a_large_file_each_way_and_a_resumed_fetch() {
     // (The outbox is free once the stopped client's tasks have ended.)
     let mut again = None;
     wait("the Node started again", 20, || {
-        again = LinkClient::start(LinkConfig {
-            state_dir: state.clone(),
-            name: "press".into(),
-            version: "test".into(),
-            sites: None,
-            settings: None,
-            carrier: None,
-        })
-        .ok();
+        again = LinkClient::start(link_config(state.clone(), "press")).ok();
         again.is_some()
     });
     let n = again.unwrap();

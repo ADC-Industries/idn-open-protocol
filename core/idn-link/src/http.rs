@@ -95,9 +95,7 @@ async fn read_part<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> io::Result<Ve
             "http over the link: too large",
         ));
     }
-    let mut b = vec![0u8; n];
-    r.read_exact(&mut b).await?;
-    Ok(b)
+    idn_common::body::read_async(r, n).await
 }
 
 /// The request a head and body make, as the machine's own API takes it: over TLS (the

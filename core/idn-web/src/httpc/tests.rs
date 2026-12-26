@@ -410,6 +410,9 @@ fn address_checks() {
     ] {
         assert!(!public_only(ip(lan)), "{lan}");
     }
+    // Equipment plugged in directly has such an address: only what is fetched refuses it.
+    let direct = ip("169.254.169.254");
+    assert!(not_this_machine(direct) && !idn_common::net::elsewhere(direct));
     for web in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
         assert!(public_only(ip(web)), "{web}");
         assert!(not_this_machine(ip(web)), "{web}");

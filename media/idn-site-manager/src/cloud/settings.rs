@@ -10,6 +10,10 @@ pub(super) const CLOUD_FILE: &str = "cloud-backup.json";
 pub(super) const NO_LOCATION: &str =
     "no storage location set (cloud_backup's location: one of storage.locations)";
 
+/// Why there are no settings any more, for people.
+pub(super) const DAMAGED: &str = "the cloud backup's settings were damaged and set aside: it \
+     is off until it is set again (cloud_backup)";
+
 /// [`NO_LOCATION`] as a refusal.
 pub(super) fn no_location() -> SiteError {
     Code::Conflict.why(NO_LOCATION)
@@ -34,6 +38,9 @@ pub(super) struct Settings {
     /// Their file can't be read now, and why: these are the ones read last, or the defaults
     /// when none were. Not saved ([`store`] refuses); not in the file.
     pub unread: Option<String>,
+    /// Their file was damaged and set aside, and they weren't set again since: these are the
+    /// defaults. Found by the file set aside, so over restarts too; not in the file.
+    pub damaged: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +53,7 @@ impl Default for Settings {
             overdue_days: watch::OVERDUE_DAYS,
             machines: BTreeMap::new(),
             unread: None,
+            damaged: false,
         }
     }
 }
@@ -79,6 +87,7 @@ impl Settings {
                 })
                 .unwrap_or_default(),
             unread: None,
+            damaged: false,
         }
     }
 
@@ -94,7 +103,7 @@ pub(super) struct Last(Mutex<Option<Settings>>);
 
 impl Last {
     /// The settings kept in `dir`. A damaged file is set aside and said by `say`: the
-    /// defaults. While it can't be read ([`Settings::unread`], said once): the ones read
+    /// defaults, [`Settings::damaged`]. While it can't be read ([`Settings::unread`], said once): the ones read
     /// last. (It was set aside then too: the backup was off from there on.) `true` with them
     /// when they read again.
     pub(super) fn load(&self, dir: &Path, say: impl Fn(&str)) -> (Settings, bool) {
@@ -120,7 +129,12 @@ impl Last {
                 return (s, false);
             }
         };
-        let s = Settings::from_json(&v.unwrap_or_else(|| json!({})));
+        let damaged =
+            v.is_none() && !idn_common::fsutil::set_aside_copies(&dir.join(CLOUD_FILE)).is_empty();
+        let s = Settings {
+            damaged,
+            ..Settings::from_json(&v.unwrap_or_else(|| json!({})))
+        };
         let before = self.0.lock_ok().replace(s.clone());
         (s, before.is_some_and(|b| b.unread.is_some()))
     }
@@ -376,8 +390,16 @@ mod tests {
         std::fs::rename(&away, &file).unwrap();
         assert_eq!(load(&last), (on, true));
         std::fs::write(&file, b"{\"on\": tru").unwrap();
-        assert_eq!(load(&last), (Settings::default(), false));
+        let off = Settings {
+            damaged: true,
+            ..Default::default()
+        };
+        assert_eq!(load(&last), (off.clone(), false));
         assert!(!file.exists());
+        // (Still known after a restart, until they are set again.)
+        assert_eq!(load(&Last::default()), (off.clone(), false));
+        store(&d, &off).unwrap();
+        assert_eq!(load(&last), (Settings::default(), false));
     }
 
     #[test]
@@ -399,6 +421,7 @@ mod tests {
             overdue_days: 0,
             machines: [("ab".to_owned(), "Stage PC (ab)".to_owned())].into(),
             unread: None,
+            damaged: false,
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
     }

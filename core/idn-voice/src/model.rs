@@ -432,6 +432,11 @@ pub struct Settings {
     /// default 5.
     #[serde(default = "d_enrol")]
     pub sos_merge_s: u32,
+    /// Times a minute dispatch is told at once of one handset's (or person's) SOS presses:
+    /// more are counted in its open alert, or raise one that is told once the minute has
+    /// room. None is refused. 1–600, default 10.
+    #[serde(default = "ten")]
+    pub sos_per_min: u32,
     /// An SOS not yet acknowledged is sent to dispatch again this often, seconds (0:
     /// never). 0–3600, default 30.
     #[serde(default = "thirty")]
@@ -491,6 +496,17 @@ pub struct Settings {
     /// ... and on the whole site. 1–10000, default 200.
     #[serde(default = "d_guests_all")]
     pub guests_all: u32,
+    /// Guests' talk recorded in a day at most, minutes, from one guest's session (a day: 24
+    /// hours from the first; more than 64 kbit/s counts as longer). Past any of the three
+    /// guests talk on unrecorded; 0 in one: they never are. 0–1440, default 60.
+    #[serde(default = "d_guest_record_session")]
+    pub guest_record_session_min: u32,
+    /// ... in one channel. 0–100000, default 480.
+    #[serde(default = "d_guest_record_channel")]
+    pub guest_record_channel_min: u32,
+    /// ... and in all. 0–100000, default 1440 (at most 700 MB a day).
+    #[serde(default = "d_guest_record_all")]
+    pub guest_record_all_min: u32,
     /// A person's credential from the site's program works this long when the program
     /// gives no `ttl_s`, seconds. 60 to `person_ttl_max_s`, default 43200 (12 hours).
     #[serde(default = "d_person_ttl")]
@@ -553,13 +569,13 @@ fn ten() -> u32 {
     10
 }
 fn d_data_max() -> u32 {
-    16_384
+    H::DATA_MAX_BYTES.default
 }
 fn d_data_per_min() -> u32 {
     600
 }
 fn d_data_piece() -> u32 {
-    4096
+    H::DATA_PIECE_BYTES.default
 }
 fn d_max_channels() -> u32 {
     100
@@ -611,6 +627,15 @@ fn d_ping() -> u32 {
 }
 fn d_guests_all() -> u32 {
     200
+}
+fn d_guest_record_session() -> u32 {
+    60
+}
+fn d_guest_record_channel() -> u32 {
+    480
+}
+fn d_guest_record_all() -> u32 {
+    1440
 }
 fn d_person_ttl() -> u32 {
     12 * 3600
@@ -688,10 +713,11 @@ impl Settings {
         if !self.role_switches.keys().all(|r| valid_name(r)) {
             return Err("role_switches: a role's name: 1 to 64 characters".to_owned());
         }
-        within("data_max_bytes", self.data_max_bytes, 1024, 32_768)?;
+        let range = |h: H::Setting, v: u32| within(h.name, v, h.min, h.max);
+        range(H::DATA_MAX_BYTES, self.data_max_bytes)?;
         within("data_per_min", self.data_per_min, 10, 6000)?;
         within("data_timeout_s", self.data_timeout_s, 1, 60)?;
-        within("data_piece_bytes", self.data_piece_bytes, 1024, 16_384)?;
+        range(H::DATA_PIECE_BYTES, self.data_piece_bytes)?;
         within("max_channels", self.max_channels, 1, 2000)?;
         within("resume_s", self.resume_s, 0, 3600)?;
         within("store_forward_s", self.store_forward_s, 0, 300)?;
@@ -702,11 +728,11 @@ impl Settings {
         within("enrol_all_per_minute", self.enrol_all_per_minute, 1, 10_000)?;
         within("frame_budget_mb", self.frame_budget_mb, 8, 4096)?;
         within("sos_merge_s", self.sos_merge_s, 0, 60)?;
+        within("sos_per_min", self.sos_per_min, 1, 600)?;
         within("sos_realert_s", self.sos_realert_s, 0, 3600)?;
         within("sos_restore_h", self.sos_restore_h, 0, 720)?;
         within("talk_silence_s", self.talk_silence_s, 1, 60)?;
         within("talk_first_s", self.talk_first_s, 1, 120)?;
-        let range = |h: H::Setting, v: u32| within(h.name, v, h.min, h.max);
         range(H::JITTER_START_MS, self.jitter_start_ms)?;
         within(
             H::JITTER_MAX_MS.name,
@@ -732,6 +758,24 @@ impl Settings {
         )?;
         within("guests_per_address", self.guests_per_address, 1, 1000)?;
         within("guests_all", self.guests_all, 1, 10_000)?;
+        within(
+            "guest_record_session_min",
+            self.guest_record_session_min,
+            0,
+            1440,
+        )?;
+        within(
+            "guest_record_channel_min",
+            self.guest_record_channel_min,
+            0,
+            100_000,
+        )?;
+        within(
+            "guest_record_all_min",
+            self.guest_record_all_min,
+            0,
+            100_000,
+        )?;
         within("person_ttl_max_s", self.person_ttl_max_s, 60, 30 * 86_400)?;
         within("person_ttl_s", self.person_ttl_s, 60, self.person_ttl_max_s)?;
         within("auth_waiting", self.auth_waiting, 1, 10_000)?;
@@ -1213,10 +1257,19 @@ pub fn fingerprint_text(s: &str) -> Option<String> {
     )
 }
 
-/// Whether a valid channel name: 1–64 characters, no control characters.
+/// Whether a valid name (a channel's, a guest's, a handset's, a person's, a role's): 1–64
+/// characters, no control characters and none [`unseen`].
 pub fn valid_name(n: &str) -> bool {
     let n = n.trim();
-    !n.is_empty() && n.chars().count() <= 64 && !n.chars().any(char::is_control)
+    !n.is_empty() && n.chars().count() <= 64 && !n.chars().any(|c| c.is_control() || unseen(c))
+}
+
+/// Whether `c` turns the text's direction or shows nothing: with one, two names look the
+/// same in a list, or a name reads as another. (The two joiners some languages and emoji
+/// need, U+200C and U+200D, are no such.)
+pub fn unseen(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}')
 }
 
 /// The characters a channel name may not have besides control characters: a name is a
@@ -1228,7 +1281,7 @@ const NOT_IN_CHANNEL_NAMES: [char; 4] = ['/', '+', '#', '\0'];
 /// `#` (they went into MQTT topics as they were; wide run 2026-12-03).
 pub fn channel_name_error(n: &str) -> Option<&'static str> {
     if !valid_name(n) {
-        return Some("a name: 1 to 64 characters, no control characters");
+        return Some("a name: 1 to 64 characters, no control or invisible characters");
     }
     if n.contains(NOT_IN_CHANNEL_NAMES) {
         return Some("a channel's name can't have /, + or #");
@@ -1529,6 +1582,21 @@ mod tests {
                 assert_eq!(s.check().is_ok(), ok, "{name} {v}");
             }
         }
+        // SOS presses told, and guests' talk recorded.
+        assert_eq!(s.sos_per_min, 10);
+        for (name, lo, hi) in [
+            ("sos_per_min", 1, 600),
+            ("guest_record_session_min", 0, 1440),
+            ("guest_record_channel_min", 0, 100_000),
+            ("guest_record_all_min", 0, 100_000),
+        ] {
+            for (v, ok) in [(lo, true), (hi, true), (hi + 1, false)] {
+                let mut given = serde_json::json!({});
+                given[name] = serde_json::json!(v);
+                let s: Settings = serde_json::from_value(given).unwrap();
+                assert_eq!(s.check().is_ok(), ok, "{name} {v}");
+            }
+        }
         // Guests: 10 an address and 200 the site by default, at least one each.
         assert_eq!((s.guests_per_address, s.guests_all), (10, 200));
         let bad = Settings {
@@ -1536,6 +1604,25 @@ mod tests {
             ..Settings::default()
         };
         assert!(bad.check().is_err());
+    }
+
+    /// A name that reads as another isn't one: characters that turn the direction, or show
+    /// nothing. The joiners languages and emoji need are fine.
+    #[test]
+    fn names_have_no_unseen_characters() {
+        for c in [
+            '\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{200B}', '\u{FEFF}',
+        ] {
+            assert!(!valid_name(&format!("Ann{c}Lee")), "{c:?}");
+        }
+        for n in [
+            "Ann Lee",
+            "\u{1F469}\u{200D}\u{1F692}",
+            "\u{645}\u{200C}\u{647}",
+            "\u{5D0}\u{5D1}",
+        ] {
+            assert!(valid_name(n), "{n:?}");
+        }
     }
 
     /// Channel names go into MQTT topics: `/`, `+`, `#` and NUL are refused (a name saved

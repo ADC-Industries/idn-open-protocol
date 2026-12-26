@@ -4,9 +4,27 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { afterEach, test } from 'node:test';
-import { VoiceClient } from '../src/client.js';
+import { PieceJoiner, cutPieces, validId, validTopic } from '../src/appdata.js';
+import { VoiceClient, rejoinDelayMs } from '../src/client.js';
 import { Jitter } from '../src/jitter.js';
-import { BACKOFF_RANDOM, BYE_NEW_CREDENTIAL, BYE_RECONNECT, LIVED_MS, SAMPLES_PER_MS, TALK_INTERRUPTED, backoffMs } from '../src/protocol.js';
+import { Outbox } from '../src/outbox.js';
+import {
+  BACKOFF_RANDOM,
+  BYE_NEW_CREDENTIAL,
+  BYE_RECONNECT,
+  HEADER,
+  LINK_SETTINGS,
+  LIVED_MS,
+  MAX_PACKET,
+  SAMPLES_PER_MS,
+  TALK_INTERRUPTED,
+  Uplink,
+  backoffMs,
+  deadAt,
+  defaultLink,
+  frameMsOf,
+  learnLink,
+} from '../src/protocol.js';
 import { hello, makeServer, tick } from './fake.js';
 
 const RULES = JSON.parse(readFileSync(new URL('../../../core/idn-voice-client/tests/client-rules.json', import.meta.url), 'utf8'));
@@ -151,3 +169,161 @@ for (const c of RULES.joins.cases) {
     });
   });
 }
+
+for (const c of RULES.dead_link.cases) {
+  test(`shared cases: a dead link: ${c.name}`, () => {
+    const start = 50_000;
+    const uplink = new Uplink(start);
+    const pings = [];
+    let heard = start;
+    c.steps.forEach((step, i) => {
+      const [[what, v]] = Object.entries(step);
+      const at = `step ${i}: ${JSON.stringify(step)}`;
+      switch (what) {
+        case 'talk': {
+          const [first, every, count, bytes] = v;
+          for (let n = 0; n < count; n++) uplink.wrote(bytes, start + first + n * every);
+          break;
+        }
+        case 'ping':
+          pings.push(uplink.ping(start + v));
+          break;
+        case 'pong':
+          heard = start + v;
+          uplink.pong(pings.shift(), start + v);
+          break;
+        case 'heard':
+          heard = start + v;
+          break;
+        case 'dead': {
+          const dead = pings.length ? deadAt(pings[0], uplink, heard, c.connect_ms) - start : null;
+          assert.equal(dead, v, at);
+          break;
+        }
+        default:
+          assert.fail(`an unknown step: ${at}`);
+      }
+    });
+  });
+}
+
+test('shared cases: how long and how many commands wait', () => {
+  const o = new Outbox();
+  for (const [t, s] of Object.entries(RULES.commands.holds_s)) assert.equal(o.hold({ t }), s * 1000, t);
+  for (const t of ['join', 'leave']) assert.equal(o.hold({ t }), Infinity, t);
+  assert.equal(o.max, RULES.commands.most);
+});
+
+for (const c of RULES.commands.cases) {
+  test(`shared cases: commands: ${c.name}`, () => {
+    const o = new Outbox({ max: c.most });
+    let conn = 1;
+    let pings = 0;
+    let pongs = 0;
+    let dropped = [];
+    c.steps.forEach((step, i) => {
+      const [[what, v]] = Object.entries(step);
+      const at = `step ${i}: ${JSON.stringify(step)}`;
+      switch (what) {
+        case 'add':
+          dropped.push(...o.add({ t: v[0], id: v[1] }, 0).dropped);
+          break;
+        case 'joins':
+          for (let n = 0; n < v; n++) dropped.push(...o.add({ t: 'join', channel: n }, 0).dropped);
+          break;
+        case 'send':
+          pings++;
+          for (const e of o.toSend(conn)) o.sent(e, conn, pings);
+          break;
+        case 'pong':
+          o.pong(++pongs);
+          break;
+        case 'drop':
+          dropped.push(...o.dropped());
+          conn++;
+          break;
+        case 'waiting':
+          assert.deepEqual(o.entries.filter((e) => e.conn === null && e.msg.t !== 'join').map((e) => e.msg.id), v, at);
+          break;
+        case 'dropped':
+          assert.deepEqual(dropped.map((e) => e.msg.t), v, at);
+          dropped = [];
+          break;
+        default:
+          assert.fail(`an unknown step: ${at}`);
+      }
+    });
+  });
+}
+
+test('shared cases: the wait before joining a channel again', () => {
+  for (const { code, refused, least_ms } of RULES.rejoin_wait.cases) {
+    const at = `${code}, ${refused}`;
+    assert.equal(rejoinDelayMs(refused, code, () => 0), least_ms, at);
+    assert.equal(rejoinDelayMs(refused, code, () => 1), least_ms && least_ms * 2, at);
+  }
+});
+
+for (const c of RULES.sign_in.cases) {
+  test(`shared cases: a sign-in refused: ${c.error}`, async () => {
+    const server = makeServer();
+    const voice = new VoiceClient({
+      url: 'wss://voice.example.com/voice/ws',
+      signIn: { credential: 'idnp1.a.b' },
+      WebSocket: server.WebSocket,
+      audio: null,
+      reconnectDelay: () => 0,
+    });
+    made.push(voice);
+    const online = voice.connect();
+    server.last.open();
+    await tick();
+    server.last.recv(hello());
+    await online;
+    // Back after a drop, and refused.
+    server.last.drop();
+    const ws = await server.next();
+    ws.open();
+    await tick();
+    ws.recv({ t: 'error', what: 'auth', error: c.error, code: c.code });
+    assert.equal(voice.state, browser(c.then) === 'end' ? 'closed' : 'reconnecting');
+  });
+}
+
+test('shared cases: the values of hello.link', () => {
+  const mine = RULES.link_settings.cases.filter((c) => c.only !== 'native');
+  assert.deepEqual(mine.map((c) => c.name).sort(), Object.keys(LINK_SETTINGS).sort());
+  for (const { name, default: d, least, most } of mine) {
+    const given = (v) => learnLink(defaultLink(), { [name]: v })[name];
+    assert.equal(defaultLink()[name], d, name);
+    assert.equal(given(least - 1), least, name);
+    assert.equal(given(least), least, name);
+    assert.equal(given(most), most, name);
+    assert.equal(given(most + 1), most, name);
+    // No number, or not given: as it was.
+    assert.equal(given('x'), d, name);
+    assert.equal(learnLink(defaultLink(), {})[name], d, name);
+  }
+  // (What isn't one of these is kept as sent.)
+  assert.equal(learnLink(defaultLink(), { resume_s: 120 }).resume_s, 120);
+});
+
+test('shared cases: app data', () => {
+  const { topics, ids, cuts, joins } = RULES.data;
+  for (const t of topics.good) assert.ok(validTopic(t), t);
+  for (const t of topics.bad) assert.ok(!validTopic(t), t);
+  for (const id of ids.good) assert.ok(validId(id), id);
+  for (const id of ids.bad) assert.ok(!validId(id), id);
+  for (const { text, size, pieces } of cuts) assert.deepEqual(cutPieces(text, size), pieces, text);
+  for (const { name, pieces, whole } of joins) {
+    const j = new PieceJoiner();
+    assert.deepEqual(pieces.map(([n, i, of, s]) => j.add({ n, i, of, s })), whole, name);
+  }
+});
+
+test('shared cases: numbers', () => {
+  const { packet_max, frame_header, frame_ms } = RULES.numbers;
+  assert.equal(MAX_PACKET, packet_max);
+  assert.equal(HEADER, frame_header);
+  for (const { given, used } of frame_ms) assert.equal(frameMsOf(given), used);
+});

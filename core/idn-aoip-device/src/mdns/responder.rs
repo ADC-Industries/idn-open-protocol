@@ -38,7 +38,6 @@ fn config(ip: Ipv4Addr) -> engine::Config {
         shared_host: false,
         repeats: 2,
         reannounce: None,
-        rescan: Duration::from_secs(5),
         rules: engine::Rules::DEVICE,
         own_groups_only: true,
         refresh_all: false,

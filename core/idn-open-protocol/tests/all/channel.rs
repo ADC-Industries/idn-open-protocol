@@ -46,7 +46,7 @@ impl Handler for App {
             _ => Reply::Unknown,
         }
     }
-    fn file(&self, _: &Peer, id: &str) -> Result<Option<PathBuf>, String> {
+    fn file(&self, _: &Peer, id: &str, _: Option<&str>) -> Result<Option<PathBuf>, String> {
         let f = self.files.lock_ok();
         Ok(f.iter().find(|(i, _)| i == id).map(|(_, p)| p.clone()))
     }
@@ -98,7 +98,7 @@ fn sees_tcp(ch: &Channel, fp: &str) {
 
 #[test]
 fn messages_requests_and_status_between_enrolled_devices() {
-    let site = site("chan-m", Some("hall"));
+    let site = site("chan-m", Some("hall passphrase"));
     let (ea, eb) = (site.member("ma (App)"), site.member("mb (App)"));
     let (aa, ab) = (app(&site, "ma"), app(&site, "mb"));
     let a = Channel::start(ChannelConfig::new(ea.clone()), aa.clone()).unwrap();
@@ -215,7 +215,7 @@ impl FileSink for CutAfter {
 
 #[test]
 fn files_resume_after_an_interruption_and_restart_when_changed() {
-    let site = site("chan-f", Some("hall"));
+    let site = site("chan-f", Some("hall passphrase"));
     let (ea, eb) = (site.member("fa (App)"), site.member("fb (App)"));
     let (aa, ab) = (app(&site, "fa"), app(&site, "fb"));
     let a = Channel::start(ChannelConfig::new(ea.clone()), aa).unwrap();
@@ -302,7 +302,7 @@ fn files_resume_after_an_interruption_and_restart_when_changed() {
 
 #[test]
 fn pushes_are_accepted_or_refused_by_the_receiving_app() {
-    let site = site("chan-p", Some("hall"));
+    let site = site("chan-p", Some("hall passphrase"));
     let (ea, eb) = (site.member("pa (App)"), site.member("pb (App)"));
     let (aa, ab) = (app(&site, "pa"), app(&site, "pb"));
     let a = Channel::start(ChannelConfig::new(ea.clone()), aa.clone()).unwrap();
@@ -348,7 +348,7 @@ fn pushes_are_accepted_or_refused_by_the_receiving_app() {
 
 #[test]
 fn no_channel_without_site_trust_and_revocation_cuts_off() {
-    let site = site("chan-r", Some("hall"));
+    let site = site("chan-r", Some("hall passphrase"));
     // Not enrolled (no passphrase, no approval): no channel.
     let outsider = device(&site.server, &site.dir.join("rx"), "rx (App)", None);
     let e = Channel::start(ChannelConfig::new(outsider), app(&site, "rx"))
@@ -358,7 +358,7 @@ fn no_channel_without_site_trust_and_revocation_cuts_off() {
 
     let (ea, eb) = (site.member("ra (App)"), site.member("rb (App)"));
     let a = Channel::start(ChannelConfig::new(ea.clone()), app(&site, "ra")).unwrap();
-    let _b = Channel::start(ChannelConfig::new(eb.clone()), app(&site, "rb")).unwrap();
+    let b = Channel::start(ChannelConfig::new(eb.clone()), app(&site, "rb")).unwrap();
     sees(&a, &eb.fingerprint());
     let t = Duration::from_secs(3);
     assert_eq!(
@@ -373,12 +373,32 @@ fn no_channel_without_site_trust_and_revocation_cuts_off() {
             .any(|d| d.fingerprint == eb.fingerprint())
     });
     assert!(a.request(&eb.fingerprint(), "test.echo", b"", t).is_err());
+
+    // Let in again: B's channel, never started anew, uses its new certificate, both ways
+    // (it kept the revoked one, refused by everyone). By approval: the revocation ended the
+    // joins by passphrase.
+    site.authority.clear_denied(&eb.fingerprint()).unwrap();
+    site.authority.open_pairing(Duration::from_secs(60));
+    eb.retry_now();
+    let ok = wait_until(Duration::from_secs(30), || {
+        for r in site.authority.pending() {
+            let _ = site.authority.approve(r.id, None);
+        }
+        a.request(&eb.fingerprint(), "test.echo", b"", t).is_ok()
+    });
+    assert!(ok, "A reaches B again: {:?}", eb.state());
+    a.close_connections(&eb.fingerprint());
+    sees(&b, &ea.fingerprint());
+    let ok = wait_until(WAIT, || {
+        b.request(&ea.fingerprint(), "test.echo", b"", t).is_ok()
+    });
+    assert!(ok, "and B reaches A");
 }
 
 #[test]
 fn a_speed_cap_set_while_running_applies() {
     use idn_open_protocol::channel::TroubleResponse;
-    let site = site("chan-c", Some("hall"));
+    let site = site("chan-c", Some("hall passphrase"));
     let (ea, eb) = (site.member("ca (App)"), site.member("cb (App)"));
     let (aa, ab) = (app(&site, "ca"), app(&site, "cb"));
     let a = Channel::start(ChannelConfig::new(ea.clone()), aa).unwrap();
@@ -441,7 +461,7 @@ impl Handler for MainOnly {
 /// that offered it.
 #[test]
 fn a_device_with_two_endpoints() {
-    let site = site("chan-two", Some("hall"));
+    let site = site("chan-two", Some("hall passphrase"));
     let (ea, eb) = (site.member("twa (App)"), site.member("twb (App)"));
     let aa = app(&site, "twa");
     let a = Channel::start(ChannelConfig::new(ea.clone()), aa.clone()).unwrap();
@@ -540,7 +560,7 @@ fn a_device_with_two_endpoints() {
 /// other answers over the same connection.
 #[test]
 fn over_tcp_where_udp_is_blocked() {
-    let site = site("chan-tcp", Some("hall"));
+    let site = site("chan-tcp", Some("hall passphrase"));
     let (ea, eb) = (site.member("ta (App)"), site.member("tb (App)"));
     let (aa, ab) = (app(&site, "ta"), app(&site, "tb"));
     let a = Channel::start(
@@ -664,7 +684,7 @@ fn over_tcp_where_udp_is_blocked() {
 /// connection stays (only a dead one is closed), over QUIC and over TCP.
 #[test]
 fn a_slow_answer_keeps_a_live_connection() {
-    let site = site("chan-slow", Some("hall"));
+    let site = site("chan-slow", Some("hall passphrase"));
     let (ea, eb) = (site.member("sa (App)"), site.member("sb (App)"));
     let b = Channel::start(ChannelConfig::new(eb.clone()), app(&site, "sb")).unwrap();
     let fb = eb.fingerprint();
@@ -741,7 +761,7 @@ impl FileSink for Ending {
 /// when the check takes longer than a stall.
 #[test]
 fn a_file_is_taken_only_once_it_is_kept() {
-    let site = site("chan-kept", Some("hall"));
+    let site = site("chan-kept", Some("hall passphrase"));
     let (ea, eb) = (site.member("ka (App)"), site.member("kb (App)"));
     let ab = app(&site, "kb");
     let stall = Duration::from_secs(2);
@@ -814,7 +834,7 @@ fn a_file_is_taken_only_once_it_is_kept() {
 /// An empty file, fetched and pushed, over QUIC and over TCP: there, empty, and taken.
 #[test]
 fn an_empty_file_arrives_empty() {
-    let site = site("chan-empty", Some("hall"));
+    let site = site("chan-empty", Some("hall passphrase"));
     let (ea, eb) = (site.member("ea (App)"), site.member("eb (App)"));
     let ab = app(&site, "eb");
     let _b = Channel::start(ChannelConfig::new(eb.clone()), ab.clone()).unwrap();
@@ -867,7 +887,7 @@ fn an_empty_file_arrives_empty() {
 /// every `tcp_retry`; QUIC takes over, and a fetch running over TCP meanwhile finishes.
 #[test]
 fn back_to_quic_once_it_answers() {
-    let site = site("chan-back", Some("hall"));
+    let site = site("chan-back", Some("hall passphrase"));
     let (ea, eb) = (site.member("qa (App)"), site.member("qb (App)"));
     let (aa, ab) = (app(&site, "qa"), app(&site, "qb"));
     let a = Channel::start(
@@ -944,7 +964,7 @@ fn back_to_quic_once_it_answers() {
 /// on the one closed ends at once and goes on over the other: the fetch finishes.
 #[test]
 fn over_tcp_both_ways_at_once() {
-    let site = site("chan-tcp2", Some("hall"));
+    let site = site("chan-tcp2", Some("hall passphrase"));
     let (ea, eb) = (site.member("wa (App)"), site.member("wb (App)"));
     let (aa, ab) = (app(&site, "wa"), app(&site, "wb"));
     let tcp = |e| ChannelConfig {
@@ -1021,7 +1041,7 @@ fn over_tcp_both_ways_at_once() {
 /// `tcp = false` (§E.12.8): no TCP listener, not announced, and no TCP fallback.
 #[test]
 fn tcp_off_means_no_listener_and_no_fallback() {
-    let site = site("chan-notcp", Some("hall"));
+    let site = site("chan-notcp", Some("hall passphrase"));
     let (ea, eb) = (site.member("na (App)"), site.member("nb (App)"));
     let a = Channel::start(
         ChannelConfig {

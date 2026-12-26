@@ -195,12 +195,38 @@ impl Looper {
     }
 }
 
+impl PlayState {
+    /// The files failed: said, and nothing more is read until a locate or a play.
+    fn failed(&mut self, e: &io::Error) {
+        self.error = Some(e.to_string());
+        self.ended = true;
+    }
+}
+
+/// The recording in `dir` opened afresh in place of `session`, read through the same edit
+/// list. Refused when its tracks are others than the ones it was loaded with (`order`).
+fn open_again(session: &mut Session, dir: &Path, inputs: usize, order: &[usize]) -> io::Result<()> {
+    let mut new = Session::open_now(dir)?;
+    if new.order(inputs) != order || new.rate != session.rate {
+        return Err(idn_common::err::invalid_data(
+            "the recording has changed: load it again",
+        ));
+    }
+    new.set_plan(session.plan.clone());
+    *session = new;
+    Ok(())
+}
+
 /// The soundcheck's reader: blocks read ahead into `st`'s queue, up to `ahead`; then (or
 /// at the end) it sleeps until the desk takes a block, a transport command comes, or
-/// `stop`. Under a section loop the blocks are the stretcher's, every track on one
+/// `stop`. After an error it has ended: the next locate (a play asks for one) opens the
+/// recording in `dir` again, as files opened before a disk went and came back may fail for
+/// ever. Under a section loop the blocks are the stretcher's, every track on one
 /// timeline; a change to the loop cuts what was read ahead a few blocks on, crossfaded.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_ahead(
     mut session: Session,
+    dir: &Path,
     st: &(Mutex<PlayState>, Condvar),
     stop: &AtomicBool,
     used: &Receiver<Block>,
@@ -228,6 +254,8 @@ pub(super) fn read_ahead(
     let mut looper: Option<Looper> = None;
     // The edit list's change last taken.
     let mut edits = 0;
+    // Its files failed: opened again at the next locate.
+    let mut broken = false;
     // A recording being made: when it was last looked at, and the wait until the next look.
     let mut looked = Instant::now();
     // A place asked for past what is there: the files are taken there when they reach it.
@@ -241,7 +269,7 @@ pub(super) fn read_ahead(
         // The blocks the desk played, freed here (not on its clock thread).
         while used.try_recv().is_ok() {}
         // (Its files looked at with the lock let go: the clock takes it each block.)
-        let look = session.following() && looked.elapsed() >= LOOK_EVERY;
+        let look = session.looking() && looked.elapsed() >= LOOK_EVERY;
         if look {
             session.look();
             looked = Instant::now();
@@ -260,6 +288,9 @@ pub(super) fn read_ahead(
             if !g.following {
                 // Finished: played on to its end as any recording (it waits no more).
                 g.at_end = false;
+            } else if g.ended && !broken {
+                // It grows again after a pause: on from there.
+                g.ended = false;
             }
         }
         if g.edits != edits {
@@ -288,15 +319,21 @@ pub(super) fn read_ahead(
             // (A place past what is there, of a copy still being fetched: waited at,
             // and the files taken there once they reach it.)
             seek_due = (to > session.frames).then_some(to);
-            let r = session.seek(to);
+            let r = if broken {
+                open_again(&mut session, dir, inputs, &order).and_then(|()| session.seek(to))
+            } else {
+                session.seek(to)
+            };
             if let Some(s) = plan {
                 looper
                     .get_or_insert_with(|| Looper::new(tracks, rate))
                     .start(s, to);
             }
             let mut g = lock.lock_ok();
+            broken = r.is_err();
+            g.frames = session.frames;
             if let Err(e) = r {
-                g.error = Some(e.to_string());
+                g.failed(&e);
             }
             // Checked again from the top: another locate, or `stop`, may have come.
             continue;
@@ -344,14 +381,15 @@ pub(super) fn read_ahead(
             }
             let mut g = lock.lock_ok();
             if let Err(e) = r {
-                g.error = Some(e.to_string());
+                broken = true;
+                g.failed(&e);
             }
             continue;
         }
         if g.queue.len() >= ahead || g.ended {
             // Woken by `next` taking a block, `transport` and `Drop`; the timeout only a
             // safety net (and, following, the next look).
-            let wait = if session.following() {
+            let wait = if session.looking() {
                 next_look(looked)
             } else {
                 Duration::from_secs(1)
@@ -382,10 +420,11 @@ pub(super) fn read_ahead(
                     g.queue
                         .push_back((pos, order.iter().copied().zip(lanes).collect()));
                     g.read_at = l.place();
+                    g.error = None;
                 }
                 Err(e) => {
-                    g.error = Some(e.to_string());
-                    g.ended = true;
+                    broken = true;
+                    g.failed(&e);
                 }
             }
             continue;
@@ -394,9 +433,8 @@ pub(super) fn read_ahead(
         if seek_due.take() == Some(at)
             && let Err(e) = session.seek(at)
         {
-            let mut g = lock.lock_ok();
-            g.error = Some(e.to_string());
-            g.ended = true;
+            broken = true;
+            lock.lock_ok().failed(&e);
             continue;
         }
         let mut r = session.read(block, inputs);
@@ -415,6 +453,7 @@ pub(super) fn read_ahead(
                 g.at_end = false;
                 g.queue.push_back((at, b));
                 g.read_at = at + block as u64;
+                g.error = None;
             }
             Ok(None) if g.looped && !wrapped => {
                 // Round to the start, what is read ahead kept: a locate cleared it, the
@@ -438,15 +477,15 @@ pub(super) fn read_ahead(
                         }
                     }
                     Err(e) => {
-                        g.error = Some(e.to_string());
-                        g.ended = true;
+                        broken = true;
+                        g.failed(&e);
                     }
                 }
             }
             Ok(None) => g.ended = true,
             Err(e) => {
-                g.error = Some(e.to_string());
-                g.ended = true;
+                broken = true;
+                g.failed(&e);
             }
         }
     }

@@ -10,7 +10,7 @@ use crate::shq::encode::{EncodeInput, EncodeOptions, encode};
 use crate::shq::{Fourcc, Plane};
 use crate::transport::{tcp, udp};
 use idn_common::sync::LockOk as _;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::{self, Read as _, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod alone;
 mod bundle;
 mod cache;
 mod frames;
@@ -104,6 +105,8 @@ pub struct EncodeCache {
     shq: ShqCache,
     /// Pictures scaled to the sizes receivers asked for.
     scaled: ScaledPictures,
+    /// Those sizes.
+    sizes: Sizes,
     /// A frame's sound as receivers take it, and sound that came as AAC.
     sound: SoundCache,
     /// Receivers on this machine (`machine/1`, §E.26): the rings their pictures and sound
@@ -128,6 +131,11 @@ struct ShqCache {
     /// still while only receivers on this machine watch (§E.26).
     encodes: std::sync::atomic::AtomicU64,
 }
+
+/// The smaller sizes receivers ask an output for, and when each was last asked: a scaled
+/// picture and an encode each, so only so many at once ([`Sizes::given`]).
+#[derive(Default)]
+struct Sizes(Mutex<Vec<((u32, u32), Instant)>>);
 
 /// Pictures scaled for receivers that asked for a size, shared between receivers of the
 /// same size, by frame and size.
@@ -522,7 +530,7 @@ enum Path {
     Link(crate::link::LinkMedia),
     /// QUIC (chapter 2): each frame's messages to the QUIC driver thread.
     Quic {
-        tx: SyncSender<QuicFrame>,
+        tx: QuicQueue,
         failed: Arc<Mutex<Option<String>>>,
         stop: Arc<AtomicBool>,
         /// The driver skipped a picture later ones were based on: the next must be whole
@@ -564,7 +572,7 @@ pub struct ClientShared {
     /// While it takes the multicast stream (§6.4): the quality the stream's pictures are
     /// encoded at, which is what it gets; 0 while it isn't on the stream.
     pub group_quality: std::sync::atomic::AtomicU8,
-    /// Audio messages dropped because this receiver was far behind.
+    /// Blocks of sound dropped because this receiver was far behind.
     pub audio_dropped: std::sync::atomic::AtomicU64,
     /// The receiver's latest `x_idn_stats` report (§E.5).
     pub report: Mutex<Option<crate::ext::ReceiverReport>>,
@@ -620,8 +628,9 @@ pub struct ClientShared {
     /// §E.16.4): a 4:2:0 source need not make 4:2:2 for it.
     takes_420: AtomicBool,
     /// It asked for pictures (`ndi_enabled_streams`), known before its first frame: for
-    /// [`Sender::receivers_needing_422`] only. (`video` is set with its first frame, and
-    /// set sooner it starved a same-machine receiver's ring of samples.)
+    /// [`Sender::receivers_needing_422`] and [`Sender::pictures_taken`] only. (`video` is
+    /// set with its first frame, and set sooner it starved a same-machine receiver's ring
+    /// of samples.)
     asked_video: AtomicBool,
 }
 
@@ -637,7 +646,9 @@ struct ClientSlot {
 /// backlog of 16 frames, over a second of delay. NDI|HX frames aren't dropped one by one
 /// (a gap breaks the picture until the next keyframe): when [`FrameQueue::MAX`] are
 /// waiting, all the queued HX pictures go (their audio stays) and the queue takes HX
-/// again from the next keyframe.
+/// again from the next keyframe. Sound on its own is bounded by its time
+/// ([`FrameQueue::SOUND`]), not by the number of its blocks; behind by as many small
+/// blocks as [`FrameQueue::MAX`], a picture waiting among them goes before any sound does.
 #[derive(Default)]
 struct FrameQueue {
     /// (frames, closed, waiting for an HX keyframe)
@@ -658,6 +669,8 @@ pub struct Sender {
     /// The multicast stream's queue (it drops old pictures like a receiver's, never
     /// audio on its own).
     multicast: Option<Arc<FrameQueue>>,
+    /// The receivers on the multicast stream now: (full pictures, the proxy).
+    mc_demand: Arc<Mutex<(usize, usize)>>,
     /// The encrypted multicast group, if any (§E.17).
     mc_group: Option<Arc<crate::mcast::Group>>,
     /// The hardware encoders, if any (§E.18.3).
@@ -705,6 +718,8 @@ pub struct Sender {
     _on_signal: crate::shutdown::Registration,
     /// The IDN link endpoint, while listening.
     link: Option<crate::link::LinkServer>,
+    /// The name and the encryption it goes on with, once given ([`Sender::set_site`]).
+    site: start::LaterSite,
 }
 
 /// The source's combined tally and its echo. NDI's `ndi_tally_echo` is the OR of every
@@ -727,8 +742,11 @@ pub struct TallyHub {
 }
 
 /// Receiver sessions at once, in all and from one address; more are refused.
-const MAX_SESSIONS: usize = 64;
+pub(crate) const MAX_SESSIONS: usize = 64;
 const MAX_SESSIONS_PER_ADDRESS: usize = 16;
+/// Of them, sessions without credentials on an output that has some to ask for: a quarter of
+/// the places stays for the site's own receivers.
+const MAX_UNPROVEN: usize = MAX_SESSIONS / 4 * 3;
 
 /// How long a new receiver may take to send its first message.
 const FIRST_MESSAGE: Duration = Duration::from_secs(10);
@@ -764,6 +782,23 @@ struct QuicFrame {
     msgs: Vec<(bool, Vec<u8>)>,
     hx_key: Option<bool>,
     regions_whole: Option<bool>,
+    /// How long its sound plays ([`queue::sound_len`]).
+    sound: Duration,
+}
+
+/// The frames on their way to a receiver's QUIC driver: pictures bounded by their number,
+/// sound by its time. (One bound of 8 frames for both: 8 small blocks of sound are 5 ms,
+/// and those past it were lost, uncounted.)
+struct QuicQueue {
+    tx: std::sync::mpsc::Sender<QuicFrame>,
+    waiting: Arc<QuicWaiting>,
+}
+
+/// What waits in a [`QuicQueue`]: pictures, and microseconds of sound.
+#[derive(Default)]
+struct QuicWaiting {
+    pictures: std::sync::atomic::AtomicUsize,
+    sound_us: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(test)]

@@ -110,9 +110,8 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
             .collect()
     };
     let routed = have_routing.then(|| {
-        let heard = sh.heard.lock_ok();
         let mut routed = vec![false; inputs];
-        for r in &routes {
+        for (r, heard) in routes.iter().zip(heard_at(sh, &routes)) {
             let k = r.ch as usize;
             if k >= inputs {
                 continue;
@@ -123,9 +122,7 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
                 || switchers_here.iter().any(|n| n.eq_ignore_ascii_case(&r.tx));
             from_switcher[k] = unlisted || switcher;
             // Sound arrives: its transmitter was heard within the last 200 ms.
-            live[k] = heard
-                .get(&r.tx)
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(200));
+            live[k] = heard.is_some_and(|t| t.elapsed() < Duration::from_millis(200));
             // A source by name not among those listed (only one by name is listed): it
             // may be a switcher's output not listed yet, so it waits, until listed or
             // heard for `UNLISTED_HOLD` (silent for 2 s: counted afresh).
@@ -135,9 +132,7 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
                     .as_ref()
                     .is_some_and(|l| !l.iter().any(|n| n.eq_ignore_ascii_case(&r.tx)));
             if not_listed {
-                let recent = heard
-                    .get(&r.tx)
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                let recent = heard.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                 let since = recent.then(|| {
                     let first = held_since.get(&r.tx).copied();
                     *still_held

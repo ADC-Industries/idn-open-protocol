@@ -31,9 +31,42 @@ impl Broker {
         }
     }
 
+    /// Adds or changes login `name`, and removes every other: the one a program's settings
+    /// name is the only one that gets in.
+    pub fn only_login(&self, name: &str, password: &str) -> io::Result<()> {
+        self.set_user(name, password)?;
+        for old in self.users()? {
+            if old != name {
+                self.remove_user(&old)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a login: its live connections closed, its kept sessions and what waited in
+    /// them forgotten. (Kept, they refused their client ids to the login that took its
+    /// place until they expired.) Whether there was one.
     pub fn remove_user(&self, name: &str) -> io::Result<bool> {
         let gone = self.db_write(|w| w.remove(USERS, name))?.is_some();
         self.log_out(name);
+        let theirs: Vec<String> = {
+            let mut st = self.0.state.lock_ok();
+            let State { live, sessions, .. } = &mut *st;
+            let theirs: Vec<String> = sessions
+                .iter()
+                .filter(|(_, s)| s.user.as_deref() == Some(name))
+                .map(|(c, _)| c.clone())
+                .collect();
+            for c in &theirs {
+                sessions.remove(c);
+                // (Told above; no longer the session's, it changes nothing as it ends.)
+                live.remove(c);
+            }
+            theirs
+        };
+        for c in &theirs {
+            self.save_session(c, false)?;
+        }
         Ok(gone)
     }
 

@@ -48,7 +48,7 @@ use idn_open_protocol::trust::{
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -280,6 +280,9 @@ pub struct Remote {
     /// opened the session for a viewer already gone). Taken after
     /// `starting` when both are held.
     cancelled: Mutex<std::collections::HashSet<String>>,
+    /// Questions to the person at the machine now open: no viewer's input is taken while
+    /// there is one ([`Remote::ask`]).
+    asking: AtomicUsize,
     /// The in-session helper, when one is connected (idn-node.md §N.48.2): it does the capture and
     /// input the service (session 0) can't. `None` means the Node does it directly
     /// (Linux, tests, or before the helper connects).
@@ -306,6 +309,9 @@ struct SessionHandle {
     user: String,
     controlling: bool,
     notify: bool,
+    /// Begun without asking the person at the machine: the way it came, whose site's
+    /// `remote.unattended` allowed it. `None`: they allowed it themselves.
+    unasked: Option<Uplink>,
     /// For a worker session: where the helper's pictures go (the pump's end), and the
     /// capture to re-request when a new helper connects. `None` for a local capture.
     frame_tx: Option<tokio::sync::mpsc::Sender<crate::link::worker::ScreenFrame>>,
@@ -320,6 +326,11 @@ impl SessionHandle {
         self.stop.store(true, Ordering::Relaxed);
         self.frame_tx = None;
         self.params = None;
+    }
+
+    /// Whether it began without asking and the site doesn't allow that any more.
+    fn no_longer_allowed(&self, remote: &Remote) -> bool {
+        self.unasked.as_ref().is_some_and(|w| !w.unattended(remote))
     }
 
     /// Its notice, for the worker.
@@ -378,6 +389,7 @@ impl Remote {
             sessions: Mutex::new(HashMap::new()),
             starting: Mutex::new(std::collections::HashSet::new()),
             cancelled: Mutex::new(std::collections::HashSet::new()),
+            asking: AtomicUsize::new(0),
             worker: Mutex::new(None),
             worker_attaches: AtomicU64::new(0),
             launches: Arc::default(),
@@ -463,10 +475,44 @@ impl Remote {
                 // (and resumed them) or finds them ended.
                 let w = me.worker.lock_ok();
                 if w.is_none() && me.worker_attaches.load(Ordering::Relaxed) == at {
-                    me.stop_all();
+                    me.end_sessions();
                 }
             });
         }
+    }
+
+    /// The capture of worker session `session` ended on `conn`'s helper by itself: the
+    /// session waits [`WORKER_RETURN_WAIT`] for another helper (a desktop switch ends the
+    /// old one's capture before the new one connects), which resumes it, and ends unless
+    /// one connected by then.
+    pub fn capture_ended(
+        self: &Arc<Self>,
+        conn: &Arc<crate::link::worker::WorkerConn>,
+        session: &str,
+    ) {
+        if !self.is_worker(conn) {
+            return;
+        }
+        let Some(stop) = self.sessions.lock_ok().get(session).map(|h| h.stop.clone()) else {
+            return;
+        };
+        let at = self.worker_attaches.load(Ordering::Relaxed);
+        let (me, session) = (Arc::downgrade(self), session.to_owned());
+        crate::link::client::runtime().spawn(async move {
+            tokio::time::sleep(WORKER_RETURN_WAIT).await;
+            let Some(me) = me.upgrade() else {
+                return;
+            };
+            if me.worker_attaches.load(Ordering::Relaxed) == at
+                && let Some(h) = me.sessions.lock_ok().get_mut(&session)
+                && Arc::ptr_eq(&h.stop, &stop)
+            {
+                idn_open_protocol::log::log(&format!(
+                    "remote: session {session} ends: its capture on the desktop ended"
+                ));
+                h.end();
+            }
+        });
     }
 
     /// Whether `conn` is still the worker (not replaced by a newer launch).
@@ -511,7 +557,8 @@ impl Remote {
 
     /// The site's `remote.unattended` (§N.48.3): on, screen sessions start without asking
     /// the person at the machine; off (the default, and whenever the active site changes),
-    /// each is asked for first.
+    /// each is asked for first, and those that began without asking end
+    /// ([`Remote::end_not_allowed`]).
     pub fn set_unattended(&self, on: bool) {
         let was = self.unattended.swap(on, Ordering::Relaxed);
         if was != on {
@@ -524,6 +571,44 @@ impl Remote {
                 }
             ));
         }
+        if was && !on {
+            self.end_not_allowed();
+        }
+    }
+
+    /// Ends the sessions that began without asking the person at the machine once the site
+    /// doesn't allow that any more, each by the way it came: when the pushed setting goes
+    /// off, and at each look at the site's options (a machine on the LAN). Those the person
+    /// allowed go on. (They all went on, for as long as their viewer liked.)
+    pub(crate) fn end_not_allowed(&self) {
+        let ended: Vec<String> = {
+            let mut sessions = self.sessions.lock_ok();
+            let over =
+                |h: &SessionHandle| !h.stop.load(Ordering::Relaxed) && h.no_longer_allowed(self);
+            sessions
+                .iter_mut()
+                .filter(|(_, h)| over(h))
+                .map(|(id, h)| {
+                    h.end();
+                    id.clone()
+                })
+                .collect()
+        };
+        if ended.is_empty() {
+            return;
+        }
+        idn_open_protocol::log::log(&format!(
+            "remote: {} session(s) that began without asking ended: the site's unattended \
+             support is off",
+            ended.len()
+        ));
+        let worker = self.worker();
+        for s in &ended {
+            if let Some(w) = &worker {
+                w.stop_capture(s);
+            }
+            self.release_held(s);
+        }
     }
 
     /// Whether the site's unattended support is on.
@@ -532,8 +617,23 @@ impl Remote {
     }
 
     /// Asks the person at the machine whether `user` may view (or control) its screen:
-    /// `Ok(())` once allowed, else why not.
+    /// `Ok(())` once allowed, else why not. No viewer's input is taken until it is answered,
+    /// and what they hold down is let go. (The question is a window like any other: whoever
+    /// controlled the screen could answer it for the person.)
     async fn ask(&self, session: &str, user: &str, control: bool) -> Result<(), Refusal> {
+        struct Asking<'a>(&'a AtomicUsize);
+        impl Drop for Asking<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.asking.fetch_add(1, Ordering::SeqCst);
+        let _asking = Asking(&self.asking);
+        // (The helper lets go of what is held through it as it shows the question.)
+        let holding: Vec<String> = self.held.lock_ok().keys().cloned().collect();
+        for s in &holding {
+            self.release_held(s);
+        }
         // The Node in the person's own session, no worker: the question shown from here.
         if self.worker().is_none() && self.interactive() {
             idn_open_protocol::log::log(&format!(
@@ -544,7 +644,8 @@ impl Remote {
                     "view the screen"
                 }
             ));
-            return ask_here(user, control).await;
+            let stopped = || self.cancelled.lock_ok().contains(session);
+            return ask_here(user, control, stopped).await;
         }
         // Nobody logged on at the machine (the login screen): nobody to ask.
         #[cfg(windows)]
@@ -730,7 +831,8 @@ impl Remote {
         // Unattended support off: the person at the machine allows it first, and then
         // always sees the notice.
         let mut notify = b.notify;
-        if !via.unattended(self) {
+        let asked = !via.unattended(self);
+        if asked {
             if let Err(why) = self.ask(&session, &user, b.control).await {
                 self.refused(&via, &session, &user, b.control, &why.text);
                 return Err(io::Error::new(io::ErrorKind::ConnectionRefused, why));
@@ -784,7 +886,9 @@ impl Remote {
                     bitrate,
                     pointer,
                 };
-                let size = self.start_local_capture(sp, stop.clone(), want_key.clone(), tx)?;
+                let size = self
+                    .start_local_capture(sp, stop.clone(), want_key.clone(), tx)
+                    .await?;
                 // Captured here, in the person's session: the notice shown from here too.
                 if notify && self.interactive() {
                     self.banners.lock_ok().insert(
@@ -796,16 +900,24 @@ impl Remote {
             }
         };
         let controlling = b.control;
-        // Stopped, or remote support turned off, while the capture opened: it is closed
-        // again. Looked at under the sessions' lock, which turning it off takes to end the
-        // sessions there: this one is either refused here or among those it ends.
+        // Stopped, or remote support turned off (unattended support, when nobody was asked),
+        // while the capture opened: it is closed again. Looked at under the sessions' lock,
+        // which turning it off takes to end the sessions there: this one is either refused
+        // here or among those it ends.
         let refused = {
             let mut sessions = self.sessions.lock_ok();
-            let refused = if stopped_early() {
-                Some(stopped())
-            } else {
-                self.check_enabled().err()
-            };
+            let refused = self
+                .check_enabled()
+                .err()
+                .or_else(|| stopped_early().then(stopped))
+                .or_else(|| {
+                    (!asked && !via.unattended(self)).then(|| {
+                        io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            Code::NotAllowed.why("the site's unattended support was turned off"),
+                        )
+                    })
+                });
             if refused.is_none() {
                 sessions.insert(
                     session.clone(),
@@ -815,6 +927,7 @@ impl Remote {
                         user: user.clone(),
                         controlling,
                         notify,
+                        unasked: (!asked).then(|| via.clone()),
                         frame_tx: frame_tx.take(),
                         params: params.take(),
                     },
@@ -847,19 +960,24 @@ impl Remote {
     }
 
     /// Captures on a local thread (no helper): the pictures go to `tx` as [`crate::link::worker::ScreenFrame`].
-    fn start_local_capture(
+    /// The screen's size once it is open, waited for [`CAPTURE_WAIT`] at most without
+    /// holding the runtime's thread (the link's other work stood still with it).
+    async fn start_local_capture(
         &self,
         params: ScreenParams,
         stop: Arc<AtomicBool>,
         want_key: Arc<AtomicBool>,
         tx: tokio::sync::mpsc::Sender<crate::link::worker::ScreenFrame>,
     ) -> io::Result<(u32, u32)> {
-        let (size_tx, size_rx) = std::sync::mpsc::channel::<(u32, u32)>();
+        let (size_tx, size_rx) = tokio::sync::oneshot::channel::<(u32, u32)>();
         std::thread::Builder::new()
             .name("idn-remote-capture".into())
             .spawn(move || {
                 let mut cap = screen::open(&params);
-                let _ = size_tx.send(cap.size());
+                // (Opened too late: nobody waits for it, closed again.)
+                if size_tx.send(cap.size()).is_err() {
+                    return;
+                }
                 while !stop.load(Ordering::Relaxed) {
                     if want_key.swap(false, Ordering::Relaxed) {
                         cap.want_keyframe();
@@ -882,11 +1000,7 @@ impl Remote {
                     }
                 }
             })?;
-        size_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| {
-                io::Error::other(Code::Timeout.why("the screen capture didn't open in time"))
-            })
+        capture_size(size_rx, CAPTURE_WAIT).await
     }
 
     /// Opens the session's stream (by `via`, the way its start came) and writes each
@@ -971,6 +1085,20 @@ impl Remote {
         }
     }
 
+    /// Refused while the person at the machine is asked something ([`Remote::ask`]).
+    fn not_asking(&self) -> io::Result<()> {
+        if self.asking.load(Ordering::SeqCst) == 0 {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            Code::Busy.why(
+                "the person at the machine is being asked to allow a session: no input is \
+                 taken until they answer",
+            ),
+        ))
+    }
+
     async fn input(&self, payload: &[u8]) -> io::Result<serde_json::Value> {
         self.check_enabled()?;
         let b: InputBody = serde_json::from_slice(payload).map_err(bad_request)?;
@@ -1016,6 +1144,7 @@ impl Remote {
         }
         // The helper injects on the interactive desktop when one is connected; otherwise
         // the Node does (Linux, tests).
+        self.not_asking()?;
         if let Some(worker) = worker {
             let events = serde_json::to_value(&b.events).unwrap_or_default();
             let clip = worker.input(&b.session, &events).await;
@@ -1037,6 +1166,8 @@ impl Remote {
                 Code::NotFound.why("no such screen session"),
             ));
         }
+        // (Under the locks too: a question opened since lets go of what is held under them.)
+        self.not_asking()?;
         let h = held.entry(b.session.clone()).or_default();
         for e in &b.events {
             match inj.inject(e) {
@@ -1132,11 +1263,58 @@ impl Remote {
         via.send("audit.remote", serde_json::to_vec(&v).unwrap_or_default());
     }
 
-    /// Ends every session (on shutdown or a settings reload).
+    /// Ends every session at once: remote support turned off, or another site (or none) the
+    /// machine's. What a viewer held down is let go and the helper's captures stop now, not
+    /// when each session's stream has closed; one still starting ends refused, its question
+    /// taken off the screen.
     pub fn stop_all(&self) {
+        let running: Vec<String> = self.sessions.lock_ok().keys().cloned().collect();
+        self.end_sessions();
+        let starting: Vec<String> = {
+            let starting = self.starting.lock_ok();
+            let mut cancelled = self.cancelled.lock_ok();
+            let new = |s: &&String| cancelled.insert((*s).clone());
+            starting.iter().filter(new).cloned().collect()
+        };
+        let worker = self.worker();
+        for s in &starting {
+            if let Some(w) = &worker {
+                w.cancel_ask(s);
+            }
+        }
+        for s in &running {
+            if let Some(w) = &worker {
+                w.stop_capture(s);
+            }
+            self.release_held(s);
+        }
+    }
+
+    /// Every session told to end ([`SessionHandle::end`]); its stream closes by itself.
+    fn end_sessions(&self) {
         for h in self.sessions.lock_ok().values_mut() {
             h.end();
         }
+    }
+
+    /// A controlling session `id` put among those running, and what is set when it is to end.
+    #[cfg(test)]
+    pub(crate) fn session_for_tests(&self, id: &str) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.sessions.lock_ok().insert(
+            id.into(),
+            SessionHandle {
+                stop: stop.clone(),
+                want_key: Arc::new(AtomicBool::new(false)),
+                user: "op".into(),
+                controlling: true,
+                notify: true,
+                unasked: None,
+                frame_tx: None,
+                params: None,
+            },
+        );
+        stop
     }
 
     /// The sessions now running (for the local API).
@@ -1199,9 +1377,10 @@ pub fn trust_answer(id: &str, status: u8, payload: &[u8]) -> idn_open_protocol::
 }
 
 /// Asks the person at the machine from the Node's own process (it runs in their session):
-/// `Ok(())` once allowed within [`ASK_WAIT`], else why not.
-async fn ask_here(user: &str, control: bool) -> Result<(), Refusal> {
-    let (tx, rx) = tokio::sync::oneshot::channel::<(bool, String)>();
+/// `Ok(())` once allowed within [`ASK_WAIT`], else why not. The question goes off the screen
+/// once `stopped`.
+async fn ask_here(user: &str, control: bool, stopped: impl Fn() -> bool) -> Result<(), Refusal> {
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<(bool, String)>();
     let q = idn_input::ask::Question::ask(
         idn_input::ask::remote_text(user, control),
         ASK_WAIT,
@@ -1210,7 +1389,17 @@ async fn ask_here(user: &str, control: bool) -> Result<(), Refusal> {
         },
     );
     // (The question ends itself at ASK_WAIT; a little longer here, for it to say so.)
-    let r = tokio::time::timeout(ASK_WAIT + Duration::from_secs(5), rx).await;
+    let until = tokio::time::Instant::now() + ASK_WAIT + Duration::from_secs(5);
+    let r = loop {
+        match tokio::time::timeout(Duration::from_millis(200), &mut rx).await {
+            Err(_) if stopped() => {
+                q.close();
+                return Err(Code::Conflict.why("stopped before it started"));
+            }
+            Err(_) if tokio::time::Instant::now() < until => {}
+            r => break r,
+        }
+    };
     match r {
         Ok(Ok((true, _))) => Ok(()),
         Ok(Ok((false, why))) if !why.is_empty() => Err(Code::MachineRefused.why(why)),
@@ -1247,9 +1436,53 @@ fn monitors_json() -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// How long a local capture may take to open.
+const CAPTURE_WAIT: Duration = Duration::from_secs(5);
+
+/// The size a capture's thread says as it opened, waited for `limit` at most.
+async fn capture_size(
+    size: tokio::sync::oneshot::Receiver<(u32, u32)>,
+    limit: Duration,
+) -> io::Result<(u32, u32)> {
+    match tokio::time::timeout(limit, size).await {
+        Ok(Ok(size)) => Ok(size),
+        _ => Err(io::Error::other(
+            Code::Timeout.why("the screen capture didn't open in time"),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While a capture opens, the runtime's one thread goes on with its other work; one that
+    /// doesn't open in time, or whose thread ended, is refused.
+    #[test]
+    fn a_capture_is_waited_for_off_the_runtimes_thread() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // (Sent by a task on the same thread: a wait that held it would never end.)
+            tokio::spawn(async move {
+                let _ = tx.send((1920, 1080));
+            });
+            let size = capture_size(rx, Duration::from_secs(20)).await;
+            assert_eq!(size.unwrap(), (1920, 1080));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let e = capture_size(rx, Duration::from_millis(20))
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("in time"), "{e}");
+            assert!(tx.send((1, 1)).is_err(), "nobody waits any more");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            drop(tx);
+            assert!(capture_size(rx, Duration::from_secs(20)).await.is_err());
+        });
+    }
     use crate::link::worker::{CaptureParams, WorkerConn};
     use idn_open_protocol::trust::MAX_REMOTE_TEXT;
 
@@ -1287,6 +1520,7 @@ mod tests {
                 user: "op".into(),
                 controlling: true,
                 notify: true,
+                unasked: None,
                 frame_tx: Some(tx),
                 params: Some(p),
             },
@@ -1337,6 +1571,7 @@ mod tests {
                 user: "op".into(),
                 controlling: true,
                 notify: true,
+                unasked: None,
                 frame_tx: Some(tx),
                 params: Some(CaptureParams {
                     monitor: None,
@@ -1359,6 +1594,89 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
         node.stop();
+    }
+
+    /// A view-only session presses nothing on this machine, nor through the desktop helper;
+    /// neither does a session that isn't there. One that controls does.
+    #[test]
+    fn a_view_only_session_presses_nothing() {
+        let d = idn_common::testing::TempDir::new("remote-view-only");
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "remote".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let r = Remote::new(node.clone(), true, Arc::new(LogStation::default()));
+        let recording = input::Recording::default();
+        let pressed = recording.events.clone();
+        *r.injector.lock_ok() = Box::new(recording);
+        for (id, controlling) in [("view", false), ("control", true)] {
+            r.sessions.lock_ok().insert(
+                id.into(),
+                SessionHandle {
+                    stop: Arc::new(AtomicBool::new(false)),
+                    want_key: Arc::new(AtomicBool::new(false)),
+                    user: "op".into(),
+                    controlling,
+                    notify: true,
+                    unasked: None,
+                    frame_tx: None,
+                    params: None,
+                },
+            );
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let press = |session: &str| {
+            let b = serde_json::json!({
+                "session": session,
+                "events": [{ "t": "key", "code": "KeyA", "down": true }],
+            });
+            rt.block_on(r.input(b.to_string().as_bytes()))
+        };
+        let refused = |session: &str, why: &str| {
+            let e = press(session).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+            assert!(e.to_string().contains(why), "{e}");
+        };
+        refused("view", "view-only");
+        refused("nobody", "no such screen session");
+        assert!(pressed.lock_ok().is_empty());
+        press("control").unwrap();
+        let key = Event::Key {
+            code: "KeyA".into(),
+            down: true,
+        };
+        assert_eq!(*pressed.lock_ok(), [key]);
+        // With a desktop helper connected: nothing is sent to it.
+        let (worker, mut rx) = WorkerConn::for_tests();
+        assert!(r.attach_worker(worker, false));
+        let _ = WorkerConn::sent(&mut rx);
+        refused("view", "view-only");
+        refused("nobody", "no such screen session");
+        assert!(WorkerConn::sent(&mut rx).is_empty());
+        assert_eq!(pressed.lock_ok().len(), 1);
+        node.stop();
+    }
+
+    /// A picture's record byte for byte (idn-node.md §N.48.1): keyframe flag, timestamp (8,
+    /// LE), length (4, LE), the picture.
+    #[test]
+    fn a_picture_record_is_laid_out_as_specified() {
+        assert_eq!(
+            picture_record(true, 0x0102_0304_0506_0708, b"abc"),
+            [1, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 0, 0, b'a', b'b', b'c']
+        );
+        assert_eq!(
+            picture_record(false, 1, b""),
+            [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
     }
 
     /// A stop that comes while the person at the machine is asked ends the start refused,
@@ -1417,6 +1735,110 @@ mod tests {
         node.stop();
     }
 
+    /// Another site, or none, while the person at the machine is asked and another session
+    /// runs: both end, the question off the screen, the helper told to stop the capture.
+    #[test]
+    fn every_session_ends_at_once_with_the_one_being_asked_for() {
+        let d = idn_common::testing::TempDir::new("remote-stop-all");
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "remote".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let r = Remote::new(node.clone(), true, Arc::new(LogStation::default()));
+        let (w, mut rx) = WorkerConn::for_tests();
+        assert!(r.attach_worker(w, false));
+        let running = r.session_for_tests("s0");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let start = r.handle_request(
+            "remote.screen.start",
+            br#"{"session":"s1","user":"op"}"#,
+            Uplink::Link(node.clone()),
+        );
+        let left = async {
+            // (The question on screen by then.)
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            r.stop_all();
+        };
+        let (started, ()) = rt.block_on(async {
+            tokio::join!(tokio::time::timeout(Duration::from_secs(5), start), left)
+        });
+        let (status, why) = started.expect("the start ended").unwrap();
+        assert_eq!(status, wire::ST_REFUSED);
+        assert!(String::from_utf8_lossy(&why).contains("stopped"));
+        assert!(running.load(Ordering::Relaxed));
+        let ops: Vec<(String, String)> = WorkerConn::sent(&mut rx)
+            .iter()
+            .map(|v| {
+                let of = |k: &str| v[k].as_str().unwrap_or("").to_owned();
+                (of("op"), of("session"))
+            })
+            .collect();
+        let has = |op: &str, s: &str| ops.iter().any(|(o, x)| o == op && x == s);
+        assert!(has("ask_end", "s1") && has("stop", "s0"), "{ops:?}");
+        assert!(!has("start", "s1"), "{ops:?}");
+        node.stop();
+    }
+
+    /// While the person at the machine is asked to allow a session, one that controls the
+    /// screen presses nothing (it could answer for them), and what it held is let go; once
+    /// they answered it controls again.
+    #[test]
+    fn no_input_is_taken_while_the_person_is_asked() {
+        let d = idn_common::testing::TempDir::new("remote-asking-input");
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "remote".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let r = Remote::new(node.clone(), true, Arc::new(LogStation::default()));
+        let recording = input::Recording::default();
+        let pressed = recording.events.clone();
+        *r.injector.lock_ok() = Box::new(recording);
+        let _running = r.session_for_tests("s0");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let press = br#"{"session":"s0","events":[{"t":"key","code":"KeyA","down":true}]}"#;
+        rt.block_on(r.input(press)).unwrap();
+        assert_eq!(pressed.lock_ok().len(), 1);
+        let (w, mut rx) = WorkerConn::for_tests();
+        assert!(r.attach_worker(w.clone(), false));
+        let _ = WorkerConn::sent(&mut rx);
+        rt.block_on(async {
+            let during = async {
+                // (The question on screen by then.)
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let e = r.input(press).await.unwrap_err();
+                assert!(e.to_string().contains("being asked"), "{e}");
+                w.cancel_ask("s1");
+            };
+            let (allowed, ()) = tokio::join!(r.ask("s1", "op", false), during);
+            assert!(allowed.is_err());
+        });
+        let ops: Vec<String> = WorkerConn::sent(&mut rx)
+            .iter()
+            .map(|v| v["op"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(ops, ["ask", "ask_end"], "no input");
+        // What was held is let go of.
+        assert_eq!(pressed.lock_ok().len(), 2);
+        assert!(r.not_asking().is_ok());
+        node.stop();
+    }
+
     /// Remote support turned off while a session's capture opens, with nobody asked (the
     /// site's unattended support on): the session is refused and its capture closed, not
     /// run on.
@@ -1464,6 +1886,44 @@ mod tests {
             .map(|v| v["op"].as_str().unwrap_or("").to_owned())
             .collect();
         assert_eq!(ops, ["start", "stop"], "its capture closed");
+        node.stop();
+    }
+
+    /// The site's unattended support turned off ends the session that began without asking,
+    /// its capture too; one the person at the machine allowed goes on.
+    #[test]
+    fn unattended_support_off_ends_what_began_without_asking() {
+        let d = idn_common::testing::TempDir::new("remote-unattended-off");
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "remote".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let r = Remote::new(node.clone(), true, Arc::new(LogStation::default()));
+        r.set_unattended(true);
+        let (w, mut rx) = WorkerConn::for_tests();
+        assert!(r.attach_worker(w.clone(), false));
+        let allowed = r.session_for_tests("asked");
+        let unasked = r.session_for_tests("unasked");
+        r.sessions.lock_ok().get_mut("unasked").unwrap().unasked = Some(Uplink::Link(node.clone()));
+        r.set_unattended(true);
+        r.end_not_allowed();
+        assert!(!unasked.load(Ordering::Relaxed), "still allowed");
+        r.set_unattended(false);
+        assert!(unasked.load(Ordering::Relaxed));
+        assert!(!allowed.load(Ordering::Relaxed), "the person allowed it");
+        let ops: Vec<(String, String)> = WorkerConn::sent(&mut rx)
+            .iter()
+            .map(|v| {
+                let of = |k: &str| v[k].as_str().unwrap_or("").to_owned();
+                (of("op"), of("session"))
+            })
+            .collect();
+        assert_eq!(ops, [("stop".to_owned(), "unasked".to_owned())]);
         node.stop();
     }
 

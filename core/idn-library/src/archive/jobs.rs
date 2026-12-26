@@ -249,14 +249,15 @@ impl LibraryServer {
         }
     }
 
-    /// The rule's items queued now (none while it is off for both items and recordings):
-    /// their ids.
-    pub fn archive_rule_now(&self) -> Vec<String> {
+    /// The rule's items queued now (none while it is off for both items and recordings, or
+    /// with no archive): their ids. Refused while the library's disk is away.
+    pub fn archive_rule_now(&self) -> Result<Vec<String>, String> {
+        self.may_change()?;
         let Some(set) = self.archive.set.lock_ok().clone() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if set.after_days == 0 && set.recordings_after_days == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let busy = self.busy();
         let now = idn_common::epoch::secs();
@@ -270,15 +271,13 @@ impl LibraryServer {
                 .map(|e| (e.id.clone(), None))
                 .collect()
         };
-        match self.enqueue(ids, false) {
-            Ok(v) => v["queued"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|i| i.as_str().map(str::to_owned))
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        let v = self.enqueue(ids, false)?;
+        Ok(v["queued"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_str().map(str::to_owned))
+            .collect())
     }
 }
 
@@ -294,6 +293,12 @@ pub(super) fn worker(lib: Weak<LibraryServer>, stop: Arc<AtomicBool>) {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };
+        // (The library's disk away: its jobs wait, nothing is put into the empty folder.)
+        if s.away() {
+            drop(s);
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
         s.forget_outage(&set);
         // The store first: while it doesn't answer, everything waits as for a bucket that
         // doesn't (the wait said in the status).
@@ -324,7 +329,8 @@ pub(super) fn worker(lib: Weak<LibraryServer>, stop: Arc<AtomicBool>) {
         };
         if rule_due {
             s.archive.jobs.lock_ok().rule_at = Some(Instant::now());
-            s.archive_rule_now();
+            // (Refused: looked at again at the rule's next turn.)
+            let _ = s.archive_rule_now();
         }
         if tidy_due {
             s.archive.jobs.lock_ok().tidy_at = Some(Instant::now());

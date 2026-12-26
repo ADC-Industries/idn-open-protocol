@@ -18,6 +18,7 @@ pub mod bridge;
 pub mod chat;
 mod copies;
 pub mod direct;
+mod endpoint;
 pub mod files_api;
 pub mod handle;
 pub mod health;

@@ -28,7 +28,7 @@ pub(super) fn capture(mut args: idn_open_protocol::cli::Args) {
     let to: Arc<std::sync::OnceLock<Arc<idn_open_protocol::api::Output>>> = Arc::default();
     let _sound = sound.then(|| desktop_sound(to.clone())).flatten();
     let node = (!no_node)
-        .then(|| idn_open_protocol::node::Node::connect("idn capture").ok())
+        .then(|| idn_open_protocol::cli::node_to_send("idn capture"))
         .flatten();
     let ff = Arc::new(Ffmpeg::probe());
     let p = Publisher::new(PublisherConfig {
@@ -83,7 +83,7 @@ pub(super) fn capture(mut args: idn_open_protocol::cli::Args) {
         probes: Vec::new(),
         pads_said: false,
         held: idn_input::Held::default(),
-        viewers: cap.output().receivers(),
+        viewers: viewers(&cap),
     };
     let mut sound_said = (0u64, 0u64);
     while start.elapsed() < Duration::from_secs(secs) {
@@ -261,7 +261,7 @@ fn list_screens(tsv: bool) {
     for d in idn_ffmpeg::screens::displays() {
         if tsv {
             println!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 d.id,
                 d.name,
                 d.width,
@@ -269,17 +269,23 @@ fn list_screens(tsv: bool) {
                 d.hz.unwrap_or(0),
                 u8::from(d.primary),
                 d.position,
-                d.connector
+                d.connector,
+                d.adapter
             );
         } else {
             println!(
-                "  {:<20} {}{}: {} (screen {}, {})",
+                "  {:<20} {}{}: {} (screen {}, {}{})",
                 d.id,
                 d.name,
                 if d.primary { " (main)" } else { "" },
                 idn_ffmpeg::screens::mode_text(&d),
                 d.position,
-                d.connector
+                d.connector,
+                if d.adapter > 0 {
+                    "; on another graphics adapter: can't be captured"
+                } else {
+                    ""
+                }
             );
         }
     }
@@ -370,7 +376,7 @@ fn take_control(
     };
     eprintln!(
         "keyboard and mouse: the site's receivers may use this screen{}",
-        if consent.unattended_now() {
+        if consent.unattended_now(Instant::now()) {
             " (unattended: without asking)"
         } else {
             ", once the person here allows each"
@@ -390,19 +396,65 @@ struct Remote {
     pads_said: bool,
     /// What viewers hold down here, let go of when one of them goes.
     held: idn_input::Held,
-    viewers: usize,
+    /// Who was connected at the last look, by name.
+    viewers: Vec<String>,
+}
+
+/// How long one look for control events waits: an event ends it at once, so only a probe
+/// waiting for the next picture needs short ones (every look was: 200 a second, idle or
+/// not). The rest, a viewer that went and the capture's end, is seen within a tenth of a
+/// second.
+fn control_wait(probes: usize) -> Duration {
+    Duration::from_millis(if probes > 0 { 5 } else { 100 })
+}
+
+/// Every receiver connected now, by the name its control messages carry (the ones with no
+/// health report yet, NDI's, too).
+fn viewers(cap: &Capture) -> Vec<String> {
+    let l = cap.output().listeners();
+    l.into_iter().map(|l| l.name).collect()
+}
+
+/// Whether anyone in `was` isn't in `here` any more (two of one name are two).
+fn someone_left(was: &[String], here: &[String]) -> bool {
+    let mut others: Vec<&String> = here.iter().collect();
+    was.iter()
+        .any(|w| match others.iter().position(|h| *h == w) {
+            Some(i) => {
+                others.swap_remove(i);
+                false
+            }
+            None => true,
+        })
 }
 
 impl Remote {
+    /// The viewers connected at this look (`here`). One gone since the last (its connection
+    /// dropped, it crashed), also when another came in its place meanwhile: the answers for
+    /// those gone are forgotten (asked again if they come back), and the events that let go
+    /// of what was held are returned. (Told by their count, one swapped for another between
+    /// two looks left the keys held and the answer standing.)
+    fn viewers_now(&mut self, here: Vec<String>, consent: &mut Consent) -> Vec<idn_input::Event> {
+        let left = someone_left(&self.viewers, &here);
+        let release = if left {
+            consent.keep_only(&here);
+            self.held.release()
+        } else {
+            Vec::new()
+        };
+        self.viewers = here;
+        release
+    }
+
     /// The receivers' control events since the last look, onto this screen (those the
     /// person here allowed), probes answered, and what a viewer that went held let go.
     fn relay(&mut self, cap: &Capture, ctl: &mut Controlling, consent: &mut Consent) {
         let (inj, map, (used, refused)) = ctl;
         // Each event as it comes (it used to wait up to 10 ms for the next look).
-        let (got, r) = cap.output().wait_control(Duration::from_millis(5));
+        let (got, r) = cap.output().wait_control(control_wait(self.probes.len()));
         let events: Vec<idn_open_protocol::remote::Control> = got
             .into_iter()
-            .filter(|m| consent.allows(&m.receiver))
+            .filter(|m| consent.allows(&m.receiver, Instant::now()))
             .flat_map(|m| m.events)
             .collect();
         for e in &events {
@@ -455,26 +507,9 @@ impl Remote {
             }
             *used += 1;
         }
-        // A viewer gone (its connection dropped, it crashed): what was held let go,
-        // and the answers for those gone forgotten (asked again if they come back).
-        let now_viewers = cap.output().receivers();
-        if now_viewers < self.viewers {
-            if !self.held.is_empty() {
-                for e in self.held.release() {
-                    let _ = inj.inject(&e);
-                }
-            }
-            // (Every receiver still here, by the name its control messages carry:
-            // the ones with no health report yet, NDI's, too.)
-            let here: Vec<String> = cap
-                .output()
-                .listeners()
-                .into_iter()
-                .map(|l| l.name)
-                .collect();
-            consent.keep_only(&here);
+        for e in self.viewers_now(viewers(cap), consent) {
+            let _ = inj.inject(&e);
         }
-        self.viewers = now_viewers;
     }
 }
 
@@ -536,21 +571,42 @@ fn once_a_second(
 /// once a receiver while it stays connected, its control left out until they allow it;
 /// with the site's unattended setting on for this machine, nobody is asked.
 struct Consent {
-    /// Ask the IDN Node for the site's setting (not with `--no-node`).
-    node: bool,
+    /// Puts the question for a receiver on the screen.
+    ask: Ask,
+    /// Reads the site's unattended setting from the IDN Node (`None` with `--no-node`: off).
+    setting: Option<Box<dyn Fn() -> bool>>,
     /// The site's unattended setting and when it was read: read again when older than
     /// [`UNATTENDED_FRESH`] (turned off, it holds no longer than that; a receiver's many
     /// input events cost one Node request at most that often).
     unattended: Option<(Instant, bool)>,
     answers: std::collections::HashMap<String, Asked>,
-    tx: std::sync::mpsc::Sender<(String, bool, String)>,
-    rx: std::sync::mpsc::Receiver<(String, bool, String)>,
+    tx: std::sync::mpsc::Sender<Answered>,
+    rx: std::sync::mpsc::Receiver<Answered>,
+}
+
+/// The person's answer: the receiver, whether allowed, and why not.
+type Answered = (String, bool, String);
+/// Asks the person here about a receiver, the answer sent to the sender given; what is
+/// returned takes the question off the screen.
+type Ask = Box<dyn Fn(&str, std::sync::mpsc::Sender<Answered>) -> Box<dyn FnOnce()>>;
+
+/// [`Ask`] on this machine's screen.
+fn ask_on_screen(receiver: &str, tx: std::sync::mpsc::Sender<Answered>) -> Box<dyn FnOnce()> {
+    let r = receiver.to_owned();
+    let q = idn_input::ask::Question::ask(
+        idn_input::ask::control_text(receiver),
+        idn_input::ask::ASK_WAIT,
+        move |allow, why| {
+            let _ = tx.send((r, allow, why));
+        },
+    );
+    Box::new(move || q.close())
 }
 
 /// A receiver's answer.
 enum Asked {
-    /// The question on the screen.
-    Waiting(idn_input::ask::Question),
+    /// The question on the screen, and what takes it off.
+    Waiting(Box<dyn FnOnce()>),
     Allowed,
     /// Refused then: not asked again for [`REASK_AFTER`].
     Refused(Instant),
@@ -564,10 +620,17 @@ const UNATTENDED_FRESH: Duration = Duration::from_secs(2);
 const MAX_WAITING: usize = 2;
 
 impl Consent {
+    /// Asking on this machine's screen; `node`: the site's setting read from the IDN Node.
     fn new(node: bool) -> Consent {
+        let setting = node.then(|| Box::new(unattended_here) as Box<dyn Fn() -> bool>);
+        Consent::with(Box::new(ask_on_screen), setting)
+    }
+
+    fn with(ask: Ask, setting: Option<Box<dyn Fn() -> bool>>) -> Consent {
         let (tx, rx) = std::sync::mpsc::channel();
         Consent {
-            node,
+            ask,
+            setting,
             unattended: None,
             answers: Default::default(),
             tx,
@@ -575,10 +638,10 @@ impl Consent {
         }
     }
 
-    /// Whether `receiver`'s control is used now. The first time, the person here is asked
+    /// Whether `receiver`'s control is used at `now`. The first time, the person here is asked
     /// (the site's setting read again first); until they allow it, it is left out.
-    fn allows(&mut self, receiver: &str) -> bool {
-        if self.unattended_now() {
+    fn allows(&mut self, receiver: &str, now: Instant) -> bool {
+        if self.unattended_now(now) {
             return true;
         }
         while let Ok((r, allow, why)) = self.rx.try_recv() {
@@ -594,13 +657,15 @@ impl Consent {
                         format!(" ({why})")
                     }
                 );
-                self.answers.insert(r, Asked::Refused(Instant::now()));
+                self.answers.insert(r, Asked::Refused(now));
             }
         }
         match self.answers.get(receiver) {
             Some(Asked::Allowed) => return true,
             Some(Asked::Waiting(_)) => return false,
-            Some(Asked::Refused(at)) if at.elapsed() < REASK_AFTER => return false,
+            Some(Asked::Refused(at)) if now.saturating_duration_since(*at) < REASK_AFTER => {
+                return false;
+            }
             _ => {}
         }
         let waiting = self
@@ -611,15 +676,9 @@ impl Consent {
         if waiting >= MAX_WAITING {
             return false;
         }
-        let (tx, r) = (self.tx.clone(), receiver.to_owned());
-        let q = idn_input::ask::Question::ask(
-            idn_input::ask::control_text(receiver),
-            idn_input::ask::ASK_WAIT,
-            move |allow, why| {
-                let _ = tx.send((r, allow, why));
-            },
-        );
-        self.answers.insert(receiver.to_owned(), Asked::Waiting(q));
+        let close = (self.ask)(receiver, self.tx.clone());
+        self.answers
+            .insert(receiver.to_owned(), Asked::Waiting(close));
         false
     }
 
@@ -632,17 +691,17 @@ impl Consent {
 }
 
 impl Consent {
-    /// The site's unattended setting now (read again when older than
+    /// The site's unattended setting at `now` (read again when older than
     /// [`UNATTENDED_FRESH`]); off without a Node.
-    fn unattended_now(&mut self) -> bool {
-        if !self.node {
+    fn unattended_now(&mut self, now: Instant) -> bool {
+        let Some(setting) = &self.setting else {
             return false;
-        }
+        };
         match self.unattended {
-            Some((at, on)) if at.elapsed() < UNATTENDED_FRESH => on,
+            Some((at, on)) if now.saturating_duration_since(at) < UNATTENDED_FRESH => on,
             _ => {
-                let on = unattended_here();
-                self.unattended = Some((Instant::now(), on));
+                let on = setting();
+                self.unattended = Some((now, on));
                 on
             }
         }
@@ -652,8 +711,8 @@ impl Consent {
     /// runs no `Drop`).
     fn close_questions(&mut self) {
         for (_, a) in self.answers.drain() {
-            if let Asked::Waiting(q) = a {
-                q.close();
+            if let Asked::Waiting(close) = a {
+                close();
             }
         }
     }
@@ -733,4 +792,187 @@ fn sound_losses(_: &()) -> (u64, u64) {
 fn desktop_sound(_: Arc<std::sync::OnceLock<Arc<idn_open_protocol::api::Output>>>) -> Option<()> {
     eprintln!("idn capture: no sound with the screen: this idn-codec was built without it");
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::mpsc::Sender;
+
+    /// Whom each question is about and where its answer goes.
+    type Questions = Vec<(String, Sender<Answered>)>;
+
+    /// The questions put on a screen that isn't there: whom each is about and where its
+    /// answer goes, and how many were taken off.
+    #[derive(Clone, Default)]
+    struct Screen {
+        asked: Rc<RefCell<Questions>>,
+        closed: Rc<Cell<usize>>,
+    }
+
+    impl Screen {
+        /// A consent rule that asks here, with `setting` as the site's unattended setting.
+        fn consent(&self, setting: Option<Box<dyn Fn() -> bool>>) -> Consent {
+            let screen = self.clone();
+            let ask = move |receiver: &str, tx: Sender<Answered>| {
+                screen.asked.borrow_mut().push((receiver.to_owned(), tx));
+                let closed = screen.closed.clone();
+                Box::new(move || closed.set(closed.get() + 1)) as Box<dyn FnOnce()>
+            };
+            Consent::with(Box::new(ask), setting)
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.borrow().iter().map(|(r, _)| r.clone()).collect()
+        }
+
+        /// The person answers question `k`.
+        fn answer(&self, k: usize, allow: bool) {
+            let (r, tx) = self.asked.borrow()[k].clone();
+            tx.send((r, allow, String::new())).unwrap();
+        }
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    /// A receiver's keyboard and mouse are left out until the person here says yes; the
+    /// yes holds while it stays connected, for it alone, and is asked for again after.
+    #[test]
+    fn control_waits_for_a_yes() {
+        let screen = Screen::default();
+        let mut c = screen.consent(None);
+        let now = Instant::now();
+        assert!(!c.allows("A", now));
+        // While the question is open, however long: left out, and not asked twice.
+        assert!(!c.allows("A", now + Duration::from_secs(3600)));
+        assert_eq!(screen.asked(), ["A"]);
+        screen.answer(0, true);
+        assert!(c.allows("A", now));
+        assert!(c.allows("A", now + Duration::from_secs(3600)));
+        // Another's yes is not this one's.
+        assert!(!c.allows("B", now));
+        assert_eq!(screen.asked(), ["A", "B"]);
+        c.keep_only(&names(&["A", "B"]));
+        assert!(c.allows("A", now));
+        // Gone and back: asked again.
+        c.keep_only(&names(&["B"]));
+        assert!(!c.allows("A", now));
+        assert_eq!(screen.asked(), ["A", "B", "A"]);
+    }
+
+    /// A no holds for a minute, then the person is asked again.
+    #[test]
+    fn a_no_holds_for_a_minute() {
+        let screen = Screen::default();
+        let mut c = screen.consent(None);
+        let now = Instant::now();
+        assert!(!c.allows("A", now));
+        screen.answer(0, false);
+        assert!(!c.allows("A", now));
+        assert!(!c.allows("A", now + Duration::from_millis(59_999)));
+        assert_eq!(screen.asked(), ["A"]);
+        assert!(!c.allows("A", now + Duration::from_secs(60)));
+        assert_eq!(screen.asked(), ["A", "A"]);
+        screen.answer(1, true);
+        assert!(c.allows("A", now + Duration::from_secs(61)));
+    }
+
+    /// At most two questions at once; a third receiver waits its turn, and the ones still
+    /// open are taken off when capture ends.
+    #[test]
+    fn two_questions_at_once() {
+        let screen = Screen::default();
+        let mut c = screen.consent(None);
+        let now = Instant::now();
+        for r in ["A", "B", "C"] {
+            assert!(!c.allows(r, now));
+        }
+        assert_eq!(screen.asked(), ["A", "B"]);
+        screen.answer(0, false);
+        assert!(!c.allows("C", now));
+        assert_eq!(screen.asked(), ["A", "B", "C"]);
+        assert_eq!(screen.closed.get(), 0);
+        drop(c);
+        assert_eq!(screen.closed.get(), 2);
+    }
+
+    /// With the site's unattended setting on nobody is asked; turned off, that holds within
+    /// two seconds.
+    #[test]
+    fn unattended_asks_nobody() {
+        let screen = Screen::default();
+        let on = Rc::new(Cell::new(true));
+        let reads = Rc::new(Cell::new(0));
+        let (o, n) = (on.clone(), reads.clone());
+        let setting = move || {
+            n.set(n.get() + 1);
+            o.get()
+        };
+        let mut c = screen.consent(Some(Box::new(setting)));
+        let now = Instant::now();
+        assert!(c.allows("A", now));
+        assert!(c.allows("A", now + Duration::from_millis(1999)));
+        // (Many events, one question to the Node.)
+        assert_eq!(reads.get(), 1);
+        on.set(false);
+        assert!(!c.allows("A", now + Duration::from_secs(2)));
+        assert_eq!(reads.get(), 2);
+        assert_eq!(screen.asked(), ["A"]);
+    }
+
+    /// One viewer swapped for another between two looks: what was held is let go and the
+    /// one gone is asked for again, though as many are connected as before.
+    #[test]
+    fn a_viewer_swapped_for_another_is_one_gone() {
+        let screen = Screen::default();
+        let mut c = screen.consent(None);
+        let now = Instant::now();
+        let mut remote = Remote {
+            probes: Vec::new(),
+            pads_said: false,
+            held: idn_input::Held::default(),
+            viewers: names(&["A"]),
+        };
+        assert!(!c.allows("A", now));
+        screen.answer(0, true);
+        assert!(c.allows("A", now));
+        let key = |down| idn_input::Event::Key {
+            code: "ControlLeft".into(),
+            down,
+        };
+        remote.held.note(&key(true));
+        // The same one, and one more: nothing let go.
+        assert!(remote.viewers_now(names(&["A"]), &mut c).is_empty());
+        assert!(remote.viewers_now(names(&["B", "A"]), &mut c).is_empty());
+        assert!(remote.viewers_now(names(&["A"]), &mut c).len() == 1);
+        assert!(c.allows("A", now), "it is still here");
+
+        remote.held.note(&key(true));
+        assert_eq!(remote.viewers_now(names(&["B"]), &mut c), [key(false)]);
+        assert!(remote.held.is_empty());
+        assert!(!c.allows("A", now), "asked again");
+        assert_eq!(screen.asked(), ["A", "A"]);
+    }
+
+    /// Short looks only while a probe waits for its picture.
+    #[test]
+    fn looks_for_control_are_short_only_for_a_probe() {
+        assert_eq!(control_wait(1), Duration::from_millis(5));
+        assert_eq!(control_wait(0), Duration::from_millis(100));
+    }
+
+    /// Two viewers of one name are two: one of them gone is seen.
+    #[test]
+    fn viewers_of_one_name_are_counted() {
+        let left = |was: &[&str], here: &[&str]| someone_left(&names(was), &names(here));
+        assert!(left(&["A", "A"], &["A"]));
+        assert!(left(&["A", "A"], &["A", "B"]));
+        assert!(!left(&["A", "B"], &["B", "A", "A"]));
+        assert!(!left(&[], &["A"]));
+        assert!(!left(&[], &[]));
+    }
 }

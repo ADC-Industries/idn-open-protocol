@@ -55,6 +55,7 @@ pub fn code(e: &Error) -> i32 {
         Error::UnknownChannel(_) => IDN_IEM_UNKNOWN_CHANNEL,
         Error::Timeout => IDN_IEM_TIMEOUT,
         Error::Desk(_) => IDN_IEM_DESK,
+        Error::Output(_) | Error::Microphone(_) => IDN_IEM_IO,
         Error::Closed => IDN_IEM_CLOSED,
     }
 }
@@ -484,7 +485,10 @@ pub unsafe extern "C" fn idn_iem_set_transport(h: *const IdnIemReceiver, transpo
 }
 
 /// Plays the mix on a sound card (`device` null: the default) with the library's own
-/// audio output (built with the `play` feature; else `IDN_IEM_UNSUPPORTED`).
+/// audio output (built with the `play` feature; else `IDN_IEM_UNSUPPORTED`). An output
+/// that doesn't start, or is lost while it plays, is said with its reason: an `error`
+/// event with `"error": "output"`, and the status's `error`. Lost, start it again (not
+/// from inside the event callback).
 ///
 /// # Safety
 /// `h` valid; `device` null or NUL-terminated.
@@ -508,7 +512,10 @@ pub unsafe extern "C" fn idn_iem_play_start(
                     *h.player.lock_ok() = Some(p);
                     IDN_IEM_OK
                 }
-                Err(_) => IDN_IEM_IO,
+                Err(e) => {
+                    h.rx.set_output_error(Some(e));
+                    IDN_IEM_IO
+                }
             }
         }
         #[cfg(not(feature = "play"))]
@@ -755,6 +762,8 @@ pub extern "C" fn idn_iem_version() -> *const c_char {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     /// The C header kept by hand beside this file (`HEADER`): the error codes it defines
     /// (`#define NAME VALUE`) and the functions it declares (`PREFIX…(` outside comments).
     fn header_items(header: &str, prefix: &str) -> (Vec<(String, String)>, Vec<String>) {
@@ -831,5 +840,153 @@ mod tests {
         assert!(!consts.is_empty() && !exported.is_empty());
         assert_eq!(defines, consts, "the error codes: idn_iem.h vs ffi.rs");
         assert_eq!(declared, exported, "the functions: idn_iem.h vs ffi.rs");
+    }
+
+    /// A function's parameters as (name, Rust type), and its result's type.
+    type Signature = (Vec<(String, String)>, String);
+
+    /// A C type as this file writes it.
+    fn rust_type(c: &str) -> String {
+        let c = c.trim();
+        let (pointer, c) = match (c.strip_suffix('*'), c.strip_prefix("const ")) {
+            (Some(_), Some(c)) => ("*const ", c.trim_end_matches('*')),
+            (Some(c), None) => ("*mut ", c),
+            (None, _) => ("", c),
+        };
+        let t = match (pointer, c.trim()) {
+            ("", "void") => "",
+            (_, "void") => "c_void",
+            (_, "char") => "c_char",
+            (_, "float") => "f32",
+            (_, "size_t") => "usize",
+            (_, "uint8_t") => "u8",
+            (_, "uint16_t") => "u16",
+            (_, "int32_t") => "i32",
+            (_, "uint32_t") => "u32",
+            (_, "IdnIemEventCallback") => "Option<extern \"C\" fn(*mut c_void, *const c_char)>",
+            (_, t) => t,
+        };
+        format!("{pointer}{t}")
+    }
+
+    /// The header's functions, by name.
+    fn header_signatures(header: &str) -> BTreeMap<String, Signature> {
+        // Without the comments and the preprocessor's lines.
+        let mut code = String::new();
+        let mut rest = header;
+        while let Some((before, after)) = rest.split_once("/*") {
+            code.push_str(before);
+            rest = after.split_once("*/").unwrap().1;
+        }
+        code.push_str(rest);
+        let code: Vec<&str> = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect();
+        code.join(" ")
+            .split(';')
+            .filter_map(|d| {
+                let (head, params) = d.split_once('(')?;
+                let at = head.find("idn_iem_")?;
+                let (result, name) = head.split_at(at);
+                let params = params
+                    .trim_end()
+                    .strip_suffix(')')
+                    .unwrap()
+                    .split(',')
+                    .filter(|p| p.trim() != "void")
+                    .map(|p| {
+                        let p = p.trim();
+                        let name = p.rfind([' ', '*']).unwrap() + 1;
+                        (p[name..].to_owned(), rust_type(&p[..name]))
+                    })
+                    .collect();
+                Some((name.trim().to_owned(), (params, rust_type(result))))
+            })
+            .collect()
+    }
+
+    /// `s` up to the bracket that closes the one before it, and what follows.
+    fn to_closing(s: &str) -> (&str, &str) {
+        let mut depth = 1;
+        for (at, c) in s.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return (&s[..at], &s[at + 1..]);
+            }
+        }
+        panic!("no closing bracket: {s:.60}");
+    }
+
+    /// This file's exported functions, by name.
+    fn rust_signatures(rust: &str) -> BTreeMap<String, Signature> {
+        let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut all = BTreeMap::new();
+        for d in rust.split("extern \"C\" fn ").skip(1) {
+            let Some((name, rest)) = d.split_once('(') else {
+                continue;
+            };
+            if !name.starts_with("idn_iem_") {
+                continue;
+            }
+            let (params, after) = to_closing(rest);
+            // (A callback's type has commas of its own: a parameter starts at a name and
+            // a colon.)
+            let mut list: Vec<(String, String)> = Vec::new();
+            for p in params.split(',').map(one_line).filter(|p| !p.is_empty()) {
+                match p.split_once(": ") {
+                    Some((n, t)) => list.push((n.to_owned(), t.to_owned())),
+                    None => {
+                        let last = &mut list.last_mut().unwrap().1;
+                        last.push_str(", ");
+                        last.push_str(&p);
+                    }
+                }
+            }
+            let result = one_line(after.split('{').next().unwrap());
+            let result = result.trim_start_matches("->").trim().to_owned();
+            all.insert(name.to_owned(), (list, result));
+        }
+        // The channel setters: (the handle, the channel, the value of the type named).
+        for d in rust.split("setter!(").skip(1) {
+            let mut words = d.split(',').map(str::trim);
+            let (Some(name), Some(value)) = (words.next(), words.next()) else {
+                continue;
+            };
+            if !name.starts_with("idn_iem_") {
+                continue;
+            }
+            let params = [("h", "*const IdnIemReceiver"), ("ch", "u16"), ("v", value)]
+                .map(|(n, t)| (n.to_owned(), t.to_owned()));
+            all.insert(name.to_owned(), (params.to_vec(), "i32".to_owned()));
+        }
+        all
+    }
+
+    /// The header declares each function with this file's parameters, in their order, and
+    /// its result. (An app built with two of them the other way round builds without a
+    /// word, and passes the wrong values.)
+    #[test]
+    fn the_c_header_has_the_exports_parameters() {
+        let mut header = header_signatures(include_str!("../include/idn_iem.h"));
+        let rust = rust_signatures(include_str!("ffi.rs"));
+        assert!(rust.len() > 20, "{}", rust.len());
+        // The channel setters' value has a name of its own in the header.
+        for (params, _) in header.values_mut() {
+            if params.len() == 3 && params[1].0 == "ch" {
+                params[2].0 = "v".to_owned();
+            }
+        }
+        assert_eq!(
+            header.keys().collect::<Vec<_>>(),
+            rust.keys().collect::<Vec<_>>()
+        );
+        for (name, of_header) in &header {
+            assert_eq!(of_header, &rust[name], "{name}: idn_iem.h vs ffi.rs");
+        }
     }
 }

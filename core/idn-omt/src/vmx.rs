@@ -80,7 +80,13 @@ impl Vmx {
         color_space: i32,
         fps: u32,
     ) -> Option<Vmx> {
-        if width < 16 || height < 16 || !width.is_multiple_of(2) || width > 8192 || height > 8192 {
+        const MAX_SIDE: usize = idn_open_protocol::shq::Limits::MAX_SIDE as usize;
+        if width < 16
+            || height < 16
+            || !width.is_multiple_of(2)
+            || width > MAX_SIDE
+            || height > MAX_SIDE
+        {
             return None;
         }
         // SAFETY: a plain size and enums; null is checked below.

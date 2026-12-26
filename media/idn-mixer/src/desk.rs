@@ -7,7 +7,7 @@ use idn_plugin_host::protocol::ChainAudio;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod dsp;
 mod settings_of;
@@ -144,6 +144,12 @@ const fn gain_target(j: usize) -> usize {
 pub trait Inserts: Send + Sync {
     /// Sends block `seq` of these chains.
     fn submit(&self, seq: u64, chains: &[ChainAudio]);
+    /// [`submit`](Self::submit), its results waited for `within` this long from now (`None`:
+    /// no time is kept): what isn't done by then is left out of the answer.
+    fn submit_within(&self, seq: u64, chains: &[ChainAudio], within: Option<Duration>) {
+        let _ = within;
+        self.submit(seq, chains);
+    }
     /// Block `seq`'s results, waiting up to `wait` for them.
     fn take(&self, seq: u64, wait: Duration) -> Option<Vec<ChainAudio>>;
     /// A block's results, done with, handed back to be filled again (the clock thread
@@ -183,6 +189,32 @@ impl PluginAsk {
         };
         (fetched, self.host)
     }
+
+    /// [`PluginAsk::wait`], given up soon after `stop` says so, and at once when the host
+    /// has stopped.
+    pub fn wait_unless(mut self, stop: impl Fn() -> bool) -> (Fetched, Arc<dyn Inserts>) {
+        const LOOK_EVERY: Duration = Duration::from_millis(200);
+        let end = Instant::now() + self.wait;
+        while end.saturating_duration_since(Instant::now()) > LOOK_EVERY && !stop() {
+            let asked = Instant::now();
+            let results = self.host.take(self.seq, LOOK_EVERY);
+            // (Nothing before its time was up: nothing will come.)
+            if results.is_some() || asked.elapsed() < LOOK_EVERY {
+                let fetched = Fetched {
+                    host: host_key(&self.host),
+                    seq: self.seq,
+                    results,
+                };
+                return (fetched, self.host);
+            }
+        }
+        self.wait = if stop() {
+            Duration::ZERO
+        } else {
+            end.saturating_duration_since(Instant::now())
+        };
+        self.wait()
+    }
 }
 
 /// A block's plugin results waited for with the desk let go ([`PluginAsk::wait`]): the
@@ -194,6 +226,13 @@ pub struct Fetched {
     seq: u64,
     /// What came back in time (none: the block goes on dry, as before).
     results: Option<Vec<ChainAudio>>,
+}
+
+impl Fetched {
+    /// Whether the host answered at all.
+    pub fn came(&self) -> bool {
+        self.results.is_some()
+    }
 }
 
 /// What a settings change needs that can be made with the desk let go:
@@ -223,10 +262,7 @@ impl Prepared {
         fx: Vec<usize>,
     ) -> Prepared {
         Prepared {
-            denoise: denoise
-                .into_iter()
-                .map(|i| (i, idn_dsp::denoise::RateDenoiser::new(hz)))
-                .collect(),
+            denoise: denoise.into_iter().map(|i| (i, denoiser(i, hz))).collect(),
             fx: fx
                 .into_iter()
                 .filter_map(|k| {
@@ -313,13 +349,28 @@ fn plugin_wait(block: usize, hz: u32) -> Duration {
     Duration::from_micros((block as u64 * 1_000_000 / u64::from(hz) / 4).min(500))
 }
 
+/// How long from now the results of a block sent now are waited for, the next block due at
+/// `next_due`: until then and [`plugin_wait`], less a little for the way back.
+fn results_within(next_due: Instant, block: usize, hz: u32) -> Duration {
+    let left = next_due.saturating_duration_since(Instant::now());
+    let all = left + plugin_wait(block, hz);
+    all - (all / 4).min(Duration::from_micros(200))
+}
+
 /// A channel coming on fades its input in over this many samples (10 ms at `hz`).
 fn channel_fade(hz: u32) -> u32 {
     hz / 100
 }
 
-/// A channel's strip as it starts: filters set from its settings, everything else
-/// silent.
+/// Channel `i`'s noise suppression (from 0): the network's 10 ms frames of the channels
+/// begin at places spread over that time, the two sides of a pair at the same one. (All
+/// began together, and one block did the work of all of them.)
+fn denoiser(i: usize, hz: u32) -> idn_dsp::denoise::RateDenoiser {
+    // (Each pair's place far from the ones before it, however many there are.)
+    let place = (i / 2) * 297 % idn_dsp::denoise::FRAME;
+    idn_dsp::denoise::RateDenoiser::placed(hz, place)
+}
+
 /// Samples a channel waits, silent, when its noise suppression comes in: what the
 /// suppressor still holds from before (its whole delay at the desk's rate: a bug run,
 /// at 44.1 and 96 kHz that is more than the network's 30 ms) and a frame more. One
@@ -328,6 +379,8 @@ fn denoise_wait(hz: u32) -> usize {
     idn_dsp::denoise::latency(hz) + idn_dsp::denoise::FRAME * hz as usize / 48_000
 }
 
+/// A channel's strip as it starts: filters set from its settings, everything else
+/// silent.
 fn fresh_strip(c: &Channel, hz: u32) -> Strip {
     // (The suppression's dry line only for a channel that has it on: made with the
     // settings when it goes on, `set_normalised_with`.)
@@ -570,6 +623,8 @@ struct Delay {
     /// The ring's length as the delay has grown it (a power of two, at most `buf.len()`;
     /// 0 before its first block): samples further back are never read.
     cap: usize,
+    /// How far back the ring may hold sound: further back it is known to be silent.
+    used: usize,
     /// The length now, and the one being faded from (with the samples of fade left).
     len: usize,
     from: usize,
@@ -584,6 +639,7 @@ impl Delay {
             buf: Vec::new(),
             pos: 0,
             cap: 0,
+            used: 0,
             len: 0,
             from: 0,
             fade: 0,
@@ -629,6 +685,7 @@ impl Delay {
         }
         self.buf = buf;
         self.pos = 0;
+        self.used = keep;
     }
 
     /// As a new delay line (silent, its first block next), its ring kept: a strip waking
@@ -653,6 +710,16 @@ impl Delay {
             self.grow(need);
         }
         let mask = self.buf.len() - 1;
+        self.used = (self.used + x.len()).min(self.buf.len());
+        if self.len == 0 && self.fade == 0 && x.len() <= self.buf.len() {
+            // No delay and no fade (most lines, most of the time): the sound stays as it
+            // is, and is only kept, in one piece or two.
+            let (a, b) = x.split_at(x.len().min(self.buf.len() - self.pos));
+            self.buf[self.pos..self.pos + a.len()].copy_from_slice(a);
+            self.buf[..b.len()].copy_from_slice(b);
+            self.pos = (self.pos + x.len()) & mask;
+            return;
+        }
         let fade_len = self.fade_len();
         for v in x {
             self.buf[self.pos] = *v;
@@ -685,13 +752,16 @@ impl Delay {
             }
             self.buf = buf;
             self.pos = 0;
+            self.used = old;
         } else {
-            // Room made ready: all but the last `old` samples silenced, from the oldest
-            // (at `pos`, the next to be written over).
+            // Room made ready: what lies further back than the last `old` samples silenced,
+            // where it isn't yet. (The whole ring was, of every channel in one block, when a
+            // plugin with a long delay came.)
             let mask = n - 1;
-            for k in 0..n - old {
-                self.buf[(self.pos + k) & mask] = 0.0;
+            for back in old + 1..=self.used {
+                self.buf[(self.pos + n - back) & mask] = 0.0;
             }
+            self.used = self.used.min(old);
         }
         self.cap = cap;
     }
@@ -929,6 +999,8 @@ impl Desk {
                 post_ins_buf: Vec::new(),
                 pre_ins_spare: Vec::new(),
                 outgoing: Vec::new(),
+                sent_n: 0,
+                next_due: None,
                 sent: false,
                 expect: Vec::new(),
             },
@@ -970,6 +1042,7 @@ impl Desk {
             },
             patching: Patching {
                 routed: vec![true; inputs],
+                played: Vec::new(),
                 live: vec![true; inputs],
                 settings_gen: 1,
                 patch: (0, Vec::new()),
@@ -1069,8 +1142,11 @@ impl Desk {
 
     /// What the switcher has on air (its inputs' labels), for audio follows video
     /// (§M.12); `None` while it isn't heard from: following channels then stay up.
-    pub fn set_on_air(&mut self, on_air: Option<std::collections::BTreeSet<String>>) {
-        self.patching.on_air = on_air;
+    pub fn set_on_air(
+        &mut self,
+        on_air: Option<std::collections::BTreeSet<String>>,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        std::mem::replace(&mut self.patching.on_air, on_air)
     }
 
     /// Desk inputs and outputs.
@@ -1099,6 +1175,11 @@ impl Desk {
         }
         self.metering.analyze = ch;
         changed
+    }
+
+    /// The channel (from 0) the EQ analyzer listens to now.
+    pub fn analyzed(&self) -> Option<usize> {
+        self.metering.analyze
     }
 
     /// The analyzer channel's last [`SCOPE`] samples, oldest first.
@@ -1188,7 +1269,21 @@ impl Desk {
         self.patching.routed.resize(self.inputs, false);
     }
 
-    /// Whether channel `i` (from 0) is in use: its input is routed (or, for a linked pair,
+    /// Which desk inputs (from 0) a recording is played in place of now (none: no
+    /// soundcheck). (With nothing routed to them their channels stayed parked: the
+    /// soundcheck ran and nothing was heard.)
+    pub fn set_played(&mut self, inputs: &[usize]) {
+        let mut played = vec![false; if inputs.is_empty() { 0 } else { self.inputs }];
+        for &i in inputs {
+            if let Some(p) = played.get_mut(i) {
+                *p = true;
+            }
+        }
+        self.patching.played = played;
+    }
+
+    /// Whether channel `i` (from 0) is in use: its input is routed or a recording is played
+    /// in its place (or, for a linked pair,
     /// either side's) and it isn't hidden. A parked channel isn't processed and sends
     /// nothing anywhere; its settings stay.
     pub fn active(&self, i: usize) -> bool {
@@ -1197,9 +1292,11 @@ impl Desk {
             s.channels
                 .get(c)
                 .map(|ch| ch.source.unwrap_or(c + 1))
-                .and_then(|src| self.patching.routed.get(src.wrapping_sub(1)))
-                .copied()
-                .unwrap_or(false)
+                .map(|src| src.wrapping_sub(1))
+                .is_some_and(|k| {
+                    let of = |v: &[bool]| v.get(k).copied().unwrap_or(false);
+                    of(&self.patching.routed) || of(&self.patching.played)
+                })
         };
         let l = s.lead_of(i);
         if s.channels[l].shown == Some(false) {
@@ -1306,7 +1403,7 @@ impl Desk {
             // Its noise suppression made here, not on the clock thread (at
             // 44.1 and 96 kHz it makes two resamplers); mostly made already.
             if c.denoise && st.denoise.is_none() {
-                st.denoise = Some(idn_dsp::denoise::RateDenoiser::new(hz));
+                st.denoise = Some(denoiser(i, hz));
                 // Its delay at this rate measured here too, once (the clock thread's
                 // first ask measured it there, with a converter made for it).
                 let _ = denoise_wait(hz);
@@ -1458,6 +1555,12 @@ impl Desk {
         }
     }
 
+    /// When the block after this one is due, as the desk's clock runs (`None`: no clock runs
+    /// it, as in an export): how long this one's plugin results are waited for.
+    pub fn next_due(&mut self, at: Option<Instant>) {
+        self.inserts.next_due = at;
+    }
+
     /// What the next block waits for from the plugin host, if anything (the last block's
     /// results): waited for by the clock thread with the desk let go ([`PluginAsk::wait`]),
     /// then handed to [`Desk::process_fetched`].
@@ -1472,6 +1575,27 @@ impl Desk {
             seq: self.inserts.seq.checked_sub(1)?,
             wait: plugin_wait(self.block, self.hz),
         })
+    }
+
+    /// The number the next block has with the plugin host.
+    #[cfg(test)]
+    pub(crate) fn next_block(&self) -> u64 {
+        self.inserts.seq
+    }
+
+    /// The first chain of the last block sent that has no result in `fetched`, waited for
+    /// ([`PluginAsk::wait`]): its strip would go on without its plugins for that block.
+    pub fn unanswered(&self, fetched: &Fetched) -> Option<u32> {
+        let came = |id: u32| {
+            let mut all = fetched.results.iter().flatten();
+            all.any(|r| r.chain == id && r.frames as usize == self.block)
+        };
+        let x = &self.inserts;
+        let sent = x.outgoing.get(..x.sent_n).unwrap_or_default();
+        // (Not one taken off the desk since.)
+        sent.iter()
+            .map(|c| c.chain)
+            .find(|id| x.chains.contains_key(id) && !came(*id))
     }
 
     /// The host [`PluginAsk::wait`] waited on, handed back under the desk's lock: kept

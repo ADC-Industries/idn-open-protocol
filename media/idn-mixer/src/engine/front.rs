@@ -4,8 +4,90 @@
 //! §M.11), `plugins_scan` answers with the list, and the desk's own pages.
 
 use super::*;
-use idn_web::engine::{Engine, Refusal};
+use idn_common::code::Code;
+use idn_web::engine::{Engine, Refusal, StateText};
 use idn_web::{Request, Response, Who};
+
+impl Console {
+    /// Whether `text`, a command's error, says that a saved file can't be read.
+    fn says_unread(&self, text: &str) -> bool {
+        let unread = self.shared.unread.lock_ok();
+        unread.values().any(|why| text.contains(why.as_str()))
+    }
+
+    /// `e`, why a command or a read was refused, with its status and code: a saved file
+    /// that can't be read 503 `busy`; nothing such 404 `not_found`; the same work under way
+    /// 409 `busy`; right, but not as things are now 409 `conflict`; else 400.
+    fn refusal(&self, cmd: &str, e: String) -> Refusal {
+        // (An edit list's step on a stale `rev`, §M.37: the client reads the list again. A
+        // change refused while an export runs, §M.33.)
+        if cmd == "edit" && e.starts_with("stale (") || e.ends_with(render::BUSY) {
+            return Refusal::new("409 Conflict", e);
+        }
+        if self.says_unread(&e) {
+            return Refusal::coded("503 Service Unavailable", Code::Busy.why(e));
+        }
+        match said(&e) {
+            Some(Code::NotFound) => Refusal::coded("404 Not Found", Code::NotFound.why(e)),
+            Some(c) => Refusal::coded("409 Conflict", c.why(e)),
+            None => e.into(),
+        }
+    }
+}
+
+/// What the desk's own texts say: nothing such, busy, or not as things are now.
+fn said(e: &str) -> Option<Code> {
+    const NOTHING_SUCH: &[&str] = &[
+        "no such channel",
+        "no such bus",
+        "no such mute group",
+        "no such DCA",
+        "no such preset",
+        "no such snapshot",
+        "no such plugin",
+        "no such export",
+        "no recording \"",
+        "no recording here",
+        "no list of that name",
+        "no peaks: ",
+        "no marker ",
+        "no track ",
+        "no endpoint ",
+        "no starter ",
+        "no receiver ",
+        "no transmitter on input ",
+        "no IEM mix ",
+        "no IEM session ",
+    ];
+    const NOT_NOW: &[&str] = &[
+        render::EDIT_BUSY,
+        render::RECORDING,
+        render::NO_RECORDING,
+        state::ANALYZER_TAKEN,
+        player::BUSY_PLAYER,
+        edit::NONE_OPEN,
+        "already recording",
+        "already playing",
+        "not recording",
+        "not while it records",
+        "no soundcheck loaded",
+        "no recording is loaded",
+        "no tracks loaded",
+        "no export is under way",
+        "nothing to undo",
+        "nothing to redo",
+    ];
+    let starts = |l: &[&str]| l.iter().any(|t| e.starts_with(t));
+    if e.starts_with("busy: ") {
+        Some(Code::Busy)
+    } else if starts(NOT_NOW) {
+        Some(Code::Conflict)
+    } else if starts(NOTHING_SUCH) || e.contains(" has no edit list ") {
+        Some(Code::NotFound)
+    } else {
+        None
+    }
+}
 
 impl Engine for Console {
     fn change_header(&self) -> &'static str {
@@ -33,6 +115,31 @@ impl Engine for Console {
         Console::state_for(self, who)
     }
 
+    /// The whole desk's state made once for every client that asks within a tick with
+    /// nothing changed since (each built all of it for itself); the desk's clock in it is
+    /// always the one now, for what is placed by it.
+    fn state_text(&self, who: &Who) -> StateText {
+        const CLOCK: &str = "samples_run";
+        if scoped::limited(who) {
+            return StateText::of(self.state_for(who), &[]);
+        }
+        let asked = self.version();
+        // (Held while it is made: who asks meanwhile waits for it, not making another.)
+        let mut kept = self.shared.state_text.lock_ok();
+        if let Some((version, at, st)) = &*kept
+            && *version >= asked
+            && at.elapsed() < idn_web::events::TICK
+        {
+            let now = self.shared.behind.samples_run();
+            return st.clone().with(CLOCK, json!(now));
+        }
+        // (The version read before the state: it holds every change up to it.)
+        let (version, at) = (self.version(), Instant::now());
+        let st = StateText::of(self.state(), &[CLOCK]);
+        *kept = Some((version, at, st.clone()));
+        st
+    }
+
     fn schema(&self) -> Value {
         typed::schema()
     }
@@ -47,6 +154,13 @@ impl Engine for Console {
     }
 
     fn run_for(&self, who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal> {
+        // Locked (§M.11): nothing changes but the lock (and a musician's own IEM mix,
+        // §M.26).
+        if self.locked() && !works_locked(cmd) {
+            self.audit
+                .record(who, cmd, body, Some("the desk is locked"));
+            return Err(Refusal::new("423 Locked", "the desk is locked"));
+        }
         // Plugins looked for again: the list answered (§M.6).
         // (Written in the audit as every other command: it was answered before the
         // record.)
@@ -58,29 +172,10 @@ impl Engine for Console {
                 .map(|l| json!({ "plugins": l }))
                 .map_err(|e| Refusal::new("503 Service Unavailable", e));
         }
-        // Locked (§M.11): nothing changes but the lock (and a musician's own IEM mix,
-        // §M.26).
-        if self.locked() && !works_locked(cmd) {
-            self.audit
-                .record(who, cmd, body, Some("the desk is locked"));
-            return Err(Refusal::new("423 Locked", "the desk is locked"));
-        }
-        // (`iem_mix_add`, `endpoint_add` answer with the new one's id; `latency_test`
-        // with its measurement. An edit list's step on a stale `rev` is a conflict, §M.37:
-        // the client reads the list again. So is a change refused while an export runs,
-        // §M.33.)
-        self.command_answer_as(who, cmd, body).map_err(|e| {
-            if cmd == "edit" && e.starts_with("stale (")
-                || e.ends_with(render::BUSY)
-                || e == render::EDIT_BUSY
-                || e == render::RECORDING
-                || e == render::NO_RECORDING
-            {
-                Refusal::new("409 Conflict", e)
-            } else {
-                e.into()
-            }
-        })
+        // (With the command's answer: `iem_mix_add`, `endpoint_add` and `render` the new
+        // one's id, `latency_test` its measurement.)
+        self.command_answer_as(who, cmd, body)
+            .map_err(|e| self.refusal(cmd, e))
     }
 
     /// The typed failure events (§M.27): not to a bus's or an IEM mix's token (they are
@@ -174,9 +269,17 @@ impl Engine for Console {
                 Response::json(Value::Array(this.failure_events().newest(n)).to_string())
                     .with("Cache-Control", "no-store")
             }
-            // The IEM flow as a phone needs it (§M.26, idn-iem.md §I.2).
+            // The IEM flow as a phone needs it (§M.26, idn-iem.md §I.2); with `?client=`, the
+            // keys of that phone's session too.
             ("GET", "/api/v1/iem") => {
-                Response::json(this.iem_description().to_string()).with("Cache-Control", "no-store")
+                let d = match r.param("client") {
+                    Some(c) => this.iem_join(who, c),
+                    None => Ok(this.iem_description()),
+                };
+                match d {
+                    Ok(d) => Response::json(d.to_string()).with("Cache-Control", "no-store"),
+                    Err(e) => Response::json_err("403 Forbidden", &e),
+                }
             }
             // The control limits: ranges, steps, defaults, units, choices (spec §M.5).
             ("GET", "/api/v1/controls") => Response::json(this.controls_for(who).to_string()),
@@ -199,7 +302,7 @@ impl Engine for Console {
                 match r.param("channel").and_then(|n| n.parse::<usize>().ok()) {
                     Some(n) => match this.spectrum(n) {
                         Ok(s) => Response::json(s.to_string()).with("Cache-Control", "no-store"),
-                        Err(e) => Response::json_err("400 Bad Request", &e),
+                        Err(e) => refused(this.refusal("spectrum", e)),
                     },
                     None => Response::json_err("400 Bad Request", "channel: from 1"),
                 }
@@ -252,8 +355,7 @@ impl Engine for Console {
                 Ok((rec, track, level, from, to, edit)) => {
                     match this.peaks(&rec, track, level, from, to, edit.as_deref()) {
                         Ok(v) => Response::json(v.to_string()).with("Cache-Control", "no-store"),
-                        Err(e) => Response::json_err("404 Not Found", &e)
-                            .with("Cache-Control", "no-store"),
+                        Err(e) => refused(this.refusal("peaks", e)),
                     }
                 }
                 Err(e) => Response::json_err("400 Bad Request", &e),
@@ -277,6 +379,11 @@ impl Engine for Console {
             _ => return None,
         })
     }
+}
+
+/// A read refused.
+fn refused(r: Refusal) -> Response {
+    Response::json_refused(r.status, r.code, &r.why).with("Cache-Control", "no-store")
 }
 
 /// `GET /api/v1/peaks`'s query: `recording`, `track` (its channel number), and `level`,

@@ -21,6 +21,9 @@ pub(super) fn safe_name(n: &str) -> bool {
 /// the newest this many; as many of one machine's while an earlier one is handed over.
 const HELD: usize = 1000;
 
+/// Alerts of one machine whose ids are remembered: over the 200 a Node may send again.
+const IDS: usize = 400;
+
 /// A machine's alert as its Node passed it on (idn-site-manager.md §SM.7.1), with the typed
 /// event it carries (idn-node.md §N.41).
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +90,92 @@ struct Handing {
     /// The machines with an alert being handed over now, each with those that came
     /// meanwhile: whoever hands that one over goes on with them, so they stay in order.
     behind: BTreeMap<String, VecDeque<MachineAlert>>,
+    /// The ids of each machine's last alerts, oldest first.
+    ids: BTreeMap<String, VecDeque<String>>,
+    /// Where the ids are kept over a restart ([`IDS_FILE`]), and the lines added to it since
+    /// it was last written whole.
+    kept: Option<(PathBuf, usize)>,
+}
+
+/// The file of the ids taken, a line `FINGERPRINT ID` each, oldest first: a Node whose
+/// connection ended with the Site Manager's stop sends its last alerts again to the one that
+/// starts, which took them twice.
+const IDS_FILE: &str = "alert-ids";
+
+/// Lines added to [`IDS_FILE`] before it is written whole again, with the ids still held.
+const IDS_ADDED: usize = 4000;
+
+/// `id` put last among a machine's `ids`, which keep the newest [`IDS`].
+fn keep_id(ids: &mut VecDeque<String>, id: &str) {
+    if ids.len() >= IDS {
+        ids.pop_front();
+    }
+    ids.push_back(id.to_owned());
+}
+
+impl Handing {
+    /// The ids held, written whole to their file.
+    fn write_ids(&mut self) {
+        let Some((path, added)) = &mut self.kept else {
+            return;
+        };
+        let mut all = String::new();
+        for (fingerprint, ids) in &self.ids {
+            for id in ids {
+                all.push_str(&format!("{fingerprint} {id}\n"));
+            }
+        }
+        if let Err(e) = idn_common::fsutil::write(&*path, all.as_bytes()) {
+            idn_open_protocol::log::log(&format!(
+                "trust: the alerts taken can't be kept ({}): {e}",
+                path.display()
+            ));
+        }
+        *added = 0;
+    }
+
+    /// The machine's `id` added to the file. (One that can't be a line's word is held
+    /// while this runs only.)
+    fn keep(&mut self, fingerprint: &str, id: &str) {
+        let Some((path, added)) = &mut self.kept else {
+            return;
+        };
+        if !safe_name(fingerprint) || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return;
+        }
+        if *added >= IDS_ADDED {
+            return self.write_ids();
+        }
+        *added += 1;
+        let line = format!("{fingerprint} {id}\n");
+        let done = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&*path)
+            .and_then(|mut f| io::Write::write_all(&mut f, line.as_bytes()));
+        if let Err(e) = done {
+            idn_open_protocol::log::log(&format!(
+                "trust: an alert taken can't be kept ({}): {e}",
+                path.display()
+            ));
+        }
+    }
+}
+
+/// The id a Node gave its alert `m`, by which one sent again is known.
+fn id_of(m: &Element) -> Option<&str> {
+    m.attr("id").filter(|i| !i.is_empty() && i.len() <= 64)
+}
+
+/// `a` given to the application's `taker`: a panic there loses that alert alone. (The
+/// machine stayed "being handed over", and none of its alerts came through again.)
+fn hand(taker: &Taker, a: MachineAlert) {
+    let fingerprint = a.fingerprint.clone();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| taker(a))).is_err() {
+        idn_open_protocol::log::log(&format!(
+            "trust: taking an alert of {fingerprint} panicked: that alert is lost"
+        ));
+    }
 }
 
 /// `a` put last in `q`, which keeps the newest [`HELD`].
@@ -98,6 +187,51 @@ fn keep_newest(q: &mut VecDeque<MachineAlert>, a: MachineAlert) {
 }
 
 impl Alerts {
+    /// With the ids taken before, kept in the folder `dir` ([`IDS_FILE`]): an alert sent
+    /// again over a restart is known too.
+    pub(super) fn kept_in(dir: &std::path::Path) -> Alerts {
+        let path = dir.join(IDS_FILE);
+        let mut st = Handing::default();
+        if let Ok(all) = std::fs::read_to_string(&path) {
+            // (A line cut short by a stop is no id anybody sends.)
+            for (fingerprint, id) in all.lines().filter_map(|l| l.split_once(' ')) {
+                keep_id(st.ids.entry(fingerprint.to_owned()).or_default(), id);
+            }
+        }
+        st.kept = Some((path, 0));
+        // (Grown since it was last written whole: begun again with what is held.)
+        if !st.ids.is_empty() {
+            st.write_ids();
+        }
+        Alerts(Mutex::new(st))
+    }
+
+    /// Whether the alert `m` of the machine `fingerprint` was taken already: a Node sends
+    /// the last ones again when its connection was lost, not knowing whether they arrived.
+    pub(super) fn known(&self, fingerprint: &str, m: &Element) -> bool {
+        id_of(m).is_some_and(|id| {
+            self.0
+                .lock_ok()
+                .ids
+                .get(fingerprint)
+                .is_some_and(|ids| ids.iter().any(|i| i == id))
+        })
+    }
+
+    /// The machine `fingerprint`'s alert `m`, told once however often it is sent.
+    pub(super) fn take(&self, fingerprint: &str, m: &Element) {
+        if let Some(id) = id_of(m) {
+            let mut st = self.0.lock_ok();
+            let ids = st.ids.entry(fingerprint.to_owned()).or_default();
+            if ids.iter().any(|i| i == id) {
+                return;
+            }
+            keep_id(ids, id);
+            st.keep(fingerprint, id);
+        }
+        self.tell(MachineAlert::read(fingerprint, m));
+    }
+
     pub(super) fn tell(&self, a: MachineAlert) {
         let taker = {
             let mut guard = self.0.lock_ok();
@@ -112,7 +246,7 @@ impl Alerts {
             taker
         };
         let fingerprint = a.fingerprint.clone();
-        taker(a);
+        hand(&taker, a);
         self.hand_over_behind(&taker, &fingerprint);
     }
 
@@ -129,7 +263,7 @@ impl Alerts {
         };
         let machines: BTreeSet<String> = held.iter().map(|a| a.fingerprint.clone()).collect();
         for a in held {
-            taker(a);
+            hand(&taker, a);
         }
         for fingerprint in &machines {
             self.hand_over_behind(&taker, fingerprint);
@@ -139,7 +273,7 @@ impl Alerts {
     /// What came of the machine meanwhile given to `taker`, until there is no more.
     fn hand_over_behind(&self, taker: &Taker, fingerprint: &str) {
         while let Some(a) = self.next_behind(fingerprint) {
-            taker(a);
+            hand(taker, a);
         }
     }
 
@@ -155,6 +289,11 @@ impl Alerts {
     }
 }
 
+/// Whether a file of a reports folder is one still being written, not a report.
+pub(super) fn being_written(name: &str) -> bool {
+    name.ends_with(".tmp")
+}
+
 /// Keeps a Node's crash report under `reports/<device>/` once (the newest 500 a device).
 pub(super) fn keep_report(dir: &std::path::Path, fingerprint: &str, m: &Element) -> io::Result<()> {
     let name = m.attr("name").unwrap_or("");
@@ -167,8 +306,15 @@ pub(super) fn keep_report(dir: &std::path::Path, fingerprint: &str, m: &Element)
     if path.exists() {
         return Ok(());
     }
-    std::fs::write(&path, m.text.as_bytes())?;
-    let mut all: Vec<_> = std::fs::read_dir(&d)?.flatten().map(|e| e.path()).collect();
+    // (Whole or not at all: a report cut short by a full disk was taken for the kept one
+    // when the Node sent it again.)
+    idn_common::fsutil::remove_stale_temps(&d, idn_common::fsutil::stale_temp_age());
+    idn_common::fsutil::write(&path, m.text.as_bytes())?;
+    let mut all: Vec<_> = std::fs::read_dir(&d)?
+        .flatten()
+        .filter(|e| !being_written(&e.file_name().to_string_lossy()))
+        .map(|e| e.path())
+        .collect();
     all.sort();
     let extra = all.len().saturating_sub(500);
     for p in all.into_iter().take(extra) {

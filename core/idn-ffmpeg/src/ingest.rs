@@ -1,6 +1,6 @@
 //! Live streams in (roadmap R.12): contribution encoders over SRT or
 //! RIST, IP cameras over RTSP, RTMP (pulled from a server, or as a server that OBS or a
-//! phone pushes to: `rtmp://0.0.0.0:1935/live/KEY`), HLS (`.m3u8`, paced by its own
+//! phone pushes to: `rtmp://0.0.0.0:1935/live/KEY`, whose app and key are checked), HLS (`.m3u8`, paced by its own
 //! times: it comes a segment at a time), MPEG-TS over UDP — whatever the system's FFmpeg
 //! opens — each as an IDN source. Pictures go out as they arrive (the stream is the
 //! clock); H.264/HEVC without B-frames is passed on as it is to IDN inputs that take it
@@ -8,12 +8,20 @@
 //! is announced from the start and stays while the stream comes and goes: the ingest
 //! reconnects (or, as an SRT listener, waits for the encoder again) by itself.
 //!
+//! The sound is sent at 48 kHz (another rate is converted), as stereo unless
+//! [`IngestConfig::channels`] asks for more: mono goes to both sides, and surround (5.1, 7.1)
+//! is mixed down to two channels. Asked for more than two, up to [`MAX_CHANNELS`], it is the
+//! stream's own channels, in its order (5.1: left, right, centre, bass, the two at the
+//! back), nothing mixed: as many as it has, or the first ones where it has more. A receiver
+//! that plays only channels 1 and 2 of that loses the centre. Only the stream's first
+//! sound track is taken.
+//!
 //! ```no_run
 //! # fn run(p: &idn_open_protocol::api::Publisher, ff: std::sync::Arc<idn_ffmpeg::Ffmpeg>) -> std::io::Result<()> {
 //! use idn_ffmpeg::ingest::{Ingest, IngestConfig};
 //! use idn_open_protocol::api::OutputConfig;
-//! // The encoder in the back of the room calls us on UDP 9000.
-//! let i = Ingest::start(p, OutputConfig::new("Lobby encoder"), "srt://0.0.0.0:9000?mode=listener", ff, IngestConfig::default())?;
+//! // The encoder in the back of the room calls us on UDP 9000, with the passphrase.
+//! let i = Ingest::start(p, OutputConfig::new("Lobby encoder"), "srt://0.0.0.0:9000?mode=listener&passphrase=ten-or-more-characters", ff, IngestConfig::default())?;
 //! # Ok(()) }
 //! ```
 
@@ -22,15 +30,23 @@ use crate::ffi::{Demuxer, FileDecoder, Frame, ReadPacket, Resampler, Scaler};
 use crate::player::{PassThrough, parse_config, to_annex_b};
 use ffmpeg_sys_next as ff;
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::api::{AudioBlock, AudioOptions, Output, OutputConfig, Publisher};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, PlanarFrame, Publisher,
+};
 use idn_open_protocol::audio::pace::SiteRate;
 use idn_open_protocol::codec::{
     Codec, CodecOutput, CodedAudio, CodedPicture, EncoderConfig, EncoderFactory, VideoEncoder,
 };
+use idn_open_protocol::shq::Fourcc;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod rtmp;
+
+/// The most channels of a stream's sound sent ([`IngestConfig::channels`]).
+pub const MAX_CHANNELS: u32 = 8;
 
 /// How to take a stream in.
 #[derive(Debug, Clone)]
@@ -39,6 +55,10 @@ pub struct IngestConfig {
     pub pass_through: bool,
     /// No data for this long: the stream is over, connect again (default 10 s).
     pub timeout: Duration,
+    /// The channels its sound is sent as, 1 to [`MAX_CHANNELS`] (default 2: stereo, surround
+    /// mixed down). More than 2: the stream's own channels unmixed, the first so many; as
+    /// many as it has where that is fewer.
+    pub channels: u32,
 }
 
 impl Default for IngestConfig {
@@ -46,6 +66,7 @@ impl Default for IngestConfig {
         IngestConfig {
             pass_through: true,
             timeout: Duration::from_secs(10),
+            channels: 2,
         }
     }
 }
@@ -63,10 +84,26 @@ pub struct IngestStatus {
     pub pictures: u64,
     /// Times the stream came back.
     pub reconnects: u64,
+    /// Pushes refused for a wrong app or stream key (an RTMP server).
+    pub refused: u64,
     /// A stream handed out at its own times (HLS): what its clock runs at, `"site"` (the
     /// site clock's rate, while this machine's is usable) or `"own"` (this machine's).
     /// `None`: as it arrives (the stream is the clock).
     pub paced_by: Option<&'static str>,
+    /// The channels the stream's sound has, once some came (`None`: none yet).
+    pub source_channels: Option<u32>,
+    /// The channels its sound is sent as ([`IngestConfig::channels`]).
+    pub sent_channels: Option<u32>,
+}
+
+/// How many channels sound of `source` channels is sent as when `asked` are asked for
+/// ([`IngestConfig::channels`]).
+fn channels_sent(asked: u32, source: u32) -> u32 {
+    match asked.clamp(1, MAX_CHANNELS) {
+        // Mixed to that many.
+        n @ (1 | 2) => n,
+        n => source.clamp(1, n),
+    }
 }
 
 /// A stream taken in; stops when dropped.
@@ -120,6 +157,23 @@ fn rtmp_listen(url: &str) -> Option<String> {
     })
 }
 
+/// `text`, an error about the stream at `url`, with the address in it as its scheme and host
+/// only: the path can be the secret whatever the scheme, as an RTMP one's is.
+fn shown_in(text: &str, url: &str) -> String {
+    // (As it was given, and as a server listens at it; each with its secrets hidden, as the
+    // errors have it, or not. One of them: replaced twice, a short address would be changed
+    // inside what stands for it.)
+    let quoted = [Some(url.to_owned()), rtmp_listen(url)]
+        .into_iter()
+        .flatten()
+        .flat_map(|u| [crate::mux::redact(&u), u])
+        .find(|u| text.contains(u.as_str()));
+    match quoted {
+        Some(u) => text.replace(&u, &idn_common::text::url_host_only(url)),
+        None => text.to_owned(),
+    }
+}
+
 /// A stream that comes faster than real time and is paced by its own times: HLS and
 /// other HTTP(S) streams (a segment or a file's worth arrives at once).
 fn paced(url: &str) -> bool {
@@ -127,12 +181,46 @@ fn paced(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://") || lower.contains(".m3u8")
 }
 
-/// How long an RTMP server waits for a push to finish opening before it listens again (a
-/// pusher that connected and said nothing held it until the ingest stopped).
-/// The port is closed for a moment between rounds.
-const LISTEN_ROUND: Duration = Duration::from_secs(60);
+/// Whether `url` is an SRT address this side listens at (FFmpeg's `mode`, the first given).
+fn srt_listen(url: &str) -> bool {
+    url.to_ascii_lowercase().starts_with("srt://") && query(url, "mode") == Some("listener")
+}
 
-/// FFmpeg's options for a live input at `url`.
+/// The first value `name` has in an address's query.
+fn query<'a>(url: &'a str, name: &str) -> Option<&'a str> {
+    let (_, q) = url.split_once('?')?;
+    q.split('&')
+        .filter_map(|p| p.split_once('='))
+        .find_map(|(k, v)| (k == name).then_some(v))
+}
+
+/// Why `url` isn't listened at: its key could not be checked, so it would keep nobody out.
+/// An RTMP server's needs an app and a key ([`Ingest`] checks them); an SRT listener's
+/// `streamid` is compared by nothing (neither FFmpeg nor SRT do), so it needs a `passphrase`,
+/// which SRT does check. A listener with neither (`srt://…?mode=listener`,
+/// `tcp://…?listen`, `udp://`) says it is open to whoever reaches it, and is taken.
+pub fn listener_refused(url: &str) -> Option<&'static str> {
+    if let Some(l) = rtmp_listen(url) {
+        return rtmp::path_of(&l).err();
+    }
+    srt_refused(url)
+}
+
+/// [`listener_refused`] for an SRT listener.
+pub(crate) fn srt_refused(url: &str) -> Option<&'static str> {
+    // (SRT takes 10 to 79 characters. With `enforced_encryption=0` it lets callers in
+    // without the passphrase.)
+    let checked = query(url, "passphrase").is_some_and(|p| p.len() >= 10)
+        && query(url, "enforced_encryption").is_none_or(|e| e == "1");
+    let safe_looking = query(url, "streamid").is_some() || query(url, "passphrase").is_some();
+    (srt_listen(url) && safe_looking && !checked).then_some(
+        "an SRT listener's streamid is not checked: give it a passphrase of 10 to 79 characters (and no enforced_encryption=0)",
+    )
+}
+
+/// FFmpeg's options for a live input at `url`. What comes is read as the one format its
+/// kind of address carries, and may open no other address: whoever reaches a listener
+/// chose the format, a playlist that names inner addresses too.
 fn options(url: &str, timeout: Duration) -> Vec<(&'static str, String)> {
     let us = timeout.as_micros().to_string();
     let mut o = vec![
@@ -141,47 +229,51 @@ fn options(url: &str, timeout: Duration) -> Vec<(&'static str, String)> {
         ("analyzeduration", "2000000".into()),
     ];
     let scheme = url.split("://").next().unwrap_or("").to_ascii_lowercase();
+    let (formats, protocols) = match scheme.as_str() {
+        "srt" => ("mpegts", "srt"),
+        "rist" => ("mpegts", "rist"),
+        "udp" => ("mpegts", "udp"),
+        "tcp" => ("mpegts", "tcp"),
+        "rtp" => ("rtp,mpegts", "rtp,udp"),
+        // (An RTMP server's stream comes from `rtmp::Gate`.)
+        "rtmp" => ("flv,live_flv", "rtmp,tcp"),
+        "rtmps" => ("flv,live_flv", "rtmps,tls,tcp,http,httpproxy"),
+        "http" | "https" => ("", "http,https,tls,tcp,crypto,data,httpproxy"),
+        _ => ("", ""),
+    };
+    if !formats.is_empty() {
+        o.push(("format_whitelist", formats.to_owned()));
+    }
+    if !protocols.is_empty() {
+        o.push(("protocol_whitelist", protocols.to_owned()));
+    }
     match scheme.as_str() {
         // A listener waits for its caller as long as it takes; reads time out.
-        "srt" => {
-            if !url.contains("mode=listener") {
-                o.push(("timeout", us));
-            }
-        }
+        "srt" if srt_listen(url) => o.push(("enforced_encryption", "1".into())),
+        "srt" => o.push(("timeout", us)),
         "rtsp" => {
             o.push(("rtsp_transport", "tcp".into()));
             o.push(("timeout", us));
         }
-        // As a server: waits for the one pushing in rounds (`LISTEN_ROUND`).
-        "rtmp" if rtmp_listen(url).is_some() => o.push(("listen", "1".into())),
         // A pull that stalls ends.
-        "rtmp" | "rtmps" => o.push(("rw_timeout", us)),
         _ => o.push(("rw_timeout", us)),
     }
     o
 }
 
 impl Ingest {
-    /// Announces `out` and starts taking `url` in.
+    /// Announces `out` and starts taking `url` in. An address to listen at whose key could
+    /// not be checked is refused ([`listener_refused`]).
     pub fn start(
-        publisher: &Publisher,
-        out: OutputConfig,
-        url: &str,
-        ff: Arc<Ffmpeg>,
-        cfg: IngestConfig,
-    ) -> io::Result<Ingest> {
-        Ingest::start_in_rounds(publisher, out, url, ff, cfg, LISTEN_ROUND)
-    }
-
-    /// As [`Ingest::start`], an RTMP server listening in rounds of `round` (tests: short).
-    fn start_in_rounds(
         publisher: &Publisher,
         mut out: OutputConfig,
         url: &str,
         ff: Arc<Ffmpeg>,
         cfg: IngestConfig,
-        round: Duration,
     ) -> io::Result<Ingest> {
+        if let Some(why) = listener_refused(url) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        }
         let policy = out.codec.as_ref().map(|c| c.policy).unwrap_or_default();
         out.codec = Some(CodecOutput {
             encoder: Arc::new(WithStreamCodecs(ff.clone())),
@@ -201,6 +293,7 @@ impl Ingest {
                 .name("idn-ingest".into())
                 .spawn(move || {
                     let mut first = true;
+                    let mut gate = None;
                     // (Longer after each try that showed nothing, up to a minute; a stream
                     // that ran starts again at 2 s: a dead address was asked every 2 s for
                     // good.)
@@ -215,9 +308,9 @@ impl Ingest {
                         }
                         first = false;
                         status.lock_ok().state = "connecting".into();
-                        let why = match run(&url, &output, &stop, &status, &cfg, round) {
+                        let why = match run(&url, &output, &stop, &status, &cfg, &mut gate) {
                             Ok(()) => "the stream ended".to_owned(),
-                            Err(e) => e.to_string(),
+                            Err(e) => shown_in(&e.to_string(), &url),
                         };
                         status.lock_ok().state = format!("waiting: {why}");
                         if status.lock_ok().pictures > pictures_before {
@@ -262,30 +355,39 @@ fn run(
     url: &str,
     out: &Output,
     stop: &Arc<AtomicBool>,
-    status: &Mutex<IngestStatus>,
+    status: &Arc<Mutex<IngestStatus>>,
     cfg: &IngestConfig,
-    round: Duration,
+    gate: &mut Option<rtmp::Gate>,
 ) -> io::Result<()> {
     let opts = options(url, cfg.timeout);
     let o: Vec<(&str, &str)> = opts.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let listen = rtmp_listen(url);
-    // An RTMP server's reads have no timeout of their own: a pusher gone without a word
-    // (a laptop asleep) held the read for good and nothing listened again,
-    // its first reads (the streams found) too. Waiting for the pusher goes in
-    // rounds: one that connected and said nothing held the server too. A round with no
-    // push is no reconnect: it listens again at once, quietly.
-    let mut demux = match &listen {
-        Some(l) => loop {
-            let d = Demuxer::listen_until(l, &o, stop.clone(), round, Some(cfg.timeout))?;
-            if let Some(d) = d {
-                break d;
+    // An RTMP server's reads give up after the timeout, its first ones (the streams found)
+    // too: a pusher gone without a word (a laptop asleep) held the read for good and nothing
+    // listened again. The server itself listens as long as the ingest runs.
+    let demux = match rtmp_listen(url) {
+        Some(l) => {
+            let g = match gate {
+                Some(g) => g,
+                None => gate.insert(rtmp::Gate::open(&l, cfg.timeout, status.clone())?),
+            };
+            let Some(port) = g.next(stop) else {
+                return Ok(());
+            };
+            let inner = format!("tcp://127.0.0.1:{port}");
+            let mut o = o;
+            for (k, v) in &mut o {
+                match *k {
+                    "format_whitelist" => *v = "flv",
+                    "protocol_whitelist" => *v = "tcp",
+                    _ => {}
+                }
             }
-        },
+            let mut d = Demuxer::open_url_until(&inner, &o, stop.clone(), Some(cfg.timeout))?;
+            d.set_read_timeout(Some(cfg.timeout));
+            d
+        }
         None => Demuxer::open_url_until(url, &o, stop.clone(), None)?,
     };
-    if listen.is_some() {
-        demux.set_read_timeout(Some(cfg.timeout));
-    }
     let v = demux.streams.iter().position(|s| s.video);
     let a = demux
         .streams
@@ -357,7 +459,13 @@ fn run(
         Packets::Live(demux)
     };
     let mut paced_by = None;
-    status.lock_ok().paced_by = None;
+    // The sound's channels as last said in the status: the stream's, those sent.
+    let mut channels = None;
+    {
+        let mut st = status.lock_ok();
+        st.paced_by = None;
+        (st.source_channels, st.sent_channels) = (None, None);
+    }
     while !stop.load(Ordering::Relaxed) {
         let Some(p) = source.next(stop)? else {
             return Ok(());
@@ -393,10 +501,28 @@ fn run(
                 continue;
             }
             while let Some((frame, ts)) = dec.receive_or_skip()? {
-                let mut planar = crate::player::to_planar(frame, &mut scaler, &mut scaled, None)?;
-                planar.coded = ts.and_then(|t| coded.take(t));
-                planar.timestamp = Some(clock.stamp(ts, vtb));
-                let _ = out.send_planes(planar);
+                let as_it_came = ts.and_then(|t| coded.take(t));
+                let stamp = Some(clock.stamp(ts, vtb));
+                let (width, height) = frame.size();
+                // Nothing takes it: not converted (decoded always, so the next one is
+                // whole). Its compressed picture goes on, as a file's does.
+                if !out.picture_rests(width, height) {
+                    let mut planar =
+                        crate::player::to_planar(frame, &mut scaler, &mut scaled, None)?;
+                    (planar.coded, planar.timestamp) = (as_it_came, stamp);
+                    let _ = out.send_planes(planar);
+                } else if as_it_came.is_some() {
+                    let _ = out.send_planes(PlanarFrame {
+                        layout: Fourcc::Shq2,
+                        width,
+                        height,
+                        planes: Arc::default(),
+                        timestamp: stamp,
+                        timecode: None,
+                        audio: None,
+                        coded: as_it_came,
+                    });
+                }
                 status.lock_ok().pictures += 1;
                 last = Instant::now();
             }
@@ -418,14 +544,37 @@ fn run(
                 continue;
             }
             while let Ok(Some((f, ts))) = d.receive() {
-                let Ok([l, r]) = Resampler::run(&mut resampler, f) else {
-                    continue;
+                let has = f.channels() as u32;
+                let sent = channels_sent(cfg.channels, has);
+                let made = match sent {
+                    2 if cfg.channels == 2 => {
+                        Resampler::run(&mut resampler, f).map(|[l, r]| vec![l, r])
+                    }
+                    // (Asked for one: mixed down to it.)
+                    1 if cfg.channels <= 1 => {
+                        Resampler::interleaved(&mut resampler, Some((f, 0)), 48_000, 1)
+                            .map(|one| vec![one])
+                    }
+                    n => Resampler::own_channels(&mut resampler, f, 48_000).map(|mut all| {
+                        all.truncate(n as usize);
+                        all
+                    }),
                 };
-                if l.is_empty() {
+                let Ok(planes) = made else { continue };
+                if planes.first().is_none_or(Vec::is_empty) {
                     continue;
                 }
-                let block = AudioBlock::new(48_000, vec![l, r]);
-                let coded = ts.and_then(|t| coded_audio.take(t));
+                if channels != Some((has, sent)) {
+                    channels = Some((has, sent));
+                    let mut st = status.lock_ok();
+                    (st.source_channels, st.sent_channels) = (Some(has), Some(sent));
+                }
+                let block = AudioBlock::new(48_000, planes);
+                // Its AAC goes with it only with as many channels as the block has: a
+                // receiver that takes AAC would get others than were asked for.
+                let coded = ts
+                    .and_then(|t| coded_audio.take(t))
+                    .filter(|c| c.channels == sent && has == sent);
                 let at = clock.stamp(ts, atb);
                 let _ = out.send_audio(
                     block,
@@ -488,6 +637,10 @@ struct Pacer {
     quit: Arc<AtomicBool>,
 }
 
+/// A paced stream that brings nothing for this long has stopped (an HLS address whose
+/// playlist isn't renewed; its segments come up to some ten seconds apart).
+const PACED_QUIET: Duration = Duration::from_secs(30);
+
 /// The longest a pacer sleeps between looks at `stop`.
 const PACE_STEP: Duration = Duration::from_millis(50);
 
@@ -521,9 +674,17 @@ impl Pacer {
     }
 
     fn next(&mut self, stop: &AtomicBool) -> io::Result<Option<ReadPacket>> {
+        let asked = Instant::now();
         let p = loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(None);
+            }
+            // (It said "receiving" for as long as its reader went on asking.)
+            if asked.elapsed() >= PACED_QUIET {
+                return Err(io::Error::other(format!(
+                    "no pictures for {} s",
+                    PACED_QUIET.as_secs()
+                )));
             }
             match self.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(r) => break r?,
@@ -694,6 +855,37 @@ impl Earliest {
     /// The least noted over the window; `None` before anything was.
     fn least(&self) -> Option<i64> {
         self.buckets.iter().map(|&(_, v)| v).min()
+    }
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use super::shown_in;
+
+    /// An error names a stream by its scheme and host, whichever way it quotes the address.
+    #[test]
+    fn an_error_has_the_scheme_and_host_only() {
+        for (url, quoted, shown) in [
+            (
+                "rtsp://me:pw@h:554/KEY?k=1",
+                "rtsp://•••@h:554/KEY?•••",
+                "rtsp://h:554/…",
+            ),
+            ("rtsp://h/KEY", "rtsp://h/KEY", "rtsp://h/…"),
+            (
+                "rtmp://0.0.0.0:1935/live/KEY?listen=1",
+                "rtmp://0.0.0.0:1935/live/•••",
+                "rtmp://0.0.0.0:1935/…",
+            ),
+            ("udp://h:5000/", "udp://h:5000/", "udp://h:5000/…"),
+            ("srt://h:9000", "srt://h:9000", "srt://h:9000"),
+        ] {
+            assert_eq!(
+                shown_in(&format!("opening {quoted}: refused"), url),
+                format!("opening {shown}: refused")
+            );
+        }
+        assert_eq!(shown_in("End of file", "rtsp://h/KEY"), "End of file");
     }
 }
 

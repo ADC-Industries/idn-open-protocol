@@ -42,10 +42,13 @@ struct Fake {
     lines: std::sync::Mutex<BTreeMap<(u32, usize), std::collections::VecDeque<f32>>>,
     done: std::sync::Mutex<BTreeMap<u64, Vec<ChainAudio>>>,
     recycled: std::sync::atomic::AtomicUsize,
+    /// The numbers of the blocks given to it.
+    given: std::sync::Mutex<Vec<u64>>,
 }
 
 impl Inserts for Fake {
     fn submit(&self, seq: u64, chains: &[ChainAudio]) {
+        self.given.lock_ok().push(seq);
         let mut chains = chains.to_vec();
         let mut lines = self.lines.lock_ok();
         for c in &mut chains {

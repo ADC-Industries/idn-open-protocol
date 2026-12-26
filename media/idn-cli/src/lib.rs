@@ -15,6 +15,7 @@ mod recv;
 mod router;
 mod send;
 mod session;
+mod trusted_devices;
 
 use idn_audio::program as audio;
 use idn_captions::program as captions;
@@ -59,6 +60,11 @@ const INSIDE: &[(&str, &str, Main)] = &[
     ),
     ("dsctl", "ask a Discovery Server what it knows", dsctl::main),
     ("ptz", "move a PTZ camera", ptz::main),
+    (
+        "trusted-devices",
+        "the devices each program encrypted with: list them, forget them",
+        trusted_devices::main,
+    ),
     (
         "iem",
         "a desk's IEM mix on this sound card, as a phone takes it (idn iem listen)",
@@ -224,10 +230,12 @@ fn myself() -> std::process::Command {
 /// A program's exit code as this one's: one that doesn't fit (a crash on Windows,
 /// 0xC0000005, is negative) is a failure, not clamped to 0 (success).
 fn exit_code(code: Option<i32>) -> ExitCode {
-    match code.and_then(|c| u8::try_from(c).ok()) {
-        Some(c) => ExitCode::from(c),
-        None => ExitCode::FAILURE,
-    }
+    ExitCode::from(exit_status(code))
+}
+
+/// [`exit_code`] as the number.
+fn exit_status(code: Option<i32>) -> u8 {
+    code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1)
 }
 
 /// Runs another program with these arguments, as this process where the system can.
@@ -366,6 +374,22 @@ pub fn main_at(before: usize) -> ExitCode {
 mod tests {
     use super::*;
 
+    /// A code that doesn't fit this program's own (a crash on Windows), or none (ended by a
+    /// signal), is a failure, never success; one that fits is passed on.
+    #[test]
+    fn a_code_that_doesnt_fit_is_a_failure() {
+        for (code, want) in [
+            (Some(0), 0),
+            (Some(5), 5),
+            (Some(255), 255),
+            (Some(256), 1),
+            (Some(-1_073_741_819), 1),
+            (None, 1),
+        ] {
+            assert_eq!(exit_status(code), want, "{code:?}");
+        }
+    }
+
     /// The source of each tool inside this program, where its usage text is.
     const SOURCES: &[(&str, &str)] = &[
         ("send", include_str!("send.rs")),
@@ -377,6 +401,7 @@ mod tests {
         ("dsctl", include_str!("dsctl.rs")),
         ("ptz", include_str!("ptz.rs")),
         ("iem", include_str!("iem.rs")),
+        ("trusted-devices", include_str!("trusted_devices.rs")),
         ("router", include_str!("router.rs")),
         ("audio", include_str!("../../idn-audio/src/program.rs")),
         ("asio", include_str!("asio.rs")),

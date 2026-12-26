@@ -51,7 +51,6 @@ impl Worker {
                             self.present(ev, false, ts, None, 0, received);
                         }
                         Err(e) => {
-                            self.session.source.aac = None;
                             self.stat(|s| s.audio_errors += 1);
                             self.emit(InputEvent::Error(format!("audio: AAC: {e}")));
                         }
@@ -105,20 +104,14 @@ impl Worker {
         }
     }
 
-    /// Decodes an AAC frame with the input's decoder, opened for this AudioSpecificConfig.
+    /// Decodes an AAC frame with the input's decoder.
     pub(super) fn decode_aac(&mut self, config: &[u8], frame: &[u8]) -> io::Result<Vec<Vec<f32>>> {
-        if self
-            .session
+        use crate::codec::AacError;
+        let factory = &self.cfg.codec.as_ref().expect("checked").decoder;
+        self.session
             .source
             .aac
-            .as_ref()
-            .is_none_or(|(c, _)| c != config)
-        {
-            let factory = self.cfg.codec.as_ref().expect("checked").decoder.clone();
-            self.session.source.aac = Some((config.to_vec(), factory.open_aac(config)?));
-        }
-        let (_, d) = self.session.source.aac.as_mut().expect("opened above");
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.decode(frame)))
-            .unwrap_or_else(|_| Err(io::Error::other("decoder failed (internal error)")))
+            .decode(config, frame, |c| factory.open_aac(c))
+            .map_err(|(AacError::Open(e) | AacError::Decode(e))| e)
     }
 }

@@ -95,6 +95,76 @@ fn every_trust_state_round_trips_through_its_name() {
     assert_eq!(TrustState::from_name("waiting_for_pairing", |_| None), None);
 }
 
+/// A server whose name can't be looked up at the start is no failed start: the membership
+/// says why, and goes to the server by itself once the name is known.
+#[test]
+fn a_server_name_not_known_yet_is_looked_up_again() {
+    use crate::discovery::ds::TEST_NAMES;
+    let dir = idn_common::testing::TempDir::new("idn-trust-lookup");
+    let name = "authority-not-known-yet.test";
+    TEST_NAMES.lock_ok().insert(name.into(), None);
+    let e = Enrollment::start(EnrollmentConfig {
+        discovery_server: name.into(),
+        state_dir: dir.to_path_buf(),
+        name: "TEST (Lookup)".into(),
+        role: DeviceRole::App,
+        passphrase: None,
+    })
+    .unwrap();
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what}: {:?}", e.state());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("said", &|| e.lookup_error().is_some());
+    wait(
+        "in the state",
+        &|| matches!(e.state(), TrustState::Error(why) if why.contains(name)),
+    );
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    TEST_NAMES
+        .lock_ok()
+        .insert(name.into(), Some(l.local_addr().unwrap()));
+    wait("connected to", &|| l.accept().is_ok());
+    assert_eq!(e.lookup_error(), None);
+    drop(e);
+    TEST_NAMES.lock_ok().remove(name);
+}
+
+/// A membership held from its files alone whose certificate can't be read at the start says
+/// so, and is enrolled once it can.
+#[test]
+fn a_certificate_not_readable_at_the_start_is_looked_at_again() {
+    use crate::trust::pki::Ca;
+    let dir = idn_common::testing::TempDir::new("idn-trust-unread");
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    std::fs::write(dir.path().join("ca.crt"), ca.cert_der()).unwrap();
+    // (A folder in the file's place: there, and not readable.)
+    let cert = dir.path().join("device.crt");
+    std::fs::create_dir(&cert).unwrap();
+    let e = Enrollment::start(EnrollmentConfig {
+        discovery_server: String::new(),
+        state_dir: dir.path().to_path_buf(),
+        name: "TEST (Files)".into(),
+        role: DeviceRole::App,
+        passphrase: None,
+    })
+    .unwrap();
+    let TrustState::Error(why) = e.state() else {
+        panic!("{:?}", e.state());
+    };
+    assert!(why.contains("can't be read"), "{why}");
+    std::fs::remove_dir(&cert).unwrap();
+    std::fs::write(&cert, ca.cert_der()).unwrap();
+    idn_common::testing::wait_for("the certificate", Duration::from_secs(20), || {
+        e.state() == TrustState::Enrolled { connected: false }
+    });
+    assert!(e.creds().is_some());
+}
+
 /// State changes nobody takes are bounded: the holders that only read
 /// `state` let the queue grow for as long as the process ran.
 #[test]
@@ -160,5 +230,178 @@ fn a_ticket_only_ends_when_the_node_no_longer_has_it() {
             keys::node_key_status(Err(io::Error::new(kind, "no answer"))),
             KeyStatus::Waiting { code_wrong: false }
         );
+    }
+}
+
+/// The site's options: a document older than the one held is not taken (sent again by
+/// someone, or late), nor is another site's kept: a site joined later starts again from its
+/// own, whatever its version.
+#[test]
+fn an_older_options_document_is_not_taken_but_a_new_sites_is() {
+    use crate::trust::options::{OptionScope, SiteOptions};
+    use crate::trust::pki::Ca;
+    let dir = idn_common::testing::TempDir::new("idn-trust-options");
+    let doc = |version: u64, quality: &str| {
+        let mut o = SiteOptions::default();
+        o.set(&OptionScope::Site, "quality", quality, "").unwrap();
+        o.version = version;
+        o
+    };
+    let join = |ca: &Ca| {
+        let key = KeyFile::load_or_create(&dir.join("device.key")).unwrap();
+        let (cert, _) = ca.issue(&key.spki(), "TEST (Options)", "app").unwrap();
+        install_issued(&dir, &ca.cert_der(), &cert).unwrap();
+        Enrollment::start(EnrollmentConfig {
+            discovery_server: String::new(),
+            state_dir: dir.to_path_buf(),
+            name: "TEST (Options)".into(),
+            role: DeviceRole::App,
+            passphrase: None,
+        })
+        .unwrap()
+    };
+    let a = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let e = join(&a);
+    e.apply_options(&doc(5, "80").to_element());
+    assert_eq!(*e.options(), doc(5, "80"));
+    for (version, quality) in [(4, "10"), (5, "20")] {
+        e.apply_options(&doc(version, quality).to_element());
+        assert_eq!(*e.options(), doc(5, "80"), "version {version} taken");
+    }
+    e.apply_options(&doc(6, "70").to_element());
+    assert_eq!(*e.options(), doc(6, "70"));
+    drop(e);
+    let b = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let e = join(&b);
+    let (ca, held) = e.site_options().unwrap();
+    assert_eq!((ca, held.version), (b.fingerprint(), 0), "the old site's");
+    e.apply_options(&doc(2, "60").to_element());
+    assert_eq!(*e.options(), doc(2, "60"));
+    e.apply_options(&doc(1, "50").to_element());
+    assert_eq!(*e.options(), doc(2, "60"));
+}
+
+/// What became of a connection a device made to a stand-in for its authority.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    /// Closed after the hello's answer.
+    Closed,
+    /// Its TLS session refused by the device.
+    Refused,
+    /// TLS completed: the device took the stand-in for its authority.
+    Taken,
+}
+
+/// A stand-in at a Discovery Server's address: shows `ca` (public: anyone has it) and
+/// serves TLS with `creds`. What becomes of each connection goes to the receiver.
+fn stand_in(ca: Vec<u8>, creds: Arc<DeviceCreds>) -> (SocketAddr, std::sync::mpsc::Receiver<Seen>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let next = |s: &mut TcpStream| proto::recv_into(s, &mut Vec::new(), proto::MAX_PLAIN);
+            if !matches!(next(&mut s), Ok(Some(m)) if m.name == "idn_trust") {
+                continue;
+            }
+            let ok = Element::new("idn_trust_ok")
+                .with_attr("version", "2")
+                .with_attr("ca", &b64(&ca));
+            proto::send(&mut s, &ok.to_xml()).unwrap();
+            let seen = match next(&mut s) {
+                Ok(Some(m)) if m.name == "idn_starttls" => {
+                    proto::send(&mut s, "<idn_starttls_ok/>").unwrap();
+                    let config = creds.server_config(proto::TRUST_ALPN).unwrap();
+                    let conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+                    match crate::secure::wrap(s, rustls::Connection::Server(conn)) {
+                        Ok(_) => Seen::Taken,
+                        Err(_) => Seen::Refused,
+                    }
+                }
+                _ => Seen::Closed,
+            };
+            if tx.send(seen).is_err() {
+                return;
+            }
+        }
+    });
+    (addr, rx)
+}
+
+/// An enrolled device speaks to its own site's authority only: not to one of another CA at
+/// the address, nor to a member of the site that shows the site's CA and its own
+/// certificate. The same for its dedicated streams.
+#[test]
+fn a_session_goes_to_the_sites_own_authority_only() {
+    use crate::trust::pki::Ca;
+    let dir = idn_common::testing::TempDir::new("idn-trust-stand-in");
+    let site = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let other = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let creds = |kind: &str| {
+        let key = KeyFile::generate().unwrap();
+        let (cert_der, _) = site.issue(&key.spki(), "Someone", kind).unwrap();
+        Arc::new(DeviceCreds {
+            key,
+            cert_der,
+            anchor: Arc::new(Anchor::new(site.cert_der()).unwrap()),
+        })
+    };
+    let member = creds("app");
+    let wait = Duration::from_secs(20);
+    for (n, ca, as_kind, want) in [
+        (0, other.cert_der(), &member, Seen::Closed),
+        (1, site.cert_der(), &member, Seen::Refused),
+        // (The authority itself is taken: the stand-in works.)
+        (2, site.cert_der(), &creds("authority"), Seen::Taken),
+    ] {
+        let (addr, seen) = stand_in(ca, as_kind.clone());
+        let why = match want {
+            Seen::Closed => "a different site authority",
+            Seen::Refused => "not the site authority",
+            Seen::Taken => "",
+        };
+        let ended = |e: Option<io::Error>| {
+            let e = e.map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(why), "{n}: {e}");
+        };
+        let enrolled = |name: &str, server: String| {
+            let state_dir = dir.join(format!("{name}{n}"));
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let key = KeyFile::load_or_create(&state_dir.join("device.key")).unwrap();
+            let (cert, _) = site.issue(&key.spki(), name, "app").unwrap();
+            install_issued(&state_dir, &site.cert_der(), &cert).unwrap();
+            Enrollment::start(EnrollmentConfig {
+                discovery_server: server,
+                state_dir,
+                name: name.into(),
+                role: DeviceRole::App,
+                passphrase: None,
+            })
+            .unwrap()
+        };
+        let e = enrolled("session", String::new());
+        let r = e.session(addr, e.creds().unwrap());
+        assert_eq!(seen.recv_timeout(wait).unwrap(), want, "a session: {r:?}");
+        ended(r.err());
+        // A stream: only a connected device opens one, so told that it is.
+        let e = enrolled("stream", addr.to_string());
+        let first = Element::new("idn_screen");
+        let r = loop {
+            e.set(TrustState::Enrolled { connected: true });
+            match e.open_stream(&first) {
+                // (Its own session's end said "not connected" in between.)
+                Err(e) if e.kind() == io::ErrorKind::NotConnected => {}
+                r => break r,
+            }
+        };
+        // (Its session's connections and the stream's.)
+        for _ in 0..2 {
+            assert_eq!(seen.recv_timeout(wait).unwrap(), want, "a stream: {r:?}");
+        }
+        // (No stand-in here answers a stream, the authority neither.)
+        assert!(r.is_err());
+        ended(r.err());
     }
 }

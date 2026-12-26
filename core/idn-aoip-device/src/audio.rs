@@ -2,6 +2,8 @@
 //! second, then the frames interleaved, each sample big-endian signed, the top bits of a
 //! left-justified 32-bit sample.
 
+use idn_common::pcm::to_i32;
+
 /// The header's length (§5.1).
 pub const HEADER: usize = 9;
 
@@ -52,16 +54,6 @@ pub fn encode(
         let w = to_i32(*v).to_be_bytes();
         out.extend_from_slice(&w[..bytes]);
     }
-}
-
-/// A sample as a left-justified 32-bit value.
-pub fn to_i32(v: f32) -> i32 {
-    let v = if v.is_finite() {
-        v.clamp(-1.0, 1.0)
-    } else {
-        0.0
-    };
-    (f64::from(v) * 2_147_483_648.0).clamp(i32::MIN as f64, i32::MAX as f64) as i32
 }
 
 /// A packet's timestamp fields and audio, `None` for one shorter than its header (§5.1).
@@ -203,6 +195,14 @@ mod tests {
         let mut b = Vec::new();
         encode_i32(9, 48_000, 3, &ints, &mut b);
         assert_eq!(a, b);
+        // Every 16-bit value as it was, by either way.
+        let all: Vec<f32> = (i16::MIN..=i16::MAX)
+            .map(|v| f32::from(v) / 32_768.0)
+            .collect();
+        encode(9, 48_000, 2, 1, &all, &mut b);
+        for (v, w) in (i16::MIN..=i16::MAX).zip(b[HEADER..].as_chunks::<2>().0) {
+            assert_eq!(i16::from_be_bytes(*w), v);
+        }
         let mut slot = Vec::new();
         slot_i32(&a[HEADER..], 2, 3, 1, &mut slot);
         assert_eq!(slot.len(), 3);
@@ -212,6 +212,56 @@ mod tests {
                 sample(&a[HEADER..], 2, 3, f, 1)
             );
         }
+    }
+
+    /// A packet's bytes as spec/extensions/idn-aoip-device.md §5.1 and §5.2 lay them out: 2,
+    /// the seconds, the sample within the second, then the frames interleaved, each sample
+    /// the top bytes of its left-justified 32 bits, most significant first.
+    #[test]
+    fn a_packets_bytes() {
+        // Two frames of two channels, 3 s and 7 samples into the media clock.
+        let t = 3 * 48_000 + 7;
+        let samples = [0x1234_5678, -2, i32::MAX, i32::MIN];
+        let head = [0x02, 0, 0, 0, 3, 0, 0, 0, 7];
+        let widths: [(usize, &[u8]); 3] = [
+            (2, &[0x12, 0x34, 0xFF, 0xFF, 0x7F, 0xFF, 0x80, 0x00]),
+            (
+                3,
+                &[
+                    0x12, 0x34, 0x56, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0x80, 0x00, 0x00,
+                ],
+            ),
+            (
+                4,
+                &[
+                    0x12, 0x34, 0x56, 0x78, 0xFF, 0xFF, 0xFF, 0xFE, 0x7F, 0xFF, 0xFF, 0xFF, 0x80,
+                    0x00, 0x00, 0x00,
+                ],
+            ),
+        ];
+        for (bytes, body) in widths {
+            let mut p = vec![0xAA; 3];
+            encode_i32(t, 48_000, bytes, &samples, &mut p);
+            assert_eq!(p, [&head[..], body].concat(), "{bytes} bytes a sample");
+            assert_eq!(header(&p), Some((3, 7, body)));
+            assert_eq!(frames(body, 2, bytes), 2);
+        }
+        // The large fields' byte order, and the last sample of a second.
+        let mut p = Vec::new();
+        encode_i32(0x0102_0304 * 48_000 + 47_999, 48_000, 2, &[], &mut p);
+        assert_eq!(p, [0x02, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0xBB, 0x7F]);
+        // Read back into a slot: the missing low bytes are 0.
+        let mut slot = Vec::new();
+        slot_i32(
+            &[0x12, 0x34, 0x80, 0x01, 0xFF, 0xFE, 0x00, 0x05],
+            2,
+            2,
+            1,
+            &mut slot,
+        );
+        assert_eq!(slot, [i32::from_be_bytes([0x80, 0x01, 0, 0]), 0x0005_0000]);
+        slot_i32(&[1, 2, 3, 4, 5, 6, 7, 8], 2, 4, 1, &mut slot);
+        assert_eq!(slot, [0x0506_0708]);
     }
 
     #[test]

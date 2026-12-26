@@ -173,6 +173,7 @@ impl Builder {
             host: None,
             node: None,
             voice: false,
+            voice_https: None,
             messaging: None,
             programs_dir: None,
             log_name: None,
@@ -694,6 +695,8 @@ impl LibraryParts {
     /// Its channel dropped (no longer served), the library closed (its work ended, its
     /// index saved), the memberships closed.
     fn stop(self) -> io::Result<()> {
+        // (Its long requests end first: the channel's end doesn't wait for them.)
+        self.server.stop();
         drop(self.channel);
         let r = self.server.close();
         self.client.close();

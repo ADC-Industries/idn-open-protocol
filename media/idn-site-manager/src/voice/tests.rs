@@ -24,21 +24,89 @@ fn dropped_inside_async_code_without_a_panic() {
         .unwrap();
     let r = Running {
         voice: None,
-        _link: None,
+        ports: Default::default(),
         _rt: idn_common::runtime::OwnedRuntime::new(runtime()),
-        port: None,
         _kept: None,
         store: None,
     };
     outer.block_on(async move { drop(r) });
     drop(Running {
         voice: None,
-        _link: None,
+        ports: Default::default(),
         _rt: idn_common::runtime::OwnedRuntime::new(runtime()),
-        port: None,
         _kept: None,
         store: None,
     });
+}
+
+/// An HTTPS port another program holds is said, as an event too, and taken as soon as it is
+/// free: Voice went without it until the Site Manager was started again.
+#[test]
+fn a_taken_https_port_is_served_once_it_is_free() {
+    use std::sync::Arc;
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-port-taken");
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: Some("voice passphrase".into()),
+    })
+    .unwrap();
+    let sm = dir.join("sm");
+    std::fs::create_dir_all(&sm).unwrap();
+    let store = idn_store::Store::open_redb(&dir.join("events.redb")).unwrap();
+    let journal = crate::journal::Journal::open(&store, &sm, None).unwrap();
+    let held = super::bind_tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = held.local_addr().unwrap();
+    let parts = super::Parts {
+        node: None,
+        public_urls: None,
+        dir: sm,
+        users: Arc::new(crate::users::Users::new(&dir, None)),
+        authority: a,
+        logins: Default::default(),
+        broker: None,
+        notices: None,
+        data: None,
+        backend: None,
+        caller: None,
+        sessions: None,
+        audit: Arc::new(|_: &str, _: &str, _: serde_json::Value| {}),
+        trust: Default::default(),
+        api_port: None,
+        https: Some(Some(addr)),
+        door: None,
+        door_site: None,
+        door_addrs: None,
+        log_name: None,
+        recordings: Default::default(),
+        transcripts: Default::default(),
+        options: BOTH,
+        journal: Some(journal.clone()),
+    };
+    let told = || -> Vec<serde_json::Value> {
+        let all = journal.after(0, 100).unwrap();
+        all.into_iter()
+            .filter(|e| e["event"] == super::FAILED)
+            .collect()
+    };
+    let running = super::start_inner(parts).unwrap();
+    let found = running.found().unwrap();
+    assert_eq!(running.port(), None);
+    assert!(running.error().unwrap().contains(&addr.to_string()));
+    assert_eq!(found.trouble(), Some(super::trouble::NO_HTTPS));
+    let first = told();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(
+        (&first[0]["part"], &first[0]["level"]),
+        (&"https".into(), &"error".into())
+    );
+    drop(held);
+    let within = std::time::Duration::from_secs(30);
+    idn_common::testing::wait_for("the port served", within, || running.port().is_some());
+    assert_eq!(running.port(), Some(addr.port()));
+    idn_common::testing::wait_for("its end told", within, || told().len() == 2);
+    assert_eq!(told()[1]["over"], true);
+    assert_eq!((running.error(), found.trouble()), (None, None));
+    assert!(std::net::TcpStream::connect(addr).is_ok());
 }
 
 #[test]
@@ -69,7 +137,7 @@ fn site_tokens_sign_in_the_site_user() {
     let dir = idn_common::testing::TempDir::new("idn-sm-voice-token");
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: dir.join("authority"),
-        passphrase: Some("voice".into()),
+        passphrase: Some("voice passphrase".into()),
     })
     .unwrap();
     let users = Users::new(&dir, None);
@@ -235,7 +303,7 @@ fn phones_are_told_where_a_running_voice_is() {
     let _g = rt.enter();
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: dir.join("authority"),
-        passphrase: Some("voice".into()),
+        passphrase: Some("voice passphrase".into()),
     })
     .unwrap();
     let parts = super::Parts {
@@ -262,6 +330,7 @@ fn phones_are_told_where_a_running_voice_is() {
         recordings: Default::default(),
         transcripts: Default::default(),
         options: BOTH,
+        journal: None,
     };
     let mut cfg = idn_voice::VoiceConfig::new(dir.join("voice"));
     std::fs::create_dir_all(&cfg.dir).unwrap();
@@ -282,7 +351,7 @@ fn phones_are_told_where_a_running_voice_is() {
     v.hub.put_settings(set).unwrap();
     let found = |https: bool| super::Found {
         hub: Arc::downgrade(&v.hub),
-        https: https.then(|| (29203, Some("AA:BB".to_owned()))),
+        ports: super::Ports::serving(https.then(|| (29203, Some("AA:BB".to_owned())))),
         urls: v.cfg.urls.clone(),
     };
     // Its health while it runs: nothing wrong.
@@ -380,7 +449,7 @@ fn recordings_waiting_for_their_location_are_told_from_older_ones() {
     let _g = rt.enter();
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: dir.join("authority"),
-        passphrase: Some("voice".into()),
+        passphrase: Some("voice passphrase".into()),
     })
     .unwrap();
     let parts = super::Parts {
@@ -407,6 +476,7 @@ fn recordings_waiting_for_their_location_are_told_from_older_ones() {
         recordings: Default::default(),
         transcripts: Default::default(),
         options: BOTH,
+        journal: None,
     };
     let mut cfg = idn_voice::VoiceConfig::new(dir.join("voice"));
     std::fs::create_dir_all(cfg.dir.join("rec")).unwrap();
@@ -421,7 +491,7 @@ fn recordings_waiting_for_their_location_are_told_from_older_ones() {
         idn_voice::Voice::start(cfg, Arc::new(super::SiteHost(parts, Default::default()))).unwrap();
     let found = super::Found {
         hub: Arc::downgrade(&v.hub),
-        https: None,
+        ports: Default::default(),
         urls: Vec::new(),
     };
     let talk = |id: u64| -> idn_voice::store::Transmission {
@@ -455,7 +525,7 @@ fn a_voice_token_reads_where_voice_is() {
     let dir = idn_common::testing::TempDir::new("idn-sm-voice-token-ok");
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: dir.join("authority"),
-        passphrase: Some("voice".into()),
+        passphrase: Some("voice passphrase".into()),
     })
     .unwrap();
     let users = Users::new(&dir, None);
@@ -541,7 +611,7 @@ fn the_link_is_served_on_the_door_without_https() {
     let _g = rt.enter();
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: dir.join("authority"),
-        passphrase: Some("voice".into()),
+        passphrase: Some("voice passphrase".into()),
     })
     .unwrap();
     let door = Arc::new(
@@ -580,9 +650,10 @@ fn the_link_is_served_on_the_door_without_https() {
         recordings: Default::default(),
         transcripts: Default::default(),
         options: BOTH,
+        journal: None,
     };
     let running = super::start_inner(parts).unwrap();
-    assert_eq!(running.port, None, "no HTTPS port");
+    assert_eq!(running.port(), None, "no HTTPS port");
     assert!(door.services().contains(&"voice"), "{:?}", door.services());
     // The pin: the certificate in Voice's folder.
     let crt = std::fs::read(dir.join("sm").join("voice").join("panel-p256.crt")).unwrap();
@@ -788,7 +859,7 @@ fn two_sites_voices_share_a_door_each_by_its_name() {
     let site = |n: &str| {
         let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
             state_dir: dir.join(n).join("authority"),
-            passphrase: Some("voice".into()),
+            passphrase: Some("voice passphrase".into()),
         })
         .unwrap();
         let name = idn_link::tls::site_name_of(&a.ca_der()).unwrap();
@@ -816,6 +887,7 @@ fn two_sites_voices_share_a_door_each_by_its_name() {
             recordings: Default::default(),
             transcripts: Default::default(),
             options: BOTH,
+            journal: None,
         };
         let running = super::start_inner(parts).unwrap();
         let crt =
@@ -925,6 +997,10 @@ fn a_location_keeps_recordings_as_plain_files() {
         b"OggS"
     );
     assert_eq!(rt.block_on(store.get(key)).unwrap().unwrap(), b"OggS");
+    // (What the check after a sending reads back.)
+    let piece = |key: &str| rt.block_on(store.piece(key, 2, 10)).unwrap();
+    assert_eq!(piece(key).unwrap(), b"gS");
+    assert_eq!(piece("site/none.opus").unwrap(), b"");
     let h = storage.health("loc-clips");
     assert_eq!(h.state, idn_storage::State::Ok);
     assert_eq!(h.used_by, ["voice recordings"]);
@@ -1048,6 +1124,41 @@ fn the_stores_copy_of_recordings_follows_their_entries() {
     }
 }
 
+/// A user removed while Voice didn't run is forgotten at its next start: what was said by
+/// them is a former user's then, and the name is owed no longer. One Voice forgot itself
+/// is not owed either. (A new user of the name read the removed one's direct messages.)
+#[test]
+fn a_user_removed_while_voice_was_stopped_is_forgotten_at_its_start() {
+    let d = idn_common::testing::TempDir::new("sm-voice-forget-owed");
+    let owed = d.path().join(super::FORGET_OWED);
+    super::owe_forget(d.path(), "ann").unwrap();
+    super::owe_forget(d.path(), "ann").unwrap();
+    super::owe_forget(d.path(), "cy").unwrap();
+    assert_eq!(std::fs::read_to_string(&owed).unwrap(), "ann\ncy\n");
+    super::forget_done(d.path(), "cy").unwrap();
+    assert_eq!(super::forgets_owed(d.path()).unwrap(), ["ann"]);
+    let base = idn_common::testing::TempDir::new("sm-voice-forget-owed-hub");
+    let s = idn_voice::store::Store::open(base.path(), None).unwrap();
+    let hub = idn_voice::hub::Hub::new(s, base.path().to_owned(), quiet_host(), None).unwrap();
+    let direct = idn_voice::store::Transmission {
+        channel: None,
+        to: vec!["bob".into()],
+        ..talk(1)
+    };
+    hub.store.put_transmission(&direct).unwrap();
+    hub.store.flush().unwrap();
+    super::pay_forgets(d.path(), &hub).unwrap();
+    let t = hub.store.transmission(1).unwrap().unwrap();
+    assert!(
+        t.from_key().starts_with(idn_voice::store::FORMER_PREFIX),
+        "{}",
+        t.from_key()
+    );
+    assert!(!owed.exists(), "nothing owed is no file");
+    super::forget_done(d.path(), "ann").unwrap();
+    super::pay_forgets(d.path(), &hub).unwrap();
+}
+
 /// A recording's entry, its sound on this machine.
 fn talk(id: u64) -> idn_voice::store::Transmission {
     idn_voice::store::Transmission {
@@ -1108,7 +1219,7 @@ fn recordings_kept_here_outlive_a_change_of_the_setting() {
     std::fs::create_dir_all(base.join("dest")).unwrap();
     let authority = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: base.join("authority"),
-        passphrase: Some("voice".into()),
+        passphrase: Some("voice passphrase".into()),
     })
     .unwrap();
     // One run in the empty folder `name`: started as the Site Manager does, `f` with
@@ -1151,6 +1262,7 @@ fn recordings_kept_here_outlive_a_change_of_the_setting() {
                 recordings: set,
                 transcripts: Default::default(),
                 options: BOTH,
+                journal: None,
             })
             .unwrap();
             f(&running.voice.as_ref().unwrap().hub, &dir.join("voice"));
@@ -1234,17 +1346,17 @@ fn how_recordings_are_sent_comes_from_the_site_managers_settings() {
     assert_eq!(c.site, "north-campus");
 }
 
-/// Voice started on `dir` as the Site Manager does, with the options `voice` and
-/// `messaging`; what is audited goes to `audited`.
-fn started(
+/// What Voice is started with on `dir`, with the options `voice` and `messaging`; what is
+/// audited goes to `audited`.
+fn parts_on(
     dir: &std::path::Path,
     a: &idn_authority::Authority,
     (voice, messaging): (bool, Option<bool>),
     audited: &Arc<std::sync::Mutex<Vec<(String, String)>>>,
-) -> Option<Running> {
+) -> super::Parts {
     use idn_common::sync::LockOk as _;
     let audited = audited.clone();
-    super::start(super::Parts {
+    super::Parts {
         public_urls: None,
         door_addrs: None,
         dir: dir.to_owned(),
@@ -1270,7 +1382,176 @@ fn started(
         recordings: Default::default(),
         transcripts: Default::default(),
         options: idn_voice::model::StartOptions { voice, messaging },
+        journal: None,
+    }
+}
+
+/// Voice started on `dir` as the Site Manager does ([`parts_on`]); `None`: it has nothing to
+/// run with.
+fn started(
+    dir: &std::path::Path,
+    a: &idn_authority::Authority,
+    options: (bool, Option<bool>),
+    audited: &Arc<std::sync::Mutex<Vec<(String, String)>>>,
+) -> Option<Running> {
+    let parts = parts_on(dir, a, options, audited);
+    parts
+        .options
+        .runs()
+        .then(|| super::start_inner(parts).unwrap())
+}
+
+/// How each try went, as the Site Manager is told: whether Voice runs.
+type Tried = Arc<std::sync::Mutex<Vec<bool>>>;
+
+/// What is told of the tries, into `tried`.
+fn into(tried: &Tried) -> super::Told {
+    use idn_common::sync::LockOk as _;
+    let tried = tried.clone();
+    Box::new(move |now| tried.lock_ok().push(now.is_ok()))
+}
+
+/// The status and the code `kept`'s routes answer `GET /api/channels` with.
+fn asked(kept: &super::Kept) -> (u16, serde_json::Value) {
+    use tower::ServiceExt as _;
+    let app = axum::Router::new().nest_service("/voice", kept.router());
+    runtime().block_on(async move {
+        let req = axum::http::Request::get("/voice/api/channels")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let answer = app.oneshot(req).await.unwrap();
+        let status = answer.status().as_u16();
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        (status, v["code"].clone())
     })
+}
+
+/// A Voice that couldn't start is tried again until it runs: said once, with when the next try
+/// is, everything that needs it `not_running` meanwhile, its routes there from then on. It
+/// stayed off until the Site Manager was started again.
+#[test]
+fn a_voice_that_could_not_start_is_tried_again_until_it_runs() {
+    use idn_common::sync::LockOk as _;
+    use std::time::Duration;
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-again");
+    let a = authority_in(&dir);
+    let sm = dir.join("sm");
+    std::fs::create_dir_all(&sm).unwrap();
+    let store = idn_store::Store::open_redb(&dir.join("events.redb")).unwrap();
+    let journal = crate::journal::Journal::open(&store, &sm, None).unwrap();
+    // (A file where its folder is to be.)
+    std::fs::write(sm.join("voice"), "x").unwrap();
+    let tried = Tried::default();
+    let mut parts = parts_on(&sm, &a, (true, None), &Arc::default());
+    parts.journal = Some(journal.clone());
+    let gaps = (Duration::from_millis(500), Duration::from_millis(500));
+    let kept = super::Kept::start_every(parts, into(&tried), gaps).unwrap();
+    assert!(kept.error().is_some());
+    assert!(kept.voice().is_none() && kept.found().is_none());
+    assert_eq!(asked(&kept), (503, "not_running".into()));
+    let within = Duration::from_secs(30);
+    idn_common::testing::wait_for("the time of a next try", within, || {
+        kept.retry_at_ms().is_some()
+    });
+    idn_common::testing::wait_for("more tries", within, || tried.lock_ok().len() >= 3);
+    let told = || -> Vec<serde_json::Value> {
+        let all = journal.after(0, 100).unwrap();
+        all.into_iter()
+            .filter(|e| e["event"] == super::FAILED)
+            .collect()
+    };
+    let first = told();
+    assert_eq!(first.len(), 1, "once, not at each try: {first:?}");
+    assert_eq!(
+        (&first[0]["part"], &first[0]["level"]),
+        (&"start".into(), &"error".into())
+    );
+    assert!(first[0]["retry_at"].as_u64().is_some(), "{first:?}");
+    // What was in the way gone: it runs, once, and nothing is tried any more.
+    std::fs::remove_file(sm.join("voice")).unwrap();
+    idn_common::testing::wait_for("Voice running", within, || kept.voice().is_some());
+    idn_common::testing::wait_for("its end told", within, || told().len() == 2);
+    assert_eq!(told()[1]["over"], true);
+    assert_eq!((kept.error(), kept.retry_at_ms()), (None, None));
+    let (status, code) = asked(&kept);
+    assert!(status != 503 && code != "not_running", "{status} {code}");
+    let tries = tried.lock_ok().clone();
+    assert_eq!(tries.iter().filter(|ok| **ok).count(), 1);
+    assert_eq!(tries.last(), Some(&true));
+    std::thread::sleep(gaps.0 * 2);
+    assert_eq!(tried.lock_ok().len(), tries.len(), "tried beside the first");
+}
+
+/// A stop while Voice waits for its next try ends that wait at once, and no try follows; one
+/// with nothing to run with (switched off) is never tried.
+#[test]
+fn a_stop_ends_the_wait_for_the_next_try() {
+    use idn_common::sync::LockOk as _;
+    use std::time::{Duration, Instant};
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-wait-ends");
+    let a = authority_in(&dir);
+    let sm = dir.join("sm");
+    std::fs::create_dir_all(&sm).unwrap();
+    std::fs::write(sm.join("voice"), "x").unwrap();
+    let start = |options, tried: &Tried, wait| {
+        let parts = parts_on(&sm, &a, options, &Arc::default());
+        super::Kept::start_every(parts, into(tried), (wait, wait))
+    };
+    let tried = Tried::default();
+    let long = Duration::from_secs(600);
+    let kept = start((true, None), &tried, long).unwrap();
+    assert!(kept.retry_at_ms().is_some());
+    let from = Instant::now();
+    drop(kept);
+    assert!(from.elapsed() < Duration::from_secs(10), "waited it out");
+    assert_eq!(*tried.lock_ok(), [false]);
+    // Stopping (its app data off first): no try from then on, though what was in the way is
+    // gone.
+    let tried = Tried::default();
+    let gap = Duration::from_millis(500);
+    let kept = start((true, None), &tried, gap).unwrap();
+    kept.data_off();
+    let before = tried.lock_ok().len();
+    std::fs::remove_file(sm.join("voice")).unwrap();
+    std::thread::sleep(gap * 3);
+    assert_eq!(tried.lock_ok().len(), before);
+    assert!(kept.voice().is_none());
+    drop(kept);
+    let tried = Tried::default();
+    assert!(start((false, None), &tried, gap).is_none());
+    assert!(tried.lock_ok().is_empty());
+}
+
+/// A damaged database isn't tried again for ever, nor made anew: what must be done is said.
+#[test]
+fn a_damaged_database_is_not_tried_again() {
+    use idn_common::sync::LockOk as _;
+    use std::time::Duration;
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-damaged");
+    let a = authority_in(&dir);
+    let sm = dir.join("sm");
+    std::fs::create_dir_all(sm.join("voice")).unwrap();
+    let file = sm.join("voice").join("voice.redb");
+    let bytes = vec![b'x'; 8192];
+    std::fs::write(&file, &bytes).unwrap();
+    let store = idn_store::Store::open_redb(&dir.join("events.redb")).unwrap();
+    let journal = crate::journal::Journal::open(&store, &sm, None).unwrap();
+    let mut parts = parts_on(&sm, &a, (true, None), &Arc::default());
+    parts.journal = Some(journal.clone());
+    let tried = Tried::default();
+    let gap = Duration::from_millis(10);
+    let kept = super::Kept::start_every(parts, into(&tried), (gap, gap)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(*tried.lock_ok(), [false]);
+    assert!(kept.error().is_some() && kept.retry_at_ms().is_none());
+    let all = journal.after(0, 100).unwrap();
+    let e = all.iter().find(|e| e["event"] == super::FAILED).unwrap();
+    assert!(e["retry_at"].is_null(), "{e}");
+    assert!(e["text"].as_str().unwrap().contains("backup"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "left as it was");
 }
 
 /// `running` stopped, its database closed: the folder is free for the next start.
@@ -1299,7 +1580,7 @@ fn features(running: &Running) -> (bool, bool) {
 fn authority_in(dir: &std::path::Path) -> idn_authority::Authority {
     idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: dir.join("authority"),
-        passphrase: Some("voice".into()),
+        passphrase: Some("voice passphrase".into()),
     })
     .unwrap()
 }
@@ -1391,6 +1672,116 @@ fn the_switches_are_changed_while_voice_runs() {
     stopped(r);
 }
 
+/// The origins whose pages may use Voice set while it runs: one that is none is refused, each
+/// change is audited, and there is nothing to change without it.
+#[test]
+fn the_origins_are_set_while_voice_runs() {
+    use idn_common::sync::LockOk as _;
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-origins");
+    let a = authority_in(&dir);
+    let audited = Arc::default();
+    let r = started(&dir.join("sm"), &a, (true, None), &audited).unwrap();
+    let app = ["https://app.example.com".to_owned()];
+    super::set_origins(r.voice(), &app, "ann").unwrap();
+    let e = super::set_origins(r.voice(), &["not an origin".to_owned()], "ann").unwrap_err();
+    assert_eq!(e.code, crate::Code::BadRequest);
+    // (Voice hands its audit records on from a thread of its own.)
+    let changes = || {
+        audited
+            .lock_ok()
+            .iter()
+            .filter(|(who, what)| who == "ann" && what == "voice.origins")
+            .count()
+    };
+    idn_common::testing::wait_for(
+        "the change audited",
+        std::time::Duration::from_secs(10),
+        || changes() >= 1,
+    );
+    assert_eq!(changes(), 1, "the refused one isn't audited");
+    let e = super::set_origins(None, &app, "ann").unwrap_err();
+    assert_eq!(e.code, crate::Code::NotRunning);
+    stopped(r);
+}
+
+/// The site as its users' changes see it, with the Voice given.
+struct Side {
+    authority: idn_authority::Authority,
+    dir: std::path::PathBuf,
+    users: crate::users::Users,
+    voice: Option<super::Found>,
+}
+
+impl crate::site_api::SiteSide for Side {
+    fn authority(&self) -> &idn_authority::Authority {
+        &self.authority
+    }
+    fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+    fn users(&self) -> &crate::users::Users {
+        &self.users
+    }
+    fn user_changed(&self, _: &str) {}
+    fn voice(&self) -> Option<super::Found> {
+        self.voice.clone()
+    }
+    fn revoke(&self, _: &str, _: &str) -> std::io::Result<bool> {
+        Ok(false)
+    }
+    fn files_changed(&self) {}
+}
+
+/// Whoever is given a removed user's name has nothing of theirs in Voice, also when Voice
+/// didn't run at the removal; a change of a user leaves theirs.
+#[test]
+fn a_name_given_again_has_nothing_of_the_one_before() {
+    use crate::site_api::{user_remove, user_set};
+    use idn_voice::model::{InstantFrom, UserSettings};
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-forget");
+    let a = authority_in(&dir);
+    let sm = dir.join("sm");
+    std::fs::create_dir_all(&sm).unwrap();
+    let r = started(&sm, &a, (true, None), &Arc::default()).unwrap();
+    let mut side = Side {
+        authority: a.clone(),
+        users: crate::users::Users::new(&sm, None),
+        dir: sm,
+        voice: r.found(),
+    };
+    let voice = r.voice().unwrap();
+    let own = |from: InstantFrom| {
+        let s = UserSettings {
+            instant_from: from,
+            ..Default::default()
+        };
+        voice.hub.store.put_user_settings("sam", &s).unwrap();
+    };
+    let kept = || {
+        let s = voice.hub.store.try_user_settings("sam").unwrap();
+        s.instant_from == InstantFrom::Never
+    };
+    assert!(!user_set(&side, "sam", Some("password1"), None).unwrap());
+    own(InstantFrom::Never);
+    assert!(user_set(&side, "sam", Some("password2"), None).unwrap());
+    assert!(kept(), "a new password only");
+    user_remove(&side, "sam").unwrap();
+    assert!(!kept(), "gone with the user");
+    // Removed while Voice couldn't be told.
+    assert!(!user_set(&side, "sam", Some("password1"), None).unwrap());
+    own(InstantFrom::Never);
+    let found = side.voice.take();
+    user_remove(&side, "sam").unwrap();
+    assert!(kept());
+    side.voice = found;
+    assert!(user_set(&side, "sam", Some("short"), None).is_err());
+    assert!(kept(), "a refused one changes nothing");
+    assert!(!user_set(&side, "sam", Some("password3"), None).unwrap());
+    assert!(!kept(), "the new sam starts afresh");
+    drop(voice);
+    stopped(r);
+}
+
 /// Voice dropped by the site's program within a call to it (the last handle let go there)
 /// stops, and that call returns.
 #[test]
@@ -1449,7 +1840,7 @@ fn unreadable_users_and_password_are_given_as_last_read() {
     std::fs::create_dir_all(&sm).unwrap();
     let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: dir.join("authority"),
-        passphrase: Some("voice".into()),
+        passphrase: Some("voice passphrase".into()),
     })
     .unwrap();
     let users = Arc::new(crate::users::Users::new(&sm, None));
@@ -1481,6 +1872,7 @@ fn unreadable_users_and_password_are_given_as_last_read() {
         recordings: Default::default(),
         transcripts: Default::default(),
         options: BOTH,
+        journal: None,
     };
     let host = super::SiteHost(parts, Default::default());
     let from = std::net::IpAddr::from([127, 0, 0, 1]);

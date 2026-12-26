@@ -3,8 +3,9 @@
 //! programs (§N.46), as calls. [`crate::host::Handle::link`] gives it.
 //!
 //! The link starts on a thread of its own after the Node (`crate::link::service::start`):
-//! until it has, the calls answer `NotConnected` ("the link isn't started yet"). The
-//! calls that wait (`enrol`, `request`, `send_*`) block: from async code, run them with
+//! until it has, the calls answer `NotConnected` ("the link isn't started yet", and why
+//! once a try failed: it is tried again until it starts), and once the Node has stopped the
+//! code `not_running` (try no more). The calls that wait (`enrol`, `request`, `send_*`) block: from async code, run them with
 //! `spawn_blocking`.
 
 use crate::link::client::{Command, LinkClient, Status};
@@ -38,7 +39,7 @@ impl std::fmt::Debug for LinkHandle {
 }
 
 fn not_running() -> io::Error {
-    Code::NoLink.io("the link isn't running (the Node stopped)")
+    Code::NotRunning.io("the link isn't running (the Node stopped)")
 }
 
 /// The site's media library over `client`'s link ([`LinkHandle::library`], for a program
@@ -107,8 +108,17 @@ fn library_with(
     idn_library::Library::over(dial, timeout)
 }
 
-fn not_started() -> io::Error {
-    Code::NoLink.io("the link isn't started yet")
+/// The link of `slot` isn't started yet; why, when a try failed. The Node stopped: that.
+fn not_started(slot: &Slot) -> io::Error {
+    if slot.stopped {
+        return not_running();
+    }
+    match &slot.why_not {
+        None => Code::NoLink.io("the link isn't started yet"),
+        Some(why) => Code::NoLink.io(format!(
+            "the link isn't started yet: {why}; it is tried again"
+        )),
+    }
 }
 
 impl LinkHandle {
@@ -119,7 +129,7 @@ impl LinkHandle {
         g.started
             .as_ref()
             .map(|s| s.client().clone())
-            .ok_or_else(not_started)
+            .ok_or_else(|| not_started(&g))
     }
 
     /// The link client without keeping it alive, once started: gone (its `upgrade`
@@ -129,11 +139,41 @@ impl LinkHandle {
         self.client().map(|c| c.downgrade())
     }
 
+    /// Why the link hasn't started, while it is tried again; `None` once it has, before the
+    /// first try ended, and after the Node stopped.
+    pub(crate) fn why_not_started(&self) -> Option<String> {
+        self.0.upgrade()?.lock_ok().why_not.clone()
+    }
+
+    /// Why the local API doesn't answer; `None` while it does (or there is to be none).
+    pub(crate) fn local_api_down(&self) -> Option<String> {
+        let slot = self.0.upgrade()?;
+        let down = slot.lock_ok().started.as_ref()?.api_down();
+        down.lock_ok().clone()
+    }
+
+    /// The modules read their settings files again: now, or as soon as the link has
+    /// started. (Not under the slot's lock: a reload reads files and stops modules.)
+    pub(crate) fn reload_modules(&self) {
+        let Some(slot) = self.0.upgrade() else {
+            return;
+        };
+        let modules = {
+            let mut g = slot.lock_ok();
+            let modules = g.started.as_ref().map(|s| s.modules());
+            g.settings_read |= modules.is_none();
+            modules
+        };
+        if let Some(m) = modules {
+            m.reload();
+        }
+    }
+
     /// The commands for the host, once started.
     fn commands(&self) -> io::Result<HostCommands> {
         let slot = self.0.upgrade().ok_or_else(not_running)?;
         let g = slot.lock_ok();
-        let s = g.started.as_ref().ok_or_else(not_started)?;
+        let s = g.started.as_ref().ok_or_else(|| not_started(&g))?;
         s.host_commands()
             .ok_or_else(|| Code::Conflict.io("the Site Manager's commands go to the local API"))
     }

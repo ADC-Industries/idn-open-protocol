@@ -1,6 +1,7 @@
 // The browser Voice library against an endpoint's Voice: a person the application signs
 // in, the credential sent as the socket's first message, channels as granted. Runs where
-// the library's source is beside this package (the repository), skipped elsewhere.
+// the library's source is beside this package (the repository, scripts/build-napi.sh
+// --test, which sets VOICE_WEB_REQUIRED: missing is then a failure), skipped elsewhere.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -12,7 +13,7 @@ import { idn, tempDir } from './helpers.mjs';
 
 const lib = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../idn-voice-web/index.js');
 
-test('a signed-in person uses the browser library', { timeout: 60000, skip: !fs.existsSync(lib) }, async (t) => {
+test('a signed-in person uses the browser library', { timeout: 60000, skip: !fs.existsSync(lib) && !process.env.VOICE_WEB_REQUIRED }, async (t) => {
   const { VoiceClient } = await import(pathToFileURL(lib).href);
   const ep = await idn.Endpoint.open({
     dataDir: path.join(tempDir(t), 'site'),

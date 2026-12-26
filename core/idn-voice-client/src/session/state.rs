@@ -14,7 +14,9 @@ use crate::framing::datagram_message;
 use crate::mic::Mic;
 use crate::outbox::{Cmd, CmdLimits, Item, Outbox, TalkId};
 use crate::speaker::Speaker;
+use crate::uplink::Uplink;
 use idn_voice_audio::frame::uplink;
+use idn_voice_audio::hello as H;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -39,8 +41,8 @@ pub(crate) struct Link {
 impl Link {
     pub(super) fn from_config(c: &Config) -> Link {
         Link {
-            ping: Duration::from_secs(10),
-            idle: Duration::from_secs(30),
+            ping: Duration::from_secs(H::PING_S.default.into()),
+            idle: Duration::from_secs(H::IDLE_TIMEOUT_S.default.into()),
             connect: Duration::from_millis(c.link_connect_ms),
             retry: Duration::from_secs(c.link_retry_s),
             keepalive: Duration::from_millis(c.link_keepalive_ms),
@@ -54,7 +56,6 @@ impl Link {
         let get = |k: &str| l[k].as_u64();
         // Kept within the ranges the server checks its settings against (a huge value
         // would overflow the clock).
-        use idn_voice_audio::hello as H;
         if let Some(v) = get(H::PING_S.name) {
             self.ping = Duration::from_secs(H::PING_S.clamp(v));
         }
@@ -219,9 +220,9 @@ pub(crate) struct Shared {
     pub endpoints: Mutex<Endpoints>,
     /// The busy answers from QUIC's port in a row (`link_busy`): it is tried again soon.
     pub busy: Mutex<idn_nat::upgrade::Busy>,
-    /// Bytes handed to the connection's writer (sound and JSON), for how long a `ping`
-    /// behind them may take.
-    pub written: AtomicU64,
+    /// What was handed to the connection's writer (sound and JSON), for how long a `ping`
+    /// behind it may take. (Locked last: nothing else is while it is.)
+    pub uplink: Mutex<Uplink>,
     pub path: Mutex<Path>,
     /// Sound messages sent and received as QUIC datagrams.
     pub datagrams_out: AtomicU64,
@@ -283,7 +284,7 @@ impl Shared {
             net_drive: Notify::new(),
             endpoints: Mutex::new(Endpoints::default()),
             busy,
-            written: AtomicU64::new(0),
+            uplink: Mutex::new(Uplink::new(Instant::now())),
             path: Mutex::new(Path::default()),
             datagrams_out: AtomicU64::new(0),
             datagrams_in: AtomicU64::new(0),

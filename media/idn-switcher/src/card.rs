@@ -7,9 +7,28 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::audio::Lane;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// How long a card may take to open. One that takes longer (a driver that hangs) is refused,
+/// and closed again should it open later.
+const OPEN_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a card's thread is waited for when it is stopped: a driver that hangs must not
+/// hold up what stops it.
+const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+
+/// What the thread opening a card answers on `rx`, waited for at most `limit`.
+fn opened<T>(rx: &Receiver<Result<T, String>>, limit: Duration) -> Result<T, String> {
+    match rx.recv_timeout(limit) {
+        Ok(r) => r,
+        Err(RecvTimeoutError::Timeout) => {
+            Err(format!("it didn't open within {} s", limit.as_secs()))
+        }
+        Err(RecvTimeoutError::Disconnected) => Err("its thread stopped".into()),
+    }
+}
 
 /// A card's capture, on a thread of its own (some audio systems tie a device's stream to
 /// the thread that opened it); stopped when dropped.
@@ -18,9 +37,15 @@ pub struct CardIn {
     pub first: u16,
     /// Where its sound goes (its latency follows the sound's delay).
     pub lane: Arc<Lane>,
-    /// Its thread, stopped and waited for with it.
-    _worker: idn_common::worker::Worker,
+    /// Its thread, stopped and waited for with it ([`CLOSE_LIMIT`]).
+    worker: idn_common::worker::Worker,
     status: Arc<Mutex<Value>>,
+}
+
+impl Drop for CardIn {
+    fn drop(&mut self) {
+        self.worker.stop_within(CLOSE_LIMIT);
+    }
 }
 
 impl CardIn {
@@ -64,7 +89,10 @@ impl CardIn {
                     let r = open();
                     let mut cap = match r {
                         Ok(c) => {
-                            let _ = tx.send(Ok(()));
+                            // (Nobody waits for it any more: closed again.)
+                            if tx.send(Ok(())).is_err() {
+                                return;
+                            }
                             Some(c)
                         }
                         Err(e) => {
@@ -110,19 +138,20 @@ impl CardIn {
                 })
                 .map_err(|e| e.to_string())?
         };
-        match rx.recv() {
-            Ok(Ok(())) => Ok(CardIn {
+        let mut worker = idn_common::worker::Worker::from_parts(stop, thread);
+        match opened(&rx, OPEN_LIMIT) {
+            Ok(()) => Ok(CardIn {
                 device,
                 first,
                 lane,
-                _worker: idn_common::worker::Worker::from_parts(stop, thread),
+                worker,
                 status,
             }),
-            Ok(Err(e)) => {
-                let _ = thread.join();
+            Err(e) => {
+                // (Told to stop, not waited for: it may still be in the driver.)
+                worker.stop_within(Duration::ZERO);
                 Err(format!("sound card: {e}"))
             }
-            Err(_) => Err("sound card: its thread stopped".into()),
         }
     }
 
@@ -139,9 +168,15 @@ pub struct CardOut {
     /// What the monitor plays into (its numbers are the card's): a new one when the card
     /// is opened again.
     lane: Arc<Mutex<Arc<Lane>>>,
-    /// Its thread, stopped and waited for with it.
-    _worker: idn_common::worker::Worker,
+    /// Its thread, stopped and waited for with it ([`CLOSE_LIMIT`]).
+    worker: idn_common::worker::Worker,
     status: Arc<Mutex<Value>>,
+}
+
+impl Drop for CardOut {
+    fn drop(&mut self) {
+        self.worker.stop_within(CLOSE_LIMIT);
+    }
 }
 
 impl CardOut {
@@ -174,7 +209,10 @@ impl CardOut {
                     // A lane of its own: its numbers are the monitor's (the playback's
                     // own carries nothing).
                     let lane = Arc::new(Mutex::new(Arc::new(p.lane())));
-                    let _ = tx.send(Ok(lane.clone()));
+                    // (Nobody waits for it any more: closed again.)
+                    if tx.send(Ok(lane.clone())).is_err() {
+                        return;
+                    }
                     let mut p = Some(p);
                     let mut again = idn_audio::reopen::Reopen::default();
                     while !stop.load(Ordering::Relaxed) {
@@ -200,7 +238,7 @@ impl CardOut {
                             Some(p) => {
                                 let s = lane.lock_ok().stats();
                                 json!({"device": s.device, "channels": p.device_channels(),
-                                    "underruns": s.underruns, "fill_ms": s.fill_ms, "correction_ppm": s.correction_ppm})
+                                    "underruns": s.underruns, "held_silent": s.held_silent, "fill_ms": s.fill_ms, "correction_ppm": s.correction_ppm})
                             }
                             None => json!({"error": "lost: opening it again"}),
                         };
@@ -209,18 +247,19 @@ impl CardOut {
                 })
                 .map_err(|e| e.to_string())?
         };
-        match rx.recv() {
-            Ok(Ok(lane)) => Ok(CardOut {
+        let mut worker = idn_common::worker::Worker::from_parts(stop, thread);
+        match opened(&rx, OPEN_LIMIT) {
+            Ok(lane) => Ok(CardOut {
                 device,
                 lane,
-                _worker: idn_common::worker::Worker::from_parts(stop, thread),
+                worker,
                 status,
             }),
-            Ok(Err(e)) => {
-                let _ = thread.join();
+            Err(e) => {
+                // (Told to stop, not waited for: it may still be in the driver.)
+                worker.stop_within(Duration::ZERO);
                 Err(format!("monitor sound card: {e}"))
             }
-            Err(_) => Err("monitor sound card: its thread stopped".into()),
         }
     }
 
@@ -232,5 +271,25 @@ impl CardOut {
     /// What the monitor plays into now.
     pub fn lane(&self) -> Arc<Lane> {
         self.lane.lock_ok().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A card that hangs on opening is refused after the limit; one that answers is taken,
+    /// and its own error given.
+    #[test]
+    fn a_card_that_hangs_on_opening_is_refused_in_time() {
+        let (tx, rx) = channel::<Result<u8, String>>();
+        let e = opened(&rx, Duration::from_millis(20)).unwrap_err();
+        assert!(e.contains("didn't open"), "{e}");
+        tx.send(Ok(3)).unwrap();
+        assert_eq!(opened(&rx, OPEN_LIMIT), Ok(3));
+        tx.send(Err("busy".into())).unwrap();
+        assert_eq!(opened(&rx, OPEN_LIMIT), Err("busy".into()));
+        drop(tx);
+        assert_eq!(opened(&rx, OPEN_LIMIT), Err("its thread stopped".into()));
     }
 }

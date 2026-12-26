@@ -4,11 +4,20 @@ use super::*;
 fn configs_from_json() {
     let c = Config::from_json(
         &json!({"desk": "10.0.0.2", "token": "t", "transport": "multicast",
-            "ca_sha256": "AB:CD", "buffer_ms": 20, "udp_port": 29224}),
+            "ca_sha256": "AB:CD", "machine": "EF", "buffer_ms": 20, "udp_port": 29224}),
     )
     .unwrap();
+    assert!(!c.plain);
+    assert!(
+        Config::from_json(&json!({"desk": "x", "plain": true}))
+            .unwrap()
+            .plain
+    );
+    assert!(Config::from_json(&json!({"desk": "x", "plain": "no"})).is_err());
     assert_eq!(c.transport, Transport::Multicast);
     assert_eq!(c.trust, Some(Trust::Sha256("AB:CD".into())));
+    assert_eq!(c.machine.as_deref(), Some("EF"));
+    assert!(Config::from_json(&json!({"desk": "x", "machine": 1})).is_err());
     assert_eq!((c.buffer_ms, c.udp_port), (20.0, Some(29224)));
     assert!(Config::from_json(&json!({"desk": "x", "transport": "radio"})).is_err());
     assert!(Config::from_json(&json!({})).is_err());
@@ -209,6 +218,13 @@ fn bare(desk: &UdpSocket) -> Receiver {
             mcast: None,
             subscribes: 0,
             error: None,
+            key: wire::Key::new([1; 32]),
+            flow_key: wire::Key::new([2; 32]),
+            sent: 0,
+            heard: 0,
+            seq: None,
+            hinted: None,
+            rejoin: false,
         }),
         net_cv: Condvar::new(),
         ctl: Mutex::new(Ctl {
@@ -231,6 +247,8 @@ fn bare(desk: &UdpSocket) -> Receiver {
             multicast: None,
             unicast: Some(addr.port()),
             desk_ms: 10.0,
+            key: wire::Key::new([1; 32]),
+            flow_key: wire::Key::new([2; 32]),
         }),
         compiled: Mutex::default(),
         compiled_version: AtomicU64::new(0),
@@ -241,6 +259,7 @@ fn bare(desk: &UdpSocket) -> Receiver {
             cfg.min_buffer_ms,
             cfg.max_buffer_ms,
         )),
+        held: AtomicU64::new(0),
         engine: Mutex::new(Engine::new()),
         events: Mutex::default(),
         events_cv: Condvar::new(),
@@ -248,8 +267,11 @@ fn bare(desk: &UdpSocket) -> Receiver {
         callback_cv: Condvar::new(),
         stop: AtomicBool::new(false),
         refetch: AtomicBool::new(false),
+        refetch_now: AtomicBool::new(false),
         push_up: AtomicBool::new(false),
         output_us: AtomicU64::new(0),
+        output_error: Mutex::default(),
+        output_errors: AtomicU64::new(0),
         meters_on: AtomicBool::new(false),
         desk_meters: Mutex::default(),
         output_level: Default::default(),
@@ -265,6 +287,103 @@ fn bare(desk: &UdpSocket) -> Receiver {
             threads: Mutex::default(),
         }),
     }
+}
+
+/// A sound output that stopped is said once, with why, and shown until it plays again.
+#[test]
+fn a_lost_output_is_said() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = bare(&desk);
+    rx.set_output_error(Some("unplugged".into()));
+    rx.set_output_error(Some("unplugged".into()));
+    let e = rx.next_event(Duration::ZERO).unwrap();
+    assert_eq!(e, Event::Error(Error::Output("unplugged".into())));
+    assert_eq!(e.to_json()["error"], "output");
+    assert_eq!(rx.next_event(Duration::ZERO), None, "said once");
+    assert_eq!(rx.status().error.as_deref(), Some("unplugged"));
+    rx.set_output_error(None);
+    assert_eq!(rx.status().error, None);
+    assert_eq!(rx.next_event(Duration::ZERO), None);
+}
+
+/// A sound output that takes no sound is told from one that plays, with its reason or
+/// without one.
+#[test]
+fn an_output_taking_no_sound_is_told() {
+    let ms = Duration::from_millis;
+    let why = || Some("unplugged".to_owned());
+    assert_eq!(stopped_why(None, ms(500)), None, "a long buffer");
+    assert_eq!(
+        stopped_why(None, ms(3000)).as_deref(),
+        Some("it has taken no sound for 3 s")
+    );
+    assert_eq!(stopped_why(why(), ms(500)), why());
+    assert_eq!(stopped_why(why(), ms(5)), None, "it plays on");
+    // The receiver's own: rendered just now, then not for a while.
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = bare(&desk);
+    rx.render(&mut [0.0; 2 * crate::FRAME_SAMPLES]);
+    assert_eq!(rx.output_stopped(), None);
+    rx.set_output_error(why());
+    std::thread::sleep(OUTPUT_STALE + ms(50));
+    assert_eq!(rx.output_stopped(), why());
+}
+
+/// The sound output never waits for the jitter buffer: with another thread at it, the
+/// frame is concealed and counted (silence, not counted, while nothing plays).
+#[test]
+fn a_held_buffer_never_holds_the_output_up() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = bare(&desk);
+    let mut out = vec![1.0f32; 2 * crate::FRAME_SAMPLES];
+    let held = rx.core.jitter.lock_ok();
+    rx.render(&mut out);
+    assert!(out.iter().all(|&v| v == 0.0));
+    assert_eq!(rx.core.held.load(Ordering::Relaxed), 0);
+    // As while a flow plays.
+    rx.core.engine.lock_ok().silent = false;
+    rx.render(&mut out);
+    rx.render(&mut out);
+    drop(held);
+    assert_eq!(rx.status().counters.held, 2);
+    assert_eq!(rx.status().to_json()["counters"]["held"], 2);
+    // Free again: asked as ever (nothing came yet).
+    rx.render(&mut out);
+    assert_eq!(rx.status().counters.held, 2);
+}
+
+/// Errors of the sound output that it plays on after are counted, not said as its loss.
+#[test]
+fn output_errors_are_counted() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = bare(&desk);
+    assert_eq!(rx.status().output_errors, 0);
+    rx.note_output_error();
+    let s = rx.status();
+    assert_eq!((s.output_errors, s.error.as_deref()), (1, None));
+    assert_eq!(s.to_json()["output_errors"], 1);
+}
+
+/// Tries that keep failing wait longer each time, up to a limit; one that works starts
+/// over.
+#[test]
+fn failed_tries_wait_longer() {
+    let mut r = Retry::new();
+    assert!(r.due());
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        r.failed();
+        assert!(!r.due());
+        waits.push(r.wait.as_millis());
+    }
+    assert_eq!(
+        waits,
+        [1000, 2000, 4000, 5000, 5000, 5000],
+        "the next one's"
+    );
+    r.worked();
+    assert!(r.due());
+    assert_eq!(r.wait, RETRY_FIRST);
 }
 
 /// A wait too long to add to now waits for good, not a panic.
@@ -299,19 +418,20 @@ fn a_late_keepalive_ok_does_not_stand_for_the_new_subscribe() {
     let ok = || wire::Reply {
         flow: 7,
         client: 42,
+        count: 0,
         status: Reply::Ok,
         layout: 1,
         keepalive_ms: 0,
         timeout_ms: 0,
+        seq: 0,
         message: String::new(),
     };
     let session = || core.net.lock_ok().session.clone();
-    let subscribed = |token: &str| match next() {
-        Packet::Subscribe(s) => s.token == token,
-        _ => false,
-    };
+    let subscribed = || matches!(next(), Packet::Subscribe(_));
+    // The new token shown to the desk's API (the push channel's thread does).
+    let shown = || core.net.lock_ok().rejoin = false;
     core.tick();
-    assert!(subscribed("old"));
+    assert!(subscribed());
     core.reply(ok());
     assert_eq!(session(), Session::Ok);
     // A KEEPALIVE goes; the token changes before its OK comes back.
@@ -321,20 +441,29 @@ fn a_late_keepalive_ok_does_not_stand_for_the_new_subscribe() {
     core.reply(ok());
     assert_eq!(session(), Session::Connecting, "the KEEPALIVE's OK");
     core.tick();
-    assert!(subscribed("new"), "the new token sent");
+    assert_eq!(
+        core.net.lock_ok().subscribes,
+        1,
+        "not before the desk has it"
+    );
+    assert!(core.refetch.load(Ordering::Relaxed));
+    shown();
+    core.tick();
+    assert!(subscribed(), "the session renewed");
     core.reply(ok());
     assert_eq!(session(), Session::Ok);
     // The KEEPALIVE's OK after the SUBSCRIBE went: still not that one's.
     core.tick();
     assert!(matches!(next(), Packet::Keepalive { .. }));
     rx.set_token("newer");
+    shown();
     core.tick();
-    assert!(subscribed("newer"));
+    assert!(subscribed());
     core.reply(ok());
     assert_eq!(session(), Session::Connecting, "the KEEPALIVE's OK");
     core.net.lock_ok().next_subscribe = Instant::now();
     core.tick();
-    assert!(subscribed("newer"), "sent again");
+    assert!(subscribed(), "sent again");
     core.reply(ok());
     assert_eq!(session(), Session::Ok);
 }
@@ -356,10 +485,12 @@ fn a_lost_keepalive_ok_makes_no_round_trip() {
     let ok = || wire::Reply {
         flow: 7,
         client: 42,
+        count: 0,
         status: Reply::Ok,
         layout: 1,
         keepalive_ms: 0,
         timeout_ms: 0,
+        seq: 0,
         message: String::new(),
     };
     core.tick();
@@ -370,6 +501,7 @@ fn a_lost_keepalive_ok_makes_no_round_trip() {
     assert!(matches!(next(), Packet::Keepalive { .. }));
     std::thread::sleep(Duration::from_millis(300));
     rx.set_token("new");
+    core.net.lock_ok().rejoin = false;
     core.tick();
     assert!(matches!(next(), Packet::Subscribe(_)));
     core.reply(ok());
@@ -411,10 +543,12 @@ fn auto_goes_back_to_multicast_when_unicast_is_full() {
     core.reply(wire::Reply {
         flow: 7,
         client: 42,
+        count: 0,
         status: Reply::Full,
         layout: 1,
         keepalive_ms: 0,
         timeout_ms: 0,
+        seq: 0,
         message: "the desk sends to 1 phones already".into(),
     });
     assert_eq!(core.net.lock_ok().transport, Transport::Multicast);
@@ -458,10 +592,12 @@ fn auto_stays_on_multicast_after_a_gap() {
     core.reply(wire::Reply {
         flow: 7,
         client: 42,
+        count: 0,
         status: Reply::Ok,
         layout: 1,
         keepalive_ms: 0,
         timeout_ms: 0,
+        seq: 0,
         message: String::new(),
     });
     assert_eq!(core.net.lock_ok().session, Session::Ok);
@@ -494,10 +630,12 @@ fn auto_goes_back_to_multicast_when_the_desk_starts_again() {
     let ok = |flow| wire::Reply {
         flow,
         client: 42,
+        count: 0,
         status: Reply::Ok,
         layout: 1,
         keepalive_ms: 0,
         timeout_ms: 0,
+        seq: 0,
         message: String::new(),
     };
     let old = (Ipv4Addr::new(239, 1, 2, 3), 29_400);
@@ -591,4 +729,156 @@ fn a_busy_desk_is_told_from_a_silent_one() {
     t.join().unwrap();
     core.net.lock_ok().session = Session::Ok;
     assert_eq!(core.answered(soon()), Ok(()));
+}
+
+/// The desk's packets as the network brings them, for [`bare`]'s session.
+fn ok_reply(count: u64, seq: u32) -> Packet {
+    Packet::Reply(wire::Reply {
+        flow: 7,
+        client: 42,
+        count,
+        status: Reply::Ok,
+        layout: 1,
+        keepalive_ms: 0,
+        timeout_ms: 0,
+        seq,
+        message: String::new(),
+    })
+}
+
+fn sound(seq: u32) -> Packet {
+    Packet::Audio(wire::Audio {
+        flow: 7,
+        layout: 1,
+        seq,
+        time: 0,
+        frame_samples: 240,
+        part: 0,
+        parts: 1,
+        flags: 0,
+        entries: vec![wire::Entry {
+            id: 1,
+            data: vec![1, 2, 3],
+        }],
+    })
+}
+
+/// Sound comes only from the desk: a packet with the right flow, layout and number but no
+/// tag, or another key's, is not played and moves nothing (any host on the network could
+/// put its own sound in the ears, or a far number empty the buffer). By unicast the
+/// session's key, by multicast the group's, neither for the other.
+#[test]
+fn sound_without_the_key_is_dropped() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = bare(&desk);
+    let core = &rx.core;
+    let (key, flow_key) = (wire::Key::new([1; 32]), wire::Key::new([2; 32]));
+    let packets = || core.jitter.lock_ok().counters.packets;
+    core.packet(&sound(100).sealed(&key), false);
+    assert_eq!(packets(), 0, "nothing before the desk's first answer");
+    core.tick();
+    core.packet(&ok_reply(1, 100).sealed(&key), false);
+    assert_eq!(core.net.lock_ok().session, Session::Ok);
+    core.packet(&sound(100).sealed(&key), false);
+    core.packet(&sound(101).sealed(&flow_key), true);
+    assert_eq!(packets(), 2);
+    let before = core.jitter.lock_ok().counters;
+    let other = wire::Key::new([3; 32]);
+    for (b, mcast) in [
+        (sound(102).to_bytes(), false),
+        (sound(102).to_bytes(), true),
+        (sound(102).sealed(&other), false),
+        (sound(102).sealed(&other), true),
+        (sound(102).sealed(&flow_key), false),
+        (sound(102).sealed(&key), true),
+        (sound(9000).to_bytes(), true),
+    ] {
+        core.packet(&b, mcast);
+    }
+    assert_eq!(core.jitter.lock_ok().counters, before);
+    // The desk's own frame of that number still has its place.
+    core.packet(&sound(102).sealed(&key), false);
+    assert_eq!(packets(), 3);
+}
+
+/// The desk's own packets sent again by another: sound of seconds ago doesn't empty the
+/// buffer or play, a refusal of before doesn't end the session.
+#[test]
+fn packets_sent_again_are_dropped() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = bare(&desk);
+    let core = &rx.core;
+    let key = wire::Key::new([1; 32]);
+    let mut refusal = ok_reply(1, 5000);
+    if let Packet::Reply(r) = &mut refusal {
+        r.status = Reply::TokenRefused;
+    }
+    core.packet(&refusal.sealed(&key), false);
+    assert!(matches!(core.net.lock_ok().session, Session::Refused(_)));
+    core.net.lock_ok().next_subscribe = Instant::now();
+    core.tick();
+    core.packet(&ok_reply(2, 5000).sealed(&key), false);
+    assert_eq!(core.net.lock_ok().session, Session::Ok);
+    core.packet(&refusal.sealed(&key), false);
+    assert_eq!(core.net.lock_ok().session, Session::Ok);
+    core.packet(&sound(5000).sealed(&key), false);
+    let before = core.jitter.lock_ok().counters;
+    // Seconds old, and so old that the number has gone round to look new.
+    for seq in [5000 - 500, 5000u32.wrapping_add(1 << 30)] {
+        core.packet(&sound(seq).sealed(&key), false);
+    }
+    assert_eq!(core.jitter.lock_ok().counters, before);
+}
+
+/// "No such session" that nobody vouches for (a desk started again has no key of this
+/// phone's; anyone can send it) ends nothing: the desk's API is asked, not each time.
+#[test]
+fn an_untagged_answer_only_asks_the_desk() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = bare(&desk);
+    let core = &rx.core;
+    let key = wire::Key::new([1; 32]);
+    core.tick();
+    core.packet(&ok_reply(1, 0).sealed(&key), false);
+    let mut unknown = ok_reply(2, 0);
+    if let Packet::Reply(r) = &mut unknown {
+        r.status = Reply::Unknown;
+    }
+    core.packet(&ok_reply(2, 0).to_bytes(), false);
+    assert!(!core.refetch.load(Ordering::Relaxed));
+    core.packet(&unknown.to_bytes(), false);
+    assert_eq!(core.net.lock_ok().session, Session::Ok);
+    assert!(core.refetch.swap(false, Ordering::Relaxed));
+    core.packet(&unknown.to_bytes(), false);
+    assert!(!core.refetch.load(Ordering::Relaxed), "not each time");
+    // Described with a new key: a new session under it.
+    let mut d = core.desc.lock_ok().clone();
+    d.key = wire::Key::new([9; 32]);
+    core.described(d.clone());
+    assert_eq!(core.net.lock_ok().session, Session::Connecting);
+    core.tick();
+    core.packet(&ok_reply(1, 0).sealed(&d.key), false);
+    assert_eq!(core.net.lock_ok().session, Session::Ok);
+}
+
+/// A receive error that may last is waited after; a read timeout isn't.
+#[test]
+fn a_lasting_receive_error_is_waited_after() {
+    use super::net::{ERROR_WAIT, wait_after};
+    use std::io::{Error as Io, ErrorKind as K};
+    let took = |k: K| {
+        let t = Instant::now();
+        wait_after(&Io::from(k));
+        t.elapsed()
+    };
+    assert!(took(K::NotConnected) >= ERROR_WAIT);
+    assert!(took(K::NetworkDown) >= ERROR_WAIT);
+    for k in [
+        K::WouldBlock,
+        K::TimedOut,
+        K::Interrupted,
+        K::ConnectionReset,
+    ] {
+        assert!(super::net::passes_by_itself(&Io::from(k)), "{k:?}");
+    }
 }

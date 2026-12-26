@@ -47,7 +47,7 @@ pub struct PublisherConfig {
     pub local_only: bool,
     /// Announce the outputs as this host's (`HOST (name)`) instead of this machine's:
     /// for sources offered again on behalf of another machine, such as a remote site's
-    /// over the site link (spec/extensions/idn-remote.md X.3). `None` (the default): this
+    /// over the site link (idn-node.md §N.14.2). `None` (the default): this
     /// machine's name.
     pub host_name: Option<String>,
     /// The network interface to announce on, an IPv4 address of this machine. `None`
@@ -121,8 +121,7 @@ impl Publisher {
             None
         };
         let listing = (cfg.listing && !cfg.unlisted && responder.is_none())
-            .then(|| Listing::start(host.listing_port, Default::default()))
-            .flatten();
+            .then(|| Listing::start(host.listing_port, Default::default()));
         Ok(Publisher(Arc::new(PublisherInner {
             display_host: cfg.host_name.or(machine.name),
             host,

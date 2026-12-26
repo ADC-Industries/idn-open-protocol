@@ -59,7 +59,7 @@ pub trait Sound: Send + Sync {
         let mut f = vec![0.0f32; out.len()];
         self.read(tx_channel, at, &mut f);
         for (o, v) in out.iter_mut().zip(f) {
-            *o = audio::to_i32(v);
+            *o = idn_common::pcm::to_i32(v);
         }
     }
 
@@ -121,6 +121,12 @@ impl TxRun {
             last_keepalive: Instant::now(),
         }
     }
+
+    /// Whether its receiver is gone at `now`: a unicast flow with no keepalive for
+    /// [`TX_EXPIRES`]. A multicast flow has none and never expires (§5.6).
+    fn expired(&self, now: Instant) -> bool {
+        !self.multicast && now.saturating_duration_since(self.last_keepalive) >= TX_EXPIRES
+    }
 }
 
 /// A receive flow being received.
@@ -176,8 +182,8 @@ impl RxRun {
 pub struct Counts {
     pub sent: AtomicU64,
     pub received: AtomicU64,
-    /// Packets dropped: a timestamp too far behind the play-out position or more than a second
-    /// ahead (§5.4's advice).
+    /// Packets dropped: a timestamp too far behind the play-out position or more than a
+    /// quarter second ahead (`verdict`; §5.4's advice).
     pub dropped: AtomicU64,
     /// Transmit flows stopped for want of keepalives.
     pub expired: AtomicU64,
@@ -193,6 +199,8 @@ pub struct Engine {
     pub rx: Arc<Mutex<BTreeMap<u16, RxRun>>>,
     pub counts: Arc<Counts>,
     stop: Arc<AtomicBool>,
+    /// The sending and the receiving thread.
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 /// The transmit socket on the interface `ip`: multicast out through it too.
@@ -225,11 +233,12 @@ impl Engine {
         rate: u32,
         ip: Ipv4Addr,
     ) -> io::Result<Engine> {
-        let e = Engine {
+        let mut e = Engine {
             tx: Arc::default(),
             rx: Arc::default(),
             counts: Arc::default(),
             stop: Arc::default(),
+            threads: Vec::new(),
         };
         let socket = tx_socket(ip)?;
         let (tx, st, c, ck, so) = (
@@ -239,26 +248,51 @@ impl Engine {
             clock.clone(),
             sound.clone(),
         );
-        std::thread::Builder::new()
+        let send = std::thread::Builder::new()
             .name("idn-aoip-send".into())
             .spawn(move || {
                 idn_common::rt::audio_this_thread();
                 send_loop(&socket, &tx, &st, &c, ck.as_ref(), so.as_ref(), rate)
             })?;
+        e.threads.push(send);
         let (rx, st, c) = (e.rx.clone(), e.stop.clone(), e.counts.clone());
-        std::thread::Builder::new()
+        let receive = std::thread::Builder::new()
             .name("idn-aoip-receive".into())
             .spawn(move || {
                 idn_common::rt::audio_this_thread();
                 receive_loop(&rx, &st, &c, clock.as_ref(), sound.as_ref(), rate)
             })?;
+        e.threads.push(receive);
         Ok(e)
+    }
+
+    /// A thread of it that ended though nothing stopped it, by its name: no sound that way
+    /// any more.
+    pub fn dead(&self) -> Option<&str> {
+        if self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.threads
+            .iter()
+            .find(|t| t.is_finished())
+            .map(|t| t.thread().name().unwrap_or("?"))
+    }
+
+    /// Ends the sound both ways, for good: every transmit flow is let go now and the two
+    /// threads end at their next wake. Call it when what fills the program's sound stops,
+    /// before anything slow (goodbyes, saving): sound kept in a ring is read again and
+    /// again as the clock goes round it. A flow added later isn't sent.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // (Taken out under the lock, freed after it.)
+        let flows = std::mem::take(&mut *self.tx.lock_ok());
+        drop(flows);
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop();
     }
 }
 
@@ -356,8 +390,6 @@ fn send_loop(
     let mut out: Vec<(Vec<u8>, SocketAddr)> = Vec::new();
     let mut spare: Vec<Vec<u8>> = Vec::new();
     let lead = audio::lead(rate);
-    // A jump back larger than this re-aligns (§9: 192 000 at 48 kHz, 4 s).
-    let back = u64::from(rate) * 4;
     let mut keepalives_read = Instant::now();
     // Any datagram back counts (§5.6), whatever its size: a 64-byte buffer failed larger
     // ones on Windows (WSAEMSGSIZE, no source).
@@ -389,9 +421,10 @@ fn send_loop(
                         f.last_keepalive = Instant::now();
                     }
                 }
+                let at = Instant::now();
                 let gone: Vec<u16> = flows
                     .iter()
-                    .filter(|(_, f)| !f.multicast && f.last_keepalive.elapsed() >= TX_EXPIRES)
+                    .filter(|(_, f)| f.expired(at))
                     .map(|(n, _)| *n)
                     .collect();
                 for n in gone {
@@ -408,13 +441,7 @@ fn send_loop(
             }
             for f in flows.values_mut() {
                 let next = *f.next.get_or_insert_with(|| audio::align(now, f.fpp));
-                // Far behind (ten packets) or a clock that went back a long way: aligned
-                // to now again (§5.5).
-                let mut t = if now > next + 10 * f.fpp || next > now + back {
-                    audio::align(now, f.fpp)
-                } else {
-                    next
-                };
+                let mut t = on_from(next, now, f.fpp);
                 // Every packet now due, in order (a late wake sends what it owes).
                 while t <= now {
                     let frames = f.fpp as usize;
@@ -644,6 +671,52 @@ fn wait_readable(fds: &[RawSock], timeout: Duration, ready: &mut Vec<bool>) {
 /// buffers meanwhile, so a wake takes several flows' packets (well inside the latency).
 const RX_WAKE_EVERY: Duration = Duration::from_micros(500);
 
+/// What is done with a packet that came on a receive flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// Not the flow's transmitter's: passed over, as if it hadn't come.
+    Pass,
+    /// This side's clock is out: not played, but the flow is alive (every flow was dropped
+    /// as lost and set up again every 6–8 s of an outage).
+    AliveOnly,
+    /// Past its play-out point by more than `late_taken`, or further ahead than any
+    /// latency: dropped and counted.
+    Dropped,
+    /// Played at `at`; it came `behind` samples after its time stamp.
+    Play { at: u64, behind: u64 },
+}
+
+/// What is done with a packet from `from` stamped `(secs, sample)`, on a flow whose
+/// transmitter is `source` (when known) and whose latency is `latency` samples, at the
+/// media time `now` (`None`: no usable clock).
+fn verdict(
+    source: Option<std::net::IpAddr>,
+    from: std::net::IpAddr,
+    (secs, sample): (u32, u32),
+    latency: u64,
+    now: Option<u64>,
+    rate: u32,
+) -> Verdict {
+    if source.is_some_and(|ip| ip != from) {
+        return Verdict::Pass;
+    }
+    let Some(now) = now else {
+        return Verdict::AliveOnly;
+    };
+    let t = audio::join(secs, sample, rate, now);
+    // A quarter second: well past the largest latency (40 ms), well inside what the rings
+    // keep ahead of the clock (a second, and the clearing half a ring ahead erased what was
+    // kept 0.68–1 s ahead).
+    let ahead = u64::from(rate) / 4;
+    if t + latency + late_taken(rate) < now || t > now + ahead {
+        return Verdict::Dropped;
+    }
+    Verdict::Play {
+        at: t + latency,
+        behind: now.saturating_sub(t),
+    }
+}
+
 fn receive_loop(
     rx: &Mutex<BTreeMap<u16, RxRun>>,
     stop: &AtomicBool,
@@ -658,11 +731,6 @@ fn receive_loop(
     // The flows waited on, in `fds`' order, and which of them have packets.
     let mut ids: Vec<u16> = Vec::new();
     let mut ready: Vec<bool> = Vec::new();
-    // A quarter second: well past the largest latency (40 ms), well inside what the rings
-    // keep ahead of the clock (a second, and the clearing half a ring ahead
-    // erased what was kept 0.68–1 s ahead).
-    let ahead = u64::from(rate) / 4;
-    let late_taken = late_taken(rate);
     let mut last_wake = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         // Until a packet comes on any flow (or 5 ms, for keepalives and new flows), and
@@ -708,31 +776,29 @@ fn receive_loop(
                 batches += 1;
                 let mut taken = false;
                 for (k, &(n, from)) in got.iter().enumerate() {
-                    if f.source.is_some_and(|ip| ip != from.ip()) {
-                        continue;
-                    }
                     let Some((secs, sample, data)) = audio::header(&bufs[k][..n]) else {
                         continue;
                     };
+                    let stamp = (secs, sample);
+                    let v = verdict(f.source, from.ip(), stamp, f.latency, now, rate);
+                    if v == Verdict::Pass {
+                        continue;
+                    }
                     // Keepalives go where its audio comes from, taken or not (a sender
                     // kept while this side's clock is out).
                     f.from = Some(from);
-                    // This side's clock out: not played, but the flow is alive (
-                    // every flow was dropped as lost and set up again every 6–8 s
-                    // of an outage).
-                    let Some(now) = now else {
-                        taken = true;
-                        continue;
+                    let (at, behind) = match v {
+                        Verdict::Play { at, behind } => (at, behind),
+                        Verdict::Dropped => {
+                            counts.dropped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        Verdict::AliveOnly | Verdict::Pass => {
+                            taken = true;
+                            continue;
+                        }
                     };
-                    let t = audio::join(secs, sample, rate, now);
-                    // Past its play-out point by more than `late_taken`, or further ahead
-                    // than any latency: dropped.
-                    if t + f.latency + late_taken < now || t > now + ahead {
-                        counts.dropped.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    f.most_late
-                        .fetch_max(now.saturating_sub(t), Ordering::Relaxed);
+                    f.most_late.fetch_max(behind, Ordering::Relaxed);
                     counts.received.fetch_add(1, Ordering::Relaxed);
                     taken = true;
                     let nch = f.slots.len();
@@ -741,7 +807,7 @@ fn receive_loop(
                             continue;
                         }
                         for &ch in rxs {
-                            sound.write_slot(ch, t + f.latency, data, nch, f.bytes, slot);
+                            sound.write_slot(ch, at, data, nch, f.bytes, slot);
                         }
                     }
                 }
@@ -768,9 +834,34 @@ fn receive_loop(
     }
 }
 
+/// Where a flow of `fpp`-sample packets goes on whose next packet was due at `next`: there,
+/// or aligned to `now` again when the clock is more than ten packets off it, either way
+/// (§5.5). (A clock that had gone back up to four seconds was waited for, the flow silent
+/// until then.)
+fn on_from(next: u64, now: u64, fpp: u64) -> u64 {
+    if now.abs_diff(next) > 10 * fpp {
+        audio::align(now, fpp)
+    } else {
+        next
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flow goes on where it was over a late wake or a small step of the clock, and is
+    /// aligned again past ten packets, forward or back.
+    #[test]
+    fn a_flow_goes_on_or_is_aligned_again() {
+        let next = 480_000;
+        for now in [next - 480, next - 1, next, next + 480] {
+            assert_eq!(on_from(next, now, 48), next, "{now}");
+        }
+        for now in [next - 96_000, next - 481, next + 481, next + 96_000] {
+            assert_eq!(on_from(next, now, 48), audio::align(now, 48), "{now}");
+        }
+    }
 
     /// A clock that runs at 48 kHz from a start.
     struct Clock(Instant, u64);
@@ -792,6 +883,82 @@ mod tests {
         fn write(&self, ch: usize, at: u64, s: &[f32]) {
             self.0.lock_ok().push((ch, at, s.to_vec()));
         }
+    }
+
+    /// Which packets play and when: 1000 s into the media clock at 48 kHz, 2 ms latency.
+    #[test]
+    fn what_is_done_with_a_packet() {
+        let ip = |last: u8| std::net::IpAddr::from([10, 0, 0, last]);
+        let now = 48_000_000;
+        let at = |stamp| verdict(Some(ip(7)), ip(7), stamp, 96, Some(now), 48_000);
+        // Played its latency after its stamp.
+        let play = |at, behind| Verdict::Play { at, behind };
+        assert_eq!(at((1000, 0)), play(48_000_096, 0));
+        assert_eq!(at((999, 47_970)), play(48_000_066, 30));
+        // Up to 2 ms past its play-out point, and no more.
+        assert_eq!(at((999, 47_808)), play(47_999_904, 192));
+        assert_eq!(at((999, 47_807)), Verdict::Dropped);
+        // Up to a quarter second ahead, and no more.
+        assert_eq!(at((1000, 12_000)), play(48_012_096, 0));
+        assert_eq!(at((1000, 12_001)), Verdict::Dropped);
+        // Another clock's time altogether.
+        assert_eq!(at((0, 0)), Verdict::Dropped);
+        assert_eq!(at((5000, 0)), Verdict::Dropped);
+        // Without a clock: alive, not played, whatever its stamp.
+        let out = |from| verdict(Some(ip(7)), from, (0, 0), 96, None, 48_000);
+        assert_eq!(out(ip(7)), Verdict::AliveOnly);
+        // From another machine: passed over, with a clock or without.
+        assert_eq!(out(ip(8)), Verdict::Pass);
+        let other = verdict(Some(ip(7)), ip(8), (1000, 0), 96, Some(now), 48_000);
+        assert_eq!(other, Verdict::Pass);
+        // A transmitter not known: anyone's.
+        let any = verdict(None, ip(8), (1000, 0), 96, Some(now), 48_000);
+        assert_eq!(any, play(48_000_096, 0));
+        // The same limits in time at 96 kHz.
+        let at96 = |stamp| verdict(None, ip(7), stamp, 192, Some(96_000_000), 96_000);
+        assert_eq!(at96((999, 95_616)), play(95_999_808, 384));
+        assert_eq!(at96((999, 95_615)), Verdict::Dropped);
+        assert_eq!(at96((1000, 24_001)), Verdict::Dropped);
+    }
+
+    /// A unicast flow ends 4 s after its last keepalive, a multicast one never (§5.6).
+    #[test]
+    fn only_a_unicast_flow_expires() {
+        let to = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let flow = |multicast| TxRun::new(to, vec![1], 3, 32, multicast);
+        let (one, many) = (flow(false), flow(true));
+        let last = one.last_keepalive;
+        assert!(!one.expired(last));
+        assert!(!one.expired(last + Duration::from_millis(3999)));
+        assert!(one.expired(last + Duration::from_secs(4)));
+        assert!(!many.expired(many.last_keepalive + Duration::from_secs(3600)));
+    }
+
+    /// Stopped, the engine sends nothing more, though its clock runs on and a flow is still
+    /// added after it.
+    #[test]
+    fn a_stopped_engine_sends_nothing() {
+        let clock = Arc::new(Clock(Instant::now(), 1_700_000_000 * 48_000));
+        let e =
+            Engine::start(clock, Arc::new(Rec::default()), 48_000, Ipv4Addr::LOCALHOST).unwrap();
+        let rs = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = rs.local_addr().unwrap();
+        let flow = || TxRun::new(to, vec![1], 3, 32, false);
+        let sent = || e.counts.sent.load(Ordering::Relaxed);
+        e.tx.lock_ok().insert(1, flow());
+        let end = Instant::now() + Duration::from_secs(5);
+        while sent() == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sent() > 0, "sending before the stop");
+        e.stop();
+        assert!(e.tx.lock_ok().is_empty());
+        e.tx.lock_ok().insert(2, flow());
+        // (The wake under way may still send what it had gathered.)
+        std::thread::sleep(Duration::from_millis(100));
+        let at_stop = sent();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sent(), at_stop);
     }
 
     #[test]
@@ -839,12 +1006,14 @@ mod tests {
         // the flows' own start time would pass an age check.
         let mark = Instant::now();
         let deadline = mark + Duration::from_secs(2);
-        let fresh = |t: &BTreeMap<u16, TxRun>| {
-            t.len() == 2 && t.values().all(|f| f.last_keepalive > mark)
-        };
+        let fresh =
+            |t: &BTreeMap<u16, TxRun>| t.len() == 2 && t.values().all(|f| f.last_keepalive > mark);
         while !fresh(&sender.tx.lock_ok()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(fresh(&sender.tx.lock_ok()), "no keepalive matched to every flow");
+        assert!(
+            fresh(&sender.tx.lock_ok()),
+            "no keepalive matched to every flow"
+        );
     }
 }

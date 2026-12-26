@@ -151,31 +151,37 @@ pub fn check_remote_text(what: &str, text: &str) -> Result<(), String> {
 /// CPU.
 pub const MAX_PLAIN: usize = 64 << 10;
 
-/// As [`recv`], at most `max` bytes, keeping what was read in `partial` if the read times
-/// out mid-message (call again with the same buffer to go on).
-/// [`recv_into`] a fresh message from `s`, whole by `deadline`: a peer sending one byte at
-/// a time under the read timeout doesn't hold the thread for as long as it likes (64 KiB
-/// at 30 s a byte).
+/// `s` read until a moment in time: a peer sending one byte at a time under a read timeout
+/// doesn't hold the thread for as long as it likes. Changes the socket's read timeout.
+pub(crate) struct ReadBy<'a>(
+    pub(crate) &'a mut std::net::TcpStream,
+    pub(crate) std::time::Instant,
+);
+
+impl std::io::Read for ReadBy<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let left = self
+            .1
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+        self.0.set_read_timeout(Some(left))?;
+        self.0.read(b)
+    }
+}
+
+/// [`recv_into`] a fresh message from `s`, whole by `deadline` (64 KiB at 30 s a byte held
+/// the thread for days).
 pub fn recv_by(
     s: &mut std::net::TcpStream,
     max: usize,
     deadline: std::time::Instant,
 ) -> std::io::Result<Option<crate::xml::Element>> {
-    struct By<'a>(&'a mut std::net::TcpStream, std::time::Instant);
-    impl std::io::Read for By<'_> {
-        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            let left = self
-                .1
-                .checked_duration_since(std::time::Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
-            self.0.set_read_timeout(Some(left))?;
-            self.0.read(b)
-        }
-    }
-    recv_into(&mut By(s, deadline), &mut Vec::new(), max)
+    recv_into(&mut ReadBy(s, deadline), &mut Vec::new(), max)
 }
 
+/// As [`recv`], at most `max` bytes, keeping what was read in `partial` if the read times
+/// out mid-message (call again with the same buffer to go on).
 pub fn recv_into(
     r: &mut impl std::io::Read,
     partial: &mut Vec<u8>,
@@ -490,5 +496,76 @@ mod tests {
         assert!(!same_code("48291", "482913"));
         assert!(!same_code("", ""));
         assert!(!same_code("", " "), "spaces alone are no code");
+    }
+
+    /// §E.10.4, §E.10.10: the bytes a joining device and a gateway sign, written out: each
+    /// field after the label as its length in 4 bytes, big-endian, then itself.
+    #[test]
+    fn signed_join_messages_have_the_spec_s_bytes() {
+        use super::{join_proof, relayed_message};
+        let mut want = b"IDN join key proof".to_vec();
+        want.extend_from_slice(b"\x00\x00\x00\x03dev");
+        want.extend_from_slice(b"\x00\x00\x00\x02ca");
+        want.extend_from_slice(b"\x00\x00\x00\x01c");
+        want.extend_from_slice(b"\x00\x00\x00\x02nd");
+        assert_eq!(join_proof(b"dev", b"ca", b"c", b"nd"), want);
+        let mut want = b"IDN relayed from".to_vec();
+        want.extend_from_slice(b"\x00\x00\x00\x0b203.0.113.7");
+        want.extend_from_slice(b"\x00\x00\x00\x0a1763450000");
+        want.extend_from_slice(b"\x00\x00\x00\x04\x01\x02\x03\x04");
+        assert_eq!(
+            relayed_message("203.0.113.7", "1763450000", &[1, 2, 3, 4]),
+            want
+        );
+        // A field moved over its border is another message.
+        assert_ne!(
+            join_proof(b"de", b"vca", b"c", b"nd"),
+            join_proof(b"dev", b"ca", b"c", b"nd")
+        );
+    }
+
+    /// Before anyone is known, a message past its cap is refused, not collected.
+    #[test]
+    fn a_message_past_its_cap_is_refused() {
+        use super::{MAX_PLAIN, recv_into};
+        use std::io::Read as _;
+        let mut endless = std::io::repeat(b'x').take(4 * MAX_PLAIN as u64);
+        let e = recv_into(&mut endless, &mut Vec::new(), MAX_PLAIN).unwrap_err();
+        assert!(e.to_string().contains("too long"), "{e}");
+        // Read no further than the cap.
+        assert_eq!(endless.limit(), 3 * MAX_PLAIN as u64 - 1);
+        // One of exactly the cap is read.
+        let mut text = format!("<a>{}</a>", "x".repeat(MAX_PLAIN - 7)).into_bytes();
+        assert_eq!(text.len(), MAX_PLAIN);
+        text.push(0);
+        let m = recv_into(&mut text.as_slice(), &mut Vec::new(), MAX_PLAIN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.name, "a");
+    }
+
+    /// The whole message is due by the deadline, however steadily its bytes come.
+    #[test]
+    fn a_message_sent_slowly_is_given_up_on() {
+        use super::{MAX_PLAIN, recv_by};
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut w = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut r, _) = l.accept().unwrap();
+        let slow = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if w.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let t = Instant::now();
+        let by = t + Duration::from_millis(200);
+        assert!(recv_by(&mut r, MAX_PLAIN, by).is_err());
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        drop(r);
+        slow.join().unwrap();
     }
 }

@@ -284,7 +284,7 @@ test(
         access: 'guest',
       });
       for (const name of ['Ann', 'Bob']) {
-        const ws = new WebSocket(`ws://127.0.0.1:${ep.linkAddress.port}/voice/ws?guest=${name}`);
+        const ws = new WebSocket(`ws://127.0.0.1:${ep.info().linkPort}/voice/ws?guest=${name}`);
         sockets.push(ws);
         await nextOfType(ws, 'hello');
         ws.send(JSON.stringify({ t: 'join', channel: made.id }));

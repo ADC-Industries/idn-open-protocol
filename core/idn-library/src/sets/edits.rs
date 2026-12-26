@@ -19,7 +19,7 @@ impl Index {
                 }
             }
             None if who.role == "viewer" => {
-                return Err("a viewer may not make sets".into());
+                return Err(LIBRARY_VIEWER.into());
             }
             None => {}
         }
@@ -90,7 +90,7 @@ impl Index {
                     }
                 }
                 None if who.role == "viewer" && !who.admin() => {
-                    return Err("a viewer may not make top-level sets".into());
+                    return Err(LIBRARY_VIEWER.into());
                 }
                 None => {}
             }
@@ -521,7 +521,8 @@ impl Index {
             }
         }
         for (d, rev) in &deleted {
-            self.set_tell(d, *rev, "deleted", json!({}));
+            let told = json!({"what": "deleted", "rev": rev});
+            self.tell_to("set_changed", d, Some(told), rights.clone());
         }
         for c in &moved_up {
             if let Some((x, _)) = self.sets.edit(c) {

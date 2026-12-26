@@ -51,7 +51,7 @@ impl Router {
                                 route.set(found);
                             }
                         }
-                        // (Woken at once when the router is dropped.)
+                        // (Woken at once by `route`, and when the router is dropped.)
                         std::thread::park_timeout(std::time::Duration::from_millis(500));
                     }
                 })?
@@ -72,6 +72,10 @@ impl Router {
         *self.wanted.lock_ok() = source
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        // Looked for now. (It waited for the finder's next look, up to half a second.)
+        if let Some(t) = &self.finder {
+            t.thread().unpark();
+        }
     }
 
     /// The source asked for with [`Router::route`].

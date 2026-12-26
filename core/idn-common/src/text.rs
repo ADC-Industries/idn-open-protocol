@@ -119,13 +119,11 @@ pub struct UrlMask<'a> {
     pub keep_user: bool,
     /// The query keys whose values are hidden, in any case; `None`: the whole query is.
     pub query_keys: Option<&'a [&'a str]>,
-    /// An RTMP address's stream key is the last part of its path, when the path has at
-    /// least this many parts.
-    pub key_parts: usize,
 }
 
 /// An address without its login, its secrets in the query and, for RTMP (any scheme that
-/// begins `rtmp`), its stream key, the rest as it was: for showing which camera or ingest
+/// begins `rtmp`), its stream key (the last part of its path, a path of one part too), the
+/// rest as it was: for showing which camera or ingest
 /// it is. A text that isn't an address has its query treated the same way.
 pub fn url_masked(url: &str, mask: &UrlMask<'_>) -> String {
     let mark = mask.mark;
@@ -158,9 +156,7 @@ pub fn url_masked(url: &str, mask: &UrlMask<'_>) -> String {
     };
     let trimmed = path.trim_end_matches('/');
     match trimmed.rfind('/') {
-        Some(slash)
-            if rtmp && trimmed.starts_with('/') && trimmed.split('/').count() > mask.key_parts =>
-        {
+        Some(slash) if rtmp && trimmed.starts_with('/') => {
             out.push_str(&path[..=slash]);
             out.push_str(mark);
             out.push_str(&path[trimmed.len()..]);
@@ -299,8 +295,32 @@ pub fn percent_decode(s: &str, plus_space: bool) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// `s` for an address: letters, digits, `-_.~` and the characters of `keep` as they are,
+/// every other byte as `%XX` (capitals).
+pub fn percent_encode(s: &str, keep: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) || keep.as_bytes().contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn percent_encoding() {
+        use super::{percent_decode, percent_encode};
+        assert_eq!(percent_encode("aZ0-_.~", ""), "aZ0-_.~");
+        assert_eq!(percent_encode("a b/c+d:é", ""), "a%20b%2Fc%2Bd%3A%C3%A9");
+        assert_eq!(percent_encode("a/b:c", "/:"), "a/b:c");
+        let s = "50% é/?&=";
+        assert_eq!(percent_decode(&percent_encode(s, ""), true).unwrap(), s);
+    }
+
     /// An address is named by its scheme and host: nothing that may hold a key is left.
     #[test]
     fn an_address_keeps_only_its_host() {
@@ -327,13 +347,11 @@ mod tests {
             mark: "•••",
             keep_user: false,
             query_keys: None,
-            key_parts: 2,
         };
         let named = UrlMask {
             mark: "***",
             keep_user: true,
             query_keys: Some(&["passphrase", "password", "token"]),
-            key_parts: 1,
         };
         for (from, a, n) in [
             (
@@ -346,7 +364,7 @@ mod tests {
                 "RTMPS://h:443/rtmp/•••/?•••",
                 "RTMPS://h:443/rtmp/***/?s=1",
             ),
-            ("rtmp://h/KEY", "rtmp://h/KEY", "rtmp://h/***"),
+            ("rtmp://h/KEY", "rtmp://h/•••", "rtmp://h/***"),
             ("rtmp://h/", "rtmp://h/", "rtmp://h/"),
             (
                 "rtmp://user:pw@h/app/key",

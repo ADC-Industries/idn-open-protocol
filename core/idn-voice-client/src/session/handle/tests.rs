@@ -129,7 +129,7 @@ fn joins_are_remembered_as_the_server_answers_them() {
         while ob.front().is_some() {
             ob.sent();
         }
-        ob.ping(tokio::time::Instant::now(), 0);
+        ob.ping(crate::uplink::Ping::at(tokio::time::Instant::now(), 0));
         let _ = ob.pong();
     }
     sh.on_json(&json!({"t": "joined", "channel": 3}).to_string(), false);
@@ -367,7 +367,7 @@ fn a_leave_then_a_join_while_away_ends_joined_on_a_fresh_session() {
         while ob.front().is_some() {
             ob.sent();
         }
-        ob.ping(tokio::time::Instant::now(), 0);
+        ob.ping(crate::uplink::Ping::at(tokio::time::Instant::now(), 0));
         let _ = ob.pong();
     }
     sh.on_json(&json!({"t": "joined", "channel": 3}).to_string(), false);
@@ -597,5 +597,37 @@ fn joins_of_the_shared_cases() {
                 _ => panic!("an unknown step: {at}"),
             }
         }
+    }
+}
+
+/// The waits before a channel is joined again, of the cases the browser library's tests
+/// read too.
+#[test]
+fn rejoin_waits_of_the_shared_cases() {
+    for c in crate::rules::cases("rejoin_wait") {
+        let refused = c["refused"].as_u64().unwrap() as u32;
+        let wait = rejoin_wait(c["code"].as_str(), refused);
+        match c["least_ms"].as_u64().map(Duration::from_millis) {
+            Some(least) => {
+                let w = wait.unwrap();
+                assert!(w >= least && w <= least * 2, "{c}: {w:?}");
+            }
+            None => assert_eq!(wait, None, "{c}"),
+        }
+    }
+}
+
+/// The frame lengths a server may give, of the cases the browser library's tests read too.
+#[test]
+fn frame_lengths_of_the_shared_cases() {
+    for c in crate::rules::part("numbers")["frame_ms"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(
+            json!(frame_of(c["given"].as_u64().unwrap())),
+            c["used"],
+            "{c}"
+        );
     }
 }

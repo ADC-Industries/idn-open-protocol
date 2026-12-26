@@ -19,7 +19,8 @@ or later); everything else runs on both.
 ## 1. Source, and the folder the programs expect
 
 IDN is libraries. A release carries no built programs (its assets are the napi tarball, the
-Android libraries and `SHA256SUMS`). Pin a tag, build what you carry from that tagged
+browser Voice library's tarball, the Android libraries and `SHA256SUMS`). Pin a tag, build
+what you carry from that tagged
 source (section 16 has the commands), and lay the folder out as below. The folder layout
 and the file names are what the Node and the programs expect, whoever built them:
 
@@ -181,7 +182,9 @@ no desktop worker is started: remote support can't show or drive the screen (sec
 `%ProgramData%\IDN Node` holds the machine's key, its site membership, its settings
 (`node.toml`, one document: the Node's own settings and the modules'; change it with
 `idn-node set`, `idn-node module …` or the local API, by hand only while the service is
-stopped; a `node.xml` from an earlier build is not read; `name` is in it only when the
+stopped, and after the first start the Node's own keys in `own.toml` beside it too:
+`node.toml` is made again from that at each join, switch and leave, and an edit of
+`node.toml` alone is undone then; a `node.xml` from an earlier build is not read; `name` is in it only when the
 machine was given one, else it goes by its computer's name), the local API's token
 (`api.token`), secrets and the link's unsent items. It is **SYSTEM's and
 administrators' only**, not inherited from ProgramData (whose default lets every user
@@ -261,7 +264,7 @@ HKLM\Software\Microsoft\Windows\CurrentVersion\Policies\System
 
 Set it only if your product offers remote support at the login screen, and **save what
 was there first** (the value, or that there was none) in your own registry key, once (an
-upgrade must not save your 1 as "before"). The uninstaller puts it back (section 12).
+upgrade must not save your 1 as "before"). The uninstaller puts it back (section 14).
 Without it, remote support works on the desktop but can't send Ctrl+Alt+Del.
 
 Whether a session needs the person at the machine to accept is the site's setting
@@ -347,7 +350,10 @@ and again if it moves. What they write:
 - `idn_camera.dll`: `HKLM\SOFTWARE\Classes\CLSID\{6EB55C36-2402-46E0-89C1-D28956A21F23}`
   ("IDN Camera"; `InprocServer32` = the DLL, `ThreadingModel` `Both`).
 
-`idn_asio.dll` puts "IDN" in every ASIO program's list of drivers. More instances are
+`idn_asio.dll` puts "IDN" in every ASIO program's list of drivers. While the IDN Node doesn't
+answer, the program's outputs are not on the network and its inputs are silent; both join by
+themselves once it does (`IDN_NODE=off` in the program's environment: outputs only,
+unencrypted). More instances are
 `idn asio register "IDN 2"` (administrator); `regsvr32 /u` takes off every name of IDN's
 driver, those instances included. `regsvr32 /u` on `idn_camera.dll` deletes its key.
 The virtual camera itself lasts only while `idn-display` runs it: nothing of it is left
@@ -409,7 +415,8 @@ Only one machine of a site runs the Site Manager. Two ways on Windows:
   for up to 15 s.
 - **As its own service** (a server): `idn-site-manager.exe service`, LocalSystem, start
   automatic, the same failure actions as the Node's (section 3); its folder
-  `%ProgramData%\IDN Site Manager` with the state folder's access list (section 3), and
+  `%ProgramData%\IDN Site Manager` with the state folder's access list (section 3; one that
+  couldn't be set, a link or junction there among them, is a line in its log), and
   its settings in `settings.env` there (`KEY=value` lines, read at start: `IDN_HTTP`,
   `IDN_QUIC`, `IDN_PUBLIC_URLS`, `IDN_MQTT`, `IDN_API_KEY`, …; the command line and the
   environment win over it, idn-site-manager.md §SM.2.6). One firewall rule for `idn-site-manager.exe` (section 7).
@@ -588,7 +595,8 @@ Node checks the release against your key and runs your install command to apply 
 
    `{package}` becomes the downloaded package's path (required), `{version}` the
    release's version. There is no shell: the command is split on spaces, double quotes
-   keeping a path with spaces whole. `idn-node update carrier` alone shows the
+   keeping a path with spaces whole. None of IDN's own secrets (`IDN_API_KEY`,
+   `IDN_SITE_PASSWORD`, …) is in its environment. `idn-node update carrier` alone shows the
    registration; `--clear` removes it (the machine then takes no releases). It is
    written straight to `update-carrier.json` in `%ProgramData%\IDN Node` (SYSTEM's and
    administrators' only), with or without the service; an unelevated run is refused. The

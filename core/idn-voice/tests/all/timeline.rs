@@ -420,24 +420,34 @@ async fn a_protected_recording_outlasts_removal_and_retention() {
     .await;
     assert_eq!(st, 200);
     assert!(listed(addr, &ann, "").await.is_empty());
+    // Not there any more: said, not taken as removed.
+    let gone = format!("/voice/api/recordings/{kept}");
+    let (st, e) = call(addr, "DELETE", &gone, &ann, json!({})).await;
+    assert_eq!((st, &e["code"]), (404, &json!("not_found")), "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn who_listened_is_kept_newest_first_and_pruned() {
+async fn who_listened_is_read_a_page_at_a_time_and_pruned() {
     let (addr, v, _) = server().await;
     let ann = login(addr, "ann").await;
     let bob = login(addr, "bob").await;
     let id = record(&v, Some(1), "ann", now_ms() - 5000, &fake(5));
     let url = format!("/voice/api/recordings/{id}/listened");
-    let (st, first) = call(addr, "POST", &url, &ann, json!({"who": "Sam", "ms": 1200})).await;
+    let (st, first) = call(addr, "POST", &url, &ann, json!({"user": "Sam", "ms": 1200})).await;
     assert_eq!(st, 200, "{first}");
     assert_eq!(
-        (first["who"].clone(), first["ms"].clone()),
+        (first["user"].clone(), first["ms"].clone()),
         (json!("Sam"), json!(1200))
     );
-    assert_eq!(first["id"], id);
-    assert!(first["at_ms"].as_i64().unwrap() > 0);
-    let (st, second) = call(addr, "POST", &url, &ann, json!({"who": "Kim"})).await;
+    // (The media library's shape: the id as text, the time in seconds.)
+    assert_eq!(first["id"], id.to_string());
+    assert_eq!(
+        (first["machine"].clone(), first["how"].clone()),
+        (json!(""), json!("play"))
+    );
+    let at = first["at"].as_i64().unwrap();
+    assert!((now_ms() / 1000 - at).abs() < 60, "{at}");
+    let (st, second) = call(addr, "POST", &url, &ann, json!({"user": "Kim"})).await;
     assert_eq!(st, 200);
     assert!(second["seq"].as_u64() > first["seq"].as_u64());
     assert!(second.get("ms").is_none());
@@ -447,16 +457,16 @@ async fn who_listened_is_kept_newest_first_and_pruned() {
         "POST",
         "/voice/api/recordings/9999/listened",
         &ann,
-        json!({"who": "Sam"}),
+        json!({"user": "Sam"}),
     )
     .await;
     assert_eq!(st, 404);
-    let (st, _) = call(addr, "POST", &url, &ann, json!({"who": " "})).await;
+    let (st, _) = call(addr, "POST", &url, &ann, json!({"user": " "})).await;
     assert_eq!(st, 400);
-    let (st, _) = call(addr, "POST", &url, &bob, json!({"who": "Sam"})).await;
+    let (st, _) = call(addr, "POST", &url, &bob, json!({"user": "Sam"})).await;
     assert_eq!(st, 403);
-    // Read back newest first, filtered, paged.
-    let get = async |q: &str| -> Vec<String> {
+    // Read back oldest first, filtered, paged.
+    let page = async |q: &str| -> Value {
         let (st, l) = call(
             addr,
             "GET",
@@ -466,25 +476,34 @@ async fn who_listened_is_kept_newest_first_and_pruned() {
         )
         .await;
         assert_eq!(st, 200, "{q}: {l}");
-        l.as_array()
+        assert_eq!(l["on"], true, "{q}: {l}");
+        l
+    };
+    let get = async |q: &str| -> Vec<String> {
+        page(q).await["entries"]
+            .as_array()
             .unwrap()
             .iter()
-            .map(|x| x["who"].as_str().unwrap().to_owned())
+            .map(|x| x["user"].as_str().unwrap().to_owned())
             .collect()
     };
-    assert_eq!(get("").await, ["Kim", "Sam"]);
-    assert_eq!(get("?who=Sam").await, ["Sam"]);
-    assert_eq!(get(format!("?id={id}&limit=1").as_str()).await, ["Kim"]);
-    assert_eq!(
-        get(format!("?before={}", second["seq"]).as_str()).await,
-        ["Sam"]
-    );
+    assert_eq!(get("").await, ["Sam", "Kim"]);
+    assert_eq!(get("?user=Kim").await, ["Kim"]);
+    assert_eq!(get("?user=%20Kim%20").await, ["Kim"]);
+    let one = page(format!("?id={id}&limit=1").as_str()).await;
+    assert_eq!(one["entries"], json!([first]));
+    assert_eq!(one["next"], first["seq"]);
+    let two = page(format!("?id={id}&limit=1&after={}", one["next"]).as_str()).await;
+    assert_eq!(two["entries"], json!([second]));
+    assert!(two["next"].is_null());
     assert!(get("?id=9999").await.is_empty());
-    assert!(
-        get(format!("?since_ms={}", now_ms() + 60_000).as_str())
-            .await
-            .is_empty()
+    let hour = |n: i64| now_ms() / 1000 + n * 3600;
+    assert_eq!(
+        get(format!("?from={}&to={}", hour(-1), hour(1)).as_str()).await,
+        ["Sam", "Kim"]
     );
+    assert!(get(format!("?from={}", hour(1)).as_str()).await.is_empty());
+    assert!(get(format!("?to={}", hour(-1)).as_str()).await.is_empty());
     // The recording removed: what was listened to stays.
     let (st, _) = call(
         addr,
@@ -1049,4 +1068,96 @@ async fn an_export_stops_when_its_client_is_gone() {
     let next = json!({"since_ms": at - 1, "until_ms": at + 1000});
     let (st, _, _) = request(addr, "POST", export, &ann, &next).await;
     assert_eq!(st, 200);
+}
+
+/// Who fetched a recording's sound, and as what, in the order audited.
+fn sounds(site: &Site) -> Vec<(String, Value)> {
+    let all = site.audit.lock_ok();
+    all.iter()
+        .filter(|(_, a, _)| a == "voice.recording.sound")
+        .map(|(w, _, d)| (w.clone(), d.clone()))
+        .collect()
+}
+
+/// Hearing a recording is audited, replayed in a session or fetched over HTTP, and so is
+/// its removal; what was refused or not there isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn hearing_and_removing_a_recording_is_audited() {
+    let (addr, v, site) = server().await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let body = json!({"name": "Crew", "kind": "walkie", "access": "open"});
+    let crew = make_channel(addr, &ann, body).await;
+    let id = record(&v, Some(crew), "bob", now_ms() - 60_000, &fake(3));
+
+    let mut a = Client::connect(addr, &ann, "").await;
+    a.send(json!({"t": "join", "channel": crew})).await;
+    a.wait("joined").await;
+    a.send(json!({"t": "replay", "id": id})).await;
+    a.wait("replay_end").await;
+    let (who, d) = audited(&site, "voice.replay").await.expect("no replay");
+    assert_eq!((who.as_str(), &d["id"]), ("ann", &json!(id)));
+
+    let sound = async |cookie: &str, id: u64, query: &str| {
+        let path = format!("/voice/api/recordings/{id}/sound{query}");
+        request(addr, "GET", &path, cookie, &json!({})).await.0
+    };
+    assert_eq!(sound(&bob, id, "").await, 403);
+    assert_eq!(sound(&ann, 9999, "").await, 404);
+    assert_eq!(sound(&ann, id, "").await, 200);
+    assert_eq!(sound(&ann, id, "?format=raw").await, 200);
+    until("both audited", async || sounds(&site).len() >= 2).await;
+    let heard = |format: &str| ("ann".to_owned(), json!({"id": id, "format": format}));
+    assert_eq!(sounds(&site), [heard("ogg"), heard("raw")]);
+
+    let path = format!("/voice/api/recordings/{id}");
+    assert_eq!(call(addr, "DELETE", &path, &ann, json!({})).await.0, 200);
+    let (who, d) = audited(&site, "voice.recording.remove")
+        .await
+        .expect("no removal");
+    assert_eq!((who, d), ("ann".to_owned(), json!({"id": id})));
+}
+
+/// A recording's sound from the bucket is audited as one from disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn hearing_a_recording_in_the_bucket_is_audited() {
+    let (addr, v, site) = server_with(|cfg| {
+        cfg.recordings = idn_voice::Recordings::Bucket(idn_voice::ClipsConfig {
+            store: idn_voice::MemoryClips::new(),
+            place: None,
+            settings: idn_voice::ClipSettings::default(),
+        });
+    })
+    .await;
+    let ann = login(addr, "ann").await;
+    let body = json!({"name": "Crew", "kind": "walkie", "access": "open"});
+    let crew = make_channel(addr, &ann, body).await;
+    let mut a = Client::connect(addr, &ann, "").await;
+    a.send(json!({"t": "join", "channel": crew})).await;
+    a.wait("joined").await;
+    a.send(json!({"t": "talk", "on": true, "channel": crew}))
+        .await;
+    while a.wait("talking").await["on"] != true {}
+    for p in fake(3) {
+        a.talk_frame(&p).await;
+    }
+    // (The packets taken before the talk ends.)
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.send(json!({"t": "talk", "on": false})).await;
+    until("sent to the bucket", async || {
+        let l = listed(addr, &ann, "").await;
+        l.first().is_some_and(|t| t.get("object").is_some())
+    })
+    .await;
+    let id = listed(addr, &ann, "").await[0]["id"].as_u64().unwrap();
+    until("its file removed", async || {
+        !idn_voice::record::path(&v.hub.dir, id).exists()
+    })
+    .await;
+    let path = format!("/voice/api/recordings/{id}/sound");
+    let (st, _, _) = request(addr, "GET", &path, &ann, &json!({})).await;
+    assert_eq!(st, 200);
+    until("audited", async || !sounds(&site).is_empty()).await;
+    let heard = json!({"id": id, "format": "ogg"});
+    assert_eq!(sounds(&site), [("ann".to_owned(), heard)]);
 }

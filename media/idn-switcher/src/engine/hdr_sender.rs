@@ -81,7 +81,12 @@ fn sixteen_bit(
 }
 
 impl HdrSender {
-    pub(super) fn new(out: Arc<Output>, transfer: idn_open_protocol::color::Transfer) -> HdrSender {
+    /// (`alive` is let go once its thread has let go of `out`.)
+    pub(super) fn new(
+        out: Arc<Output>,
+        transfer: idn_open_protocol::color::Transfer,
+        alive: Alive,
+    ) -> HdrSender {
         let slot: Arc<HdrSlot> = Arc::default();
         let rx_slot = slot.clone();
         // The jobs as they come, the newest only when one is being made meanwhile.
@@ -103,6 +108,8 @@ impl HdrSender {
         let spawned = std::thread::Builder::new()
             .name("idn-switcher-hdr".into())
             .spawn(move || {
+                // (Let go in the other order: the output first.)
+                let (_alive, out) = (alive, out);
                 let conv = idn_open_protocol::color::to_hdr::ToHdr::new(transfer, 203.0);
                 // A quarter of the cores (1080p PQ: 20 ms on four), at least two: bands
                 // made on the library's worker pool and this thread (no thread started

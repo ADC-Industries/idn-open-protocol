@@ -68,7 +68,7 @@ fn progress(state: &str, version: &str, error: &str, pc: u8) -> up::Progress {
 }
 
 /// The command `idn.update.offer` `{"manifest", "signature" (base64), "when": "now" |
-/// "restart"}` for the Node at `state` (`service`: it runs as the system's service):
+/// "restart", "downgrade": also one older than what is installed}` for the Node at `state` (`service`: it runs as the system's service):
 /// checked here, then fetched over the link and handed over as an offer over the trust
 /// connection is ([`crate::update::run_offer`]). The answer says it was taken (or why
 /// not); how it goes follows as `node/update`.
@@ -86,10 +86,11 @@ pub fn offer(node: &LinkClient, state: &Path, body: &Json, service: bool) -> Res
         "manifest": body["manifest"].as_str().unwrap_or(""),
         "signature": body["signature"].as_str().unwrap_or(""),
     });
+    let downgrade = body["downgrade"].as_bool().unwrap_or(false);
     // (The machine's track is the Site Manager's to check on the link: the track is a
     // site option the trust connection brings, which a machine joined over the link
     // doesn't have.)
-    let (m, p) = match crate::update::check_new(state, &proof, None) {
+    let (m, p) = match crate::update::check_new(state, &proof, None, downgrade) {
         Ok(v) => v,
         Err(e) => return refuse(e.into()),
     };
@@ -136,6 +137,10 @@ pub fn offer(node: &LinkClient, state: &Path, body: &Json, service: bool) -> Res
             fetch: fetch_options(),
             tell: Box::new(tell),
             log: Box::new(|l: &str| idn_open_protocol::log::log(l)),
+            stopped: {
+                let node = node.clone();
+                Arc::new(move || node.stopped())
+            },
         },
     )?;
     Ok(json!({ "accepted": version, "platform": release::platform() }))

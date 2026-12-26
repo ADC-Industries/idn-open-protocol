@@ -4,8 +4,29 @@
 use super::{Entry, PassedOver, Place, PutAs, Trouble, told, top_kept};
 use crate::Remote;
 use crate::path::{is_path, join};
+use idn_common::sync::LockOk as _;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a removal the store refused keeps files from being moved ([`S3Place::kept_here`]).
+const NO_REMOVAL: Duration = Duration::from_secs(600);
+
+/// Files sent, or moved, at once when not told ([`S3Place::at_once`]): most of a small file's
+/// time is waiting for the store's answers.
+pub const S3_AT_ONCE: usize = 4;
+/// The most at once: each may hold a part of its file in memory.
+pub const S3_AT_ONCE_MOST: usize = 16;
+
+/// How many files are sent at once: `IDN_CLOUD_S3_UPLOADS`, 1 to [`S3_AT_ONCE_MOST`]
+/// ([`S3_AT_ONCE`] when it isn't set, or isn't a number).
+fn at_once_set() -> usize {
+    idn_common::switches::value("IDN_CLOUD_S3_UPLOADS")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(S3_AT_ONCE, |n| n.clamp(1, S3_AT_ONCE_MOST))
+}
 
 /// A bucket, and the folder in it everything goes under.
 #[derive(Debug, Clone)]
@@ -13,6 +34,9 @@ pub struct S3Place {
     client: idn_s3::Client,
     /// The folder in the bucket ("" its top), no `/` at either end.
     prefix: String,
+    /// When the store last refused to remove a file that was to be moved.
+    refused: Arc<Mutex<Option<Instant>>>,
+    at_once: usize,
 }
 
 /// The client's settings for the S3 destination `remote`, and the folder in its bucket.
@@ -76,7 +100,49 @@ impl S3Place {
         S3Place {
             client,
             prefix: prefix.trim_matches('/').to_owned(),
+            refused: Arc::default(),
+            at_once: at_once_set(),
         }
+    }
+
+    /// It takes `files` at once (1 to [`S3_AT_ONCE_MOST`]).
+    pub fn at_once(mut self, files: usize) -> S3Place {
+        self.at_once = files.clamp(1, S3_AT_ONCE_MOST);
+        self
+    }
+
+    /// Its listings end once `stop` is set, also between pages with nothing in them
+    /// ([`idn_s3::Client::stopped_by`]).
+    pub fn stopped_by(mut self, stop: Arc<AtomicBool>) -> S3Place {
+        self.client = self.client.stopped_by(stop);
+        self
+    }
+
+    /// An error while this key was refused a removal a short while ago: a move, which is a
+    /// copy and then a removal, would leave one more copy behind. (Each file that was to go
+    /// was copied anew at every try.)
+    fn kept_here(&self) -> io::Result<()> {
+        let refused = self
+            .refused
+            .lock_ok()
+            .is_some_and(|t| t.elapsed() < NO_REMOVAL);
+        if refused {
+            return Err(told(
+                Trouble::Refused,
+                "the store doesn't let this key delete, so no file can be moved away there: the \
+                 key needs the right to delete",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The object `key` removed after it was copied, a refusal kept ([`S3Place::kept_here`]).
+    fn take_away(&self, key: &str) -> io::Result<()> {
+        self.client.delete(key).inspect_err(|e| {
+            if idn_s3::refusal(e).is_some_and(|r| r.status == 403) {
+                *self.refused.lock_ok() = Some(Instant::now());
+            }
+        })
     }
 
     /// The key of the file at `path`.
@@ -201,8 +267,9 @@ impl Place for S3Place {
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let (a, b) = (self.key(from)?, self.key(to)?);
+        self.kept_here()?;
         self.client.copy(&a, &b)?;
-        self.client.delete(&a)
+        self.take_away(&a)
     }
 
     fn rename_unless(
@@ -212,6 +279,7 @@ impl Place for S3Place {
         stop: &mut dyn FnMut() -> bool,
     ) -> io::Result<()> {
         let (a, b) = (self.key(from)?, self.key(to)?);
+        self.kept_here()?;
         let mut cut = false;
         let copied = self.client.copy_unless(&a, &b, &mut || {
             cut = stop();
@@ -220,39 +288,18 @@ impl Place for S3Place {
         match copied {
             Err(_) if cut => Err(super::stopped()),
             Err(e) => Err(e),
-            Ok(()) => self.client.delete(&a),
+            Ok(()) => self.take_away(&a),
         }
     }
 
-    /// (A store may answer a key it doesn't know, or one whose secret is wrong, with the
-    /// code it gives for a removal it won't allow. The removal was given up then, and the
-    /// object stayed in the bucket after the key was put right. So a removal refused that
-    /// way asks for the object itself: a key refused there too is the sign-in's refusal.)
+    /// (One refused asks for the object itself, to tell a removal the store won't allow from a
+    /// key it refuses: [`super::refused_why`].)
     fn remove(&self, path: &str) -> io::Result<()> {
         let key = self.key(path)?;
-        let refused = match self.client.delete(&key) {
-            Err(e) => e,
-            Ok(()) => return Ok(()),
-        };
-        let unclear = idn_s3::refusal(&refused).is_some_and(|r| {
-            r.status == 403 && r.code.as_deref().is_none_or(|c| c == "AccessDenied")
-        });
-        if !unclear {
-            return Err(refused);
-        }
-        match self.client.head(&key) {
-            // (Readable, or gone meanwhile: the removal is what the store won't allow.)
-            Ok(_) => Err(refused),
-            Err(e) => match idn_s3::refusal(&e) {
-                Some(r) if matches!(r.status, 401 | 403) => {
-                    let mut r = idn_s3::refusal(&refused).cloned().expect("a refusal");
-                    r.key_refused = true;
-                    Err(io::Error::new(io::ErrorKind::PermissionDenied, r))
-                }
-                // (Not reached now: that is said, and waited out.)
-                _ => Err(e),
-            },
-        }
+        // (Readable, or gone meanwhile: the removal is what the store won't allow.)
+        self.client
+            .delete(&key)
+            .map_err(|e| super::refused_why(e, || self.client.head(&key).map(drop)))
     }
 
     fn remove_all(&self, dir: &str) -> io::Result<()> {
@@ -326,6 +373,10 @@ impl Place for S3Place {
         self.client.get_stream(&self.key(path)?, sink)
     }
 
+    fn at_once(&self) -> usize {
+        self.at_once
+    }
+
     fn keeps_times(&self) -> bool {
         false
     }
@@ -356,7 +407,6 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::io::{BufRead as _, Read as _, Write as _};
-    use std::sync::{Arc, Mutex};
 
     /// How a [`store`] takes the objects put into it (not its own copies).
     #[derive(Clone, Copy, PartialEq)]
@@ -365,6 +415,8 @@ mod tests {
         Refused,
         /// Taken, but its answer never comes.
         Unanswered,
+        /// As [`Puts::Refused`], and so is every removal.
+        NoRemovals,
     }
 
     type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
@@ -412,7 +464,10 @@ mod tests {
                         held.insert(key, b);
                         "200 OK\r\nContent-Length: 0".to_owned()
                     }
-                    ("PUT", None) if puts == Puts::Refused => {
+                    ("DELETE", _) if puts == Puts::NoRemovals => {
+                        "403 Forbidden\r\nContent-Length: 0".to_owned()
+                    }
+                    ("PUT", None) if puts != Puts::Unanswered => {
                         "503 Slow Down\r\nContent-Length: 0".to_owned()
                     }
                     ("PUT", None) => {
@@ -478,6 +533,34 @@ mod tests {
         let mut both = old(&["removed/song"]);
         both.insert("current/song".into(), b"new".to_vec());
         assert_eq!(replace(Puts::Unanswered), both);
+    }
+
+    /// Several files at once unless told otherwise, never none nor without end.
+    #[test]
+    fn a_store_takes_several_files_at_once() {
+        let p = S3Place::new(&remote("http://store:3900", "garage", "")).unwrap();
+        assert_eq!(Place::at_once(&p), S3_AT_ONCE);
+        assert_eq!(Place::at_once(&p.clone().at_once(0)), 1);
+        assert_eq!(Place::at_once(&p.at_once(500)), S3_AT_ONCE_MOST);
+    }
+
+    /// A key that may not delete leaves one copy too many, not one for each file and try.
+    #[test]
+    fn nothing_more_is_copied_once_a_removal_was_refused() {
+        let (address, objects) = store(Puts::NoRemovals);
+        let keys = ["current/1", "current/2", "current/3"];
+        *objects.lock().unwrap() = keys.map(|k| (k.to_owned(), b"x".to_vec())).into();
+        let p = S3Place::new(&remote(&address, "garage", "")).unwrap();
+        assert!(p.rename("current/1", "removed/1").is_err());
+        let e = p.rename("current/2", "removed/2").unwrap_err();
+        assert!(e.to_string().contains("right to delete"), "{e}");
+        assert_eq!(trouble(&e), Trouble::Refused);
+        assert!(
+            p.rename_unless("current/3", "removed/3", &mut || false)
+                .is_err()
+        );
+        let held: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+        assert_eq!(held, ["current/1", "current/2", "current/3", "removed/1"]);
     }
 
     #[test]

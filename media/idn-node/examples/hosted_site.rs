@@ -224,7 +224,9 @@ fn main() -> ExitCode {
         }
     };
     // The one logger of the process: both libraries' own lines come here.
-    idn_open_protocol::log::set_logger(|m| eprintln!("library: {m}"));
+    idn_open_protocol::log::set_logger(|m| {
+        idn_open_protocol::log::to_stderr(&format!("library: {m}"));
+    });
     if let Some(e) = node_host::running_node() {
         println!(
             "a Node answers on {e} already: a product would be its client; this one runs beside it"
@@ -591,6 +593,7 @@ fn start_site(o: &Options, dir: PathBuf, spki: String, say: Say) -> io::Result<s
             host: Some((spki, idn_open_protocol::discovery::hostname())),
             node: Some(o.endpoint.clone()),
             voice: o.voice,
+            voice_https: None,
             messaging: None,
             programs_dir: o.programs_dir.clone(),
             log_name: None,

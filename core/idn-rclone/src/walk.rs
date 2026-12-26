@@ -7,6 +7,8 @@
 //!   doesn't end the walk: the file, or the folder whole, is passed over and told as
 //!   [`Found::Odd`].
 //! - What vanishes while the walk goes on is no error; a folder that can't be read is.
+//! - What is there but whose details can't be read is told as [`Found::Unread`]: it isn't
+//!   gone. (Passed over in silence, a copy took it for deleted.)
 
 use crate::path::{is_safe, join};
 use crate::place::Entry;
@@ -22,6 +24,21 @@ pub enum Found {
     /// A file, or a folder whole (then ending in `/`), whose name can't be part of a path:
     /// its path as it can be shown.
     Odd(String),
+    /// Something that is there and whose details can't be read: its path as it can be shown,
+    /// and why.
+    Unread(String, String),
+}
+
+/// The device the file or folder `m` is of is on, where the system says.
+#[cfg(unix)]
+pub fn device_of(m: &std::fs::Metadata) -> Option<u64> {
+    Some(std::os::unix::fs::MetadataExt::dev(m))
+}
+
+/// The device the file or folder `m` is of is on, where the system says.
+#[cfg(not(unix))]
+pub fn device_of(_: &std::fs::Metadata) -> Option<u64> {
+    None
 }
 
 /// When the file `m` is of was last changed, in seconds since 1970 (0: before it, or not
@@ -56,8 +73,13 @@ pub fn walk(
             let name = entry.file_name();
             let path = join(&rel, &name.to_string_lossy());
             let good = name.to_str().is_some() && is_safe(&path);
-            let Ok(kind) = entry.file_type() else {
-                continue;
+            let kind = match entry.file_type() {
+                Ok(k) => k,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    each(Found::Unread(path, e.to_string()))?;
+                    continue;
+                }
             };
             if kind.is_dir() {
                 if !enter(&path) {
@@ -73,8 +95,13 @@ pub fn walk(
                     each(Found::Odd(path))?;
                     continue;
                 }
-                let Ok(m) = entry.metadata() else {
-                    continue;
+                let m = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        each(Found::Unread(path, e.to_string()))?;
+                        continue;
+                    }
                 };
                 each(Found::File(Entry {
                     path,
@@ -90,18 +117,9 @@ pub fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn put(root: &Path, rel: &str, body: &str, modified: u64) {
-        let p = crate::path::under(root, rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, body).unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(modified))
-            .unwrap();
+        idn_common::testing::put_file(root, rel, body, Some(modified));
     }
 
     fn all(root: &Path, enter: &dyn Fn(&str) -> bool) -> (Vec<Entry>, Vec<String>) {
@@ -110,6 +128,7 @@ mod tests {
             match f {
                 Found::File(e) => files.push(e),
                 Found::Odd(p) => odd.push(p),
+                Found::Unread(p, why) => panic!("{p}: {why}"),
             }
             Ok(())
         })
@@ -149,6 +168,40 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!((e.to_string().as_str(), n), ("enough", 1));
+    }
+
+    /// A folder that may be listed but not looked into: its files are told, not left out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_whose_details_cant_be_read_is_told() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = idn_common::testing::TempDir::new("walk-unread");
+        put(&d, "a.txt", "one", 1_000);
+        put(&d, "shut/b.txt", "two", 1_000);
+        let mode = |m: u32| {
+            std::fs::set_permissions(d.join("shut"), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(0o400);
+        if std::fs::metadata(d.join("shut/b.txt")).is_ok() {
+            mode(0o700);
+            return idn_common::testing::skip("host", "this user may read everything");
+        }
+        let mut found = Vec::new();
+        let walked = walk(&d, &|_| true, &mut |f| {
+            found.push(match f {
+                Found::File(e) => (e.path, false),
+                Found::Unread(p, why) => (p, !why.is_empty()),
+                Found::Odd(p) => panic!("{p}"),
+            });
+            Ok(())
+        });
+        mode(0o700);
+        walked.unwrap();
+        found.sort();
+        assert_eq!(
+            found,
+            [("a.txt".to_owned(), false), ("shut/b.txt".to_owned(), true)]
+        );
     }
 
     #[cfg(target_os = "linux")]

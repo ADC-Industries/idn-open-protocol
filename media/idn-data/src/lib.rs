@@ -5,8 +5,11 @@
 //! else take by name. Video downloads ([`downloads`]) go through yt-dlp ([`ytdlp`]) into
 //! the media folder.
 
+use idn_common::code::Refusal;
+use idn_common::fsutil::{Unread, read_or_busy};
 use idn_common::sync::LockOk as _;
 pub mod downloads;
+mod gate;
 /// The feeds' reading and formats, shared with the switcher's titles ([`idn_feeds`]).
 pub use idn_feeds as feeds;
 pub mod library;
@@ -94,12 +97,12 @@ impl Feed {
 /// answer in a preview.
 pub static LOCAL_FEEDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// How a feed is read: an address (and each redirect) never on this machine, unless
-/// [`LOCAL_FEEDS`].
+/// How a feed is read: an address (and each redirect) never on this machine, nor a
+/// link-local one, unless [`LOCAL_FEEDS`].
 fn read_options() -> feeds::ReadOptions {
     let mut o = feeds::ReadOptions::default();
     if !LOCAL_FEEDS.load(Ordering::Relaxed) {
-        o.web = o.web.allowing(feeds::not_this_machine);
+        o.web = o.web.allowing(feeds::elsewhere);
     }
     o
 }
@@ -115,11 +118,7 @@ pub fn preview(from: &str, format: Format) -> Result<DataMessage, String> {
 }
 
 fn now_text() -> String {
-    let t = idn_open_protocol::localtime::now();
-    format!(
-        "{}-{:02}-{:02} {:02}:{:02}:{:02}",
-        t.year, t.month, t.day, t.hour, t.minute, t.second
-    )
+    idn_open_protocol::localtime::now().text()
 }
 
 struct Running {
@@ -135,6 +134,9 @@ struct Inner {
     publisher: Publisher,
     dir: Option<PathBuf>,
     feeds: Mutex<Vec<Running>>,
+    /// Whether [`FEEDS_FILE`] couldn't be read: the feeds in it aren't in `feeds` then.
+    /// Taken before the other two.
+    unread: Mutex<Unread>,
     /// Held over a save of [`FEEDS_FILE`] or [`ROWS_FILE`], from the list read to the file
     /// written: two at once could write the older list last. Taken
     /// before `feeds`.
@@ -168,53 +170,15 @@ impl Feeds {
             publisher,
             dir,
             feeds: Mutex::new(Vec::new()),
+            unread: Mutex::default(),
             saving: Mutex::new(()),
             version,
             stop: AtomicBool::new(false),
             reads: AtomicU64::new(0),
         });
-        // (One that can't be read is set aside and said: read as none, the next feed
-        // added or removed wrote the list over with only itself.)
-        let kept: Vec<Value> = match inner
-            .dir
-            .as_ref()
-            .map(|d| idn_common::fsutil::load_json(&d.join(FEEDS_FILE)))
-        {
-            Some(Ok(v)) => v.unwrap_or_default(),
-            Some(Err(why)) => {
-                idn_open_protocol::log::log(&format!("data: {why}"));
-                Vec::new()
-            }
-            None => Vec::new(),
-        };
-        let rows: Value = inner
-            .dir
-            .as_ref()
-            .and_then(|d| {
-                idn_common::fsutil::load_json(&d.join(ROWS_FILE)).unwrap_or_else(|e| {
-                    idn_open_protocol::log::log(&format!("data: {e}"));
-                    None
-                })
-            })
-            .unwrap_or_default();
-        for v in kept {
-            match Feed::from_json(&v) {
-                Ok(f) => {
-                    let name = f.name.clone();
-                    if let Err(e) = add(&inner, f, false) {
-                        idn_open_protocol::log::log(&format!("idn-data: kept feed: {e}"));
-                    } else if let Some(m) = kept_rows(&rows[&name]) {
-                        // Sent at once; the first read replaces them, or adds its error.
-                        let mut list = inner.feeds.lock_ok();
-                        if let Some(r) = list.iter_mut().find(|r| r.feed.name == name) {
-                            r.source.send_data(&m);
-                            r.last = Some(m);
-                        }
-                    }
-                }
-                Err(e) => idn_open_protocol::log::log(&format!("idn-data: kept feed: {e}")),
-            }
-        }
+        let (kept, unread) = Unread::start(kept_feeds(&inner));
+        *inner.unread.lock_ok() = unread;
+        take_up(&inner, kept);
         let thread = {
             let inner = inner.clone();
             std::thread::Builder::new()
@@ -228,20 +192,22 @@ impl Feeds {
     }
 
     /// Adds a feed (a name not in use).
-    pub fn add(&self, f: Feed) -> Result<(), String> {
-        add(&self.inner, f, true)
+    pub fn add(&self, f: Feed) -> Result<(), Refusal> {
+        known(&self.inner)?;
+        Ok(add(&self.inner, f, true)?)
     }
 
     /// Changes feed `name` to `f` (renamed: its source too).
-    pub fn set(&self, name: &str, f: Feed) -> Result<(), String> {
+    pub fn set(&self, name: &str, f: Feed) -> Result<(), Refusal> {
+        known(&self.inner)?;
         {
             let mut list = self.inner.feeds.lock_ok();
             let k = list
                 .iter()
                 .position(|r| r.feed.name == name)
-                .ok_or(format!("no feed {name:?}"))?;
+                .ok_or_else(|| format!("no feed {name:?}"))?;
             if f.name != name && list.iter().any(|r| r.feed.name == f.name) {
-                return Err(format!("there is a feed {:?} already", f.name));
+                return Err(format!("there is a feed {:?} already", f.name).into());
             }
             if f.name == name {
                 let r = &mut list[k];
@@ -264,13 +230,14 @@ impl Feeds {
     }
 
     /// Removes feed `name` (its source goes).
-    pub fn remove(&self, name: &str) -> Result<(), String> {
+    pub fn remove(&self, name: &str) -> Result<(), Refusal> {
+        known(&self.inner)?;
         {
             let mut list = self.inner.feeds.lock_ok();
             let n = list.len();
             list.retain(|r| r.feed.name != name);
             if list.len() == n {
-                return Err(format!("no feed {name:?}"));
+                return Err(format!("no feed {name:?}").into());
             }
         }
         changed(&self.inner, true);
@@ -329,6 +296,63 @@ impl Drop for Feeds {
         self.inner.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+    }
+}
+
+/// The feeds kept in [`FEEDS_FILE`] (`None`: none yet). The error: it can't be read now.
+fn kept_feeds(inner: &Inner) -> Result<Option<Vec<Value>>, Refusal> {
+    let Some(d) = &inner.dir else { return Ok(None) };
+    read_or_busy(
+        &d.join(FEEDS_FILE),
+        |e| idn_open_protocol::log::log(&format!("data: {e}")),
+        |b| serde_json::from_slice(b).ok(),
+    )
+}
+
+/// Before a change of the feeds: [`FEEDS_FILE`] read again if it couldn't be; refused while
+/// it can't be (the list saved with only the change would replace every feed kept).
+fn known(inner: &Arc<Inner>) -> Result<(), Refusal> {
+    // (Held until they are all taken up: a change between would save only some.)
+    let mut unread = inner.unread.lock_ok();
+    if let Some(kept) = unread.again(|| kept_feeds(inner))? {
+        take_up(inner, kept);
+    }
+    Ok(())
+}
+
+/// The feeds `kept` in the file started, each with its last good rows.
+fn take_up(inner: &Arc<Inner>, kept: Vec<Value>) {
+    if kept.is_empty() {
+        return;
+    }
+    // (Only what a feed shows until its first read: one that can't be read costs nothing.)
+    let rows: Value = inner
+        .dir
+        .as_ref()
+        .and_then(|d| {
+            idn_common::fsutil::load_json(&d.join(ROWS_FILE)).unwrap_or_else(|e| {
+                idn_open_protocol::log::log(&format!("data: {e}"));
+                None
+            })
+        })
+        .unwrap_or_default();
+    for v in kept {
+        match Feed::from_json(&v) {
+            Ok(f) => {
+                let name = f.name.clone();
+                if let Err(e) = add(inner, f, false) {
+                    idn_open_protocol::log::log(&format!("idn-data: kept feed: {e}"));
+                } else if let Some(m) = kept_rows(&rows[&name]) {
+                    // Sent at once; the first read replaces them, or adds its error.
+                    let mut list = inner.feeds.lock_ok();
+                    if let Some(r) = list.iter_mut().find(|r| r.feed.name == name) {
+                        r.source.send_data(&m);
+                        r.last = Some(m);
+                    }
+                }
+            }
+            Err(e) => idn_open_protocol::log::log(&format!("idn-data: kept feed: {e}")),
         }
     }
 }
@@ -416,6 +440,12 @@ fn changed(inner: &Inner, save: bool) {
 fn tick(inner: &Arc<Inner>) {
     while !inner.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
+        {
+            let mut unread = inner.unread.lock_ok();
+            if let Some(kept) = unread.look(|| kept_feeds(inner)) {
+                take_up(inner, kept);
+            }
+        }
         let due: Vec<Feed> = {
             let mut list = inner.feeds.lock_ok();
             list.iter_mut()
@@ -481,6 +511,37 @@ fn tick(inner: &Arc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feeds whose file can't be read (a folder in its place) are not saved over: a change
+    /// is refused as busy, and made once the file can be read, beside those it holds.
+    #[test]
+    fn feeds_that_cant_be_read_are_not_saved_over() {
+        use idn_common::code::Code;
+        let dir = idn_common::testing::TempDir::new("data-feeds-unread");
+        let file = dir.join(FEEDS_FILE);
+        std::fs::create_dir(&file).unwrap();
+        let publisher = Publisher::new(idn_open_protocol::api::PublisherConfig {
+            mdns: Some(false),
+            link: Some(idn_open_protocol::link::LinkConfig::ephemeral()),
+            ..Default::default()
+        })
+        .unwrap();
+        let feeds = Feeds::start(publisher, Some(dir.to_path_buf())).unwrap();
+        let feed = |name: &str| {
+            let from = dir.join("none.csv").display().to_string();
+            Feed::from_json(&json!({"name": name, "from": from})).unwrap()
+        };
+        assert_eq!(feeds.add(feed("New")).unwrap_err().code, Code::Busy);
+        assert_eq!(feeds.remove("Kept").unwrap_err().code, Code::Busy);
+        assert!(file.is_dir());
+
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, json!([feed("Kept").to_json()]).to_string()).unwrap();
+        feeds.add(feed("New")).unwrap();
+        let saved: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let names: Vec<&str> = saved.iter().filter_map(|f| f["name"].as_str()).collect();
+        assert_eq!(names, ["Kept", "New"]);
+    }
 
     #[test]
     fn feeds_are_checked() {

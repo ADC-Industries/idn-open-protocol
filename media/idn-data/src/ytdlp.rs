@@ -73,6 +73,17 @@ pub struct ToolState {
     pub managed: bool,
 }
 
+/// Whether the release is to be checked at `t` (Unix seconds): IDN Data keeps this yt-dlp
+/// and has it, [`CHECK_EVERY`] has passed since it was last checked and [`RETRY_AFTER`]
+/// since a check failed. A time ahead of `t` (a clock that was wrong then) has passed.
+fn due(s: &ToolState, t: u64) -> bool {
+    let passed = |c: u64, wait: Duration| c > t || t - c >= wait.as_secs();
+    s.managed
+        && s.path.is_some()
+        && s.checked.is_none_or(|c| passed(c, CHECK_EVERY))
+        && s.failed_at.is_none_or(|f| passed(f, RETRY_AFTER))
+}
+
 /// yt-dlp for this machine.
 pub struct YtDlp {
     /// Where IDN Data keeps its own (`tools/`), or the system's program.
@@ -127,18 +138,8 @@ impl YtDlp {
 
     /// Checks the release now if a week has passed (or it was never checked).
     pub fn update_if_due(&self) {
-        let due = {
-            let s = self.state.lock_ok();
-            let t = now();
-            // (A time ahead of now, from a clock that was wrong then: due.)
-            let since = |c: u64| if c > t { u64::MAX } else { t - c };
-            s.managed
-                && s.path.is_some()
-                && s.checked.is_none_or(|c| since(c) >= CHECK_EVERY.as_secs())
-                && s.failed_at
-                    .is_none_or(|f| since(f) >= RETRY_AFTER.as_secs())
-        };
-        if due && let Err(e) = self.update() {
+        let is_due = due(&self.state.lock_ok(), now());
+        if is_due && let Err(e) = self.update() {
             idn_open_protocol::log::log(&format!("idn-data: yt-dlp update: {e}"));
         }
     }
@@ -207,10 +208,9 @@ impl YtDlp {
         body: &[u8],
         signed: u64,
     ) -> Result<(), (&'static str, String)> {
-        let io = |e: std::io::Error| ("file", e.to_string());
         self.keep_floor(signed)?;
         let tmp = self.dir.join(format!("{}.new", local_name()));
-        std::fs::write(&tmp, body).map_err(io)?;
+        std::fs::write(&tmp, body).map_err(|e| ("file", e.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -218,13 +218,8 @@ impl YtDlp {
         }
         // Windows: a running program can't be replaced, but it can be renamed (a
         // download in progress keeps running from the old one).
-        #[cfg(windows)]
-        if path.exists() {
-            let old = self.dir.join("yt-dlp.old.exe");
-            let _ = std::fs::remove_file(&old);
-            std::fs::rename(path, &old).map_err(|e| ("in use", e.to_string()))?;
-        }
-        std::fs::rename(&tmp, path).map_err(io)
+        let old = cfg!(windows).then(|| self.dir.join("yt-dlp.old.exe"));
+        swap_in(&tmp, path, old.as_deref())
     }
 
     fn fetch(&self) -> Result<(), (&'static str, String)> {
@@ -235,10 +230,28 @@ impl YtDlp {
         let base = format!("{DOWNLOAD}{tag}/");
         let sums = idn_web::httpc::get(&format!("{base}SHA2-256SUMS"), t)
             .map_err(|e| net("the release's checksums", e.to_string()))?;
-        // Signed by yt-dlp's own key (pinned), or nothing of this release is taken.
         let signature = idn_web::httpc::get(&format!("{base}SHA2-256SUMS.sig"), t)
             .map_err(|e| net("the release's signature", e.to_string()))?;
-        let signed = sig::verify(&sums, &signature).map_err(|e| {
+        self.take(&tag, file, &sums, &signature, || {
+            idn_web::httpc::get_up_to(&format!("{base}{file}"), t, MAX_SIZE)
+                .map_err(|e| net(file, e.to_string()))
+        })
+    }
+
+    /// The release `tag` checked and its `file` put in place: its checksums `sums` and
+    /// their `signature` as downloaded, the file itself downloaded by `get` only once
+    /// those are found good, and when it isn't the one here. A check that fails leaves the
+    /// program here, and the [`floor`](Self::floor), as they are.
+    fn take(
+        &self,
+        tag: &str,
+        file: &str,
+        sums: &[u8],
+        signature: &[u8],
+        get: impl FnOnce() -> Result<Vec<u8>, (&'static str, String)>,
+    ) -> Result<(), (&'static str, String)> {
+        // Signed by yt-dlp's own key (pinned), or nothing of this release is taken.
+        let signed = sig::verify(sums, signature).map_err(|e| {
             (
                 "signature",
                 format!("the release's checksums aren't signed by yt-dlp's key: {e}"),
@@ -256,7 +269,7 @@ impl YtDlp {
                 ),
             ));
         }
-        let want = sum_for(&String::from_utf8_lossy(&sums), file).ok_or((
+        let want = sum_for(&String::from_utf8_lossy(sums), file).ok_or((
             "checksum",
             format!("the release's checksums don't list {file}"),
         ))?;
@@ -265,8 +278,7 @@ impl YtDlp {
         if have.as_deref() == Some(want.as_str()) {
             self.keep_floor(signed)?;
         } else {
-            let body = idn_web::httpc::get_up_to(&format!("{base}{file}"), t, MAX_SIZE)
-                .map_err(|e| net(file, e.to_string()))?;
+            let body = get()?;
             let got = sha256_hex(&body);
             if got != want {
                 return Err((
@@ -278,7 +290,7 @@ impl YtDlp {
             idn_open_protocol::log::log(&format!("idn-data: yt-dlp {tag} {file} fetched ({want})"));
         }
         let at = now();
-        let _ = std::fs::write(self.dir.join("yt-dlp.checked"), at.to_string());
+        let _ = idn_common::fsutil::write(self.dir.join("yt-dlp.checked"), at.to_string());
         let mut s = self.state.lock_ok();
         s.path = Some(path);
         s.checked = Some(at);
@@ -289,14 +301,32 @@ impl YtDlp {
         let Some(p) = self.state.lock_ok().path.clone() else {
             return;
         };
-        let v = Command::new(&p)
-            .args(["--ignore-config", "--version"])
+        let v = command(&p)
+            .arg("--version")
             .output_within(std::time::Duration::from_secs(30))
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
         self.state.lock_ok().version = v;
     }
+}
+
+/// The program `new` put at `path`, whole and on the disk (an empty one left by a power cut
+/// was taken for yt-dlp, and no download started). `aside`: the one there is moved to it
+/// first, and put back when the new one can't take its place.
+fn swap_in(new: &Path, path: &Path, aside: Option<&Path>) -> Result<(), (&'static str, String)> {
+    let old = aside.filter(|_| path.exists());
+    if let Some(old) = old {
+        let _ = std::fs::remove_file(old);
+        std::fs::rename(path, old).map_err(|e| ("in use", e.to_string()))?;
+    }
+    idn_common::fsutil::put_in_place(new, path).map_err(|e| {
+        if let Some(old) = old {
+            let _ = std::fs::rename(old, path);
+        }
+        let _ = std::fs::remove_file(new);
+        ("file", e.to_string())
+    })
 }
 
 /// IDN Data's own copy's name.
@@ -308,10 +338,20 @@ fn local_name() -> &'static str {
     }
 }
 
+/// The yt-dlp `p`, to be given the rest of its arguments: it reads no config file (one
+/// planted in the folder or the account's config could add `--exec`), and gets none of
+/// IDN's secrets in its environment.
+pub(crate) fn command(p: &Path) -> Command {
+    let mut cmd = Command::new(p);
+    cmd.arg("--ignore-config");
+    idn_common::supervisor::scrub_secrets(&mut cmd);
+    cmd
+}
+
 /// Whether `p` is a program that answers `--version` (for checking a system yt-dlp).
 pub fn answers(p: &Path) -> bool {
-    Command::new(p)
-        .args(["--ignore-config", "--version"])
+    command(p)
+        .arg("--version")
         .output_within(std::time::Duration::from_secs(30))
         .is_ok_and(|o| o.status.success())
 }
@@ -319,6 +359,23 @@ pub fn answers(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// yt-dlp is started with no config file read and every secret of IDN's taken out of
+    /// its environment.
+    #[test]
+    fn it_gets_no_config_and_none_of_idns_secrets() {
+        use idn_common::switches::{ALL, Kind};
+        let cmd = command(Path::new("yt-dlp"));
+        assert_eq!(cmd.get_args().next().unwrap(), "--ignore-config");
+        let taken: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.is_none()))
+            .collect();
+        let secrets = || ALL.iter().filter(|s| s.kind == Kind::Secret);
+        assert!(secrets().count() > 0);
+        assert!(secrets().all(|s| taken.contains(&(s.name, true))));
+        assert_eq!(taken.len(), secrets().count(), "nothing else");
+    }
 
     /// A release is put in place only once its time is kept, so that an older one is refused
     /// after a restart too; not kept, the program here stays.
@@ -340,6 +397,117 @@ mod tests {
         assert!(e.contains(FLOOR), "{e}");
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
         assert_eq!(y.floor().unwrap_err().0, "file");
+    }
+
+    /// A new program that can't take its place leaves the old one there, moved aside first
+    /// or not; one that can replaces it.
+    #[test]
+    fn a_program_that_cant_be_replaced_stays() {
+        let dir = idn_common::testing::TempDir::new("ytdlp-swap");
+        let [new, path, old] = ["new", "yt-dlp", "old"].map(|n| dir.join(n));
+        std::fs::write(&path, b"one").unwrap();
+        for aside in [None, Some(old.as_path())] {
+            // (The new one is gone: it can't be put there.)
+            assert_eq!(swap_in(&new, &path, aside).unwrap_err().0, "file");
+            assert_eq!(std::fs::read(&path).unwrap(), b"one");
+            assert!(!old.exists());
+        }
+        std::fs::write(&new, b"two").unwrap();
+        swap_in(&new, &path, Some(&old)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert_eq!(std::fs::read(&old).unwrap(), b"one");
+        assert!(!new.exists());
+    }
+
+    /// A release whose checksums aren't the signed ones, signed before the one already
+    /// taken, not listing the file, or whose file isn't the one listed, is refused, each
+    /// said as what it is; the program here and the time kept stay. The file is downloaded
+    /// only once its checksums are found good.
+    #[test]
+    fn a_forged_older_or_damaged_release_is_not_used() {
+        const SUMS: &[u8] = include_bytes!("../tests/vectors/yt-dlp-2026.10.26-SHA2-256SUMS");
+        const SIG: &[u8] = include_bytes!("../tests/vectors/yt-dlp-2026.10.26-SHA2-256SUMS.sig");
+        const FILE: &str = "yt-dlp_linux";
+        let dir = idn_common::testing::TempDir::new("ytdlp-refused");
+        let y = YtDlp::new(dir.to_path_buf(), None);
+        let (path, floor) = (dir.join(local_name()), dir.join(FLOOR));
+        std::fs::write(&path, b"the one here").unwrap();
+        let mut forged = SUMS.to_vec();
+        forged[0] ^= 1;
+        let signed = sig::SIGNED_2026_10_26;
+        // Each: the time kept, the checksums, their signature, the file asked for, what its
+        // download gives (`None`: not to be downloaded), and what is said.
+        type Body = Option<Result<&'static [u8], &'static str>>;
+        type Case<'a> = (u64, &'a [u8], &'a [u8], &'a str, Body, &'a str);
+        let cases: [Case; 6] = [
+            (signed, &forged, SIG, FILE, None, "signature"),
+            (signed, SUMS, b"", FILE, None, "signature"),
+            (signed + 1, SUMS, SIG, FILE, None, "older"),
+            (signed, SUMS, SIG, "yt-dlp_other", None, "checksum"),
+            (signed, SUMS, SIG, FILE, Some(Ok(b"another")), "checksum"),
+            (signed, SUMS, SIG, FILE, Some(Err("away")), "network"),
+        ];
+        for (kept, sums, signature, file, body, want) in cases {
+            std::fs::write(&floor, kept.to_string()).unwrap();
+            let mut asked = false;
+            let (kind, e) = y
+                .take("2026.10.26", file, sums, signature, || {
+                    asked = true;
+                    match body.expect("not to be downloaded") {
+                        Ok(b) => Ok(b.to_vec()),
+                        Err(e) => Err(("network", e.to_owned())),
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(kind, want, "{e}");
+            assert_eq!(asked, body.is_some(), "{e}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"the one here", "{e}");
+            let floor = std::fs::read_to_string(&floor).unwrap();
+            assert_eq!(floor, kept.to_string(), "{e}");
+            let s = y.state();
+            assert!(s.path.is_none() && s.checked.is_none(), "{e}: {s:?}");
+        }
+    }
+
+    /// The release is checked again a week after the last check, a day after one that
+    /// failed, and at once when either time is ahead of the clock; never for the system's
+    /// yt-dlp, nor before there is one.
+    #[test]
+    fn the_release_is_checked_weekly_and_a_day_after_a_failure() {
+        const T: u64 = 2_000_000_000;
+        const DAY: u64 = 24 * 3600;
+        let with = |checked: Option<u64>, failed_at: Option<u64>| ToolState {
+            path: Some("yt-dlp".into()),
+            managed: true,
+            checked,
+            failed_at,
+            ..Default::default()
+        };
+        for (checked, failed_at, want) in [
+            (None, None, true),
+            (Some(T), None, false),
+            (Some(T - 7 * DAY + 1), None, false),
+            (Some(T - 7 * DAY), None, true),
+            (Some(T + 1), None, true),
+            (None, Some(T - DAY + 1), false),
+            (None, Some(T - DAY), true),
+            (None, Some(T + 1), true),
+            (Some(T - 8 * DAY), Some(T - 60), false),
+            (Some(T - 60), Some(T - 8 * DAY), false),
+        ] {
+            let s = with(checked, failed_at);
+            assert_eq!(due(&s, T), want, "{checked:?} {failed_at:?}");
+        }
+        let systems = ToolState {
+            managed: false,
+            ..with(None, None)
+        };
+        assert!(!due(&systems, T));
+        let none = ToolState {
+            path: None,
+            ..with(None, None)
+        };
+        assert!(!due(&none, T));
     }
 
     /// yt-dlp's latest release fetched for real: its signature, checksum and program

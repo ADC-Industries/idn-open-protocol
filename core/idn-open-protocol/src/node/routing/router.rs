@@ -187,6 +187,9 @@ struct TxSeen {
 /// Sound above this (−60 dBFS) counts as a signal arriving on a route (§A.15).
 const SIGNAL: f32 = 0.001;
 
+/// How often a route's thread looks whether its input dropped sound (logged when it did).
+const DROPS_EVERY: Duration = Duration::from_secs(10);
+
 /// One transmitter's input and its thread.
 struct TxLane {
     input: Arc<crate::input::Input>,
@@ -453,6 +456,7 @@ fn open_lane(
             tx.to_owned(),
         );
         let latency = rx.latency.clone();
+        crate::log::later_ready();
         std::thread::Builder::new()
             .name("idn-router-rx".into())
             .spawn(move || {
@@ -464,36 +468,39 @@ fn open_lane(
                 // one's peak.
                 let note = idn_common::switches::on("IDN_ROUTING_LOG");
                 let (mut next_note, mut peaks) = (std::time::Instant::now(), Vec::<f32>::new());
-                // Real-time once the site asks for 5 ms or less (§A.12): arrivals handed to
-                // the lane late eat a buffer that small.
-                let mut rt = false;
+                // Real-time on every path: arrivals handed to the lane late eat its buffer,
+                // and every route's thread takes the callback's lock in turn (one at normal
+                // priority, set aside while it held it, kept the real-time ones waiting).
+                // Where RealtimeKit has to be asked, another thread asks: this one receives.
+                {
+                    let tx = tx.clone();
+                    idn_common::rt::audio_this_thread_then(move |got| {
+                        crate::log::log_later(format!(
+                            "audio route from {tx}: real-time thread {}",
+                            if got { "on" } else { "not allowed" }
+                        ));
+                    });
+                }
+                let mut pause = idn_common::pause::Pause::new();
                 // The path to the transmitter, once connected (looked up once a connection).
                 let mut path = idn_common::net::Path::Unknown;
                 // When an identify request was last passed on: at most one a second.
                 let mut identify_at: Option<std::time::Instant> = None;
                 // The transmitter's metadata passed on, within its limits.
                 let mut metadata = MetadataLimit::default();
+                // Sound the input dropped as this thread was held up past its queue: when it
+                // was last looked at, and the blocks said so far.
+                let (mut drops_at, mut drops) = (std::time::Instant::now(), 0);
                 while !stop.load(Ordering::Relaxed) {
-                    // (And on this machine or a wire, where adapting lanes run small buffers
-                    // too: R.30 step 4.)
-                    let small = (1..=5).contains(&latency.load(Ordering::Relaxed))
-                        || matches!(path, idn_common::net::Path::Local | idn_common::net::Path::Wired);
-                    if !rt && small {
-                        rt = true;
-                        let got = idn_common::rt::audio_this_thread();
-                        crate::log::log(&format!(
-                            "audio route from {tx} ({}): real-time thread {}",
-                            path.name(),
-                            if got { "on" } else { "not allowed" }
-                        ));
-                    }
+                    // (A flood of packets must not keep a real-time thread from blocking.)
+                    pause.turn();
                     // The transmitter asked this receiver to identify itself (§E.29): passed
                     // on (and logged) at most once a second, the others dropped.
                     if let Some(identify) = input.take_identify()
                         && identify_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
                     {
                         identify_at = Some(std::time::Instant::now());
-                        crate::log::log(&format!(
+                        crate::log::log_later(format!(
                             "audio route from {tx}: asked to identify this receiver ({} s{})",
                             identify.seconds,
                             if identify.tone { ", tone" } else { "" }
@@ -503,6 +510,18 @@ fn open_lane(
                     // Metadata held back over the rate, once the second has room.
                     while let Some(xml) = metadata.due(std::time::Instant::now()) {
                         (cb.lock_ok())(RouterEvent::Metadata { tx: &tx, xml: &xml });
+                    }
+                    if drops_at.elapsed() >= DROPS_EVERY {
+                        drops_at = std::time::Instant::now();
+                        let st = input.stats();
+                        let now = st.dropped.saturating_sub(st.video_dropped);
+                        if now > drops {
+                            crate::log::log_later(format!(
+                                "audio route from {tx}: {} blocks of sound dropped, not taken in time",
+                                now - drops
+                            ));
+                            drops = now;
+                        }
                     }
                     match input.recv(Duration::from_millis(100)) {
                         Some(InputEvent::Audio(a)) => {
@@ -564,7 +583,7 @@ fn open_lane(
                                 *p = c.iter().fold(*p, |m, v| m.max(v.abs()));
                             }
                             if note && std::time::Instant::now() >= next_note {
-                                crate::log::log(&format!(
+                                crate::log::log_later(format!(
                                     "routing: {tx}: block holds source channels {} of {}, to receiver channels {:?}, peaks {:?}",
                                     held.as_ref().map_or("all".to_owned(), |l| crate::ext::channel_list(l)),
                                     of.unwrap_or(a.channels.len()),
@@ -599,7 +618,7 @@ fn open_lane(
                             seen.lock_ok().lost = false;
                             path = idn_common::net::path_to(addr.ip());
                             if note {
-                                crate::log::log(&format!("routing: {tx}: path {}", path.name()));
+                                crate::log::log_later(format!("routing: {tx}: path {}", path.name()));
                             }
                         }
                         _ => {}

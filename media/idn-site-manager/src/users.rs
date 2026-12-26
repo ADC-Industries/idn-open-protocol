@@ -111,6 +111,7 @@ impl Users {
                 .and_then(|v| v.get("users").and_then(Value::as_object).cloned())
         }) {
             Ok(m) => {
+                idn_common::log::file_trouble(&path, None);
                 let m = m.unwrap_or_default();
                 if let Some((t, n)) = stamp {
                     *self.cache.lock_ok() = Some((t, n, m.clone()));
@@ -118,10 +119,13 @@ impl Users {
                 Ok(m)
             }
             Err(why) => {
-                crate::link::server::log_as(
-                    self.log_name(),
-                    &format!("site manager: users: {why}"),
-                );
+                // (Read for every request: said once.)
+                if idn_common::log::file_trouble(&path, Some(&why)) {
+                    crate::link::server::log_as(
+                        self.log_name(),
+                        &format!("site manager: users: {why}"),
+                    );
+                }
                 Err(io::Error::other(format!("the users can't be read: {why}")))
             }
         }

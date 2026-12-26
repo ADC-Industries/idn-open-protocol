@@ -135,6 +135,7 @@ impl SiteStore for TestSites {
         Err(err("no joins here"))
     }
     fn keep_crl(&self, _slot: &str, _der: &[u8]) {}
+    fn revoked(&self, _site: &LinkSite) {}
     fn leave(&self) -> io::Result<()> {
         Ok(())
     }
@@ -190,7 +191,7 @@ fn a_new_sites_settings_from_a_hello_during_the_switch_are_kept() {
     let mut hello = false;
     while t.elapsed() < Duration::from_millis(500) {
         if c.still_site(&b) {
-            c.apply_config(settings, &creds, &b, true);
+            c.apply_config(settings, &creds, &b, true).unwrap();
             hello = true;
             break;
         }
@@ -199,9 +200,170 @@ fn a_new_sites_settings_from_a_hello_during_the_switch_are_kept() {
     drop(one);
     switch.join().unwrap();
     if !hello {
-        c.apply_config(settings, &creds, &b, true);
+        c.apply_config(settings, &creds, &b, true).unwrap();
     }
     assert_eq!(c.site_config(), serde_json::json!({"modules": {"m": 1}}));
+    c.stop();
+}
+
+/// Settings from a site this machine has just left are answered as a conflict, and ones that
+/// don't read as a bad request; neither changes the settings held. (Both were answered as
+/// taken, and the Site Manager showed them as applied.)
+#[test]
+fn settings_not_applied_are_refused() {
+    let dir = idn_common::testing::TempDir::new("link-settings-refused");
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let site = |slot: &str| LinkSite {
+        slot: slot.into(),
+        urls: vec!["ws://127.0.0.1:1/l".into()],
+        ca: a.ca_der(),
+        cert: Vec::new(),
+        crl: Vec::new(),
+        name: String::new(),
+        tags: BTreeMap::new(),
+    };
+    let (left, now) = (site("site-1"), site("site-2"));
+    let sites = Arc::new(TestSites {
+        key: idn_open_protocol::trust::pki::KeyFile::load_or_create(&dir.join("device.key"))
+            .unwrap(),
+        site: Mutex::new(Some(now.clone())),
+    });
+    let creds = Arc::new(DeviceCreds {
+        key: sites.key.clone(),
+        cert_der: Vec::new(),
+        anchor: Arc::new(idn_open_protocol::trust::pki::Anchor::new(a.ca_der()).unwrap()),
+    });
+    let c = LinkClient::start(LinkConfig {
+        state_dir: dir.join("link"),
+        name: "test machine".into(),
+        version: "0".into(),
+        sites: Some(sites),
+        settings: None,
+        carrier: None,
+    })
+    .unwrap();
+    let held = br#"{"modules":{"m":1}}"#;
+    c.apply_config(held, &creds, &now, false).unwrap();
+    let late = br#"{"modules":{"m":2}}"#;
+    let no = c.apply_config(late, &creds, &left, false).unwrap_err();
+    assert_eq!(no.code, idn_common::code::Code::Conflict, "{}", no.text);
+    let no = c.apply_config(b"{", &creds, &now, false).unwrap_err();
+    assert_eq!(no.code, idn_common::code::Code::BadRequest, "{}", no.text);
+    assert_eq!(c.site_config(), serde_json::json!({"modules": {"m": 1}}));
+    c.stop();
+}
+
+/// What the Site Manager's answer to a batch does to the outbox: an item it couldn't store
+/// now stays with all after it, in order; one it refused for good, or has already, goes; an
+/// answer that isn't one status an item forgets nothing.
+#[test]
+fn a_batchs_answer_decides_what_stays_in_the_outbox() {
+    let dir = idn_common::testing::TempDir::new("link-drain-statuses");
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let (creds, ca) = (a.server_creds(), a.ca_der());
+    let fp: [u8; 32] = idn_common::hex::unhex(&a.ca_fingerprint())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let site = LinkSite {
+        slot: "site-1".into(),
+        urls: vec!["ws://127.0.0.1:1/l".into()],
+        ca: a.ca_der(),
+        cert: Vec::new(),
+        crl: Vec::new(),
+        name: String::new(),
+        tags: BTreeMap::new(),
+    };
+    let c = LinkClient::start(LinkConfig {
+        state_dir: dir.join("link"),
+        name: "test machine".into(),
+        version: "0".into(),
+        sites: Some(Arc::new(TestSites {
+            key: idn_open_protocol::trust::pki::KeyFile::load_or_create(&dir.join("device.key"))
+                .unwrap(),
+            site: Mutex::new(Some(site.clone())),
+        })),
+        settings: None,
+        carrier: None,
+    })
+    .unwrap();
+    for i in 1..=4 {
+        c.send("note", vec![i]).unwrap();
+    }
+    let me = c.clone();
+    runtime().block_on(async move {
+        let door = Arc::new(
+            idn_nat::door::Door::bind("127.0.0.1:0".parse().unwrap(), transport::door_limits())
+                .unwrap(),
+        );
+        let at = door.local_addr().unwrap().to_string();
+        let server = transport::QuicServer::on_door(door, creds, ca, None);
+        // A Site Manager that says what the test wants to each batch; what it was sent.
+        let answers: [&[u8]; 4] = [
+            &[wire::ST_OK, wire::ST_REFUSED, wire::ST_ERROR, wire::ST_OK],
+            // (No room now, for an item that is no file: as one that couldn't be stored.)
+            &[wire::ST_LATER, wire::ST_OK],
+            &[wire::ST_OK],
+            &[wire::ST_OK, wire::ST_DUPLICATE],
+        ];
+        let (tx, mut sent) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let link = server.accept().await.expect("a link");
+            for say in answers {
+                let (mut s, mut r) = link.accept().await.expect("a batch");
+                let mut batch = Vec::new();
+                while let Ok(it) = wire::read_item(&mut r).await {
+                    batch.push(it.payload);
+                }
+                let _ = tx.send(batch);
+                let _ = wire::write_answer(&mut s, wire::ST_OK, say).await;
+            }
+            // (Kept up until the test ends.)
+            std::future::pending::<()>().await;
+        });
+        let tls = crate::tls::join_config(fp, Arc::default()).unwrap();
+        let link = transport::connect_quic(&at, tls, crate::tls::SERVER_NAME)
+            .await
+            .unwrap();
+        let limit = Duration::from_secs(20);
+        // The third couldn't be stored: it and the fourth stay, the second is dropped.
+        let e = tokio::time::timeout(limit, me.drain(&link, &site)).await;
+        let e = e.expect("sending ends at an item not stored");
+        assert!(e.to_string().contains("couldn't store"), "{e}");
+        assert_eq!(sent.recv().await.unwrap(), [[1], [2], [3], [4]]);
+        assert_eq!(waiting(&me), [[3], [4]]);
+        let e = tokio::time::timeout(limit, me.drain(&link, &site)).await;
+        e.expect("sending ends at an item there is no room for");
+        assert_eq!(sent.recv().await.unwrap(), [[3], [4]]);
+        assert_eq!(waiting(&me), [[3], [4]]);
+        // One status for two items: nothing is taken as stored.
+        let e = tokio::time::timeout(limit, me.drain(&link, &site)).await;
+        e.expect("sending ends at an answer that doesn't fit");
+        assert_eq!(sent.recv().await.unwrap(), [[3], [4]]);
+        assert_eq!(waiting(&me), [[3], [4]]);
+        // Stored now, one of them had before: both forgotten.
+        tokio::time::timeout(limit, async {
+            tokio::select! {
+                e = me.drain(&link, &site) => panic!("{e}"),
+                _ = async {
+                    while me.0.outbox.len().unwrap() > 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("the outbox empties");
+        assert_eq!(sent.recv().await.unwrap(), [[3], [4]]);
+    });
     c.stop();
 }
 
@@ -365,6 +527,51 @@ fn a_busy_door_is_read_as_busy_and_the_name_picks_the_site() {
                 .unwrap_or_else(|e| panic!("{n}: {e}"));
             assert_eq!(l.alpn, crate::tls::ALPN_JOIN);
         }
+    });
+}
+
+/// A machine that joins, which has shown nothing yet, can send little before it is read and
+/// open next to no streams: it had an enrolled machine's, tens of megabytes on hundreds of
+/// streams.
+#[test]
+fn a_join_holds_little_before_its_token_is_checked() {
+    use tokio::io::AsyncWriteExt as _;
+    let dir = idn_common::testing::TempDir::new("link-join-little");
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let (creds, ca) = (a.server_creds(), a.ca_der());
+    let fp: [u8; 32] = idn_common::hex::unhex(&a.ca_fingerprint())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    runtime().block_on(async move {
+        let door = Arc::new(
+            idn_nat::door::Door::bind("127.0.0.1:0".parse().unwrap(), transport::door_limits())
+                .unwrap(),
+        );
+        let at = door.local_addr().unwrap().to_string();
+        let server = transport::QuicServer::on_door(door, creds, ca, None);
+        let tls = crate::tls::join_config(fp, Arc::default()).unwrap();
+        let near = transport::connect_quic(&at, tls, crate::tls::SERVER_NAME)
+            .await
+            .unwrap();
+        // (Taken, and nothing of it read.)
+        let _far = server.accept().await.expect("the join");
+        let soon = Duration::from_millis(500);
+        let (mut streams, mut sent) = (Vec::new(), 0);
+        while let Ok(s) = tokio::time::timeout(soon, near.open()).await {
+            let (mut s, r) = s.unwrap();
+            while let Ok(n) = tokio::time::timeout(soon, s.write(&[0u8; 4096])).await {
+                sent += n.unwrap();
+                assert!(sent <= 64 << 10, "{sent} bytes taken");
+            }
+            streams.push((s, r));
+            assert!(streams.len() <= 2, "{} streams", streams.len());
+        }
+        assert!(sent > 0);
     });
 }
 
@@ -553,6 +760,52 @@ fn a_site_that_cant_be_read_keeps_the_outbox() {
     c.stop();
 }
 
+/// Started with the site's CA certificate damaged: the status says why there is no link,
+/// naming the file, until it reads again.
+#[test]
+fn a_start_with_a_damaged_site_says_why_in_the_status() {
+    let dir = idn_common::testing::TempDir::new("link-start-damaged-ca");
+    use crate::machine::sites::Standalone;
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let sites = Standalone::open(&dir).unwrap();
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let (cert, _) = ca.issue(&sites.key().spki(), "PC", "app").unwrap();
+    sites
+        .join(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["ws://127.0.0.1:1/l".into()],
+            name: "PC".into(),
+            name_given: true,
+            site_name: None,
+            tags: BTreeMap::new(),
+        })
+        .unwrap();
+    let crt = dir.join("sites").join("site-1").join("ca.crt");
+    std::fs::write(&crt, b"not a certificate").unwrap();
+    let c = LinkClient::start(LinkConfig {
+        state_dir: dir.to_path_buf(),
+        name: "test machine".into(),
+        version: "0".into(),
+        sites: None,
+        settings: None,
+        carrier: None,
+    })
+    .unwrap();
+    let why = || c.status().last_error.unwrap_or_default();
+    assert!(why().contains("ca.crt"), "{}", why());
+    c.refresh_site();
+    assert!(why().contains("ca.crt"), "{}", why());
+    assert!(!c.status().enrolled);
+    std::fs::write(&crt, ca.cert_der()).unwrap();
+    c.refresh_site();
+    assert!(c.status().enrolled);
+    // (It may say by now that nobody answers at the site's address.)
+    assert!(!why().contains("ca.crt"), "{}", why());
+    c.stop();
+}
+
 /// Two sites a test switches between; the active one may be one that can't be read.
 struct SwitchSites {
     key: idn_open_protocol::trust::pki::KeyFile,
@@ -586,6 +839,7 @@ impl SiteStore for SwitchSites {
         Err(err("no joins here"))
     }
     fn keep_crl(&self, _slot: &str, _der: &[u8]) {}
+    fn revoked(&self, _site: &LinkSite) {}
     fn leave(&self) -> io::Result<()> {
         Ok(())
     }
@@ -630,6 +884,45 @@ fn switching(
     (c, sites, two, dir)
 }
 
+/// Started while the active site can't be read: when it reads and is the site of the last
+/// run, the link starts on it and nobody is told of another site (what the Site Manager had
+/// set here was cleared). Another site is told as ever.
+#[test]
+fn the_same_site_read_late_after_a_start_is_no_change() {
+    let (c, sites, [one, two], dir) = switching("link-start-unread");
+    c.send("note", b"first".to_vec()).unwrap();
+    let closed = |c: LinkClient| {
+        c.stop();
+        c.close_outbox();
+    };
+    closed(c);
+    for (site, told) in [(&one, 0), (&two, 1)] {
+        sites.set("site-1", None);
+        let c = LinkClient::start(LinkConfig {
+            state_dir: dir.join("link"),
+            name: "test machine".into(),
+            version: "0".into(),
+            sites: Some(sites.clone()),
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = count.clone();
+        c.set_on_site(move || {
+            n.fetch_add(1, Relaxed);
+        });
+        c.refresh_site();
+        assert!(c.site_slot().is_none());
+        sites.set(&site.slot, Some(site));
+        c.refresh_site();
+        assert!(c.still_site(site) && c.outbox_is_ours());
+        assert_eq!(count.load(Relaxed), told);
+        assert_eq!(waiting(&c).len(), 1 - told, "{}", site.slot);
+        closed(c);
+    }
+}
+
 /// The payloads waiting in the outbox, in order.
 fn waiting(c: &LinkClient) -> Vec<Vec<u8>> {
     let items = c.0.outbox.peek(0, 100).unwrap();
@@ -644,7 +937,10 @@ fn waiting(c: &LinkClient) -> Vec<Vec<u8>> {
 #[test]
 fn a_switch_to_a_site_that_cant_be_read_ends_the_last_sites_link() {
     let (c, sites, [one, two], dir) = switching("link-switch-unread");
-    let note = || std::fs::read_to_string(dir.join("link").join("outbox.site")).unwrap();
+    let note = || {
+        let s = std::fs::read_to_string(dir.join("link").join("outbox.site")).unwrap();
+        s.lines().next().unwrap().to_owned()
+    };
     let id = |s: &LinkSite| crate::machine::sites::ca_id(&s.ca).unwrap();
     assert!(c.still_site(&one));
     c.send("note", b"first".to_vec()).unwrap();
@@ -676,6 +972,58 @@ fn a_switch_to_a_site_that_cant_be_read_ends_the_last_sites_link() {
     c.refresh_site();
     assert!(c.still_site(&two) && c.outbox_is_ours());
     assert_eq!(waiting(&c), [b"third".to_vec()]);
+    assert_eq!(note(), id(&two));
+    c.stop();
+}
+
+/// Restarted while the outbox is held for a site that can't be read: which items were the
+/// last site's is still known. The new site gets those queued since the switch, before and
+/// after the restart, and none of the last one's; switched back instead, nothing is lost and
+/// nothing of the hold is left behind.
+#[test]
+fn a_held_outbox_is_still_parted_after_a_restart() {
+    let (c, sites, [one, two], dir) = switching("link-held-restart");
+    let note = || std::fs::read_to_string(dir.join("link").join("outbox.site")).unwrap();
+    let id = |s: &LinkSite| crate::machine::sites::ca_id(&s.ca).unwrap();
+    let again = |c: LinkClient| {
+        c.stop();
+        c.close_outbox();
+        drop(c);
+        LinkClient::start(LinkConfig {
+            state_dir: dir.join("link"),
+            name: "test machine".into(),
+            version: "0".into(),
+            sites: Some(sites.clone()),
+            settings: None,
+            carrier: None,
+        })
+        .unwrap()
+    };
+    let queue = |c: &LinkClient, what: &[u8]| c.send("note", what.to_vec()).unwrap();
+    queue(&c, b"first");
+    sites.set("site-2", None);
+    c.refresh_site();
+    queue(&c, b"second");
+    // Back to the first, over a restart.
+    let c = again(c);
+    assert!(!c.outbox_is_ours());
+    assert_eq!(waiting(&c).len(), 2);
+    sites.set("site-1", Some(&one));
+    c.refresh_site();
+    assert!(c.outbox_is_ours());
+    assert_eq!(waiting(&c), [b"first".to_vec(), b"second".to_vec()]);
+    assert_eq!(note(), id(&one), "nothing held");
+    // To the second, over a restart, which then reads.
+    sites.set("site-2", None);
+    c.refresh_site();
+    queue(&c, b"third");
+    let c = again(c);
+    queue(&c, b"fourth");
+    assert!(!c.outbox_is_ours());
+    sites.set("site-2", Some(&two));
+    c.refresh_site();
+    assert!(c.still_site(&two) && c.outbox_is_ours());
+    assert_eq!(waiting(&c), [b"third".to_vec(), b"fourth".to_vec()]);
     assert_eq!(note(), id(&two));
     c.stop();
 }
@@ -763,6 +1111,68 @@ fn damaged_link_addresses_keep_the_outbox() {
     c.refresh_site();
     assert!(c.status().enrolled && c.outbox_is_ours());
     assert_eq!(c.0.outbox.len().unwrap(), 1);
+    c.stop();
+}
+
+/// A site that revoked this machine is asked no more: the link is off, the status says why,
+/// and a restart doesn't ask it again. (It was asked for ever.)
+#[test]
+fn a_site_that_revoked_the_machine_is_asked_no_more() {
+    use crate::machine::sites::Standalone;
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("link-revoked");
+    let sites = Standalone::open(&dir).unwrap();
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let join = || {
+        let (cert, _) = ca.issue(&sites.key().spki(), "PC", "app").unwrap();
+        sites
+            .join(&Joined {
+                ca: ca.cert_der(),
+                cert,
+                crl: Vec::new(),
+                urls: vec!["ws://127.0.0.1:1/l".into()],
+                name: "PC".into(),
+                name_given: true,
+                site_name: None,
+                tags: BTreeMap::new(),
+            })
+            .unwrap();
+    };
+    join();
+    let start = || {
+        LinkClient::start(LinkConfig {
+            state_dir: dir.to_path_buf(),
+            name: "test machine".into(),
+            version: "0".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap()
+    };
+    let c = start();
+    let site = c.0.site.now.lock_ok().clone().expect("the site");
+    // Said of a certificate from before a new join: nothing.
+    c.site_revoked(&LinkSite {
+        cert: vec![1],
+        ..site.clone()
+    });
+    assert!(c.status().enrolled && !c.status().revoked);
+    c.site_revoked(&site);
+    let st = c.status();
+    assert!(st.revoked && !st.enrolled && !st.connected);
+    assert_eq!(c.site_slot(), None);
+    // Joined again: over.
+    join();
+    c.refresh_site();
+    assert!(c.status().enrolled && !c.status().revoked);
+    let site = c.0.site.now.lock_ok().clone().expect("the site");
+    c.site_revoked(&site);
+    c.stop();
+    c.close_outbox();
+    drop(c);
+    let c = start();
+    assert!(!c.status().enrolled);
     c.stop();
 }
 
@@ -870,13 +1280,92 @@ fn a_cancelled_waiting_join_joins_nothing() {
         me.cancel_waiting();
         tokio::time::timeout(wait, next).await.expect("it ends");
         assert!(asked.try_recv().is_err());
-        // Left alone.
+        // Left alone, and admitted while the site can't be kept here (a file where its folder
+        // goes): it waits on, says why, and joins once it can.
+        let sites = me.0.cfg.state_dir.join("sites");
+        let _ = std::fs::remove_dir_all(&sites);
+        std::fs::write(&sites, b"").unwrap();
+        let task = tokio::spawn(waiting(10));
         gate.add_permits(1);
-        tokio::time::timeout(wait, waiting(10))
+        let end = std::time::Instant::now() + wait;
+        while me.status().waiting_error.is_none() {
+            assert!(std::time::Instant::now() < end, "the failure is said");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(me.status().waiting.as_deref(), Some("Annex"));
+        std::fs::remove_file(&sites).unwrap();
+        gate.add_permits(1);
+        tokio::time::timeout(wait, task)
             .await
-            .expect("it ends");
+            .expect("it ends")
+            .unwrap();
+        assert!(me.status().waiting_error.is_none());
         let st = me.status();
         assert!(st.enrolled && st.waiting.is_none(), "{st:?}");
     });
     c.stop();
+}
+
+/// A join that waits to be admitted is asked again after a restart, until it is given up;
+/// its file, which holds the token, is for this account alone.
+#[test]
+fn a_waiting_join_outlives_a_restart() {
+    let dir = idn_common::testing::TempDir::new("link-join-restart");
+    let start = || {
+        LinkClient::start(LinkConfig {
+            state_dir: dir.to_path_buf(),
+            name: "test machine".into(),
+            version: "0".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap()
+    };
+    let stop = |c: LinkClient| {
+        c.stop();
+        c.close_outbox();
+    };
+    let file = dir.join("waiting-join.json");
+    let c = start();
+    assert!(c.status().waiting.is_none());
+    let token = crate::token::Token::new(&"ab".repeat(32), vec!["idn://127.0.0.1:1".into()]);
+    let token = token.unwrap();
+    c.0.waiting_join.store(1, Relaxed);
+    c.keep_waiting(1, Some((&token, "Annex")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    stop(c);
+    let c = start();
+    assert_eq!(c.status().waiting.as_deref(), Some("Annex"));
+    // (A turn that is over writes nothing.)
+    c.cancel_waiting();
+    c.keep_waiting(1, Some((&token, "Annex")));
+    assert!(!file.exists() && c.status().waiting.is_none());
+    stop(c);
+    // Damaged: set aside, nothing waited for.
+    std::fs::write(&file, b"{").unwrap();
+    let c = start();
+    assert!(!file.exists() && c.status().waiting.is_none());
+    assert_eq!(idn_common::fsutil::set_aside_copies(&file).len(), 1);
+    stop(c);
+}
+
+/// A `node.toml` that is there and can't be read: the outbox's limit then leaves what is
+/// queued; none at all is the defaults.
+#[test]
+fn an_unreadable_settings_file_trims_nothing() {
+    let dir = idn_common::testing::TempDir::new("link-settings-unread");
+    assert!(own_settings(&dir).is_some());
+    std::fs::create_dir(dir.join("node.toml")).unwrap();
+    assert!(own_settings(&dir).is_none());
+    let most = crate::store::OUTBOX_MAX_BYTES;
+    assert_eq!(limit_unread(0), most);
+    let queued = 3 * most;
+    let limit = limit_unread(queued);
+    assert!(limit - limit / 32 > queued, "a trim leaves it");
 }

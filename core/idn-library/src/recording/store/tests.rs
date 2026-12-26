@@ -70,6 +70,11 @@ fn a_save_is_taken_back() {
     kind.unsave(dir.path(), "a").unwrap();
     assert_eq!(kind.read(dir.path(), "a").unwrap(), Some(b"one".to_vec()));
     assert_eq!(kind.read(dir.path(), "b").unwrap(), None);
+    // A save that changed nothing, taken back: the file stays, nothing beside it.
+    kind.save(dir.path(), "a", b"one").unwrap();
+    kind.unsave(dir.path(), "a").unwrap();
+    assert_eq!(kind.read(dir.path(), "a").unwrap(), Some(b"one".to_vec()));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 /// Only what the desk makes counts, and each file made, changed or taken away since it

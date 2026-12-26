@@ -61,7 +61,7 @@ impl Phone {
     pub fn play(&self) -> Result<(), Error> {
         let mut out = lock(&self.out);
         if out.is_none() {
-            *out = Some(sound::Output::start(self.rx.clone()).map_err(Error::Config)?);
+            *out = Some(sound::Output::start(self.rx.clone()).map_err(Error::Output)?);
         }
         Ok(())
     }
@@ -69,11 +69,21 @@ impl Phone {
     pub fn stop_playing(&self) {
         // (Taken under the lock, dropped after it, at the end: dropping waits for its
         // thread.)
-        let _out = lock(&self.out).take();
+        let out = lock(&self.out).take();
+        if out.is_some() {
+            // (Off Android the output is a stand-in with nothing to wait for.)
+            #[allow(clippy::drop_non_drop)]
+            drop(out);
+            // (An output that was lost: not asked for any more, so no fault now.)
+            self.rx.set_output_error(None);
+        }
     }
 
+    /// The mix is played on the device's output: from [`play`](Self::play) to
+    /// [`stop_playing`](Self::stop_playing), while a lost output is being opened again too
+    /// (the status' `error` says why it can't be).
     pub fn playing(&self) -> bool {
-        lock(&self.out).is_some()
+        lock(&self.out).as_ref().is_some_and(sound::Output::playing)
     }
 
     /// The next event as JSON (`{"type": …}`), waiting up to `timeout`.
@@ -140,6 +150,11 @@ impl Events {
     }
 }
 
+/// The event that says the microphone is lost (and `why`), or back.
+fn mic_event(why: Option<&str>) -> String {
+    serde_json::json!({"type": "mic", "on": why.is_none(), "why": why}).to_string()
+}
+
 /// Talkback through IDN Voice from this phone, with the microphone taken while talking.
 pub struct Talk {
     tb: Arc<Talkback>,
@@ -188,7 +203,9 @@ impl Talk {
     pub fn mic_start(&self) -> Result<(), Error> {
         let mut mic = lock(&self.mic);
         if mic.is_none() {
-            *mic = Some(sound::Mic::start(self.tb.clone()).map_err(Error::Config)?);
+            let ev = self.events.clone();
+            let say = move |why: Option<String>| ev.push(mic_event(why.as_deref()));
+            *mic = Some(sound::Mic::start(self.tb.clone(), say).map_err(Error::Microphone)?);
         }
         Ok(())
     }
@@ -771,7 +788,8 @@ mod jni_api {
 mod tests {
     use super::*;
 
-    /// The Kotlin configuration's keys are the receiver's: each one it writes is read.
+    /// The Kotlin configuration's keys are the receiver's: each one it writes, given alone,
+    /// changes what the receiver is set to.
     #[test]
     fn the_kotlin_config_keys_are_the_receivers() {
         let kt = include_str!("../android/src/org/idn/iem/IdnIem.kt");
@@ -782,30 +800,63 @@ mod tests {
             }
         }
         assert!(keys.contains(&"desk".to_owned()), "{keys:?}");
-        let mut v = serde_json::Map::new();
+        // (The token isn't in the settings' `Debug`.)
+        let read = |v: &serde_json::Map<String, Value>| {
+            let c = Config::from_json(&Value::Object(v.clone())).unwrap();
+            format!("{c:?} {}", c.token)
+        };
+        // The desk is needed: in each.
+        let mut plain = serde_json::Map::new();
+        plain.insert("desk".into(), "127.0.0.1:1".into());
+        let default = read(&plain);
         for k in &keys {
-            v.insert(k.clone(), Value::Null);
+            // A value of its kind, not the default.
+            let value: Value = match k.as_str() {
+                "desk" => "127.0.0.1:2".into(),
+                "transport" => "unicast".into(),
+                "ca_sha256" => "ab".repeat(32).into(),
+                "machine" => "cd".repeat(32).into(),
+                "plain" => true.into(),
+                "multicast_interface" => "192.0.2.7".into(),
+                "token" | "mix" => "other".into(),
+                _ => 77.into(),
+            };
+            let mut one = plain.clone();
+            one.insert(k.clone(), value);
+            assert_ne!(read(&one), default, "the receiver doesn't read {k:?}");
+            // Null (not set by the app): the default.
+            if k != "desk" {
+                one.insert(k.clone(), Value::Null);
+                assert_eq!(read(&one), default, "{k:?}");
+            }
         }
-        v.insert("desk".into(), "127.0.0.1:1".into());
-        let cfg = Config::from_json(&Value::Object(v)).unwrap();
-        assert_eq!(cfg.desk, "127.0.0.1:1");
-        let known = [
-            "desk",
-            "token",
-            "mix",
-            "transport",
-            "ca_sha256",
-            "buffer_ms",
-            "min_buffer_ms",
-            "max_buffer_ms",
-            "multicast_wait_ms",
-            "multicast_interface",
-            "udp_port",
-            "connect_timeout_ms",
-        ];
-        for k in &keys {
-            assert!(known.contains(&k.as_str()), "the receiver reads no {k:?}");
+    }
+
+    /// The numbers the Kotlin class gives for the ways to receive are the ones read here.
+    #[test]
+    fn the_kotlin_transports_are_the_receivers() {
+        let kt = include_str!("../android/src/org/idn/iem/IdnIem.kt");
+        let codes = kt
+            .split("enum class IdnIemTransport(")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .expect("IdnIemTransport in IdnIem.kt");
+        let rust = include_str!("lib.rs").split("mod tests {").next().unwrap();
+        for (kotlin, name) in [
+            ("AUTO", "Auto"),
+            ("UNICAST", "Unicast"),
+            ("MULTICAST", "Multicast"),
+        ] {
+            let code = codes
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix(kotlin)?.strip_prefix('('))
+                .filter_map(|l| l.split(')').next())
+                .next()
+                .unwrap_or_else(|| panic!("no {kotlin}"));
+            let arm = format!("{code} => Ok(Transport::{name}),");
+            assert!(rust.contains(&arm), "{kotlin}({code})");
         }
+        assert_eq!(codes.matches("),").count(), 3, "a transport not compared");
     }
 
     #[test]
@@ -835,10 +886,127 @@ mod tests {
         assert_eq!(ev.next(Duration::ZERO).as_deref(), Some("3"));
     }
 
+    /// A microphone that can't be opened is an error of its own kind, not a bad
+    /// configuration, and nothing is left open.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn a_microphone_not_opened_is_said_as_one() {
+        let voice = serde_json::json!({"urls": ["https://127.0.0.1:1/voice"],
+            "talkback": ["Band"]});
+        let cfg = serde_json::json!({"voice": voice, "token": "idn1.a.b"});
+        let t = Talk::connect(&cfg.to_string()).unwrap();
+        let e = t.press().unwrap_err();
+        assert_eq!(e.kind(), "microphone", "{e:?}");
+        assert!(lock(&t.mic).is_none());
+        t.close();
+    }
+
     /// Off Android there is no sound here: said, not a crash.
     #[cfg(not(target_os = "android"))]
     #[test]
     fn no_sound_off_android() {
         assert!(sound::Output::unsupported().contains("Android"));
+    }
+
+    /// A native method as (its name, its parameters' JNI types, its result's); the types
+    /// `None` where a macro writes them.
+    type Native = (String, Option<(Vec<String>, String)>);
+
+    /// The methods a Kotlin class declares `external`, sorted.
+    fn declared(kotlin: &str) -> Vec<Native> {
+        let jni = |t: &str| match t.trim().trim_end_matches('?') {
+            "Long" => "jlong".to_owned(),
+            "Int" => "jint".to_owned(),
+            "Float" => "jfloat".to_owned(),
+            "Boolean" => "jboolean".to_owned(),
+            "String" => "JString".to_owned(),
+            "ByteArray" => "JByteArray".to_owned(),
+            "FloatArray" => "JFloatArray".to_owned(),
+            t => panic!("a type this test doesn't know: {t:?}"),
+        };
+        let mut all: Vec<Native> = kotlin
+            .split("external fun ")
+            .skip(1)
+            .map(|d| {
+                let line = d.lines().next().unwrap();
+                let (name, rest) = line.split_once('(').unwrap();
+                let (params, result) = rest.split_once(')').unwrap();
+                let params = params
+                    .split(',')
+                    .filter_map(|p| p.split_once(':'))
+                    .map(|(_, t)| jni(t))
+                    .collect();
+                let result = match result.trim().strip_prefix(':') {
+                    // (A string given back is a raw reference.)
+                    Some(t) if t.trim().starts_with("String") => "jstring".to_owned(),
+                    Some(t) => jni(t),
+                    None => String::new(),
+                };
+                (name.to_owned(), Some((params, result)))
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// The methods this library exports for `class`, sorted.
+    fn exported(class: &str) -> Vec<Native> {
+        // (Without the tests: their own words aren't exports.)
+        let rust = include_str!("lib.rs").split("mod tests {").next().unwrap();
+        let prefix = format!("Java_org_idn_iem_{class}_");
+        let mut all: Vec<Native> = rust
+            .split(prefix.as_str())
+            .skip(1)
+            .map(|d| {
+                let end = d.find(|c: char| !c.is_ascii_alphanumeric()).unwrap();
+                let (name, rest) = d.split_at(end);
+                // Written out: `<'l>(` its parameters `)`, and its result before `{`.
+                let types = rest.strip_prefix("<'l>(").map(|r| {
+                    let (params, after) = r.split_once(')').unwrap();
+                    let params = params
+                        .split(',')
+                        .filter_map(|p| p.split_once(':'))
+                        .map(|(_, t)| t.trim().trim_end_matches("<'l>").to_owned())
+                        .skip(2)
+                        .collect();
+                    let result = after.split('{').next().unwrap();
+                    let result = result.trim().trim_start_matches("->").trim();
+                    (params, result.to_owned())
+                });
+                (name.to_owned(), types)
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// Each native method the Kotlin classes declare is exported under its name with its
+    /// types, and none more. (A name that isn't found ends the app at its first call, and
+    /// other types read the wrong values.)
+    #[test]
+    fn the_kotlin_native_methods_are_the_exports() {
+        for (class, kotlin) in [
+            (
+                "IdnIem",
+                include_str!("../android/src/org/idn/iem/IdnIem.kt"),
+            ),
+            (
+                "IdnIemTalkback",
+                include_str!("../android/src/org/idn/iem/IdnIemTalkback.kt"),
+            ),
+        ] {
+            let (declared, exported) = (declared(kotlin), exported(class));
+            let names = |l: &[Native]| l.iter().map(|n| n.0.clone()).collect::<Vec<_>>();
+            assert!(!declared.is_empty());
+            assert_eq!(names(&declared), names(&exported), "{class}");
+            let mut compared = 0;
+            for (d, e) in declared.iter().zip(&exported) {
+                if e.1.is_some() {
+                    assert_eq!(d, e, "{class}");
+                    compared += 1;
+                }
+            }
+            assert!(compared > 0, "{class}: no types compared");
+        }
     }
 }

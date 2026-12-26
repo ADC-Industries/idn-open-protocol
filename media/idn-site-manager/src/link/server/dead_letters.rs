@@ -785,8 +785,8 @@ impl SiteManager {
         Ok(true)
     }
 
-    /// Sends a dead letter's item again, as it was (its id, times and tags), with `retry`
-    /// = n: an item that was going down to its machine goes down again (to the end of its
+    /// Sends a dead letter's item again, as it was (its id, times and tags), with `retry`,
+    /// how many times it was: an item that was going down to its machine goes down again (to the end of its
     /// queue); one from a machine goes to the application's side again: a sidecar's back
     /// into the inbox (the event stream), else published on the broker (`retry` among its
     /// user properties). Its count and where it goes are written in one write: two callers
@@ -1093,6 +1093,60 @@ mod tests {
         assert_eq!(retried(&sm), Some(1));
         sm.inbox_done(120).unwrap();
         assert_eq!(retried(&sm), None);
+        sm.shutdown().await;
+    }
+
+    /// The inbox read by a call gives an item as the event stream does, a binary payload's
+    /// bytes too. It, a dead letter and a held command are as the Node.js binding's
+    /// types say.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_inbox_lists_an_item_as_the_stream_gives_it() {
+        use crate::dts::{interface, keys};
+        let d = idn_common::testing::TempDir::new("idn-sm-inbox-form");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            // (Its inbox waits for the event stream: none goes to the broker meanwhile.)
+            endpoint: Some(SidecarOptions::default()),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let fp = "a".repeat(64);
+        sm.0.store
+            .write(|w| {
+                for (seq, body) in [(1u64, &b"{\"level\":5}"[..]), (2, &[0xff, 0x00, 0x01][..])] {
+                    let mut r = fp.as_bytes().to_vec();
+                    r.extend_from_slice(&7i64.to_le_bytes());
+                    let it = Item::new(wire::OP_MESSAGE, "app.level", body.to_vec());
+                    r.extend_from_slice(&store::encode(&it));
+                    w.insert(INBOX, &seq, r.as_slice())?;
+                }
+                w.insert(sidecar::STREAM_RETRIES, &2u64, &3u32)
+            })
+            .unwrap();
+        let listed = crate::site_api::messages::inbox_list(&sm, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["payload"], serde_json::json!({ "level": 5 }));
+        assert_eq!(listed[0]["fingerprint"], fp.as_str());
+        assert_eq!(listed[0]["op"], "message");
+        assert_eq!(listed[0]["arrived_ms"], 7);
+        assert_eq!(listed[1]["payload_b64"], b64([0xff, 0x00, 0x01]));
+        assert_eq!(listed[1]["retry"], 3, "how many times it was sent again");
+        let mut every = keys(&listed[0]);
+        every.extend(keys(&listed[1]));
+        every.insert("msg".into());
+        assert_eq!(interface("ItemMessage"), every);
+
+        let mut full = dead("ab", Some(fp.as_str()));
+        full.payload = Some(b64(b"text"));
+        let short = SiteManager::dead_view(1, &full, false);
+        assert_eq!(interface("DeadLetter"), keys(&short));
         sm.shutdown().await;
     }
 

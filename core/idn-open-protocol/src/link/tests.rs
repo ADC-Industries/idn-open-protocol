@@ -17,6 +17,7 @@ fn the_nodes_refusal_reads_plainly() {
         "IDN Node: this program waits for approval on the IDN Node (idn-node set program-allow=PATH, or the application carrying it) (approval)"
     );
 }
+use crate::carrier::testing::{is_retry, stalling_relays};
 use std::io::{Read, Write};
 
 type Got = Arc<Mutex<Vec<(MediaKind, Frame)>>>;
@@ -93,9 +94,9 @@ fn video_is_skipped_in_proportion_to_the_delay() {
 
 #[test]
 fn modes_follow_the_credentials_both_sides_have() {
-    let site_a = SecureConfig::new("St Mark").unwrap();
+    let site_a = SecureConfig::new("St Mark's AV team").unwrap();
     let site_b = SecureConfig::new("another site").unwrap();
-    let mut strict = SecureConfig::new("St Mark").unwrap();
+    let mut strict = SecureConfig::new("St Mark's AV team").unwrap();
     strict.require = true;
     let cases: [(Option<&SecureConfig>, Option<&SecureConfig>, Option<&str>); 5] = [
         (None, None, Some("open")),
@@ -194,6 +195,35 @@ fn key_memory_reports_a_changed_key_and_keeps_it() {
     drop(again);
     let third = KeyMemory::with_file(dir.join("peers.tsv"));
     assert!(third.check("HOST (Program)", "ee"), "kept at the drop");
+}
+
+/// A file that can't be read (a folder where it is) isn't written over; once it can be, its
+/// keys are joined with those seen meanwhile, which are the newer.
+#[cfg(unix)]
+#[test]
+fn keys_that_cant_be_read_are_joined_later() {
+    use std::os::unix::fs::symlink;
+    let dir = idn_common::testing::TempDir::new("link-keys-unread");
+    let p = dir.join("peers.tsv");
+    // (A link to a folder, then put on the file in one step: the writer, which tries
+    // again by itself, never finds the name missing between the two and writes it new.)
+    let (folder, file, next) = (dir.join("folder"), dir.join("file"), dir.join("next"));
+    std::fs::create_dir(&folder).unwrap();
+    symlink(&folder, &p).unwrap();
+    let m = KeyMemory::with_file(p.clone());
+    assert!(!m.check("HOST (A)", "a2"));
+    m.flush();
+    assert!(p.is_dir());
+    std::fs::write(&file, "a1\thost (a)\nb1\thost (b)\n").unwrap();
+    symlink(&file, &next).unwrap();
+    std::fs::rename(&next, &p).unwrap();
+    m.flush();
+    assert!(!m.check("HOST (A)", "a2"));
+    assert!(m.check("HOST (B)", "b2"), "remembered from the file");
+    drop(m);
+    let again = KeyMemory::with_file(p);
+    assert!(!again.check("HOST (A)", "a2"));
+    assert!(!again.check("HOST (B)", "b2"));
 }
 
 /// A key checked as a receiver connects never waits for the disk (found 2026-12-10: the
@@ -335,37 +365,6 @@ fn per_frame_streams_abandon_a_late_frame_and_deliver_the_rest() {
     assert_eq!(media.abandoned(), abandoned);
 }
 
-/// One-way relays: each passes a link client's packets to the server at `port` from its
-/// own port of 127.0.0.1 and drops every answer, as with first packets from a forged
-/// address. Returns the ports the clients dial.
-fn one_way_relays(port: u16, n: usize, end: Instant) -> Vec<u16> {
-    let pairs: Vec<(UdpSocket, UdpSocket)> = (0..n)
-        .map(|_| {
-            let front = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let back = UdpSocket::bind("127.0.0.1:0").unwrap();
-            back.connect(("127.0.0.1", port)).unwrap();
-            front.set_nonblocking(true).unwrap();
-            (front, back)
-        })
-        .collect();
-    let ports = pairs
-        .iter()
-        .map(|(front, _)| front.local_addr().unwrap().port())
-        .collect();
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; 65536];
-        while Instant::now() < end {
-            for (front, back) in &pairs {
-                while let Ok((n, _)) = front.recv_from(&mut buf) {
-                    let _ = back.send(&buf[..n]);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    });
-    ports
-}
-
 /// A relay both ways between a link client and the server at `port` until `end`: the
 /// port the client dials, and the count of the server's Retry packets.
 fn counting_relay(port: u16, end: Instant) -> (u16, std::thread::JoinHandle<usize>) {
@@ -385,13 +384,7 @@ fn counting_relay(port: u16, end: Instant) -> (u16, std::thread::JoinHandle<usiz
                 let _ = back.send(&buf[..n]);
             }
             while let Ok(n) = back.recv(&mut buf) {
-                // A QUIC v1 long header of type Retry (a Retry is never coalesced, so it
-                // is the datagram's first packet). The type bits aren't header-protected.
-                let version =
-                    (n >= 5).then(|| u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]));
-                if buf[0] & 0xb0 == 0xb0 && version == Some(1) {
-                    retries += 1;
-                }
+                retries += usize::from(is_retry(&buf[..n]));
                 if let Some(to) = client {
                     let _ = front.send_to(&buf[..n], to);
                 }
@@ -411,14 +404,20 @@ fn forged_first_packets_take_no_place_under_pressure() {
     let (s, rx) = server(None);
     let end = Instant::now() + Duration::from_secs(6);
     // More than all the places: without the proof, none would be left.
-    let forgers: Vec<_> = one_way_relays(s.port(), MAX_HANDSHAKES + 8, end)
-        .into_iter()
-        .map(|port| {
-            std::thread::spawn(move || {
-                assert!(dial(port, None, sink().0).is_err(), "no answer reaches it");
-            })
+    let forgers: Vec<_> = stalling_relays(
+        s.port(),
+        Ipv4Addr::LOCALHOST,
+        false,
+        MAX_HANDSHAKES + 8,
+        end,
+    )
+    .into_iter()
+    .map(|port| {
+        std::thread::spawn(move || {
+            assert!(dial(port, None, sink().0).is_err(), "no answer reaches it");
         })
-        .collect();
+    })
+    .collect();
     // Their first packets are in.
     std::thread::sleep(Duration::from_millis(500));
     let (port, relay) = counting_relay(s.port(), Instant::now() + Duration::from_secs(4));
@@ -429,6 +428,36 @@ fn forged_first_packets_take_no_place_under_pressure() {
     assert!(relay.join().unwrap() >= 1, "it proved its address first");
     for f in forgers {
         f.join().unwrap();
+    }
+}
+
+/// One host with a few addresses answers every Retry and leaves its handshakes unfinished,
+/// more of them than there are places: another machine's receiver still gets the link.
+/// (Each address had no limit, and nobody made room.)
+#[cfg(target_os = "linux")] // All of 127.0.0.0/8 is this machine's.
+#[test]
+fn unfinished_handshakes_of_one_host_keep_no_receiver_out() {
+    let (s, rx) = server(None);
+    let end = Instant::now() + Duration::from_secs(6);
+    let stalled: Vec<_> = (2..4u8)
+        .flat_map(|i| {
+            let from = Ipv4Addr::new(127, 0, 0, i);
+            stalling_relays(s.port(), from, true, HANDSHAKES_PER_ADDRESS + 4, end)
+        })
+        .map(|port| {
+            std::thread::spawn(move || {
+                assert!(dial(port, None, sink().0).is_err(), "it never finishes");
+            })
+        })
+        .collect();
+    assert!(stalled.len() > MAX_HANDSHAKES);
+    std::thread::sleep(Duration::from_millis(1000));
+    let mut c = dial(s.port(), None, sink().0).expect("a real receiver connects");
+    c.control.write_all(b"x").unwrap();
+    let a = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(a.mode.name(), "open");
+    for t in stalled {
+        t.join().unwrap();
     }
 }
 
@@ -553,4 +582,72 @@ fn sound_is_in_time_on_a_path_too_slow_for_the_pictures() {
         let carrier = format!("the link (a stream for each picture: {per_frame})");
         crate::carrier::testing::assert_in_time(&carrier, 15, &late);
     }
+}
+
+/// §E.11.4: the modes' names on the wire.
+#[test]
+fn a_links_offers_are_the_spec_s() {
+    let offers = |secure: Option<&SecureConfig>| -> Vec<String> {
+        Local::new(&LinkConfig::ephemeral(), secure)
+            .offers
+            .iter()
+            .map(|(_, a)| String::from_utf8(a.clone()).unwrap())
+            .collect()
+    };
+    assert_eq!(offers(None), ["idn-link/1"]);
+    let key = SiteKey::from_psk(&[7; 32]).unwrap();
+    let id = key.key_id.clone();
+    assert_eq!(id.len(), 16);
+    let mut secure = SecureConfig {
+        key: Some(key),
+        ..SecureConfig::new("replaced passphrase").unwrap()
+    };
+    assert_eq!(
+        offers(Some(&secure)),
+        [format!("idn-link/1;s1={id}"), "idn-link/1".into()]
+    );
+    secure.require = true;
+    assert_eq!(offers(Some(&secure)), [format!("idn-link/1;s1={id}")]);
+}
+
+/// The key id of a passphrase is sent in plain text. Someone who knows only that, and shows
+/// a certificate of its own, gets no session in the passphrase's name, from neither side:
+/// the certificate must be the one of the mode agreed on.
+#[test]
+fn a_certificate_that_doesnt_fit_the_mode_is_refused() {
+    #[derive(Debug)]
+    struct Own(KeyFile);
+    impl crate::trust::pki::RemoteSigner for Own {
+        fn sign(&self, _: &str, message: &[u8]) -> io::Result<Vec<u8>> {
+            self.0.sign(message)
+        }
+    }
+    let victim = SecureConfig::new("St Mark's AV team").unwrap();
+    let key_id = victim.key.as_ref().unwrap().key_id.clone();
+    let key = KeyFile::generate().unwrap();
+    let cert = Identity::from_key(key.clone()).unwrap().cert_der().to_vec();
+    let mut attacker = victim.clone();
+    attacker.key = Some(SiteKey::remote(&key_id, cert, Arc::new(Own(key))).unwrap());
+    // It comes as a receiver.
+    let (s, rx) = server(Some(victim.clone()));
+    let came = dial(s.port(), Some(&attacker), sink().0).map(|mut c| {
+        let _ = c.control.write_all(b"x");
+        c
+    });
+    if let Ok(a) = rx.recv_timeout(Duration::from_secs(2)) {
+        panic!("taken in mode {}", a.mode.name());
+    }
+    drop(came);
+    // It answers as a source.
+    let (s, _rx) = server(Some(attacker));
+    let e = dial(s.port(), Some(&victim), sink().0)
+        .err()
+        .expect("taken as a source of the site");
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+    // The same two, both with the passphrase.
+    let (s, rx) = server(Some(victim.clone()));
+    let mut c = dial(s.port(), Some(&victim), sink().0).unwrap();
+    c.control.write_all(b"x").unwrap();
+    let a = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!((a.mode.name(), c.mode.name()), ("s1", "s1"));
 }

@@ -21,7 +21,9 @@ mod instance;
 mod sockets;
 
 use instance::{run, versions};
-use sockets::{Io, Packet, site_at, socket, v1_from_another, v1_leader_sync, wanted};
+use sockets::{
+    Io, Packet, from_accepted, site_at, socket, v1_from_another, v1_leader_sync, wanted,
+};
 pub use sockets::{recv_timed, timestamps_on};
 
 use idn_common::sync::LockOk as _;
@@ -215,6 +217,33 @@ pub fn is_v1(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] == 0 && data[1] == 1
 }
 
+/// Clock identities from a list separated by commas or spaces: each 16 hex digits, with `-`
+/// or `:` between them or not.
+pub fn parse_leaders(list: &str) -> Result<Vec<[u8; 8]>, String> {
+    list.split([',', ' '])
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let hex: String = l.chars().filter(|c| !matches!(c, '-' | ':')).collect();
+            if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("{l:?} is not a clock identity (16 hex digits)"));
+            }
+            u64::from_str_radix(&hex, 16)
+                .map(u64::to_be_bytes)
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+/// The leaders `IDN_CLOCK_LEADERS` names; one that can't be read lets no clock lead this one
+/// rather than any.
+fn leaders_from_switch() -> Option<Vec<[u8; 8]>> {
+    let v = idn_common::switches::value("IDN_CLOCK_LEADERS")?;
+    Some(parse_leaders(&v).unwrap_or_else(|e| {
+        crate::log::log(&format!("IDN_CLOCK_LEADERS: {e}; no clock is followed"));
+        Vec::new()
+    }))
+}
+
 /// How to run.
 #[derive(Debug, Clone)]
 pub struct ClockConfig {
@@ -242,6 +271,13 @@ pub struct ClockConfig {
     pub leads: bool,
     /// The offset under which a slave counts as locked, ns.
     pub lock_ns: f64,
+    /// The clocks this one may follow, by identity as they send it on this segment (a
+    /// boundary clock's own, not that of the one behind it); `None`: whichever the
+    /// standard's choice finds best. Others' time is not taken, whatever priority they
+    /// claim; with none of these heard, this clock leads. The standard has no sign-in, and
+    /// an identity can be copied: this keeps out a stray clock, not a determined one.
+    /// Default: as the switch `IDN_CLOCK_LEADERS` says.
+    pub leaders: Option<Vec<[u8; 8]>>,
     /// Tests: start this far from the system's time.
     #[doc(hidden)]
     pub start_offset_ns: i64,
@@ -272,6 +308,7 @@ impl ClockConfig {
             priority1,
             leads: false,
             lock_ns: 50_000.0,
+            leaders: leaders_from_switch(),
             start_offset_ns: 0,
         }
     }
@@ -405,6 +442,7 @@ impl Clock {
         // One receiving thread per socket, so an event's arrival is timed as it comes.
         for (sock, is_event) in [(event.try_clone()?, true), (general.try_clone()?, false)] {
             let (v1_heard, v1_any) = (v1_heard.clone(), v1_any.clone());
+            let leaders = cfg.leaders.clone();
             let (tx, stop, clock, me, protocol) = (
                 tx.clone(),
                 stop.clone(),
@@ -421,6 +459,9 @@ impl Clock {
                         while !stop.load(Ordering::Relaxed) {
                             match recv_timed(&sock, &mut buf) {
                                 Ok((n, mono)) => {
+                                    if !from_accepted(leaders.as_deref(), &buf[..n]) {
+                                        continue;
+                                    }
                                     let at = site_at(&clock, mono);
                                     // (Whatever this clock speaks: what tells the Node a
                                     // v1 leader is there, and still there.)
@@ -525,6 +566,20 @@ mod tests {
         c.group = Ipv4Addr::new(239, 1, 2, 3);
         c.domain = 2;
         assert_eq!(c.v1_group(), c.group);
+    }
+
+    #[test]
+    fn leaders_are_read_from_a_list() {
+        assert_eq!(
+            parse_leaders("00-1d-c1-ff-fe-12-34-56, 1d4e000000000001"),
+            Ok(vec![
+                [0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56],
+                [0x1d, 0x4e, 0, 0, 0, 0, 0, 1]
+            ])
+        );
+        for bad in ["001dc1123456", "+01dc1fffe123456", "leader"] {
+            assert!(parse_leaders(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

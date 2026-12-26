@@ -115,9 +115,13 @@ fn read_once(path: &str) -> bool {
 }
 
 /// How long opening a file at a network address may take, and then reading what it holds
-/// (`IDN_MEDIA_OPEN_WAIT_S`): a server that takes the connection and never answers was
-/// waited for without end.
+/// ([`set_address_wait`], else `IDN_MEDIA_OPEN_WAIT_S`): a server that takes the connection
+/// and never answers was waited for without end.
 pub fn address_wait() -> std::time::Duration {
+    let given = ADDRESS_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if given > 0 {
+        return std::time::Duration::from_millis(given);
+    }
     static SAID: std::sync::Once = std::sync::Once::new();
     let set = idn_common::switches::value("IDN_MEDIA_OPEN_WAIT_S");
     let (secs, why) = open_wait(set.as_deref());
@@ -125,6 +129,18 @@ pub fn address_wait() -> std::time::Duration {
         SAID.call_once(|| idn_common::log::log_or_stderr(&why));
     }
     std::time::Duration::from_secs(secs)
+}
+
+/// What [`set_address_wait`] set, ms (0: nothing).
+static ADDRESS_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sets how long opening a file at a network address may take, and then reading what it
+/// holds, for the whole program: 1 to 600 s (one outside is brought to the nearest). `None`:
+/// `IDN_MEDIA_OPEN_WAIT_S`'s again, else 10 s. In force for what is opened from now on.
+pub fn set_address_wait(wait: Option<std::time::Duration>) {
+    let (least, most) = (1_000, 600_000);
+    let ms = wait.map_or(0, |w| w.as_millis().clamp(least, most) as u64);
+    ADDRESS_WAIT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The seconds `IDN_MEDIA_OPEN_WAIT_S` set to `set` gives, and what to say of a value that
@@ -159,13 +175,13 @@ impl Interrupt {
     }
 }
 
-/// A listener's round ended with no caller's open finished ([`Demuxer::listen_until`]).
+/// Opening gave up: nothing answered in time.
 #[derive(Debug)]
 struct NoCaller;
 
 impl std::fmt::Display for NoCaller {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("nobody called")
+        f.write_str("no answer")
     }
 }
 
@@ -217,6 +233,10 @@ impl Demuxer {
         // (An address this side listens at waits for its caller as long as it takes.)
         // (Its `stop` ends that wait too: a player waiting for one couldn't be stopped.)
         let address = path.contains("://");
+        // (A listener whose key nothing checks: not opened, here as in `ingest`.)
+        if let Some(why) = address.then(|| crate::ingest::srt_refused(path)).flatten() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        }
         let limit = (address && !listens(path)).then_some(wait);
         let stop = address.then_some(stop);
         let mut d =
@@ -286,32 +306,6 @@ impl Demuxer {
         Demuxer::open_with(url, ptr::null(), options, Some(stop), None, probe_timeout)
     }
 
-    /// As [`Demuxer::open_url_until`], for a listener (an RTMP server) that waits for its
-    /// caller one `round` at a time: `None` when no caller's open finished within it, to
-    /// listen again. A caller that connected and said nothing (or stopped mid-handshake)
-    /// held the listener for good; one whose open finished is not
-    /// limited by the round.
-    pub fn listen_until(
-        url: &str,
-        options: &[(&str, &str)],
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        round: std::time::Duration,
-        probe_timeout: Option<std::time::Duration>,
-    ) -> io::Result<Option<Self>> {
-        match Demuxer::open_with(
-            url,
-            ptr::null(),
-            options,
-            Some(stop),
-            Some(round),
-            probe_timeout,
-        ) {
-            Ok(d) => Ok(Some(d)),
-            Err(e) if e.get_ref().is_some_and(|e| e.is::<NoCaller>()) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     /// A capture device (roadmap R.19): FFmpeg's input `format` (`x11grab`, `v4l2`,
     /// `dshow`, `lavfi`, …) at `url`, with its options (`framerate`, `video_size`, …).
     #[cfg(feature = "capture")]
@@ -375,7 +369,7 @@ impl Demuxer {
             // SAFETY: NUL-terminated strings, copied into the dictionary.
             unsafe { ff::av_dict_set(&mut dict, k.as_ptr(), v.as_ptr(), 0) };
         }
-        // A listener's round: opening gives up when no caller finished it in time.
+        // Opening gives up when it isn't done in time.
         let opening = match (&interrupt, open_timeout) {
             (Some(i), Some(t)) => {
                 let at = (i.epoch.elapsed() + t).as_millis().max(1) as u64;
@@ -590,6 +584,20 @@ impl Demuxer {
 mod tests {
     use super::*;
 
+    /// The program's own wait goes before the variable's, within its limits. (Set to longer
+    /// than any test here waits: they share it.)
+    #[test]
+    fn a_programs_own_address_wait_is_used() {
+        use std::time::Duration;
+        let before = address_wait();
+        set_address_wait(Some(Duration::from_secs(9999)));
+        assert_eq!(address_wait(), Duration::from_secs(600));
+        set_address_wait(Some(Duration::from_secs(45)));
+        assert_eq!(address_wait(), Duration::from_secs(45));
+        set_address_wait(None);
+        assert_eq!(address_wait(), before);
+    }
+
     /// `IDN_MEDIA_OPEN_WAIT_S`: a value taken as it is says nothing; one out of range or
     /// unreadable says what is used instead.
     #[test]
@@ -744,26 +752,5 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(rx.recv_timeout(Duration::from_secs(5)).expect("stopped"));
-    }
-
-    /// A listener nobody calls gives its round up (`None`: listen again; it waited for
-    /// ever); a stop is still an error.
-    #[test]
-    fn a_listeners_round_ends_with_nobody() {
-        use std::time::{Duration, Instant};
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let url = format!("tcp://127.0.0.1:{port}?listen=1");
-        let round = Duration::from_millis(300);
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let t = Instant::now();
-        let r = Demuxer::listen_until(&url, &[], stop.clone(), round, None);
-        assert!(matches!(r, Ok(None)), "{:?}", r.as_ref().err());
-        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(Demuxer::listen_until(&url, &[], stop, round, None).is_err());
     }
 }

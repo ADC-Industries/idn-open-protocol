@@ -215,8 +215,7 @@ pub(super) async fn on_push(
             .fetch_via(
                 Some(conn),
                 &peer2.fingerprint,
-                &info.id,
-                Some(&info),
+                Wanted::offered(&info),
                 &mut *sink,
                 &mut |_, _| {},
             )
@@ -280,7 +279,8 @@ pub(super) async fn serve_fetch(
         Some((p, ident)) => (p, ident),
         None => {
             let (h, p, i) = (ch.handler.clone(), peer.clone(), id.clone());
-            match blocking(move || h.file(&p, &i)).await? {
+            let token = ask.token.clone();
+            match blocking(move || h.file(&p, &i, token.as_deref())).await? {
                 Ok(Some(p)) => (p, None),
                 Ok(None) => return answer_end(&mut send, ST_UNKNOWN, b"").await,
                 // (Known but not served now: the fetcher hears why.)
@@ -446,21 +446,53 @@ impl Drop for Asking {
     }
 }
 
+/// The file a fetch is for.
+#[derive(Clone, Copy)]
+pub(super) struct Wanted<'a> {
+    /// Its id at the holder.
+    id: &'a str,
+    /// The site token of the user it is for, if one is named.
+    token: Option<&'a str>,
+    /// A push's offer (its size and version): the file fetched must be that one.
+    offered: Option<&'a FileInfo>,
+}
+
+impl<'a> Wanted<'a> {
+    /// File `id`, for the user of site token `token`.
+    pub(super) fn file(id: &'a str, token: Option<&'a str>) -> Self {
+        Wanted {
+            id,
+            token,
+            offered: None,
+        }
+    }
+
+    /// The very file a push offered.
+    pub(super) fn offered(info: &'a FileInfo) -> Self {
+        Wanted {
+            id: &info.id,
+            token: None,
+            offered: Some(info),
+        }
+    }
+}
+
 pub(super) async fn fetch_into(
     conn: Wire,
-    id: &str,
-    offered: Option<&FileInfo>,
+    want: Wanted<'_>,
     sink: &mut dyn FileSink,
     progress: &mut dyn FnMut(u64, u64),
     stall: Duration,
 ) -> io::Result<FileInfo> {
     use idn_common::err::invalid_data as bad;
+    let Wanted { id, token, offered } = want;
     let held = sink.held()?;
     let (offset, version) = held.clone().unzip();
     let ask = Ask {
         id: id.to_owned(),
         offset: offset.unwrap_or(0),
         version,
+        token: token.map(str::to_owned),
     };
     // Every step bounded (§E.12.8): a holder that stops sending fails the fetch, which
     // resumes from what is held next time, rather than holding the caller for ever.

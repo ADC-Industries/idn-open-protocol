@@ -12,7 +12,9 @@ recordings.
 It is an engine first: the `idn_switcher` library (`Switcher::start`, commands, a state
 with change events) is what other programs embed. The `idn-switcher` program runs it as
 a service with an HTTP/JSON API and a push channel; it has no UI of its own (the
-embedding application is the UI).
+embedding application is the UI). That service is a library too, `service::Service`: the
+engine with its saved setup, show, files, streams and recordings. A product that wants those
+embeds it instead (HOSTING.md §8).
 
 ## Embedding (the library)
 
@@ -115,7 +117,7 @@ drawn again as their text changes. `input_jpeg` previews an input for a designer
 feed, a Google Sheets link) fills its `{Column}` placeholders a row at a time, read every
 N seconds; `title_row(id, SlideAction)` moves the row (or `advance` moves it by itself).
 A file is read only from the switcher's folder or the machine's media folder, and an
-address never from this machine itself unless `--local-feeds`
+address never from this machine itself or a link-local one unless `--local-feeds`
 (`SwitcherConfig::data_access` for an embedding program). The service holds every local
 file and folder to the same folders plus the recordings folder (below): file inputs, lists,
 slideshows, picture layers, filters' files and recordings (§S.17a); network addresses
@@ -176,6 +178,10 @@ CPU-exact reconstruction; an unsuitable device falls back to the CPU, with the r
 `state()["compositor"]`. See [`core/idn-shq-gpu/README.md`](../../core/idn-shq-gpu/README.md) for the
 one-device-per-process story and the readback API.
 
+`prepare_gpu()` (or `prepare_gpu_on(device, queue)` for your own device) compiles the
+switcher's shaders ahead of the first start, for an installer or an update to call:
+[`docs/HOSTING.md`](../../docs/HOSTING.md) §7.
+
 ## Program
 
 ```
@@ -183,9 +189,17 @@ idn-switcher [--name NAME] [--format 1080p30|1080p60|2160p30|2160p60|WxH@FPS] [-
              [--preview] [--multiview] [--input SOURCE]... [--no-node] [--cpu]
              [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
              [--recordings DIR]
+idn-switcher prepare
 ```
 
-Recordings go in `Videos/IDN Recordings` in the user's home, or in `--recordings DIR`
+`idn-switcher prepare` (`idn switcher prepare`) starts no switcher: it compiles the
+compositor's shaders on this machine's GPU into the driver's cache, prints the GPU and the
+time, and ends (status 1 without a usable GPU). Run it once after an install or an update,
+as the account the switcher runs as ([`docs/HOSTING.md`](../../docs/HOSTING.md) §7).
+
+Recordings go in the media library on this machine, under its `Recordings`, when there is
+one (`recordings_place`, below). Else, or with `recordings_place` set to `folder`, they go in
+`Videos/IDN Recordings` in the user's home, or in `--recordings DIR`
 (`ServiceConfig::recordings`): a folder on this machine, made when missing, and never the
 switcher's own folder or one around it. The machine's Node is told which one it is, for the
 site's cloud backup; a folder used before goes on being copied while it is there.
@@ -206,12 +220,22 @@ the program use the site's encryption, and the switcher is a routable receiver n
 the program: route the desk's mix to it in the routing matrix and choose "routed" as its
 sound (a route to the program's pair alone changes nothing, though the routes list it as
 `ok`: the program's sound stays its own source unless it is "routed", or `take_feed` is
-on; the state's `audio.lane` and `audio.routed_lanes` show the routed sound once taken). A Node not running when the switcher starts is
-looked for every 5 s; once it is there, the site clock, the routable receiver, the
+on; the state's `audio.lane` and `audio.routed_lanes` show the routed sound once taken).
+
+A Node that doesn't answer when the switcher starts is waited for, up to 10 s, before the API
+is served. Without one after that the switcher runs, with its API, inputs, files, recordings
+and streams, but its outputs (program, preview, multiview, monitor, mixes) take no receiver:
+nothing is sent unencrypted, and the state says `waiting_for_node`. Once the Node answers,
+the same outputs take the site's encryption and let receivers in, without a restart: ports,
+recordings and streams go on, and the outputs' names get the Node's name for the machine.
+(When they can't take it, the log says why; it is tried again every minute.) On a machine without a
+Node, `--no-node` (or `IDN_NODE=off`) starts at once and sends unencrypted.
+
+Meanwhile the Node is looked for every 5 s; once it is there, the site clock, the routable receiver, the
 desks' feeds, the site's tokens and library and the machine's media folder come through it
 as if it had been there at the start, and new connections have the site's encryption: new
-inputs and files, and inputs not connected yet. What runs is left alone, and the program's and
-mixes' own encryption and the machine's sound rate come with the next start. Saved inputs
+inputs and files, and inputs not connected yet. What runs is left alone, and the machine's
+sound rate comes with the next start. Saved inputs
 that couldn't be made without it are tried again at once, and come in where they were.
 
 The start doesn't wait for saved inputs: the API is served whether or not a server answers.
@@ -220,7 +244,8 @@ that hasn't answered) is among the inputs all the same, with its id, label and p
 `source` `{"waiting": why}` and a problem `input_not_restored`. Scenes, global layers,
 multiview tiles, stingers, luma wipes and the sound name it as any input; it shows nothing
 until it comes in there (a luma wipe is a mix meanwhile). It is tried as the start ends and
-every 30 s, a file's address given up after `IDN_MEDIA_OPEN_WAIT_S` (10 s) each time. Each is
+every 30 s, a file's address given up after `IDN_MEDIA_OPEN_WAIT_S` (10 s; a program of your own:
+`idn_ffmpeg::set_address_wait`) each time. Each is
 tried by itself, those from the site's library four at once: a long fetch holds up neither
 the others nor a setup's load, and ends when its input is removed or the switcher stops. It
 can be renamed and removed, and stays saved as it was; a setup's inputs, as it is loaded,
@@ -261,8 +286,8 @@ scenes, filters, the show — never the live cuts.
 the switcher's own (a scene to program, a transition, fade to black, a layer shown,
 slideshows, timers, any command), a mixer's scene, a web request (a control app, Companion), an
 OSC message — and can follow on by itself after a time. A web request or OSC message never
-goes to this machine itself unless the switcher runs with `--local-cue-web` (a
-presentation program on the same PC). Back, stand by, fire, save and
+goes to this machine itself unless the switcher runs with `--local-cue-web`
+(`SwitcherConfig::local_cue_web`; a presentation program on the same PC). Back, stand by, fire, save and
 load shows by name; a Planning Center service plan becomes the show with your own
 personal access token (kept on this machine).
 
@@ -312,7 +337,7 @@ waits (up to 20 s) until it changes. `GET /api/v1/multiview.jpg` is the multivie
 | `filters` | `{"id": n, "filters": [{"type": "chroma_key", "colour": "#00ff00", "similarity": 0.4, "smoothness": 0.08, "spill": 0.1} \| {"type": "colour_key", "colour", "similarity", "smoothness"} \| {"type": "luma_key", "min", "min_smooth", "max", "max_smooth"} \| {"type": "correct", "brightness", "contrast", "gamma", "saturation", "hue", "opacity"} \| {"type": "lut", "file": "….cube", "amount"} \| {"type": "sharpen", "amount"} \| {"type": "mask", "file": picture, "invert"} \| {"type": "scroll", "x", "y"}, …]}` (each with `"on"`): an input's filters, in order, as a whole (§S.17); kept for that input between runs. Saved ones that can't be given back (a LUT file not there) stay saved and are tried again, a `setting_not_restored` problem meanwhile |
 | `title_fields` | `{"id": n, "fields": {"name": "value", …}}`: some of a title's fields, live (others kept) |
 | `title_field_add` | `{"id": n, "name": "home", "by": 1}` → `{"value": "3"}`: a number added to a field (a score) |
-| `add_input` (a stream) | `{"stream": "srt://host:9000" \| "srt://0.0.0.0:9000?mode=listener" \| "rtmp://0.0.0.0:1935/live/KEY" (a server OBS pushes to) \| "rtsp://user:pass@camera/stream" \| "https://…/index.m3u8", "label": …}` → `{"id": n}`: a live stream as an input (§S.22); reconnects by itself. The state shows its address, and any other input's, list's or title data's, without its password or key (`user:***@`, `token=***`, `rtmp://host/app/***`), and so do the show's cues; an address sent back as shown keeps the password or key it had |
+| `add_input` (a stream) | `{"stream": "srt://host:9000" \| "srt://0.0.0.0:9000?mode=listener&passphrase=…" (the encoder calls) \| "rtmp://0.0.0.0:1935/live/KEY" (a server OBS pushes to) \| "rtsp://user:pass@camera/stream" \| "https://…/index.m3u8", "label": …, "channels": 1–8}` → `{"id": n}`: a live stream as an input (§S.22); reconnects by itself. An `rtmp://` server takes a push with its app and key only (a wrong one is refused, five a minute from one address), and an address to listen at without a key is refused; the key crosses the network as it is. An SRT listener's `streamid` is checked by nothing, so one with a `streamid` needs a `passphrase` too (10 to 79 characters); one with neither takes any caller, as `udp://` does. Its sound is stereo (surround mixed down) unless `channels` is 3 or more: then the stream's own channels, unmixed, for receivers of its source; the switcher plays the first two. The state shows its address, and any other input's, list's or title data's, without its password or key (`user:***@`, `token=***`, `rtmp://host/app/***`), and so do the show's cues; an address sent back as shown keeps the password or key it had |
 | `add_input` (cameras) | `{"ptz": {"camera": id, "preset": 1–16}}` (a preset as an input) or `{"virtual": {"input": id, "view": {"x": 0.5, "y": 0.5, "zoom": 2}}}` (a shot of an input) → `{"id": n}` (§S.21) |
 | `camera` | `{"id": n, "control": "network" \| {"visca": "ip" \| "tcp" \| "udp", "address": "10.0.0.20", "reply_timeout_ms": 1000} \| null}`: how a camera input is moved; kept for that input |
 | `ptz` | `{"id": camera or preset input, "move": "drive" \| "zoom" \| "stop" \| "home" \| "autofocus" \| "focus" \| "recall" \| "store", "pan": −1–1, "tilt": −1–1, "speed": …, "preset": 1–16}`; `focus`'s speed −1 near … 1 far, 0 stops |
@@ -324,19 +349,21 @@ waits (up to 20 s) until it changes. `GET /api/v1/multiview.jpg` is the multivie
 | `scene_items` | `{"id": scene, "items": [{"id": layer id (kept; none: new), "name", "volunteer": false, "fade": 0.5, "global": global layer id \| null, "source": input id \| {"colour": "#rrggbb"}, "rect": [x, y, w, h], "crop": [x0, y0, x1, y1], "rotation": deg, "opacity": 0–1, "blend": "normal" \| "add" \| "multiply" \| "screen", "border": px, "border_colour": "#rrggbb", "radius": 0–0.5 (of the shorter side), "key": "alpha" \| "none", "visible": true, "volume_db", "muted"}, …]}`: a scene's layers, bottom to top, as a whole, at most 16 (fractions of the frame); the inputs must be here, but a layer the scene has may stay, sent with its `id`, when its input was removed; `scene_item_sound` `{"id": scene, "layer": id \| "item": place, "volume_db", "muted"}` |
 | `media` | `{"id": n, "action": "play" \| "pause" \| "seek" \| "restart", "position": s}` (file inputs; restart: from the start, playing) |
 | `remove_input`, `rename_input` | `{"id": n}`, `{"id": n, "label": …}` (labels may repeat: what is saved for an input is its own, not its label's; a command that names an input by label takes the first) |
-| `input_delay` | `{"id": n, "picture_ms": 0…2000, "sound_ms": −500…2000}` (one not given stays): that input's delays, for lip sync. `picture_ms`: its pictures are shown that much later wherever it shows, and its own sound goes with them (a source faster than the others). `sound_ms`: its own sound that much later than its picture (a feed whose sound runs ahead); below zero its picture waits that much longer instead. Held pictures take memory: about 0.5 GB for 2 s of 1080p60, four times that at 4K. The state's `inputs[].delay {picture_ms, sound_ms, held, held_mb, held_mb_most, hold_ms, reached_ms, cut_short}` (`cut_short`: `pictures` or `memory` while the most an input may hold, 300 pictures or `IDN_SWITCHER_HELD_MB` per input, cuts its hold short; a `delay_short` problem too). Kept for that input (`audio-offsets.json`) and in setups |
+| `input_delay` | `{"id": n, "picture_ms": 0…2000, "sound_ms": −500…2000}` (one not given stays): that input's delays, for lip sync. `picture_ms`: its pictures are shown that much later wherever it shows, and its own sound goes with them (a source faster than the others). `sound_ms`: its own sound that much later than its picture (a feed whose sound runs ahead); below zero its picture waits that much longer instead. Held pictures take memory: about 0.5 GB for 2 s of 1080p60, four times that at 4K. The state's `inputs[].delay {picture_ms, sound_ms, held, held_mb, held_mb_most, hold_ms, reached_ms, cut_short}` (`cut_short`: `pictures` or `memory` while the most an input may hold, 300 pictures or `SwitcherConfig::held_mb` (else `IDN_SWITCHER_HELD_MB`) per input, cuts its hold short; a `delay_short` problem too). Kept for that input (`audio-offsets.json`) and in setups |
 | `clock` | `{"follow": "auto" \| "own", "frame_sync": true \| false}` (one at least; one not given stays): what the frame clock follows: `auto`, the site's time while the machine's site clock is usable (frames at the same moments and rate on every machine of the site), or `own`, this machine's clock (also with the Node's clock off: its stand-in, the machine's own time, is not the site's). A change of the setting is taken up by the next frame; the site's time within about a second of the machine's site clock being usable (it is looked at once a second). `frame_sync` (on unless set off): the frame synchroniser: an input on the site clock at the program's rate has its pictures placed by their own site time, each shown in a frame of its own a fixed number of frames later, so none is shown twice or passed over when they come right at the frame clock's moments (`inputs[].frame_sync_ms`: how long after the last picture came its frame was due, 0 while off). Kept (`clock.json`). The state's `clock` (the setting in force: `own` also while `IDN_SWITCHER_CLOCK=own` holds it there), `clock_source` (`site` or `own`, what it follows now) and `frame_sync` |
 | `preview`, `program` | `{"id": scene}` (only scenes; an input is refused) |
 | `scene_layer_visible` | `{"scene": id or label, "layer": layer id, "on": true}`: shows or hides one layer, fading over its `fade`; live, not undone |
-| `global_layer` | `{"layer": {layer object; "id" to change one}, "add_to_scenes": false}` → `{"id": n}`; `global_layer_remove` `{"id": n}` (§S.5) |
+| `global_layer` | `{"layer": {layer object; "id" to change one}, "add_to_scenes": false}` → `{"id": n}`; `global_layer_remove` `{"id": n}` (§S.5; an undo brings it back in its scenes) |
+| `publish_program` | `{"on": true \| false}`: the program announced on the network, or taken out of source lists; not kept: set `SwitcherConfig::publish_program` for the start |
+| `compositor_chroma` | `{"setting": "auto" \| "422" \| "420", "graphics_422": false, "hold_s": 0–60}`, each optional (§S.2a): the chroma the program is composited in; kept |
 | `keep_active` | `{"id": n, "on": true}`: received while not in use (kept for that input) |
 | `multiview_layout` | `{"tiles": [{"kind": "program" \| "preview" \| "input" \| "scene" \| "mix", "id": n, "rect": [x, y, w, h], "label": true, "tally": true}, …] \| null}` (null: the default); `multiview` `{"output": true}` sends it or not |
 | `cut`, `auto`, `ftb` | `{}` |
 | `tbar` | `{"position": 0.0–1.0}` (1.0 completes) |
 | `transition` | `{"kind": "mix" \| "fade" \| "cut" \| "wipe-left\|right\|up\|down\|circle", "duration": s, "soft": 0–0.2}`; `{"kind": "luma", "pattern": id, "soft": 0–1, "invert": bool}` wipes by a greyscale picture input; `"stinger-1"`…`"stinger-8"` runs that stinger |
 | `stinger` | `{"n": 1–8, "input": id, "duration": s, "cut": s}` (`"input": null` empties it): a clip (a file with alpha) keyed over the bus for `duration`, program and preview swapping at `cut`; a file clip plays from its start each time |
-| `format` | `{"format": "1080p60"}` (`1080p30`, `1080p60`, `2160p30`, `2160p60`, `WxH@FPS`): the program format, refused while anything streams or records; kept (`format.json`) for the next start without `--format`; under the IDN Node the switcher starts again in it at once (`{"restart": true}`), what was on program and preview back on them, run by hand `{"restart_needed": true}` and the state's `format_next` |
-| `add_mix` | `{"name": …, "format": "1080x1920"}` (or `"width"`, `"height"`) → `{"id": n}`: an independent mix, its own source on the network (at most 4) |
+| `format` | `{"format": "1080p60"}` (`1080p30`, `1080p60`, `2160p30`, `2160p60`, `WxH@FPS`): the program format, refused while anything streams or records; kept (`format.json`) for the next start without `--format`; under the IDN Node the switcher starts again in it at once (`{"restart": true}`), what was on program and preview back on them, run by hand, or in a program of your own, `{"restart_needed": true}` and the state's `format_next` (such a program reads it with `service::saved_format` before its next `start`); `{"restart": false}`: it is the format running |
+| `add_mix` | `{"name": …, "format": "1080x1920"}` (or `"width"`, `"height"`) → `{"id": n}`: an independent mix, its own source on the network (at most 4). A size only: a mix runs at the program's rate |
 | `remove_mix` | `{"mix": id}` |
 | `mix_program`, `mix_preview` | `{"mix": id, "id": scene}` |
 | `mix_cut`, `mix_auto` | `{"mix": id}` |
@@ -345,14 +372,15 @@ waits (up to 20 s) until it changes. `GET /api/v1/multiview.jpg` is the multivie
 | `caption`, `captions` | `{"text": "Please stand"}`; `{"on": true, "clear_after": 6}` (§S.29) |
 | `setup_save`, `setup_load`, `setup_delete` | `{"name": "Sunday"}` (§S.28): a setup keeps the inputs, scenes, titles, slideshows, filters, cameras' control, the inputs' sound offsets, mixes (with their transitions), timers and the show, the global layers, the multiview, the inputs kept active, and the program's transition and the 8 stingers; a setup saved before these had them leaves them as they are. `setup_load` answers `{"missing": [{"part", "name", "error", "waiting"}]}`: what isn't here as the setup has it (`waiting`: it comes by itself once it can) |
 | `undo`, `redo` | `{}` → `{"done": "renaming Cam 2"}` |
-| `cue_go`, `cue_back`, `cue_standby`, `cue_fire` | `{}`; `{"n": 3}` (§S.27) |
-| `show_set`, `show_new`, `show_save`, `show_load`, `show_delete` | `{"show": {"name", "cues": [{"name", "notes", "kind", "length", "follow", "actions": [{"do": "switcher", "command": "program", "body": {"input": "Pulpit"}}, {"do": "mixer", "url": "http://127.0.0.1:29214", "snapshot": "Speech"}, {"do": "http", "method": "POST", "url": "…", "body": "…"}, {"do": "osc", "to": "host:port", "path": "/go", "args": [1]}]}]}}`; `{"name": "Sunday"}` |
+| `cue_go`, `cue_back`, `cue_standby`, `cue_fire` | `{}`; `{"n": 3}` (§S.27). `cue_go`, `cue_back` and `cue_fire` answer `errors`, what failed of the cue's actions, with `ok` true |
+| `show_set`, `show_new`, `show_save`, `show_load`, `show_delete` | `{"show": {"name", "cues": [{"name", "notes", "kind", "length", "follow", "actions": [{"do": "switcher", "command": "program", "body": {"id": "Pulpit"}}, {"do": "mixer", "url": "http://127.0.0.1:29214", "snapshot": "Speech"}, {"do": "http", "method": "POST", "url": "…", "body": "…"}, {"do": "osc", "to": "host:port", "path": "/go", "args": [1]}]}]}}`; `{"name": "Sunday"}`. A `command` there isn't is refused. `show_load` answers `left_out`, what this version can't read of the show |
 | `pco_login`, `pco_logout`, `pco_plans`, `pco_import` | `{"app_id", "secret"}`; `{}`; `{}` → `{"plans": […]}`; `{"service_type", "plan"}` (Planning Center) |
 | `monitor` | `{"preview": false, "solo": [ids], "volume_db": 0, "mute": false, "card": DEVICE ("" the default) or null}`, each optional (§S.24); `monitor_solo` `{"input": id, "on": true}`; `GET /api/v1/meters` the levels; `GET /api/v1/monitor/listen?from=N` the monitor's sound (16-bit stereo at the switcher's rate, its `X-IDN-Rate` header, after an 8-byte frame number) |
-| `stream_add` | `{"url": "rtmp://…" \| "rtmps://…" \| "srt://…"}` or `{"file": "….mp4" \| "….mkv", "split_s": 0, "split_mb": 0}` → `{"id": n}` (a file recording with `split_s`/`split_mb` set is cut into parts `name-2.mp4`, `name-3.mp4`, … every N seconds and/or MB, each starting at a keyframe; a number whose file is there already is passed over) `"tracks": [input ids]` on a file records the program with extra sound tracks — track 1 the stream's sound, then each input's own sound, lined up (its own encoder; up to 7); `"mix": id` streams or records that mix instead of the program; `"size": "1280x720"` (each side even, 64 to 8192), `"codec": "h264"\|"hevc"\|"av1"`, `"video_mbps"` its own picture size, codec and rate. A key it doesn't take is refused, named (`` unknown field `width`: give the picture size as "size": "1280x720" ``); `destination_save` checks its `body` the same way |
-| `stream_pause` | `{"id": n, "paused": true \| false}`: pauses or resumes a recording (the program's, an ISO or a tracks one) — one file, the paused part simply not in it |
-| `stream_remove` | `{"id": n}`: ended; a recording whose file couldn't be finished (a full disk) comes back in `streams` as `failed`, with a `stream_failed` event, until removed again |
-| `iso_add` | `{"input": id, "file": "cam1.mp4" \| "….mkv", "split_s": 0, "split_mb": 0}` → `{"id": n}`: records one input on its own (ISO) beside the program — its own encoder and file, a picture every program frame with the program's stamps so it lines up in an editor, with its own sound; listed with the streams (`"iso": input`), stopped with `stream_remove` |
+| `stream_add` | `{"url": "rtmp://…" \| "rtmps://…" \| "srt://…"}` or `{"file": "….mp4" \| "….mkv", "split_s": 0, "split_mb": 0}` → `{"id": n}` (both given are refused), for a recording also `"file"` and `"place"`, with `"record"` the `"recording"` and with `"backup"` the `"backup"` made beside it (a file recording with `split_s`/`split_mb` set is cut into parts `name-2.mp4`, `name-3.mp4`, … every N seconds and/or MB, each starting at a keyframe; a number whose file is there already is passed over) `"tracks": [input ids]` on a file records the program with extra sound tracks — track 1 the stream's sound, then each input's own sound, lined up (its own encoder; up to 7; not with `"mix"`); `"mix": id` streams or records that mix instead of the program; `"size": "1280x720"` (each side even, 64 to 8192), `"codec": "h264"\|"hevc"\|"av1"`, `"video_mbps"` its own picture size, codec and rate. A key it doesn't take is refused, named (`` unknown field `width`: give the picture size as "size": "1280x720" ``); `destination_save` checks its `body` the same way |
+| `recordings` | `{"recordings_place": "library" \| "folder"}` → `{"recordings_place", "recordings_dir"}`: where new recordings go: the media library on this machine while there is one, or always the switcher's own folder. `GET /api/v1/recordings` lists those in both |
+| `stream_pause` | `{"id": n, "paused": true \| false}`: pauses or resumes a recording (the program's, an ISO or a tracks one) — one file, the paused part simply not in it; a stream is refused, and an id not in `streams` |
+| `stream_remove` | `{"id": n}` (refused when `streams` hasn't it): ended; a recording whose file couldn't be finished (a full disk) comes back in `streams` as `failed`, with a `stream_failed` event, until removed again |
+| `iso_add` | `{"input": id, "file": "cam1.mp4" \| "….mkv", "split_s": 0, "split_mb": 0}` → `{"id": n, "file": path, "place": "library" \| "folder"}`: records one input on its own (ISO) beside the program — its own encoder and file, a picture every program frame with the program's stamps so it lines up in an editor, with its own sound; listed with the streams (`"iso": input`), stopped with `stream_remove` |
 | `address_whole` | one of `{"input": id or label}`, `{"destination": id}`, `{"stream": id}`, `{"cue": n}` (from 1) or `{"template": name}`, with `"at"` where it has several addresses → `{"address": "rtmp://0.0.0.0/app/KEY"}`: an address the state shows masked, whole, for someone to type into an encoder. `at` is its JSON pointer: in an input as the state lays it out (`/source/title/data/from`, `/source/slideshow/pictures/0`, `/filters/0/file`) with what plays into it under `/media` (`/media/stream/url`, `/media/path`, `/media/list/items/2/path`); in a destination `/url` or `/backup`; in a cue `/actions/0/body/url`; in a template `/data/from`. Without `at`, the one masked address there; with several, an error that lists where they are. An administrator's: this machine, the hosting program or the switcher's password; a site token is refused (403), and a cue can't run it. The audit says who asked and for which, never the address |
 
 Companion (Stream Deck) can send these with its generic HTTP module.

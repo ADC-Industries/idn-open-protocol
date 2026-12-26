@@ -9,6 +9,8 @@ use idn_common::paths::Helper;
 use idn_common::sync::LockOk as _;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +23,11 @@ pub struct Programs {
     /// handed a lease of its connector.
     #[cfg(target_os = "linux")]
     kms: Mutex<Option<crate::kms::Lessor>>,
+    /// A desktop's screens were listed since this service started: the cards are the
+    /// desktop's then, also while it is away for a moment (it couldn't come back to cards
+    /// held here).
+    #[cfg(target_os = "linux")]
+    desktop: AtomicBool,
     /// One HDMI-CEC conversation at a time (a command's, and the power and sound asked).
     #[cfg(target_os = "linux")]
     cec: Mutex<()>,
@@ -39,6 +46,8 @@ impl Programs {
             exe,
             #[cfg(target_os = "linux")]
             kms: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            desktop: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             cec: Mutex::new(()),
         }
@@ -77,7 +86,7 @@ impl Driver for Programs {
     fn list(&self) -> Result<Vec<ScreenInfo>, String> {
         #[cfg(target_os = "linux")]
         if let Some(k) = self.kms.lock_ok().as_mut() {
-            return Ok(k.list());
+            return k.list();
         }
         let out = self
             .exe
@@ -93,15 +102,26 @@ impl Driver for Programs {
             // No desktop: the screens driven directly, the cards held from now on.
             #[cfg(target_os = "linux")]
             {
+                if self.desktop.load(Ordering::Relaxed) {
+                    return Err(
+                        "the desktop is gone (to drive the screens without one, start \
+                                the display service again)"
+                            .into(),
+                    );
+                }
                 let mut k = crate::kms::Lessor::open()
                     .map_err(|e| format!("no desktop on this computer, and {e}"))?;
                 eprintln!("idn-display: no desktop: the screens are driven directly (KMS)");
-                let l = k.list();
+                let l = k.list()?;
                 *self.kms.lock_ok() = Some(k);
                 return Ok(l);
             }
             #[cfg(not(target_os = "linux"))]
             return Err("no desktop on this computer".into());
+        }
+        #[cfg(target_os = "linux")]
+        if !l.is_empty() {
+            self.desktop.store(true, Ordering::Relaxed);
         }
         Ok(l)
     }
@@ -184,13 +204,12 @@ impl Driver for Programs {
         let (tx, rx) = channel();
         if let Some(out) = child.stdout.take() {
             std::thread::spawn(move || {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    if let Ok(m) = serde_json::from_str::<FromChild>(&line)
-                        && tx.send(m).is_err()
-                    {
-                        break;
+                read_lines(BufReader::new(out), |line| {
+                    match serde_json::from_str::<FromChild>(line) {
+                        Ok(m) => tx.send(m).is_ok(),
+                        Err(_) => true,
                     }
-                }
+                })
             });
         }
         let said = Arc::new(Mutex::new(String::new()));
@@ -207,11 +226,11 @@ impl Driver for Programs {
     }
 }
 
-/// A screen's process's error output read to its end, its last `idn-display: ` line kept
-/// in `said`. Read as bytes, each line made text however it is (a native library's line
-/// that wasn't UTF-8 ended the reading, and the process then blocked on a full pipe; bug
-/// run 2026-12).
-fn read_said(mut r: impl BufRead, said: &Mutex<String>) {
+/// Each line of a screen's process's output given to `line`, until the end or until it
+/// says no (`false`). Read as bytes, each line made text however it is (a native library's
+/// line that wasn't UTF-8 ended the reading: the process then blocked on a full pipe, or
+/// its status stood still).
+fn read_lines(mut r: impl BufRead, mut line: impl FnMut(&str) -> bool) {
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -219,12 +238,22 @@ fn read_said(mut r: impl BufRead, said: &Mutex<String>) {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
-        let line = String::from_utf8_lossy(&buf);
-        let line = line.trim_end_matches(['\n', '\r']);
+        let text = String::from_utf8_lossy(&buf);
+        if !line(text.trim_end_matches(['\n', '\r'])) {
+            return;
+        }
+    }
+}
+
+/// A screen's process's error output read to its end, its last `idn-display: ` line kept
+/// in `said`.
+fn read_said(r: impl BufRead, said: &Mutex<String>) {
+    read_lines(r, |line| {
         if let Some(l) = line.strip_prefix("idn-display: ") {
             *said.lock_ok() = l.to_owned();
         }
-    }
+        true
+    })
 }
 
 struct Proc {
@@ -293,6 +322,19 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].name.as_str(), l[0].refresh_hz), ("DP-2", 59.94));
         assert_eq!((l[1].name.as_str(), l[1].x, l[1].width), ("2", 1920, 3840));
+    }
+
+    /// A status after a line that isn't UTF-8 is still heard; no more is read once nobody
+    /// listens.
+    #[test]
+    fn the_output_is_read_past_a_bad_line() {
+        let out: &[u8] = b"one\n\xff\xfe\r\nthree\nfour\n";
+        let mut got = Vec::new();
+        super::read_lines(out, |l| {
+            got.push(l.to_owned());
+            got.len() < 3
+        });
+        assert_eq!(got, ["one", "\u{fffd}\u{fffd}", "three"]);
     }
 
     /// The error output is read past a line that isn't UTF-8 (a driver's), to its end.

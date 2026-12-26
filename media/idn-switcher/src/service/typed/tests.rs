@@ -212,6 +212,7 @@ fn samples() -> Vec<(&'static str, Value)> {
             json!({"url": "rtmp://live/app/key", "backup": "rtmp://b/app/key", "adaptive": true, "floor_mbps": 2.5, "name": "YouTube"}),
         ),
         ("iso_add", json!({"input": 1, "split_s": 600})),
+        ("recordings", json!({"recordings_place": "folder"})),
         (
             "address_whole",
             json!({"input": "Names", "at": "/source/title/data/from"}),
@@ -258,6 +259,7 @@ fn every_variant_round_trips() {
     assert_eq!(covered, names, "a sample per command");
     for (name, body) in samples {
         let c = Command::parse(name, &body).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(crate::service::checked::check(name, &body), Ok(()));
         assert_eq!(c.name(), name);
         assert_eq!(c.body(), body, "{name}'s body");
         // And again from what it gives, as a JSON client sends it.

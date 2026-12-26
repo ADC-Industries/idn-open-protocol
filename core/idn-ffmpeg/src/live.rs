@@ -121,7 +121,7 @@ impl LiveEncoder {
                 // Two seconds between keyframes; a viewer joining asks for one.
                 keyframe_interval: (fps.0.saturating_mul(2) / fps.1).max(1),
             };
-            // H.264 whatever the machine has (idn-remote.md X.12.6); other codecs as
+            // H.264 whatever the machine has (idn-node.md §N.13); other codecs as
             // files and streams take them.
             let need = Need {
                 global_header: false,

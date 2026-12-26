@@ -5,7 +5,7 @@
 //! the station; and the append-only audit.
 
 use crate::common;
-use common::{dir, free_tcp, free_udp, wait};
+use common::{dir, free_tcp, free_udp, link_config, wait};
 
 use idn_node::link::client::{LinkClient, LinkConfig};
 use idn_node::link::modules::Supervisor;
@@ -52,15 +52,7 @@ fn node(d: &Path, h: &Hub, name: &str) -> LinkClient {
     // Remote support is a module, off until turned on (§N.47).
     std::fs::create_dir_all(d.join("node")).unwrap();
     std::fs::write(d.join("node/node.toml"), "[remote]\nenabled = true\n").unwrap();
-    let n = LinkClient::start(LinkConfig {
-        state_dir: d.join("node"),
-        name: name.into(),
-        version: "test".into(),
-        sites: None,
-        settings: None,
-        carrier: None,
-    })
-    .unwrap();
+    let n = LinkClient::start(link_config(d.join("node"), name)).unwrap();
     n.enrol(
         &h.sm
             .mint_token(None, BTreeMap::new(), Duration::from_secs(60))
@@ -377,15 +369,7 @@ fn lan_machine(d: &Path, h: &Hub, name: &str) -> LanMachine {
     wait("reached over the LAN", 10, || {
         h.sm.remote_via(&fp) == Some("lan")
     });
-    let n = LinkClient::start(LinkConfig {
-        state_dir: d.join("node"),
-        name: name.into(),
-        version: "test".into(),
-        sites: None,
-        settings: None,
-        carrier: None,
-    })
-    .unwrap();
+    let n = LinkClient::start(link_config(d.join("node"), name)).unwrap();
     let sup = Supervisor::start(n.clone(), d.join("node"));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (e2, sup2, stop2) = (e.clone(), sup.clone(), stop.clone());
@@ -1085,6 +1069,63 @@ fn a_node_message_from_a_device_that_is_not_a_node_is_dropped() {
     h.rt.shutdown_timeout(Duration::from_secs(2));
 }
 
+/// An alert of a machine on the link alone is in the site's journal once, as the machine's
+/// whose link it came on, however often it is sent; it is no message for the application,
+/// and what is no alert is refused.
+#[test]
+fn an_alert_over_the_link_is_journalled_once() {
+    use idn_link::wire;
+    use idn_open_protocol::xml::Element;
+    let d = dir("link-alert");
+    let h = hub(&d);
+    let n = node(&d, &h, "Booth");
+    let slot = n.site_slot().unwrap();
+    let ask = |slot: &str, payload: String| {
+        n.ask_site(
+            slot,
+            idn_link::alert::KIND,
+            payload.into_bytes(),
+            Duration::from_secs(10),
+        )
+    };
+    let alert = |id: &str| {
+        Element::new("idn_node_alert")
+            .with_attr("id", id)
+            .with_attr("app", "idn-switcher")
+            .with_attr("level", "warning")
+            .with_attr("fingerprint", &"0".repeat(64))
+            .with_text("Cam 3 lost")
+            .to_xml()
+    };
+    for id in ["a1", "a1", "a2"] {
+        assert_eq!(ask(&slot, alert(id)).unwrap().0, wire::ST_OK);
+    }
+    let notes: Vec<_> =
+        h.sm.journal_after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e["event"] == "note")
+            .collect();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    let fp = h.sm.machines().unwrap()[0].fingerprint.clone();
+    for e in &notes {
+        assert_eq!(e["fingerprint"], fp.as_str());
+        assert_eq!(e["text"], "Cam 3 lost");
+        assert_eq!(e["level"], "warning");
+        assert_eq!(e["app"], "idn-switcher");
+        assert_eq!(e["name"], "Booth");
+    }
+    let inbox = h.sm.inbox(0, 100).unwrap();
+    assert!(inbox.iter().all(|i| i.3.kind != idn_link::alert::KIND));
+    let other = Element::new("idn_node_report").to_xml();
+    assert_eq!(ask(&slot, other).unwrap().0, wire::ST_REFUSED);
+    // Not over another site's link.
+    let e = ask("site-99", alert("a3")).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotConnected);
+    n.stop();
+    h.rt.shutdown_timeout(Duration::from_secs(2));
+}
+
 /// A machine on the link alone (no trust connection): the Site Manager reads its Node's
 /// report there, the one its settings are read from, as it sets them there; a machine
 /// not on the link is offline; a link store with no Node says so.
@@ -1105,6 +1146,9 @@ fn a_machine_on_the_link_alone_has_its_report_read_there() {
         }
         fn keep_crl(&self, slot: &str, der: &[u8]) {
             self.0.keep_crl(slot, der)
+        }
+        fn revoked(&self, site: &LinkSite) {
+            self.0.revoked(site)
         }
         fn leave(&self) -> std::io::Result<()> {
             self.0.leave()

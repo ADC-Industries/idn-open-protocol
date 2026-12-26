@@ -22,6 +22,7 @@ impl NodeCore {
         let _one = MAKING.lock_ok();
         idn_web::check_password_rules(password)
             .map_err(|e| idn_common::err::invalid_input(format!("the site password: {e}")))?;
+        self.settings_known()?;
         let s = self.settings();
         // (A site reached by the link only is active with no server: in a site all the
         // same.)
@@ -142,6 +143,10 @@ impl NodeCore {
     /// ([`crate::cloud::CloudCopy::hand_over`]). At each change, and at every pass of the
     /// Node's loop (its folder made, or put back from a backup, since).
     pub(crate) fn hand_over_folders(&self) {
+        // (Not known now whether it runs the active site: as handed over last.)
+        if self.settings_known().is_err() {
+            return;
+        }
         let beside = self.own_site_manager.lock_ok().clone();
         let dir = beside.map_or_else(|| self.site_manager_dir(), |(d, _)| d);
         let own = self.runs_own_site_now(&self.settings());
@@ -182,6 +187,10 @@ impl NodeCore {
     /// Manager leaves beside it. A Site Manager on another port at this start is then
     /// reached there. Nothing when the address is the same, or none is given.
     fn follow_own_address(&self) {
+        // (At a later look, once the settings read.)
+        if self.settings_known().is_err() {
+            return;
+        }
         let Some(server) = self
             .own_site_manager
             .lock_ok()
@@ -227,7 +236,7 @@ impl NodeCore {
         if now.site.as_deref() != Some(slot) {
             return Ok(false);
         }
-        let s = self.compose(&now, Some(slot));
+        let s = self.compose(&now, Some(slot))?;
         if s.server == now.server {
             return Ok(false);
         }
@@ -241,6 +250,10 @@ impl NodeCore {
     /// Manager's address; that site made the active one. Nothing when there is none.
     pub(crate) fn take_own_issued(&self) {
         use idn_open_protocol::backup::{HOST_CA, HOST_CERT};
+        // (Not known now which site is active: at a later look.)
+        if self.settings_known().is_err() {
+            return;
+        }
         let Some((dir, server)) = self.own_site_manager.lock_ok().clone() else {
             return;
         };
@@ -341,7 +354,7 @@ impl NodeCore {
     /// away.
     pub fn take_host_issued(&self, dir: &std::path::Path) {
         use idn_open_protocol::backup::{HOST_CA, HOST_CERT};
-        if self.has_hosted_site_manager() {
+        if self.has_hosted_site_manager() || self.settings_known().is_err() {
             return;
         }
         let (ca_p, cert_p) = (dir.join(HOST_CA), dir.join(HOST_CERT));

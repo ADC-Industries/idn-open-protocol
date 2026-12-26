@@ -70,7 +70,7 @@ fn feed_puts_audio_on_the_desk_inputs() {
     );
     assert_eq!(c.shared.feeds.lock_ok().len(), 1, "one lane for the name");
     // Its map to desk inputs is kept between blocks, and follows a feed moved to others.
-    let map = || c.shared.feeds.lock_ok()["prog"].1.clone();
+    let map = || c.shared.feeds.lock_ok()["prog"].1.to_vec();
     assert_eq!(map(), [(0usize, 2u16), (1, 3)]);
     c.feed("prog", 1, 48_000, std::slice::from_ref(&tone))
         .unwrap();
@@ -406,6 +406,86 @@ fn merge_patches_settings() {
     assert!(p.comp.on);
     assert_eq!(p.comp.ratio, c.comp.ratio, "the rest stays");
     assert!(patched(&c, &json!({"fader": "loud"})).is_err());
+    // A setting it doesn't have, at any depth, was passed over.
+    let e = patched(&c, &json!({"fadr": -6.0})).unwrap_err();
+    assert_eq!(e, "no such setting \"fadr\"");
+    let e = patched(&c, &json!({"eq": [null, {"gian": 3.0}]})).unwrap_err();
+    assert_eq!(e, "no such setting \"eq.2.gian\"");
+    // One left out of what is written, set to what it is already, is a setting.
+    let bus = crate::desk::Bus::default();
+    patched(
+        &bus,
+        &json!({"source_names": [], "sources": [{"level": -3.0}]}),
+    )
+    .unwrap();
+    patched(&bus, &json!({"sources": [{"tap": null, "on": true}]})).unwrap();
+}
+
+/// Each refusal says of what kind it is: every one was a bad request.
+#[test]
+fn a_refusal_says_its_kind() {
+    use idn_common::code::Code;
+    use idn_web::engine::Engine as _;
+    let c = small("Refusals");
+    let who = idn_web::Who::host("test");
+    for (cmd, body, status, code) in [
+        (
+            "snapshot_recall",
+            json!({"name": "None"}),
+            "404",
+            Code::NotFound,
+        ),
+        (
+            "preset_delete",
+            json!({"name": "None"}),
+            "404",
+            Code::NotFound,
+        ),
+        ("soundcheck", json!({"name": "None"}), "404", Code::NotFound),
+        (
+            "endpoint_remove",
+            json!({"id": "e9"}),
+            "404",
+            Code::NotFound,
+        ),
+        ("record_stop", json!({}), "409", Code::Conflict),
+        ("player_play", json!({}), "409", Code::Conflict),
+        (
+            "channel",
+            json!({"n": 1, "fadr": 0.0}),
+            "400",
+            Code::BadRequest,
+        ),
+        (
+            "record_start",
+            json!({"channels": [99]}),
+            "400",
+            Code::BadRequest,
+        ),
+        ("nothing", json!({}), "400", Code::BadRequest),
+    ] {
+        let e = c.run_for(&who, cmd, &body).unwrap_err();
+        assert_eq!((&e.status[..3], e.code), (status, code), "{cmd}: {}", e.why);
+    }
+    // Locked, plugins aren't looked for either.
+    c.lock(true);
+    let e = c.run_for(&who, "plugins_scan", &json!({})).unwrap_err();
+    assert_eq!(&e.status[..3], "423");
+}
+
+/// The analyzer taken by another caller while a channel's sound came in: refused, not
+/// answered with the other's sound.
+#[test]
+fn a_spectrum_is_of_the_channel_asked_for() {
+    let c = small("Analyzer");
+    assert_eq!(c.spectrum(1).unwrap()["channel"], 1);
+    let other = c.shared.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        other.desk.lock_ok().set_analyze(Some(4));
+    });
+    assert_eq!(c.spectrum(2).unwrap_err(), state::ANALYZER_TAKEN);
+    t.join().unwrap();
 }
 
 /// The block size: asked for at the start, chosen in Setup for the
@@ -655,6 +735,33 @@ fn an_older_snapshot_is_unchanged_after_its_recall() {
     drop(c);
 }
 
+/// A desk whose state folder another program's desk holds is refused, and starts once that
+/// one has ended.
+#[test]
+fn a_state_folder_held_by_another_program_is_refused() {
+    let dir = idn_common::testing::TempDir::new("mixer-state-held");
+    let start = || {
+        Console::start(ConsoleConfig {
+            name: "State held test".into(),
+            channels: 2,
+            mdns: Some(false),
+            state_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        })
+    };
+    let other = std::fs::File::create(dir.join(super::STATE_LOCK)).unwrap();
+    other.try_lock().unwrap();
+    let e = start().err().expect("refused");
+    assert_eq!(idn_common::code::code_of(&e), idn_common::code::Code::InUse);
+    assert!(e.to_string().contains("another program's desk"), "{e}");
+    drop(other);
+    let c = start().unwrap();
+    // (Its own second one is refused as before.)
+    assert!(start().is_err());
+    drop(c);
+    drop(start().unwrap());
+}
+
 /// The desk's saved states are snapshots (§M.4): the scene command names are refused,
 /// no aliases.
 #[test]
@@ -692,6 +799,169 @@ fn a_damaged_state_file_is_set_aside() {
     for file in [SHAPE_FILE, SNAPSHOT_ORDER_FILE] {
         assert!(aside(file), "{file} set aside");
     }
+}
+
+/// A damaged file of the desk itself, of its snapshots or its presets is set aside with
+/// every byte in it; the desk starts without it, and saves beside it.
+#[test]
+fn damaged_main_files_are_set_aside_whole() {
+    let dir = idn_common::testing::TempDir::new("mixer-damaged-main");
+    let files = [DESK_FILE, SNAPSHOTS_FILE, PRESETS_FILE];
+    for file in files {
+        std::fs::write(dir.join(file), format!("{{\"{file}\": {{")).unwrap();
+    }
+    let c = Console::start(ConsoleConfig {
+        name: "Damaged files test".into(),
+        channels: 4,
+        mdns: Some(false),
+        state_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(c.settings().channels.len(), 4);
+    assert_eq!(c.state()["snapshots"], json!([]));
+    c.snapshot_save("Sunday").unwrap();
+    c.preset_save("Voice", 1).unwrap();
+    let told = |c: &Console| -> Vec<Value> {
+        let all = c.problems();
+        let aside = all.iter().filter(|p| p["problem"] == "state_set_aside");
+        aside.map(|p| p["file"].clone()).collect()
+    };
+    assert_eq!(told(&c), files.map(|f| json!(f)));
+    drop(c);
+    for file in files {
+        let aside = idn_common::fsutil::set_aside_copies(&dir.join(file));
+        assert_eq!(aside.len(), 1, "{file}: {aside:?}");
+        let kept = std::fs::read_to_string(&aside[0]).unwrap();
+        assert_eq!(kept, format!("{{\"{file}\": {{"));
+        let new = std::fs::read(dir.join(file)).unwrap();
+        assert!(serde_json::from_slice::<Value>(&new).is_ok(), "{file}");
+    }
+}
+
+/// One snapshot that can't be read leaves the others on the desk, and the file as it was
+/// is kept beside the next save's.
+#[test]
+fn one_unreadable_snapshot_leaves_the_others() {
+    let dir = idn_common::testing::TempDir::new("mixer-one-snapshot");
+    let good = serde_json::to_value(Settings::new(4)).unwrap();
+    let text = json!({"Good": good, "Newer": {"channels": "elsewhere"}}).to_string();
+    std::fs::write(dir.join(SNAPSHOTS_FILE), &text).unwrap();
+    let c = Console::start(ConsoleConfig {
+        name: "One snapshot test".into(),
+        channels: 4,
+        mdns: Some(false),
+        state_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(c.state()["snapshots"], json!(["Good"]));
+    c.snapshot_save("Evening").unwrap();
+    drop(c);
+    let saved = std::fs::read(dir.join(SNAPSHOTS_FILE)).unwrap();
+    let saved: BTreeMap<String, Value> = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved.keys().collect::<Vec<_>>(), ["Evening", "Good"]);
+    let kept = idn_common::fsutil::set_aside_copies(&dir.join(SNAPSHOTS_FILE))
+        .iter()
+        .any(|p| std::fs::read_to_string(p).is_ok_and(|t| t == text));
+    assert!(kept, "the file as it was is kept");
+}
+
+/// Files of the desk's that can't be read (folders in their places) are not saved over, and
+/// are problems. The lists are changed again once they can be read, beside what they hold;
+/// the desk comes back at its next start.
+#[test]
+fn files_that_cant_be_read_are_not_saved_over() {
+    let dir = idn_common::testing::TempDir::new("mixer-unread");
+    let start = || {
+        Console::start(ConsoleConfig {
+            name: "Unread test".into(),
+            channels: 4,
+            mdns: Some(false),
+            state_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let c = start();
+    c.snapshot_save("Sunday").unwrap();
+    c.preset_save("Voice", 1).unwrap();
+    save_desk(&c.shared, &mut SavedDesk::default());
+    drop(c);
+    let files = [DESK_FILE, SNAPSHOTS_FILE, PRESETS_FILE];
+    let kept = |file: &str| dir.join(format!("{file}.kept"));
+    for file in files {
+        std::fs::rename(dir.join(file), kept(file)).unwrap();
+        std::fs::create_dir(dir.join(file)).unwrap();
+    }
+    let c = start();
+    let refused = |cmd: &str, body: Value| {
+        let who = idn_web::Who::host("test");
+        let e = idn_web::engine::Engine::run_for(&c, &who, cmd, &body).unwrap_err();
+        assert_eq!(e.code, idn_common::code::Code::Busy, "{cmd}: {}", e.why);
+    };
+    refused("snapshot_save", json!({"name": "Evening"}));
+    refused("preset_delete", json!({"name": "Voice"}));
+    save_desk(&c.shared, &mut SavedDesk::default());
+    let problems = c.problems();
+    for file in files {
+        assert!(dir.join(file).is_dir(), "{file}");
+        let told = problems.iter().find(|p| p["file"] == file);
+        let text = told.and_then(|p| p["text"].as_str()).unwrap_or_default();
+        let unread = format!("{file} couldn't be read, so it isn't written: ");
+        assert!(text.starts_with(&unread), "{file}: {text}");
+    }
+
+    let desk = std::fs::read(kept(DESK_FILE)).unwrap();
+    for file in files {
+        std::fs::remove_dir(dir.join(file)).unwrap();
+        std::fs::rename(kept(file), dir.join(file)).unwrap();
+    }
+    c.snapshot_save("Evening").unwrap();
+    c.preset_load("Voice", 2).unwrap();
+    let saved = std::fs::read(dir.join(SNAPSHOTS_FILE)).unwrap();
+    let saved: BTreeMap<String, Value> = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved.keys().collect::<Vec<_>>(), ["Evening", "Sunday"]);
+    drop(c);
+    assert_eq!(std::fs::read(dir.join(DESK_FILE)).unwrap(), desk);
+}
+
+/// A snapshot or preset whose file can't be written is refused and not listed (it looked
+/// saved, and was gone after a restart); one deleted stays while its file has it.
+#[test]
+fn a_snapshot_that_cant_be_written_is_not_saved() {
+    let dir = idn_common::testing::TempDir::new("mixer-unwritten");
+    let c = Console::start(ConsoleConfig {
+        name: "Unwritten test".into(),
+        channels: 4,
+        mdns: Some(false),
+        state_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(c.snapshot_save("Sunday").unwrap().is_empty());
+    assert!(c.preset_save("Voice", 1).unwrap().is_empty());
+    // (A folder in the file's place: nothing can be written over it.)
+    for file in [SNAPSHOTS_FILE, PRESETS_FILE] {
+        std::fs::remove_file(dir.join(file)).unwrap();
+        std::fs::create_dir_all(dir.join(file).join("in the way")).unwrap();
+    }
+    let e = c.snapshot_save("Evening").unwrap_err();
+    assert!(e.starts_with("not saved: snapshots.json"), "{e}");
+    assert!(c.preset_save("Choir", 1).is_err());
+    assert!(c.snapshot_delete("Sunday").is_err());
+    assert!(c.preset_delete("Voice").is_err());
+    let names = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let s = c.state();
+    assert_eq!(names(&s["snapshots"]), [json!("Sunday")]);
+    assert_eq!(s["snapshot"]["name"], "Sunday");
+    let kept: Vec<String> = c.shared.presets.lock_ok().keys().cloned().collect();
+    assert_eq!(kept, ["Voice"]);
+    for file in [SNAPSHOTS_FILE, PRESETS_FILE] {
+        std::fs::remove_dir_all(dir.join(file)).unwrap();
+    }
+    c.snapshot_save("Evening").unwrap();
+    assert_eq!(names(&c.state()["snapshots"]).len(), 2);
 }
 
 /// `channels`: one patch on several channels, all or nothing (a panel's "clear page").
@@ -1342,6 +1612,45 @@ fn a_locked_desk_still_measures() {
     c.command("lock", &json!({"on": false})).unwrap();
 }
 
+/// A phone says which mix it plays while the desk is locked (§M.26), as it changes its own
+/// mix then: what is refused is the mix the desk doesn't have, not the lock.
+#[test]
+fn a_locked_desk_still_hears_which_mix_a_phone_plays() {
+    let c = small("Locked iem playing test");
+    assert!(works_locked("iem_playing"));
+    c.command("lock", &json!({"on": true})).unwrap();
+    let who = idn_web::Who::host("test");
+    let run = |cmd: &str, body: Value| idn_web::engine::Engine::run_for(&c, &who, cmd, &body);
+    let e = run("iem_playing", json!({"client": "1", "mix": "none"})).unwrap_err();
+    assert!(e.why.contains("no IEM mix"), "{e:?}");
+    let e = run("dca", json!({"dca": 1, "mute": true})).unwrap_err();
+    assert_eq!(e.why, "the desk is locked");
+    c.command("lock", &json!({"on": false})).unwrap();
+}
+
+/// The `desk` keys a null leaves as they are.
+const DESK_KEYS: [&str; 19] = [
+    "solo_afl",
+    "auto_park",
+    "automix",
+    "duckers",
+    "afv",
+    "block",
+    "output_delay",
+    "x32",
+    "clock",
+    "iem_control",
+    "iem_meter_hz",
+    "feedback",
+    "record_format",
+    "recordings_place",
+    "edit_history_max",
+    "edit_cut_fade_ms",
+    "osc_client_keep_s",
+    "behind_ms",
+    "record_gap_max_s",
+];
+
 /// `desk` takes null as the typed command does: unchanged for `iem_meter_hz`,
 /// `iem_control` and `clock`; `clock_device` null still clears.
 #[test]
@@ -1356,6 +1665,14 @@ fn desk_nulls_are_unchanged() {
         (s.iem_meter_hz, s.iem_control, s.clock.as_str()),
         (4, true, "own")
     );
+    // Every key as null but the two that say something by it: nothing changes.
+    let every = serde_json::to_value(typed::schema()).unwrap().to_string();
+    for key in DESK_KEYS {
+        assert!(every.contains(&format!("\"{key}\"")), "{key}");
+        c.desk(&json!({ key: null }))
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+    }
+    assert_eq!(c.settings(), s);
     // The typed form, with those as None, runs the same.
     let t = typed::parse(
         "desk",
@@ -1595,4 +1912,34 @@ fn a_save_that_fails_is_a_problem_until_it_works() {
     assert!(unsaved().is_empty(), "{:?}", unsaved());
     let name = std::fs::read_to_string(dir.join(SNAPSHOT_FILE)).unwrap();
     assert_eq!(name, "Sunday");
+}
+
+/// A desk whose Node didn't answer says so and lets no receiver in unencrypted; one told
+/// to do without the Node (`--no-node`) isn't held back.
+#[test]
+fn a_desk_without_its_node_takes_no_receiver() {
+    use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+    let hears = |secure| {
+        let c = Console::start(ConsoleConfig {
+            name: "Waiting test".into(),
+            mdns: Some(false),
+            secure,
+            ..Default::default()
+        })
+        .unwrap();
+        let waiting = c.state()["waiting_for_node"].as_bool().unwrap();
+        let port = c.shared.out.port();
+        let i = Input::open(InputConfig::new(&format!("127.0.0.1:{port}"))).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut heard = false;
+        while !heard && Instant::now() < until {
+            heard = matches!(
+                i.recv(Duration::from_millis(100)),
+                Some(InputEvent::Audio(_))
+            );
+        }
+        (waiting, heard)
+    };
+    assert_eq!(hears(Some(waiting_config())), (true, false));
+    assert_eq!(hears(None), (false, true));
 }

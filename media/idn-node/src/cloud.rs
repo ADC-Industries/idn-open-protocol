@@ -27,6 +27,7 @@
 //! The machine that runs its site's Site Manager is sent no plan: its programs' folders are
 //! handed to that Site Manager, whose own copy they are part of ([`CloudCopy::hand_over`]).
 
+use crate::asker::Asker;
 use crate::refused::{Code, Refusal};
 use idn_cloud::backup::LIBRARY_JOB;
 use idn_cloud::runner::ANSWER_WAIT;
@@ -57,6 +58,11 @@ const NONE_TOLD: &str = "nothing to copy: no program on this machine has said wh
                          recordings are (a desk or a switcher says so once it has run with \
                          this Node)";
 
+/// Said to a program of another account than the Node's of what it may not name or start.
+pub(crate) const OWN_ACCOUNT: &str = "is only for the account the IDN Node runs as, root or \
+                                      an elevated administrator (the Node would \
+                                      use its own rights for it)";
+
 /// Whether the site revoked this Node.
 type Revoked = Box<dyn Fn() -> bool + Send + Sync>;
 
@@ -67,6 +73,9 @@ struct Here {
     /// The Node runs as the system's service: its media folder is the service's.
     service: AtomicBool,
     revoked: Mutex<Option<Revoked>>,
+    /// The active site's id as last told here (`Some(None)`: in no site); `None`: not told
+    /// yet. Held while a plan is looked at or kept.
+    active: Mutex<Option<Option<String>>>,
     told: folders::Told,
     /// The last plan that couldn't be read, as said (its file's time and why): said once.
     said: Mutex<String>,
@@ -85,15 +94,26 @@ impl Here {
         self.state.join(PLAN_FILE)
     }
 
-    /// The plan kept, its location said to be used by the copy.
+    /// The plan kept, its location said to be used by the copy. One of another site than the
+    /// active one, which couldn't be read as the site changed, is deleted.
     fn kept(&self) -> Kept {
         let read = || -> Result<Option<(Plan, Parts)>, String> {
+            let active = self.active.lock_ok();
             let Some(v) = idn_common::fsutil::load_json::<Value>(&self.plan_file())
                 .map_err(|e| e.to_string())?
             else {
                 self.storage.set_use(USE, None);
                 return Ok(None);
             };
+            if active
+                .as_ref()
+                .is_some_and(|site| v[OF_SITE].as_str() != site.as_deref())
+            {
+                self.forget();
+                self.storage.set_use(USE, None);
+                return Ok(None);
+            }
+            drop(active);
             self.storage.set_use(USE, v["plan"]["location"].as_str());
             let plan = Plan::from_json(&v["plan"], &self.storage)?;
             Ok(Some((plan, Parts::kept(&v))))
@@ -207,6 +227,7 @@ impl CloudCopy {
             state: state.to_owned(),
             service: AtomicBool::new(false),
             revoked: Mutex::default(),
+            active: Mutex::default(),
             storage: Storage::at(state),
             told: folders::Told::load(state),
             said: Mutex::default(),
@@ -258,10 +279,15 @@ impl CloudCopy {
 
     /// The active site changed (another, or none; its id `site`, the CA's fingerprint): a
     /// plan kept for another site is deleted ([`CloudCopy::forget_plan`]). The same site
-    /// again (a new certificate) keeps it.
+    /// again (a new certificate) keeps it. One that can't be read now goes once it can, when
+    /// it is another site's.
     pub fn site_changed(&self, site: Option<&str>) {
-        let Ok(Some(v)) = idn_common::fsutil::load_json::<Value>(&self.here.plan_file()) else {
-            return;
+        *self.here.active.lock_ok() = Some(site.map(str::to_owned));
+        // (One that can't be read now goes all the same when no site is left.)
+        let v = match idn_common::fsutil::load_json::<Value>(&self.here.plan_file()) {
+            Ok(Some(v)) => v,
+            Err(_) if site.is_none() => Value::Null,
+            _ => return,
         };
         if site.is_none() || v[OF_SITE].as_str() != site {
             self.forget_plan();
@@ -269,9 +295,10 @@ impl CloudCopy {
     }
 
     /// The folders a program here has ([`idn_open_protocol::node::folders`]), kept and
-    /// copied from now on as the plan says. An error says why they aren't taken.
-    pub fn told(&self, folders: Vec<OwnFolder>) -> Result<(), Refusal> {
-        if self.here.told.take(folders)? {
+    /// copied from now on as the plan says. An error says why they aren't taken: a program of
+    /// another account than the Node's (`asker`) has only that account's own.
+    pub fn told(&self, folders: Vec<OwnFolder>, asker: &Asker) -> Result<(), Refusal> {
+        if self.here.told.take(folders, asker)? {
             self.runner.poke();
         }
         Ok(())
@@ -282,6 +309,10 @@ impl CloudCopy {
     /// is kept here, by which this machine copies them itself. A failure is said once; it is
     /// tried again at the next call.
     pub(crate) fn hand_over(&self, dir: &Path, own: bool) {
+        // (Not known now: those handed over before stay.)
+        if own && self.here.told.unread() {
+            return;
+        }
         let told = match own && !self.here.plan_file().exists() {
             true => self.here.told.as_told(),
             false => Vec::new(),
@@ -309,6 +340,10 @@ impl CloudCopy {
     /// deletes it ([`CloudCopy::site_changed`]).
     pub fn handle(&self, body: &[u8], site: Option<&str>) -> Result<Value, Refusal> {
         let v: Value = serde_json::from_slice(body).map_err(|e| format!("not JSON: {e}"))?;
+        // (Known from here after a start: nothing changed the site since.)
+        if let Some(site) = site {
+            *self.here.active.lock_ok() = Some(Some(site.to_owned()));
+        }
         if v.get("plan").is_some() {
             if v["plan"].is_null() {
                 self.runner.stop_restore_of_kept_plan(ANSWER_WAIT);
@@ -324,8 +359,7 @@ impl CloudCopy {
             self.runner.follow();
         }
         if v["now"] == true {
-            self.runner.follow();
-            self.runner.run_now();
+            self.runner.run_now_soon();
         }
         if let Some(r) = v.get("restore") {
             // (A folder of this machine is only named on it.)
@@ -372,6 +406,9 @@ impl CloudCopy {
         let mut keep = json!({"plan": plan, OF_SITE: site});
         Parts::kept(v).put(&mut keep);
         let file = self.here.plan_file();
+        // (Told and written in one: a look meanwhile doesn't take it for another site's.)
+        let mut active = self.here.active.lock_ok();
+        *active = Some(site.map(str::to_owned));
         let kept = idn_common::fsutil::load_json::<Value>(&file);
         if kept.ok().flatten().as_ref() == Some(&keep) {
             return Ok(());
@@ -394,11 +431,17 @@ impl CloudCopy {
     /// Runner::restore_state}`. A sign-in given is used for that call and not kept (a recovery
     /// file's, with `"keep": true`, is: refused with `in_site`, while the machine is in a site,
     /// whose list it is then). A raw rclone remote is refused: a program is no administrator.
-    pub fn here_asked(&self, v: &Value, in_site: bool) -> Result<Value, Refusal> {
-        self.here_asked_with(v, in_site, &crate::media::index_of)
+    ///
+    /// `asker`: whose program asks. The Node reads and writes with its own account's rights,
+    /// so one of another account starts no restore, and neither lists what a place holds nor
+    /// looks at what a restore would bring: a site's location, named by its id, showed it the
+    /// machines and jobs of all the site. It may ask for the `"state"`, in which `"sources"` is
+    /// empty.
+    pub fn here_asked(&self, v: &Value, in_site: bool, asker: &Asker) -> Result<Value, Refusal> {
+        self.here_asked_with(v, in_site, asker, &crate::media::index_of)
     }
 
-    /// The place a program names in `v`.
+    /// The place a program of the Node's own account names in `v`.
     fn place_given(&self, v: &Value, in_site: bool) -> Result<Where, Refusal> {
         if in_site && v["keep"] == true {
             return Err(Code::InSite.why(
@@ -412,29 +455,31 @@ impl CloudCopy {
         {
             return Err(Code::NotFound.why(format!("location: no storage location {id:?}")));
         }
-        Ok(Where::parse_allowed(
-            v,
-            &self.here.storage,
-            &Allowed::NO_RAW,
-        )?)
+        Where::parse_allowed(v, &self.here.storage, &Allowed::NO_RAW)
     }
 
     fn here_asked_with(
         &self,
         v: &Value,
         in_site: bool,
+        asker: &Asker,
         library: &dyn Fn(&Path) -> Option<Arc<LibraryServer>>,
     ) -> Result<Value, Refusal> {
         let text = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
+        let own = *asker == Asker::Own;
         match text("op").as_str() {
+            "sources" if !own => {
+                return Err(Code::NotAllowed.why(format!("a list of the copies {OWN_ACCOUNT}")));
+            }
+            "preview" | "start" if !own => {
+                return Err(Code::NotAllowed.why(format!("a restore {OWN_ACCOUNT}")));
+            }
             "sources" => {
                 let only = Only {
                     job: text("job"),
                     machine: text("machine"),
                 };
-                self.runner
-                    .sources(self.place_given(v, in_site)?, only)
-                    .map_err(not_begun)?;
+                self.runner.sources(self.place_given(v, in_site)?, only)?;
             }
             op @ ("preview" | "start") => {
                 let mut ask = v.clone();
@@ -449,8 +494,12 @@ impl CloudCopy {
             "state" => {}
             _ => return Err("op: sources, preview, start, first, stop or state".into()),
         }
-        Ok(json!({"sources": self.runner.sources_state(),
-            "restore": self.runner.restore_state()}))
+        let sources = if own {
+            self.runner.sources_state()
+        } else {
+            json!({"running": null, "last": null})
+        };
+        Ok(json!({"sources": sources, "restore": self.runner.restore_state()}))
     }
 
     /// The `"items"` of `v` fetched before the others ([`Runner::restore_first`]).
@@ -458,7 +507,6 @@ impl CloudCopy {
         self.runner
             .restore_first(&idn_cloud::asked::items(v)?)
             .map(drop)
-            .map_err(|e| Code::Conflict.why(e))
     }
 
     /// The `restore` of the Site Manager's item ([`Asked::parse`], with the `"plan"` it is
@@ -485,7 +533,7 @@ impl CloudCopy {
             at.plan(asked.from.clone())
         } else if own_plan {
             Plan::from_json(&r["plan"], &self.here.storage)
-                .map_err(|e| format!("restore: the plan: {e}"))?
+                .map_err(|r| r.said(|why| format!("restore: the plan: {why}")))?
         } else {
             match self.here.kept() {
                 Kept::Plan(p, _) => *p,
@@ -537,6 +585,11 @@ impl CloudCopy {
                 )));
             }
         };
+        // (Told a while ago: what is there now may lead elsewhere.)
+        self.here
+            .told
+            .may_restore(&job.name)
+            .map_err(|r| r.said(|why| format!("{}: {why}", asked.job)))?;
         let library = if job.name == LIBRARY_JOB {
             Some(library(&job.source).ok_or_else(|| {
                 Code::NotRunning.why("the media library isn't open on this machine")
@@ -550,16 +603,7 @@ impl CloudCopy {
             library,
             kept_plan: !own_plan,
         };
-        self.runner.restore(&asked, from).map_err(not_begun)
-    }
-}
-
-/// Why the runner didn't begin what was asked: it is stopping, or another job runs.
-fn not_begun(why: String) -> Refusal {
-    if why.contains("stopping") {
-        Code::NotRunning.why(why)
-    } else {
-        Code::Busy.why(why)
+        self.runner.restore(&asked, from)
     }
 }
 

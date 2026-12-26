@@ -155,9 +155,8 @@ pub(super) fn recording_path(
     if !roots.iter().any(|r| r == base) {
         roots.push(base.to_path_buf());
     }
-    idn_common::fsutil::new_file_inside(&roots, p, Some(base))
-        .map(free_name)
-        .ok_or_else(|| not_allowed(f))
+    let path = idn_common::fsutil::new_file_inside(&roots, p, Some(base));
+    free_name(path.ok_or_else(|| not_allowed(f))?).map_err(|e| format!("{f}: {e}"))
 }
 
 /// The file of a recording about to start, made empty to take its name: removed again when
@@ -169,6 +168,8 @@ pub(super) struct NewFile {
     path: std::path::PathBuf,
     /// Made here, not one that was there.
     made: bool,
+    /// One in the library: its mark while it is written.
+    pub(super) mark: Option<recordings::Mark>,
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -204,36 +205,41 @@ pub(super) fn container_of(name: &str) -> idn_ffmpeg::gateway::Container {
     if mkv { Container::Mkv } else { Container::Mp4 }
 }
 
+/// The file `p` made, or the first of its numbered names that is free. The error of a folder
+/// that takes no new file: the recording doesn't start. (It was written over the earlier one
+/// of its name.)
 #[cfg(feature = "ffmpeg")]
-fn free_name(p: std::path::PathBuf) -> NewFile {
+fn free_name(p: std::path::PathBuf) -> std::io::Result<NewFile> {
     // Each name is taken by making its file (empty, the recording writes over it): two
     // recordings started together found the same name free and one overwrote the other.
-    let take = |c: &std::path::Path| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(c)
-            .is_ok()
+    let take = |c: std::path::PathBuf| {
+        let mut new = std::fs::OpenOptions::new();
+        match new.write(true).create_new(true).open(&c) {
+            Ok(_) => Ok(Some(NewFile {
+                path: c,
+                made: true,
+                mark: None,
+            })),
+            // (A folder of that name, too: Windows says that otherwise.)
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || c.is_dir() => Ok(None),
+            Err(e) => Err(e),
+        }
     };
-    if take(&p) {
-        return NewFile {
-            path: p,
-            made: true,
-        };
+    if let Some(made) = take(p.clone())? {
+        return Ok(made);
     }
     let name = p
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // (An end to it: in a folder that takes no file, no name is ever taken.)
-    (2..10_000)
-        .map(|n| p.with_file_name(idn_common::fsutil::numbered_name(&name, n)))
-        .find(|c| take(c))
-        .map(|path| NewFile { path, made: true })
-        .unwrap_or_else(|| NewFile {
-            path: p.clone(),
-            made: false,
-        })
+    for n in 2..10_000 {
+        let next = p.with_file_name(idn_common::fsutil::numbered_name(&name, n));
+        if let Some(made) = take(next)? {
+            return Ok(made);
+        }
+    }
+    let why = "every name like it is taken";
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, why))
 }
 
 /// A recording's folder (its disk is watched), or `None` for a stream.
@@ -483,6 +489,22 @@ pub(super) fn wait_change_weak(
 mod tests {
     use super::*;
 
+    /// A name that is taken gives the next one; a folder that takes no file is an error, not
+    /// a recording over the file there.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn a_recordings_name_is_free_or_an_error() {
+        let dir = idn_common::testing::TempDir::new("switcher-free-name");
+        let file = dir.join("cam.mp4");
+        std::fs::write(&file, b"earlier").unwrap();
+        let next = free_name(file.clone()).unwrap();
+        assert_eq!(next.path(), dir.join("cam (2).mp4"));
+        // (A file where the folder should be.)
+        assert!(free_name(file.join("cam.mp4")).is_err());
+        assert!(free_name(dir.join("away/cam.mp4")).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"earlier");
+    }
+
     #[test]
     fn the_switcher_says_its_own_folders() {
         let dir = std::path::Path::new("/srv/switcher");
@@ -519,6 +541,7 @@ mod tests {
             fetching: Arc::default(),
             trying: Arc::default(),
             asking: Arc::default(),
+            opening: Arc::default(),
         };
         let v = json!({"folder": d.path()});
         let names = |paths: Vec<String>| -> Vec<String> {

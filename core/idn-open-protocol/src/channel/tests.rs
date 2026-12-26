@@ -219,7 +219,14 @@ fn fetched(c: &Case, sink: &mut PathSink, quic: bool) -> (io::Result<FileInfo>, 
             let taken = taken(&mut tx, &mut rx, "the fetcher", stall).await;
             (op[0], kind, String::from_utf8(ask).unwrap(), taken.is_ok())
         });
-        let r = fetch_into(mine.clone(), ID, None, sink, &mut |_, _| {}, stall).await;
+        let r = fetch_into(
+            mine.clone(),
+            Wanted::file(ID, None),
+            sink,
+            &mut |_, _| {},
+            stall,
+        )
+        .await;
         let (op, kind, ask, taken) = tokio::time::timeout(stall, script)
             .await
             .expect("the holder's side ends")

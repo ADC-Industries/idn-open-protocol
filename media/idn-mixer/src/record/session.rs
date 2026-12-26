@@ -24,6 +24,10 @@ pub struct Session {
     /// The folder of a recording another desk is still making, followed as it grows
     /// ([`Session::look`]); `None` once it is finished, or for one that was.
     pub(super) follow: Option<PathBuf>,
+    /// The folder of one whose desk paused for longer than [`GONE_AFTER`] and hasn't ended
+    /// it: looked at still, and followed again once it goes on (a disk that stalled for ten
+    /// seconds ended the following for good).
+    pub(super) paused: Option<PathBuf>,
     /// The length it will have (frames), while it is followed and its mark says so: a
     /// copy still being fetched of a recording that is finished where it comes from.
     pub(super) whole: Option<u64>,
@@ -137,6 +141,7 @@ impl Session {
             ends: std::collections::HashMap::new(),
             at: 0,
             follow: None,
+            paused: None,
             whole: None,
         };
         let frames = s.lengths().max();
@@ -318,11 +323,23 @@ impl Session {
     /// ([`Session::look`]); else as [`Session::open`] opens it.
     pub fn open_now(dir: &Path) -> io::Result<Session> {
         let mut s = Session::open(dir)?;
-        if being_made(dir) && !made_here(dir) {
-            s.follow = Some(dir.to_owned());
-            s.look();
+        if !made_here(dir) {
+            match making(dir) {
+                Making::Now => {
+                    s.follow = Some(dir.to_owned());
+                    s.look();
+                }
+                Making::Paused => s.paused = Some(dir.to_owned()),
+                Making::Ended | Making::Unknown => {}
+            }
         }
         Ok(s)
+    }
+
+    /// Whether [`look`](Self::look) is to be called now and then: it follows a recording
+    /// being made, or one that may go on.
+    pub fn looking(&self) -> bool {
+        self.follow.is_some() || self.paused.is_some()
     }
 
     /// Whether it follows a recording being made.
@@ -337,13 +354,28 @@ impl Session {
     /// growing mark gone, or nothing of it changed within [`GONE_AFTER`]), the final
     /// lengths, from the sizes still (short of a finished track's marker chunks: a desk
     /// that stopped before it finished left its headers behind, so all that was written
-    /// is played), the length the longest track's, and it is followed no more. Nothing
-    /// for a recording not followed.
+    /// is played), the length the longest track's, and it is followed no more; again when
+    /// it goes on before the library's rule takes it as ended ([`Making::Paused`]). While
+    /// its folder can't be looked at, it stays as it was. Nothing for a recording not
+    /// followed.
     pub fn look(&mut self) {
-        let Some(dir) = &self.follow else {
+        let Some(dir) = self.follow.clone().or_else(|| self.paused.clone()) else {
             return;
         };
-        let growing = being_made(dir);
+        let dir = &dir;
+        let state = making(dir);
+        let growing = match state {
+            Making::Unknown => return,
+            Making::Now => true,
+            Making::Paused | Making::Ended => false,
+        };
+        // (Paused, and looked at so before: its lengths are the final ones already.)
+        if self.follow.is_none() && !growing {
+            if state == Making::Ended {
+                self.paused = None;
+            }
+            return;
+        }
         for t in &mut self.files {
             if let Some(p) = &mut t.parts {
                 p.look(growing, true);
@@ -371,9 +403,8 @@ impl Session {
         self.whole = idn_library::recording::whole_seconds(dir)
             .filter(|_| growing)
             .map(|s| (s * f64::from(self.rate)) as u64);
-        if !growing {
-            self.follow = None;
-        }
+        self.follow = growing.then(|| dir.clone());
+        self.paused = (state == Making::Paused).then(|| dir.clone());
         self.measure();
     }
 

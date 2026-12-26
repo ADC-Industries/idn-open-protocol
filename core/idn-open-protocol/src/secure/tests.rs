@@ -95,7 +95,7 @@ fn pair() -> (TcpStream, TcpStream) {
 
 #[test]
 fn tls_roundtrip_same_site_and_rejects_other_site() {
-    let k = SiteKey::from_passphrase("site one").unwrap();
+    let k = SiteKey::from_passphrase("site one passphrase").unwrap();
     let (c, s) = pair();
     let ks = k.clone();
     let srv = std::thread::spawn(move || {
@@ -113,7 +113,7 @@ fn tls_roundtrip_same_site_and_rejects_other_site() {
     srv.join().unwrap();
 
     // A peer with a different passphrase cannot complete the handshake.
-    let other = SiteKey::from_passphrase("site two").unwrap();
+    let other = SiteKey::from_passphrase("site two passphrase").unwrap();
     let (c, s) = pair();
     let srv = std::thread::spawn(move || accept_tls(&k, s).is_err());
     assert!(connect_tls(&other, c).is_err());
@@ -274,7 +274,7 @@ fn the_plaintext_bridge_takes_only_its_own_connection() {
 
 #[test]
 fn bytes_after_close_notify_end_the_session() {
-    let k = SiteKey::from_passphrase("site one").unwrap();
+    let k = SiteKey::from_passphrase("site one passphrase").unwrap();
     let (mut c, s) = pair();
     let ks = k.clone();
     let srv = std::thread::spawn(move || {
@@ -311,7 +311,7 @@ fn bytes_after_close_notify_end_the_session() {
 /// run 2026-12: a device's first messages to the authority sat in rustls).
 #[test]
 fn data_sent_with_the_last_handshake_flight_is_not_held() {
-    let k = SiteKey::from_passphrase("site one").unwrap();
+    let k = SiteKey::from_passphrase("site one passphrase").unwrap();
     let (mut c, s) = pair();
     let ks = k.clone();
     let srv = std::thread::spawn(move || {
@@ -349,7 +349,7 @@ fn data_sent_with_the_last_handshake_flight_is_not_held() {
 
 #[test]
 fn a_trickled_handshake_is_given_up() {
-    let k = SiteKey::from_passphrase("site one").unwrap();
+    let k = SiteKey::from_passphrase("site one passphrase").unwrap();
     let (mut c, s) = pair();
     let t = std::time::Instant::now();
     let srv = std::thread::spawn(move || accept_tls(&k, s).is_err());
@@ -366,4 +366,217 @@ fn a_trickled_handshake_is_given_up() {
         "{:?}",
         t.elapsed()
     );
+}
+
+/// A passphrase shorter than eight characters (not bytes) is refused wherever one is given.
+#[test]
+fn a_short_passphrase_is_refused() {
+    for short in ["", "St Mark", "seven77", "ééééééé"] {
+        assert!(check_passphrase(short).is_err(), "{short:?}");
+        let e = SecureConfig::new(short).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(short.is_empty() || !e.to_string().contains(short), "{e}");
+    }
+    check_passphrase("eight ch").unwrap();
+    check_passphrase("éééééééé").unwrap();
+}
+
+/// §E.8.1, §E.10.4: everything derived from a passphrase, computed here step by step: the
+/// stretch, the key id, the certificate's key and the two join proofs.
+#[test]
+fn a_passphrase_gives_the_spec_s_keys_and_proofs() {
+    use ring::hmac::{HMAC_SHA256, Key, sign};
+    let params = argon2::Params::new(65536, 3, 1, Some(32)).unwrap();
+    let mut psk = [0u8; 32];
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+        .hash_password_into(b"St Mark", b"IDN secure/1 site key", &mut psk)
+        .unwrap();
+    assert_eq!(SiteKey::psk("St Mark").unwrap(), psk);
+    // HKDF-SHA256 without a salt, one block (RFC 5869).
+    let derived = |info: &[u8]| -> Vec<u8> {
+        let prk = sign(&Key::new(HMAC_SHA256, &[0u8; 32]), &psk);
+        let block = [info, &[1u8]].concat();
+        sign(&Key::new(HMAC_SHA256, prk.as_ref()), &block)
+            .as_ref()
+            .to_vec()
+    };
+    let k = SiteKey::from_psk(&psk).unwrap();
+    assert_eq!(
+        k.key_id,
+        idn_common::hex::hex(&derived(b"IDN secure/1 id")[..8])
+    );
+    use ring::signature::KeyPair as _;
+    let pair =
+        ring::signature::Ed25519KeyPair::from_seed_unchecked(&derived(b"IDN secure/1 cert key"))
+            .unwrap();
+    assert_eq!(&k.public_key()[..], pair.public_key().as_ref());
+    let join = Key::new(HMAC_SHA256, &derived(b"IDN trust join"));
+    assert_eq!(
+        &k.join_mac("authority", b"DEV", b"CA")[..],
+        sign(&join, b"authorityDEVCA").as_ref()
+    );
+    assert_eq!(
+        &k.join_mac2(b"DEV", b"CA", "Cam", "app", 1_763_450_000)[..],
+        sign(&join, b"device2DEVCACam\0app\x001763450000").as_ref()
+    );
+}
+
+/// What a peer nobody knows yet may make this side keep is bounded: one frame of over
+/// 1 MiB is refused by its size alone, and so are more than 4 MiB in frames that would each
+/// pass.
+#[test]
+fn what_is_read_before_negotiation_is_bounded() {
+    let frame = |n: usize| {
+        crate::frame::Frame::encode_parts(crate::frame::kind::CONTROL, 2, false, &[], &vec![1; n])
+    };
+    let read = |frames: Vec<Vec<u8>>| {
+        let (mut a, mut b) = pair();
+        // (Its end kept open: only the limit ends the reading.)
+        let writer = std::thread::spawn(move || {
+            for f in frames {
+                if b.write_all(&f).is_err() {
+                    break;
+                }
+            }
+            b
+        });
+        let r = read_until(
+            &mut a,
+            "ndi_version",
+            std::time::Duration::from_secs(1),
+            far(),
+        );
+        drop(a);
+        let _b = writer.join().unwrap();
+        r
+    };
+    let near = (1 << 20) - 64;
+    let (got, _) = read(vec![frame(near); 4]).unwrap();
+    assert_eq!(got.len(), 4);
+    let e = read(vec![frame(near); 5]).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+    assert!(e.to_string().contains("too much"), "{e}");
+    let e = read(vec![frame((1 << 20) + 1)]).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+}
+
+/// Two linked computers that share a passphrase too. Someone who takes the links out of
+/// their plain-text offers, and nothing else, would have them use the passphrase: each
+/// tells the other inside TLS what it saw, and the session ends.
+#[test]
+fn links_taken_out_of_the_offer_end_the_session() {
+    use crate::frame::{Frame, Limits, kind, read_frame};
+    use crate::trust::pair::{Linked, short};
+    let dir = idn_common::testing::TempDir::new("secure-links-out");
+    let key = SiteKey::from_psk(&[7; 32]).unwrap();
+    let device = |name: &str| {
+        crate::trust::Enrollment::start(crate::trust::EnrollmentConfig {
+            discovery_server: String::new(),
+            state_dir: dir.join(name),
+            name: name.into(),
+            role: crate::trust::DeviceRole::App,
+            passphrase: None,
+        })
+        .unwrap()
+    };
+    let (a, b) = (device("A"), device("B"));
+    for (e, to) in [(&a, &b), (&b, &a)] {
+        e.set_pairs(vec![Linked {
+            fp: to.fingerprint(),
+            name: "other".into(),
+            since: 0,
+            once: false,
+        }]);
+    }
+    let cfg = |e: &Arc<crate::trust::Enrollment>| SecureConfig {
+        key: Some(key.clone()),
+        ..SecureConfig::with_site(e.clone())
+    };
+    let linked = [short(&a.fingerprint()), short(&b.fingerprint())].map(str::to_owned);
+    for altered in [false, true] {
+        let (receiver, mut middle_r) = pair();
+        let (sender, mut middle_s) = pair();
+        let linked = linked.clone();
+        std::thread::spawn(move || {
+            // Each side's `ndi_version` passed on, its links blanked when asked to.
+            let pass = |from: &mut TcpStream, to: &mut TcpStream| {
+                let f = read_frame(from, &Limits::default()).unwrap().unwrap();
+                let mut text = f.text_payload().unwrap().to_owned();
+                assert!(text.contains("x_idn_pairs="), "{text}");
+                if altered {
+                    for fp in &linked {
+                        text = text.replace(
+                            &format!("x_idn_pairs=\"{fp}\""),
+                            "x_idn_pairs=\"0000000000000000\"",
+                        );
+                    }
+                    assert!(text.contains("0000000000000000"), "{text}");
+                }
+                to.write_all(&Frame::text(kind::CONTROL, 0, &text).encode())
+                    .unwrap();
+            };
+            pass(&mut middle_r, &mut middle_s);
+            pass(&mut middle_s, &mut middle_r);
+            // Then everything as it comes.
+            let (mut r2, mut s2) = (middle_r.try_clone().unwrap(), middle_s.try_clone().unwrap());
+            let up = std::thread::spawn(move || {
+                let _ = io::copy(&mut r2, &mut s2);
+                let _ = s2.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = io::copy(&mut middle_s, &mut middle_r);
+            let _ = middle_r.shutdown(std::net::Shutdown::Write);
+            up.join().unwrap();
+        });
+        let (sc, rc) = (cfg(&a), cfg(&b));
+        let tx = std::thread::spawn(move || negotiate_sender(sender, &sc, &sc.version(true)));
+        let rx = negotiate_receiver(receiver, &rc, &rc.version(false), "A (SRC)");
+        let tx = tx.join().unwrap();
+        if altered {
+            let errors = [rx.err(), tx.err()].map(|e| e.expect("no session").to_string());
+            assert!(
+                errors.iter().any(|e| e.contains("transcript check failed")),
+                "{errors:?}"
+            );
+        } else {
+            for n in [rx.unwrap(), tx.unwrap()] {
+                assert_eq!(n.creds.map(|c| c.mode()), Some("pair/1"));
+            }
+        }
+    }
+}
+
+/// A sender that waits for its Node lets nobody in: not one that can't encrypt, nor one
+/// that can.
+#[test]
+fn a_refusing_sender_takes_no_receiver() {
+    let cfg = SecureConfig::refusing();
+    assert!(cfg.is_refusing() && cfg.requires());
+    let with_key = SecureConfig::new("a site passphrase").unwrap();
+    assert!(!with_key.is_refusing());
+    let keyed_and_required = SecureConfig {
+        require: true,
+        ..with_key.clone()
+    };
+    assert!(!keyed_and_required.is_refusing());
+    let (sender, receiver) = pair();
+    let tx = std::thread::spawn(move || negotiate_sender(sender, &cfg, &cfg.version(true)));
+    let got = negotiate_receiver(receiver, &with_key, &with_key.version(false), "A (SRC)");
+    let sent = tx.join().unwrap();
+    let why = sent
+        .err()
+        .expect("a session without encryption")
+        .to_string();
+    assert!(why.contains("waits for its IDN Node"), "{why}");
+    drop(got);
+    // A receiver that must refuse it says what the source said, not a fault of its own.
+    let cfg = SecureConfig::refusing();
+    let (sender, receiver) = pair();
+    let tx = std::thread::spawn(move || negotiate_sender(sender, &cfg, &cfg.version(true)));
+    let rx = &keyed_and_required;
+    let why = negotiate_receiver(receiver, rx, &rx.version(false), "A (SRC)")
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(why.contains("waiting for its IDN Node"), "{why}");
+    assert!(tx.join().unwrap().is_err());
 }

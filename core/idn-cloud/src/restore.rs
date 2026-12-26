@@ -27,8 +27,11 @@
 
 use crate::own::{Filter, Limiter};
 use crate::{Location, Storage};
+use idn_common::code::{Code, Refusal};
 use idn_rclone::path::under;
-use idn_rclone::place::{Place, Trouble, stopped as cut, trouble, wait_unless_stopped};
+use idn_rclone::place::{
+    Place, Trouble, no_link_out, stopped as cut, told, trouble, wait_unless_stopped,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io;
@@ -36,22 +39,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod known;
 mod library;
 mod owed;
 mod plan;
 mod work;
 
+pub use known::{Known, Sums};
 pub use library::{LibraryHost, library_skips};
-pub(crate) use owed::owed_before;
 pub use owed::{forget_owed, owed_file, owed_rules};
+pub(crate) use owed::{owed_before, owed_warning};
 pub use plan::Preview;
 use plan::look_through;
-pub(crate) use plan::{copy_as_of, days, list_files};
+pub(crate) use plan::{INDEX_MOST, copy_as_of, days, list_files, read_index, sha256_here};
 pub use work::Done;
+pub(crate) use work::{Beyond, beside, copy_there, fetch};
+use work::{OUTAGE, restore_with};
 #[cfg(test)]
-use work::SAY_EVERY;
-use work::restore;
-pub(crate) use work::{beside, fetch};
+use work::{SAY_EVERY, restore};
 
 /// What a file's name ends in while it is fetched: an ending a library never takes for
 /// an item, and a backup never copies.
@@ -86,7 +91,7 @@ impl Mode {
 }
 
 /// The room a restore leaves free on the disk of its folder, unless told otherwise.
-pub const KEEP_FREE: u64 = 2 << 30;
+pub const KEEP_FREE: u64 = idn_open_protocol::diag::KEEP_FREE;
 
 /// The space free on the disk `target` is on, or will be made on (bytes); `None`: not
 /// known.
@@ -96,17 +101,18 @@ pub fn free_for(target: &Path) -> Option<u64> {
 }
 
 /// Whether `need` bytes more fit on the disk of `target`, `keep` left free: why not.
-pub fn room_for(target: &Path, need: u64, keep: u64) -> Result<(), String> {
-    match free_for(target) {
-        Some(free) if need > 0 && free < need.saturating_add(keep) => Err(format!(
+pub fn room_for(target: &Path, need: u64, keep: u64) -> Result<(), Refusal> {
+    let at = target.ancestors().find(|p| need > 0 && p.exists());
+    match at.and_then(|at| idn_open_protocol::diag::short_of_room(at, need, keep)) {
+        Some(free) => Err(Code::NoRoom.why(format!(
             "no room: the restore needs {} MB, and {} MB are free on the disk of {} (of which \
              {} MB are kept free)",
             need.div_ceil(1_000_000),
             free / 1_000_000,
             target.display(),
             keep / 1_000_000
-        )),
-        _ => Ok(()),
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -145,8 +151,11 @@ pub trait Host {
     }
 
     /// Told, after [`Host::expect`], each file about to come (its path here, its bytes): a
-    /// library lists their items from then on, before their files are here.
-    fn coming(&self, _files: &[(String, u64)]) {}
+    /// library lists their items from then on, before their files are here. An error ends the
+    /// restore there, nothing fetched.
+    fn coming(&self, _files: &[(String, u64)]) -> io::Result<()> {
+        Ok(())
+    }
 
     /// A number that is another one each time what comes first was changed
     /// ([`Host::turn`]); 0: never said.
@@ -163,14 +172,15 @@ pub trait Host {
     /// the copy carries one) and each file about to come: `(its path in the copy, its
     /// path here)`. Answers the time each file is to be given here (by its path here),
     /// for those it knows better than the remote: a library gives each the time its item
-    /// had, so the file comes back as that item.
+    /// had, so the file comes back as that item. An error ends the restore there, nothing
+    /// fetched.
     fn expect(
         &self,
         _index: Option<&Value>,
         _files: &[(String, String)],
         _mode: Mode,
-    ) -> HashMap<String, u64> {
-        HashMap::new()
+    ) -> io::Result<HashMap<String, u64>> {
+        Ok(HashMap::new())
     }
 
     /// What of the copy's index [`Host::expect`] left out for what is at its place here:
@@ -193,13 +203,16 @@ pub trait Host {
     }
 
     /// Told once the files are in place, the copy's readable index and which files
-    /// [`Host::side_file`] said yes to: those to fetch now, each with its path here.
-    fn side_files(&self, _index: &Value, _there: &[String]) -> Vec<(String, String)> {
-        Vec::new()
+    /// [`Host::side_file`] said yes to: those to fetch now, each with its path here. An
+    /// error: none now, all still owed.
+    fn side_files(&self, _index: &Value, _there: &[String]) -> io::Result<Vec<(String, String)>> {
+        Ok(Vec::new())
     }
 
     /// The side files asked for are in place (those that could be fetched).
-    fn side_files_done(&self) {}
+    fn side_files_done(&self) -> io::Result<()> {
+        Ok(())
+    }
 
     /// The file coming to `path` here is on its way, `here` bytes of it so far (0: begun, or
     /// begun again); `None`: it is no more, and didn't come. After its first piece, told at
@@ -232,10 +245,7 @@ impl Plain {
         let t = idn_open_protocol::localtime::now();
         Plain {
             target: target.to_owned(),
-            stamp: format!(
-                "{:04}-{:02}-{:02}-{:02}{:02}{:02}",
-                t.year, t.month, t.day, t.hour, t.minute, t.second
-            ),
+            stamp: format!("{}-{:02}{:02}{:02}", t.date(), t.hour, t.minute, t.second),
             keep_free: None,
         }
     }
@@ -250,10 +260,16 @@ impl Plain {
 impl Host for Plain {
     fn aside(&self, path: &str, _coming: bool) -> io::Result<()> {
         let to = under(&self.target.join(REPLACED_DIR).join(&self.stamp), path);
+        let from = under(&self.target, path);
+        // (Neither moved out of the folder nor from outside it by a link in it.)
+        let no_link = |at: Option<&Path>| at.map_or(Ok(()), |d| no_link_out(&self.target, d));
+        no_link(from.parent())?;
         if let Some(dir) = to.parent() {
+            no_link(Some(dir))?;
             std::fs::create_dir_all(dir)?;
+            no_link(Some(dir))?;
         }
-        std::fs::rename(under(&self.target, path), to)
+        std::fs::rename(from, to)
     }
 
     fn free(&self, path: &str) -> String {
@@ -276,6 +292,10 @@ pub struct Ask {
     /// The copy's folder in it, from its top: `FOLDER/JOB/MACHINE`
     /// ([`crate::Plan::job_path`]).
     pub base: String,
+    /// This machine's own copy of the folder in that location, as `base` is written: `base`
+    /// itself, unless another machine's copy is restored; `None`: it is in another location, or
+    /// not known.
+    pub own: Option<String>,
     /// The folder here.
     pub target: PathBuf,
     /// What isn't restored nor put aside, as the job's rules ([`crate::Job::exclude`]);
@@ -287,6 +307,8 @@ pub struct Ask {
     /// Where what it still owes is kept ([`owed_file`]) for the copy to the cloud of the
     /// same folder ([`owed_rules`]); `None`: not kept.
     pub owed: Option<PathBuf>,
+    /// How the files here are told by their content.
+    pub known: Known,
 }
 
 impl Ask {
@@ -310,11 +332,14 @@ pub struct Progress {
 
 /// `location` opened for reading by `storage`, and `f` run with it and the limiter its reads
 /// go through (one that asks for nothing where rclone keeps the limit itself). Its health is
-/// told how that went.
+/// told how that went: by the error, or by the one `lost` finds in what was done, for work that
+/// ends with a part of it done when the place goes away. (Told only that it had ended, the
+/// health said such a place was well.)
 pub(crate) fn with_place<T>(
     storage: &Arc<Storage>,
     location: &Location,
     stop: &Arc<AtomicBool>,
+    lost: impl FnOnce(&T) -> Option<io::Error>,
     f: impl FnOnce(&dyn Place, &Limiter) -> io::Result<T>,
 ) -> io::Result<T> {
     let opened = location
@@ -327,9 +352,16 @@ pub(crate) fn with_place<T>(
     let _busy = place.fetching();
     let done = f(&*place, place.limiter_down());
     match &done {
-        Ok(_) => {
-            storage.report_ok(&location.id);
-        }
+        Ok(d) => match lost(d) {
+            Some(e) if place_failed(&e) => {
+                storage.report_failed(&location.id, &e);
+            }
+            // (The copy is gone: that isn't the place's failing, nor its working.)
+            Some(_) => {}
+            None => {
+                storage.report_ok(&location.id);
+            }
+        },
         Err(e) if place_failed(e) => {
             storage.report_failed(&location.id, e);
         }
@@ -355,17 +387,25 @@ pub fn look(
     stop: &Arc<AtomicBool>,
 ) -> io::Result<(Preview, Vec<String>)> {
     let stopped = || stop.load(Ordering::Relaxed);
-    with_place(storage, &ask.location, stop, |place, _| {
-        let p = look_through(
-            place,
-            &ask.base,
-            &ask.target,
-            &ask.filter(),
-            ask.as_of.as_deref(),
-            &stopped,
-        )?;
-        Ok((p, days(place, &ask.base)?))
-    })
+    ask.known.forget_old();
+    with_place(
+        storage,
+        &ask.location,
+        stop,
+        |_| None,
+        |place, _| {
+            let p = look_through(
+                place,
+                &ask.base,
+                &ask.target,
+                &ask.filter(),
+                ask.as_of.as_deref(),
+                &ask.known,
+                &stopped,
+            )?;
+            Ok((p, days(place, &ask.base)?))
+        },
+    )
 }
 
 /// The restore `ask` made for `host`; `progress` told as it goes. Ends promptly once
@@ -379,9 +419,10 @@ pub fn run(
     progress: &mut dyn FnMut(&Progress),
 ) -> io::Result<Done> {
     let stopped = || stop.load(Ordering::Relaxed);
-    let done = with_place(storage, &ask.location, stop, |place, limit| {
+    let lost = |d: &Done| d.gone.clone().map(|(kind, text)| told(kind, text));
+    let done = with_place(storage, &ask.location, stop, lost, |place, limit| {
         let mut at = Progress::default();
-        restore(
+        restore_with(
             place,
             &ask.base,
             &ask.target,
@@ -403,6 +444,9 @@ pub fn run(
             },
             &stopped,
             ask.owed.as_deref(),
+            OUTAGE,
+            ask.own.as_deref(),
+            &ask.known,
         )
     });
     host.end();

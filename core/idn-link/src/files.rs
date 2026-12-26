@@ -1058,6 +1058,7 @@ async fn fetch_once(
         id: id.to_owned(),
         offset: held,
         version: held_version.clone().or(expect.map(str::to_owned)),
+        token: None,
     };
     let it = Item::new(wire::OP_FETCH, KIND, ask.to_xml().into_bytes());
     wire::write_item(&mut send, &it).await?;

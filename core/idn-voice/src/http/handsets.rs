@@ -3,8 +3,8 @@
 //! SOS alerts. Every change is audited; credentials and codes are never logged.
 
 use super::{
-    OverTls, as_admin, asked_here, bad, body_of, failed, needs_https, not_here, off_runtime,
-    safe_for_handsets, says_https,
+    Admin, NoOther, OverTls, answer_of, bad, body_of, failed, needs_https, off_runtime,
+    refusal_response, safe_for_handsets, says_https, whole_body,
 };
 use crate::Voice;
 use crate::model::{AtExpiry, Driver};
@@ -12,16 +12,17 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
+use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::time::Duration;
 
+/// The administrators' routes (`http::admin_routes`).
 pub(super) fn routes(r: Router<Voice>) -> Router<Voice> {
-    r.route("/api/enrol", post(enrol))
-        .route("/api/handsets", get(list).post(add))
+    r.route("/api/handsets", get(list).post(add))
         .route(
             "/api/handsets/{handset}",
             axum::routing::put(update).delete(remove),
@@ -36,17 +37,27 @@ pub(super) fn routes(r: Router<Voice>) -> Router<Voice> {
         .route("/api/sos/{id}/ack", post(sos_ack))
 }
 
+/// The one route that asks for neither the page's header nor a sign-in: the code is the
+/// permission.
+pub(super) fn enrol_route() -> Router<Voice> {
+    Router::new()
+        .route("/api/enrol", post(enrol))
+        .route_layer(axum::middleware::from_fn(whole_body))
+}
+
 fn not_found(why: impl ToString) -> Response {
     super::err(StatusCode::NOT_FOUND, why)
 }
 
-/// A hub's refusal: 404 where the handset isn't there, else 400.
-fn refused(why: String) -> Response {
-    if why.starts_with("no handset") || why == "no such handset" {
-        not_found(why)
-    } else {
-        bad(why)
+/// The answer when a handset wasn't revoked or removed (`action`), audited when the store
+/// failed: the handset still signs in, and somebody wanted it not to.
+fn still_there(v: &Voice, by: &str, action: &str, key: &str, e: Refusal) -> Response {
+    if e.code == Code::Internal {
+        v.hub
+            .host
+            .audit(by, action, json!({"handset": key.trim(), "error": e.text}));
     }
+    refusal_response(e)
 }
 
 /// An `at_expiry` as given: `Ok(None)` left out; `Err` (why) one that isn't.
@@ -84,7 +95,7 @@ fn urls(v: &Voice, first: Option<String>) -> Vec<String> {
 
 /// The site's certificate fingerprint as the QR code's `fp` (64 hex digits).
 fn fp_param(v: &Voice) -> Option<String> {
-    v.cfg.cert_sha256.as_ref().map(|f| f.replace(':', ""))
+    v.cert_sha256().map(|f| f.replace(':', ""))
 }
 
 #[derive(Deserialize, Default)]
@@ -95,17 +106,25 @@ struct CodeBody {
     url: Option<String>,
 }
 
-/// A request's `url` (an address of this server to put in the answer), if it can be one.
-fn wanted_url(want: Option<String>) -> Option<String> {
-    want.map(|u| u.trim().trim_end_matches('/').to_owned())
-        .filter(|u| {
-            (u.starts_with("https://") || u.starts_with("http://"))
-                && u.len() <= 300
-                && !u.chars().any(|c| c.is_whitespace() || c == '?' || c == '#')
-        })
+/// A request's `url` (an address of this server to put in the answer), none for none given;
+/// `Err`: it can't be one. (It was passed over, and the handset was given another address.)
+fn wanted_url(want: Option<String>) -> Result<Option<String>, &'static str> {
+    let Some(want) = want else {
+        return Ok(None);
+    };
+    let u = want.trim().trim_end_matches('/');
+    let ok = (u.starts_with("https://") || u.starts_with("http://"))
+        && u.len() <= 300
+        && !u.chars().any(|c| c.is_whitespace() || c == '?' || c == '#');
+    if ok {
+        Ok(Some(u.to_owned()))
+    } else {
+        Err("url: this server's address as the handset reaches it, https://HOST[:PORT]/PATH")
+    }
 }
 
-/// A new enrolment code's answer: the code, its link and QR code.
+/// A new enrolment code's answer: the code, its link and QR code. `want`: the request's
+/// `url` ([`wanted_url`]).
 fn code_answer(
     v: &Voice,
     headers: &HeaderMap,
@@ -115,7 +134,7 @@ fn code_answer(
     code: &str,
 ) -> Response {
     let known = v.urls();
-    let base = wanted_url(want)
+    let base = want
         .or_else(|| known.first().cloned())
         .or_else(|| reached_as(v, headers, https));
     let Some(base) = base else {
@@ -143,8 +162,8 @@ fn code_answer(
     .into_response()
 }
 
-/// `want`: a request's `url` (§10), first in `urls` (and so first for the link) when it
-/// can be an address; else the one the request came by, then the configured ones.
+/// `want`: a request's `url` (§10; [`wanted_url`]), first in `urls` (and so first for the
+/// link); else the one the request came by, then the configured ones.
 fn credential_answer(
     v: &Voice,
     headers: &HeaderMap,
@@ -153,10 +172,7 @@ fn credential_answer(
     h: &crate::model::Handset,
     credential: &str,
 ) -> Response {
-    let urls = urls(
-        v,
-        wanted_url(want).or_else(|| reached_as(v, headers, https)),
-    );
+    let urls = urls(v, want.or_else(|| reached_as(v, headers, https)));
     // Voice over IDN's link (§V.14): each address's host at its UDP port (or as the door is
     // reached from outside there), the one it came by first, then the door's other outside
     // addresses; none where it isn't offered.
@@ -172,7 +188,7 @@ fn credential_answer(
         "handset": {"id": h.id, "name": h.name},
         "credential": credential,
         "urls": urls,
-        "cert_sha256": v.cfg.cert_sha256,
+        "cert_sha256": v.cert_sha256(),
         "link": link,
         "link_cert_sha256": offer.as_ref().map(|o| o.cert_sha256.clone()),
     });
@@ -234,6 +250,8 @@ async fn enrol(
                 );
                 credential_answer(v, headers, https, None, &h, &cred)
             }
+            // (Its own code: a sign-in over plain HTTP is a 403 too, and another matter.)
+            Err(e) if matches!(e.code, Code::CodeWrong | Code::Internal) => refusal_response(e),
             Err(e) => super::err(StatusCode::FORBIDDEN, e),
         }
     })
@@ -241,8 +259,8 @@ async fn enrol(
     .unwrap_or_else(failed)
 }
 
-async fn list(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    as_admin(v, headers, move |v, _, _| {
+async fn list(State(v): State<Voice>) -> Response {
+    answer_of(v, move |v| {
         Json(json!(v.hub.handset_list())).into_response()
     })
     .await
@@ -269,15 +287,13 @@ struct AddBody {
 /// code or credential.
 async fn add(
     State(v): State<Voice>,
+    Extension(Admin(who)): Extension<Admin>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     tls: Option<axum::Extension<OverTls>>,
     Json(b): Json<AddBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, headers, who| {
+    answer_of(v, move |v| {
         let credential = match b.issue.as_deref().unwrap_or("code") {
             "code" => false,
             "credential" => true,
@@ -287,13 +303,18 @@ async fn add(
             Ok(a) => a.unwrap_or_default(),
             Err(e) => return bad(e),
         };
-        let https = says_https(headers, peer.ip(), tls.is_some());
-        if credential && !safe_for_handsets(v, headers, peer.ip(), tls.is_some()) {
+        // (Before the handset is made.)
+        let url = match wanted_url(b.url) {
+            Ok(u) => u,
+            Err(e) => return bad(e),
+        };
+        let https = says_https(&headers, peer.ip(), tls.is_some());
+        if credential && !safe_for_handsets(v, &headers, peer.ip(), tls.is_some()) {
             return needs_https(v);
         }
         let h = match v.hub.handset_add_expiring(&b.name, b.expires_ms, at_expiry) {
             Ok(h) => h,
-            Err(e) => return bad(e),
+            Err(e) => return refusal_response(e),
         };
         v.hub.host.audit(
             &who.name,
@@ -306,14 +327,14 @@ async fn add(
         );
         if credential {
             match v.hub.handset_issue(&h.id) {
-                Ok((h, cred)) => credential_answer(v, headers, https, b.url, &h, &cred),
-                Err(e) => bad(e),
+                Ok((h, cred)) => credential_answer(v, &headers, https, url, &h, &cred),
+                Err(e) => refusal_response(e),
             }
         } else {
             let hours = v.hub.settings().code_hours as u64;
             match v.hub.handset_code(&h.id, Duration::from_secs(hours * 3600)) {
-                Ok((h, code)) => code_answer(v, headers, https, b.url, &h, &code),
-                Err(e) => bad(e),
+                Ok((h, code)) => code_answer(v, &headers, https, url, &h, &code),
+                Err(e) => refusal_response(e),
             }
         }
     })
@@ -324,6 +345,7 @@ async fn add(
 /// replaces the handset's credential).
 async fn new_code(
     State(v): State<Voice>,
+    Extension(Admin(who)): Extension<Admin>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     tls: Option<axum::Extension<OverTls>>,
@@ -331,10 +353,16 @@ async fn new_code(
     body: axum::body::Bytes,
 ) -> Response {
     let https = says_https(&headers, peer.ip(), tls.is_some());
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, headers, who| {
+    answer_of(v, move |v| {
+        // (A body is optional: `{"url"}`. Read before the old code stops working.)
+        let body: CodeBody = match body_of(&body) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        let url = match wanted_url(body.url) {
+            Ok(u) => u,
+            Err(e) => return bad(e),
+        };
         let hours = v.hub.settings().code_hours as u64;
         match v.hub.handset_code(&key, Duration::from_secs(hours * 3600)) {
             Ok((h, code)) => {
@@ -343,13 +371,9 @@ async fn new_code(
                     "voice.handset.code",
                     json!({"handset": h.id, "name": h.name}),
                 );
-                // (A body is optional: `{"url"}`.)
-                let url = serde_json::from_slice::<CodeBody>(&body)
-                    .unwrap_or_default()
-                    .url;
-                code_answer(v, headers, https, url, &h, &code)
+                code_answer(v, &headers, https, url, &h, &code)
             }
-            Err(e) => refused(e),
+            Err(e) => refusal_response(e),
         }
     })
     .await
@@ -359,30 +383,26 @@ async fn new_code(
 /// working and its sessions end.
 async fn new_credential(
     State(v): State<Voice>,
+    Extension(Admin(who)): Extension<Admin>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     tls: Option<axum::Extension<OverTls>>,
     Path(key): Path<String>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
     let https = says_https(&headers, peer.ip(), tls.is_some());
     if !safe_for_handsets(&v, &headers, peer.ip(), tls.is_some()) {
         return needs_https(&v);
     }
-    as_admin(v, headers, move |v, headers, who| {
-        match v.hub.handset_issue(&key) {
-            Ok((h, cred)) => {
-                v.hub.host.audit(
-                    &who.name,
-                    "voice.handset.credential",
-                    json!({"handset": h.id, "name": h.name}),
-                );
-                credential_answer(v, headers, https, None, &h, &cred)
-            }
-            Err(e) => refused(e),
+    answer_of(v, move |v| match v.hub.handset_issue(&key) {
+        Ok((h, cred)) => {
+            v.hub.host.audit(
+                &who.name,
+                "voice.handset.credential",
+                json!({"handset": h.id, "name": h.name}),
+            );
+            credential_answer(v, &headers, https, None, &h, &cred)
         }
+        Err(e) => refusal_response(e),
     })
     .await
 }
@@ -404,14 +424,11 @@ struct UpdateBody {
 /// `PUT /api/handsets/{handset} {name, expires_ms, at_expiry}`: each one given changed.
 async fn update(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(key): Path<String>,
     Json(b): Json<UpdateBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
+    answer_of(v, move |v| {
         let expires = match &b.expires_ms {
             None => None,
             Some(Value::Null) => Some(None),
@@ -447,7 +464,7 @@ async fn update(
                     );
                     h = n;
                 }
-                Err(e) => return refused(e),
+                Err(e) => return refusal_response(e),
             }
         }
         if expires.is_some() || at_expiry.is_some() {
@@ -463,7 +480,7 @@ async fn update(
                     );
                     h = n;
                 }
-                Err(e) => return refused(e),
+                Err(e) => return refusal_response(e),
             }
         }
         Json(h.public(crate::hub::now_ms())).into_response()
@@ -471,22 +488,23 @@ async fn update(
     .await
 }
 
-async fn revoke(State(v): State<Voice>, headers: HeaderMap, Path(key): Path<String>) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
-        match v.hub.handset_revoke(&key) {
-            Ok(h) => {
-                v.hub.host.audit(
-                    &who.name,
-                    "voice.handset.revoke",
-                    json!({"handset": h.id, "name": h.name}),
-                );
-                Json(h.public(crate::hub::now_ms())).into_response()
-            }
-            Err(e) => not_found(e),
+/// `POST /api/handsets/{handset}/revoke`. 404 for no such handset; 500 when it isn't kept,
+/// and the handset still signs in.
+async fn revoke(
+    State(v): State<Voice>,
+    Extension(Admin(who)): Extension<Admin>,
+    Path(key): Path<String>,
+) -> Response {
+    answer_of(v, move |v| match v.hub.handset_revoke(&key) {
+        Ok(h) => {
+            v.hub.host.audit(
+                &who.name,
+                "voice.handset.revoke",
+                json!({"handset": h.id, "name": h.name}),
+            );
+            Json(h.public(crate::hub::now_ms())).into_response()
         }
+        Err(e) => still_there(v, &who.name, "voice.handset.revoke_failed", &key, e),
     })
     .await
 }
@@ -495,24 +513,19 @@ async fn revoke(State(v): State<Voice>, headers: HeaderMap, Path(key): Path<Stri
 /// credential it had ([`crate::hub::Hub::handset_reinstate`]).
 async fn reinstate(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(key): Path<String>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
-        match v.hub.handset_reinstate(&key) {
-            Ok(h) => {
-                v.hub.host.audit(
-                    &who.name,
-                    "voice.handset.reinstate",
-                    json!({"handset": h.id, "name": h.name}),
-                );
-                Json(h.public(crate::hub::now_ms())).into_response()
-            }
-            Err(e) => refused(e),
+    answer_of(v, move |v| match v.hub.handset_reinstate(&key) {
+        Ok(h) => {
+            v.hub.host.audit(
+                &who.name,
+                "voice.handset.reinstate",
+                json!({"handset": h.id, "name": h.name}),
+            );
+            Json(h.public(crate::hub::now_ms())).into_response()
         }
+        Err(e) => refusal_response(e),
     })
     .await
 }
@@ -526,14 +539,11 @@ struct TalkBody {
 /// Its talk in one channel switched on or off ([`crate::hub::Hub::handset_talk`]).
 async fn talk(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(key): Path<String>,
     Json(b): Json<TalkBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
+    answer_of(v, move |v| {
         match v.hub.handset_talk(&key, b.channel, b.on) {
             Ok(h) => {
                 v.hub.host.audit(
@@ -543,29 +553,28 @@ async fn talk(
                 );
                 Json(h.public(crate::hub::now_ms())).into_response()
             }
-            Err(e) if e.starts_with("no handset") || e == "no such channel" => not_found(e),
-            Err(e) => bad(e),
+            Err(e) => refusal_response(e),
         }
     })
     .await
 }
 
-async fn remove(State(v): State<Voice>, headers: HeaderMap, Path(key): Path<String>) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
-        match v.hub.handset_remove(&key) {
-            Ok(h) => {
-                v.hub.host.audit(
-                    &who.name,
-                    "voice.handset.remove",
-                    json!({"handset": h.id, "name": h.name}),
-                );
-                Json(json!({})).into_response()
-            }
-            Err(e) => not_found(e),
+/// `DELETE /api/handsets/{handset}`: answered as [`revoke`].
+async fn remove(
+    State(v): State<Voice>,
+    Extension(Admin(who)): Extension<Admin>,
+    Path(key): Path<String>,
+) -> Response {
+    answer_of(v, move |v| match v.hub.handset_remove(&key) {
+        Ok(h) => {
+            v.hub.host.audit(
+                &who.name,
+                "voice.handset.remove",
+                json!({"handset": h.id, "name": h.name}),
+            );
+            Json(json!({})).into_response()
         }
+        Err(e) => still_there(v, &who.name, "voice.handset.remove_failed", &key, e),
     })
     .await
 }
@@ -575,32 +584,43 @@ struct DriverBody {
     /// The handset's id or name.
     handset: String,
     /// The driver, or `null` (off shift).
-    driver: Option<Driver>,
+    driver: Option<DriverGiven>,
+}
+
+/// A driver as given. (A field that isn't one of a driver's is refused by its name:
+/// `dispatch`, a person's, was passed over.)
+#[derive(Deserialize)]
+struct DriverGiven {
+    #[serde(flatten)]
+    who: Driver,
+    #[serde(flatten)]
+    _other: NoOther,
 }
 
 /// `POST /api/driver {handset, driver}`: the site's program puts a driver on a handset,
 /// or takes them off (`driver: null`). The body idn-voice.md §V.13.4 gives.
-async fn driver(State(v): State<Voice>, headers: HeaderMap, Json(b): Json<DriverBody>) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
+async fn driver(
+    State(v): State<Voice>,
+    Extension(Admin(who)): Extension<Admin>,
+    Json(b): Json<DriverBody>,
+) -> Response {
+    answer_of(v, move |v| {
         if v.hub.handset_find(&b.handset).is_none() {
             return not_found(format!("no handset {}", b.handset.trim()));
         }
-        match v.hub.assign_driver(&b.handset, b.driver, &who.name) {
+        match v
+            .hub
+            .assign_driver(&b.handset, b.driver.map(|d| d.who), &who.name)
+        {
             Ok(r) => Json(r).into_response(),
-            Err(e) => bad(e),
+            Err(e) => refusal_response(e),
         }
     })
     .await
 }
 
-async fn sos_list(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    as_admin(v, headers, move |v, _, _| {
-        Json(json!(v.hub.sos_list())).into_response()
-    })
-    .await
+async fn sos_list(State(v): State<Voice>) -> Response {
+    answer_of(v, move |v| Json(json!(v.hub.sos_list())).into_response()).await
 }
 
 /// (A field it doesn't know is refused, by its name: a mistyped `by` left unread
@@ -617,14 +637,11 @@ struct AckBody {
 /// 400 for a field it doesn't know, nothing acknowledged.
 async fn sos_ack(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(id): Path<u64>,
     body: axum::body::Bytes,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
+    answer_of(v, move |v| {
         let body: AckBody = match body_of(&body) {
             Ok(b) => b,
             Err(e) => return e,

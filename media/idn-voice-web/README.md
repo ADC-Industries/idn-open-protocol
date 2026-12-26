@@ -67,7 +67,13 @@ import { VoiceClient } from '@adc-industries/idn-voice-web';
 const voice = new VoiceClient({
   url: 'wss://app.example.com/voice/ws',
   // The application's own server hands the credential to the page; asked again at each reconnect.
-  signIn: { credential: () => fetch('/my-app/voice-credential').then((r) => r.text()) },
+  signIn: {
+    credential: async () => {
+      const r = await fetch('/my-app/voice-credential');
+      if (!r.ok) throw new Error(`the credential: HTTP ${r.status}`); // (an error page is no credential)
+      return r.text();
+    },
+  },
 });
 
 voice.on('state', (state, d) => show(`Voice: ${state}${d.why ? ` (${d.why})` : ''}`));
@@ -88,8 +94,11 @@ soundButton.onclick = () => voice.unlockAudio({ microphone: true });
 
 // Push to talk: the button down and up. No target: the session's default talk channel.
 talkButton.onpointerdown = () =>
-  voice.startTalk().catch((e) => show(e.code === 'mic-refused' ? 'Allow the microphone' : e.message));
-talkButton.onpointerup = () => voice.stopTalk();
+  voice.startTalk().catch((e) => {
+    if (e.code === 'released' || e.code === 'replaced') return; // let go early: no fault
+    show(e.code === 'mic-refused' ? 'Allow the microphone' : e.message);
+  });
+talkButton.onpointerup = talkButton.onpointercancel = () => voice.stopTalk();
 
 await voice.join(3);
 voice.setVolume(3, 0.8);
@@ -178,11 +187,26 @@ The library joins again the channels it had joined (with their passwords, kept i
 only) before anything else, and says so with a `rejoin` event (`{channels}`); then the
 commands still waiting go, then a talk still held starts again. A `bye` ends the client
 (`closed`), except "too far behind" (reconnect) and, with a credential function, an
-expired or replaced sign-in (reconnect with a fresh credential).
+expired or replaced sign-in (reconnect with a fresh credential). After a `closed` that the
+page didn't ask for, `connect()` may be called again.
+
+A credential function that rejects, or gives no text, makes the first `connect()` reject
+(`credential`). At a reconnect it is a failed try as any other: `reconnecting` says `why`, and
+it is asked again after the wait. Call `close()` when your server says for good that this
+person may not sign in.
+
+A command given while the link is down waits for it, for its hold at most (`holdCmdS` 30 s, a
+text `holdMessageS` 600 s, an SOS `holdSosS` 3600 s); its promise then rejects with `not-sent`
+and an `error` event says so, link or no link. Past `holdCmds` (100) waiting, the oldest goes
+the same way, an SOS only when no other is left. Joins, leaves and commands already sent
+don't count.
 
 Keep-alive: a `ping` every `hello.link.ping_s`; a ping unanswered for `link_connect_ms`
-(2 s at least) with nothing else from the server, or nothing at all for
-`idle_timeout_s`, is a dead link: closed and connected again.
+(2 s at least), with nothing else from the server, is a dead link: closed and connected
+again. While others are still heard it is given three times as long, no more (the way up may
+be dead alone), and a ping behind a burst of held sound the time that takes at 32 kbit/s.
+Nothing at all for `idle_timeout_s` is a dead link too. The values of `hello.link` are held
+within the server's own ranges.
 
 **After a sleep.** A phone with its screen off loses its connection without a word. When the
 page is seen or shown again, or the network is back (`visibilitychange`, `pageshow`,
@@ -241,14 +265,18 @@ no sound goes before it (what was said meanwhile is held, then sent). The frame 
 is the channel's `frame_ms`, and the one `talking` gives wins. It rejects with `code`:
 `mic-refused`, `no-mic`, `mic-busy`, `mic-failed`, `no-audio` (this client has no sound),
 `turned_off` (voice is switched off), `no-target`, `bad-target`, `busy` (half duplex: someone has the floor; `e.by`), `refused`
-(the server's `error`, or the `code` it came with), `ended`. `mic-failed`: the microphone could not start for a reason
+(the server's `error`, or the `code` it came with), `ended`, `released` (`stopTalk()` came
+before the talk started: not a fault, show nothing), `replaced` (by a newer `startTalk()`),
+`closed`. `mic-failed`: the microphone could not start for a reason
 the other codes don't name, most often a browser with no WebCodecs Opus encoder
 (`capabilities.talk` is false there); `e.cause` is the browser's error.
 
 `stopTalk()` ends it; what was recorded and not yet sent still goes first. If the link
 drops while the button is held, the microphone keeps recording (up to `holdMicS`, 30 s),
 and on the new session the talk starts again and the held sound goes at up to 4× real
-time.
+time. What was sent just before the drop and not confirmed goes again first (a `ping` goes
+every second while you talk; its `pong` confirms), so nothing said between the cut and its
+detection is lost; at worst about a second is heard twice.
 
 ## A dispatch line
 
@@ -314,15 +342,22 @@ markers):
 ```js
 import { RecordingTimeline, markersQuery, recordingsQuery } from '@adc-industries/idn-voice-web';
 
+// fetch() doesn't fail on an HTTP error by itself: without this an error's body is taken for
+// the answer, and the timeline can't say what went wrong.
+const ok = (r) => {
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r;
+};
+
 const tl = new RecordingTimeline({
   // GET BASE/api/recordings?since_ms&until_ms&limit&before_id, through the page's backend.
-  list: (q) => fetch(`/my-app/recordings?${recordingsQuery(q)}`).then((r) => r.json()),
+  list: (q) => fetch(`/my-app/recordings?${recordingsQuery(q)}`).then(ok).then((r) => r.json()),
   // GET BASE/api/recordings/{id}/sound: the Ogg Opus file.
-  sound: (entry, { signal }) => fetch(`/my-app/recordings/${entry.id}/sound`, { signal }).then((r) => r.arrayBuffer()),
+  sound: (entry, { signal }) => fetch(`/my-app/recordings/${entry.id}/sound`, { signal }).then(ok).then((r) => r.arrayBuffer()),
   // GET BASE/api/markers?since_ms&until_ms: SOS alerts, messages, notes; the page's own too.
-  markers: (q) => fetch(`/my-app/markers?${markersQuery(q)}`).then((r) => r.json()),
+  markers: (q) => fetch(`/my-app/markers?${markersQuery(q)}`).then(ok).then((r) => r.json()),
   // The page reports it to its listened-to log.
-  onListened: (entry, { ms }) => fetch(`/my-app/recordings/${entry.id}/listened`, { method: 'POST' }),
+  onListened: (entry, { ms }) => fetch(`/my-app/recordings/${entry.id}/listened`, { method: 'POST' }).then(ok),
   options: { mode: 'packed' },
 });
 
@@ -421,7 +456,7 @@ Settings (`options`; defaults in `TIMELINE_DEFAULTS`): `aheadMs` 30000, `keepDec
 `levelTargetDb` −20, `levelMaxGainDb` 12, `levelCeilingDb` −1, `levelGateDb` −50,
 `levelRelativeGateDb` −15, `followPollMs` 2000, `followLookBackMs` 660000,
 `followLookBackEveryMs` 10000, `liveEdgeMs` 1500, `positionEveryMs` 100,
-`listenedAfterMs` 1000, `previousGraceMs` 1000, `pageLimit` 500, `maxEntries` 50000,
+`listenedAfterMs` 1000, `previousGraceMs` 1000, `pageLimit` 500 (1000 at most), `maxEntries` 50000,
 `waveformPerS` 100, `reportEveryMs` 20, `stretchFrameMs` 20, `stretchSearchMs` 7,
 `unlockTimeoutMs` 3000, `mode` `real`, `speed` 1.
 
@@ -470,7 +505,10 @@ import { RecordingPlayer } from '@adc-industries/idn-voice-web';
 const rec = new RecordingPlayer({
   // One segment of one track ('mix' for the mix stream), through the page's backend.
   sound: (trackId, fromMs, toMs, { signal }) =>
-    fetch(`/my-app/sessions/42/tracks/${trackId}/segments/${fromMs}`, { signal }).then((r) => r.arrayBuffer()),
+    fetch(`/my-app/sessions/42/tracks/${trackId}/segments/${fromMs}`, { signal }).then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.arrayBuffer();
+    }),
   options: { aheadMs: 15000, maxDecodedMb: 256 },
 });
 

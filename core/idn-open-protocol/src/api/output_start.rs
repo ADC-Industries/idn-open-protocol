@@ -84,27 +84,100 @@ impl Output {
                 identify: cfg.identify,
             },
         )?);
-        let p = &publisher.0;
-        // The extension list as discovery shows it (§E.2.2), with the link only while it
-        // is listening (§E.11.2).
-        let ext_list = {
-            let l = crate::ext::announced_with(
-                p.secure
-                    .as_ref()
-                    .is_some_and(|s| s.passphrase_key().is_some()),
-                p.secure.as_ref().is_some_and(|s| s.site.is_some()),
-            );
-            let l = if cfg.identify {
-                format!("{l} {}", crate::ext::IDENTIFY)
-            } else {
-                l
-            };
-            if sender.link_on() {
-                format!("{l} {}", crate::link::TOKEN)
-            } else {
-                l
-            }
+        let shared = Arc::new(Shared {
+            captions: Mutex::new(None),
+            sent_planes: Mutex::new(None),
+            said_large: AtomicBool::new(false),
+            rested: AtomicU64::new(0),
+            slot: Mutex::new(None),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            submitted: AtomicU64::new(0),
+            replaced: AtomicU64::new(0),
+            repeated: AtomicU64::new(0),
+            size: Mutex::new((0, 0)),
+            layout: Mutex::new(None),
+            audio_timecode: Mutex::new(None),
+            clock: OutputClock::new(),
+            format: Mutex::new(LiveFormat {
+                alpha: cfg.alpha,
+                frame_rate: cfg.frame_rate,
+                interlaced: false,
+            }),
+        });
+        // Inputs of this process may take its frames as they are (local.rs); a routing
+        // source has none.
+        if !routing {
+            crate::local::register(&sender);
+        }
+        // From here on a failure drops `out`, which undoes everything.
+        let mut out = Output {
+            shared: shared.clone(),
+            worker: None,
+            first: Identity::new(publisher, full_name.clone(), &sender),
+            later: std::sync::OnceLock::new(),
+            sender: sender.clone(),
+            routing,
+            presence: Mutex::new(None),
+            changing: Mutex::new(()),
+            node_channels: std::sync::atomic::AtomicU32::new(0),
+            audio_labels: Mutex::new(cfg.audio_labels.clone()),
+            color: Mutex::new(
+                cfg.color_info
+                    .clone()
+                    .unwrap_or_else(|| crate::ext::ColorInfo::from_config(&cfg.color)),
+            ),
+            cfg: cfg.clone(),
         };
+        let mut presence = out.presence_on(publisher, &full_name, cfg.listed)?;
+        if cfg.listed {
+            presence.list();
+        }
+        *out.presence.lock_ok() = Some(presence);
+        out.worker = Some(
+            std::thread::Builder::new()
+                .name(format!("output {}", cfg.name))
+                .spawn(move || worker(shared, sender, cfg))?,
+        );
+        Ok(out)
+    }
+
+    /// Who it is now.
+    pub(super) fn identity(&self) -> &Identity {
+        self.later.get().unwrap_or(&self.first)
+    }
+
+    /// The extension list as discovery shows it (§E.2.2) on `p`, with the link only while
+    /// it is listening (§E.11.2).
+    fn extensions(&self, p: &PublisherInner) -> String {
+        let l = crate::ext::announced_with(
+            p.secure
+                .as_ref()
+                .is_some_and(|s| s.passphrase_key().is_some()),
+            p.secure.as_ref().is_some_and(|s| s.site.is_some()),
+        );
+        let l = if self.cfg.identify {
+            format!("{l} {}", crate::ext::IDENTIFY)
+        } else {
+            l
+        };
+        if self.sender.link_on() {
+            format!("{l} {}", crate::link::TOKEN)
+        } else {
+            l
+        }
+    }
+
+    /// How it is announced on `publisher` as `full_name`, not announced yet
+    /// ([`Presence::list`]); with `monitored`, its live status on the Discovery Server.
+    fn presence_on(
+        &self,
+        publisher: &Publisher,
+        full_name: &str,
+        monitored: bool,
+    ) -> io::Result<Presence> {
+        let (p, cfg, sender) = (&publisher.0, &self.cfg, &self.sender);
+        let ext_list = self.extensions(p);
         // Roles go to discovery with the list, not to connections (§E.2.2). A screen that
         // takes control says so, with its machine's key and its site (§E.25: IDN Remote
         // lists such screens, linked or of its site, without connecting).
@@ -129,80 +202,32 @@ impl Output {
             .chain(control)
             .collect::<Vec<_>>()
             .join(" ");
-        let published = Published {
-            name: full_name.clone(),
-            port: sender.port(),
-            groups: p.groups.clone(),
-            routing,
-            idn_ext: Some(announced),
-        };
-        let listed = cfg.listed.then(|| announce(publisher, &published));
-        let shared = Arc::new(Shared {
-            captions: Mutex::new(None),
-            slot: Mutex::new(None),
-            ready: Condvar::new(),
-            stop: AtomicBool::new(false),
-            submitted: AtomicU64::new(0),
-            replaced: AtomicU64::new(0),
-            repeated: AtomicU64::new(0),
-            size: Mutex::new((0, 0)),
-            layout: Mutex::new(None),
-            audio_timecode: Mutex::new(None),
-            clock: OutputClock::new(),
-            format: Mutex::new(LiveFormat {
-                alpha: cfg.alpha,
-                frame_rate: cfg.frame_rate,
-                interlaced: false,
-            }),
-        });
-        // Inputs of this process may take its frames as they are (local.rs); a routing
-        // source has none.
-        if !routing {
-            crate::local::register(&sender);
-        }
-        // From here on a failure drops `out`, which undoes everything.
-        let mut out = Output {
-            full_name: full_name.clone(),
-            shared: shared.clone(),
-            worker: None,
-            sender: sender.clone(),
+        let mut presence = Presence {
             publisher: publisher.clone(),
-            published,
-            listed: Mutex::new(listed),
+            published: Published {
+                name: full_name.to_owned(),
+                port: sender.port(),
+                groups: p.groups.clone(),
+                routing: self.routing,
+                idn_ext: Some(announced),
+            },
+            listed: None,
             advertiser: None,
-            status: None,
-            _node: p
-                .secure
-                .as_ref()
-                .filter(|_| !p.unlisted)
-                .and_then(|s| s.site.as_ref())
-                .and_then(|e| e.node_register("output", &full_name, Some(sender.port()))),
-            meter: None,
-            node_channels: std::sync::atomic::AtomicU32::new(0),
-            audio_labels: cfg.audio_labels.clone(),
-            color: Mutex::new(
-                cfg.color_info
-                    .clone()
-                    .unwrap_or_else(|| crate::ext::ColorInfo::from_config(&cfg.color)),
-            ),
+            status: Vec::new(),
         };
-        out.meter = out._node.as_ref().map(|r| r.meter());
         // (An output started unlisted has no monitoring advertisement.)
-        if let (Some(sv), true, true) = (p.server, p.monitoring, cfg.listed) {
+        if let (Some(sv), true, true) = (p.server, p.monitoring, monitored) {
             let a = crate::discovery::ds::Advertiser::source(
                 sv,
-                &full_name,
+                full_name,
                 sender.port(),
                 &p.groups,
                 crate::discovery::ds::IDN_SOURCE_PROPERTIES,
             );
-            let ci = cfg
-                .color_info
-                .clone()
-                .unwrap_or_else(|| crate::ext::ColorInfo::from_config(&cfg.color));
+            let ci = self.color_info();
             for (k, v) in [
                 ("sdk-version", crate::control::SDK_VERSION.to_owned()),
-                ("source-name", full_name.clone()),
+                ("source-name", full_name.to_owned()),
                 ("source-url", format!("{}:{}", p.host.addr, sender.port())),
                 ("video-present", "true".into()),
                 (
@@ -218,25 +243,124 @@ impl Output {
                 ("video-color-primaries", ci.primaries.clone()),
                 ("video-transfer-function", ci.transfer.clone()),
                 ("video-matrix-coefficients", ci.matrix.clone()),
-                ("x-idn-extensions", ext_list.clone()),
+                ("x-idn-extensions", ext_list),
             ] {
                 a.set(k, v);
             }
             let props = a.props.clone();
-            out.advertiser = Some(a);
-            let (shared, sender) = (shared.clone(), sender.clone());
-            out.status = Some(
+            presence.advertiser = Some(a);
+            let (shared, sender) = (self.shared.clone(), sender.clone());
+            presence.status.push(
                 std::thread::Builder::new()
                     .name(format!("status {}", cfg.name))
                     .spawn(move || report_status(&shared, &sender, &props))?,
             );
         }
-        out.worker = Some(
-            std::thread::Builder::new()
-                .name(format!("output {}", cfg.name))
-                .spawn(move || worker(shared, sender, cfg))?,
+        Ok(presence)
+    }
+
+    /// An output that refused every receiver so far, its publisher made with
+    /// [`SecureConfig::refusing`](crate::secure::SecureConfig::refusing), goes on with the
+    /// encryption, the machine's name and the announcements of `publisher`, made once its
+    /// encryption was there. Nothing that runs is interrupted: its port, its taps and its
+    /// pictures and sound stay as they are, and receivers are let in from now on.
+    /// Its [`name`](Output::name) may change (the IDN Node's name for the machine), and what
+    /// [`set_audio_origin`](Output::set_audio_origin) was told before is to be told again.
+    ///
+    /// An output that doesn't refuse (one that did this already too) stays as it is. Fails,
+    /// with the output as it was, for a `publisher` without encryption or that refuses too,
+    /// a name that can't be published, or a thread that can't be started.
+    pub fn take_site(&self, publisher: &Publisher) -> io::Result<()> {
+        let _one = self.changing.lock_ok();
+        let now = self
+            .presence
+            .lock_ok()
+            .as_ref()
+            .and_then(|p| p.publisher.0.secure.clone());
+        if now.is_none_or(|s| !s.is_refusing()) {
+            return Ok(());
+        }
+        let secure = publisher.0.secure.clone().filter(|s| !s.is_refusing());
+        let Some(secure) = secure else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the publisher has no encryption to give the output",
+            ));
+        };
+        let full_name = publisher.full_name(&self.cfg.name);
+        check_name(&self.cfg.name, &full_name)?;
+        let listed = self.listed();
+        let mut new = self.presence_on(publisher, &full_name, listed)?;
+        // Let in before it is announced: who finds it may connect at once.
+        self.sender.set_site(full_name.clone(), secure);
+        let _ = self
+            .later
+            .set(Identity::new(publisher, full_name, &self.sender));
+        // (Said as announced meanwhile: a program keeps what it reads there.)
+        new.listed = listed.then_some(None);
+        let old = self.presence.lock_ok().replace(new);
+        // Withdrawn first, without the lock: a goodbye for the same name must not follow
+        // its announcement.
+        let mut threads = Vec::new();
+        if let Some(mut old) = old {
+            old.unlist();
+            threads.append(&mut old.status);
+        }
+        if let Some(new) = self.presence.lock_ok().as_mut() {
+            new.status.append(&mut threads);
+            if listed {
+                new.list();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Identity {
+    fn new(publisher: &Publisher, full_name: String, sender: &Sender) -> Identity {
+        let p = &publisher.0;
+        let node = p
+            .secure
+            .as_ref()
+            .filter(|_| !p.unlisted)
+            .and_then(|s| s.site.as_ref())
+            .and_then(|e| e.node_register("output", &full_name, Some(sender.port())));
+        Identity {
+            meter: node.as_ref().map(|r| r.meter()),
+            full_name,
+            node,
+        }
+    }
+}
+
+impl Presence {
+    /// Announces it (mDNS or the listing, and the Discovery Server): its registration is
+    /// kept across server restarts (a server that is down is retried).
+    fn list(&mut self) {
+        let p = &self.publisher.0;
+        if let Some(r) = &p.responder {
+            r.add(self.published.clone());
+        } else if let Some(l) = &p.listing {
+            l.add(self.published.clone());
+        }
+        self.listed = Some(
+            p.server
+                .map(|sv| crate::discovery::ds::SourceRegistration::start(sv, &self.published)),
         );
-        Ok(out)
+    }
+
+    /// Takes it out of mDNS or the listing, and of the Discovery Server (its registration,
+    /// dropped, leaves it), if it is announced.
+    fn unlist(&mut self) {
+        if self.listed.take().is_none() {
+            return;
+        }
+        let (p, s) = (&self.publisher.0, &self.published);
+        if let Some(r) = &p.responder {
+            r.remove(&s.name, s.port);
+        } else if let Some(l) = &p.listing {
+            l.remove(&s.name, s.port);
+        }
     }
 }
 
@@ -245,7 +369,7 @@ impl Drop for Output {
         crate::local::unregister(self.sender.port());
         // Each step that takes over a second is logged: a host's exit that waits on an
         // output can then say which.
-        let name = self.full_name.clone();
+        let name = self.name().to_owned();
         let timed = |what: &str, f: &mut dyn FnMut()| {
             let t = Instant::now();
             f();
@@ -273,53 +397,18 @@ impl Drop for Output {
                 let _ = w.join();
             }
         });
-        let mut status = self.status.take();
+        let Some(mut presence) = self.presence.lock_ok().take() else {
+            return;
+        };
         timed("its status thread", &mut || {
-            if let Some(t) = status.take() {
+            for t in presence.status.drain(..) {
                 let _ = t.join();
             }
         });
-        let mut advertiser = self.advertiser.take();
         timed("its monitoring advertisement", &mut || {
-            drop(advertiser.take())
+            drop(presence.advertiser.take())
         });
-        let (publisher, full_name, port) = (
-            self.publisher.clone(),
-            self.full_name.clone(),
-            self.sender.port(),
-        );
-        let listed = self.listed.lock_ok().take();
-        timed("its announcement", &mut || {
-            if listed.is_some() {
-                withdraw(&publisher, &full_name, port);
-            }
-        });
-    }
-}
-
-/// Announces `published` (mDNS or the listing, and the Discovery Server): its
-/// registration, kept across server restarts (a server that is down is retried).
-fn announce(
-    publisher: &Publisher,
-    published: &Published,
-) -> Option<crate::discovery::ds::SourceRegistration> {
-    let p = &publisher.0;
-    if let Some(r) = &p.responder {
-        r.add(published.clone());
-    } else if let Some(l) = &p.listing {
-        l.add(published.clone());
-    }
-    p.server
-        .map(|sv| crate::discovery::ds::SourceRegistration::start(sv, published))
-}
-
-/// Takes it out of mDNS or the listing (its Discovery Server registration ends when it
-/// is dropped).
-fn withdraw(publisher: &Publisher, full_name: &str, port: u16) {
-    if let Some(r) = &publisher.0.responder {
-        r.remove(full_name, port);
-    } else if let Some(l) = &publisher.0.listing {
-        l.remove(full_name, port);
+        timed("its announcement", &mut || presence.unlist());
     }
 }
 
@@ -327,20 +416,19 @@ impl Output {
     /// Announces it (`true`) or takes it out of source lists (`false`); it keeps running
     /// either way, receivers already connected included. See [`OutputConfig::listed`].
     pub fn set_listed(&self, on: bool) {
-        let mut l = self.listed.lock_ok();
-        match (on, l.is_some()) {
-            (true, false) => *l = Some(announce(&self.publisher, &self.published)),
-            (false, true) => {
-                // (The registration, dropped, leaves the Discovery Server.)
-                *l = None;
-                withdraw(&self.publisher, &self.full_name, self.sender.port());
+        let _one = self.changing.lock_ok();
+        if let Some(p) = self.presence.lock_ok().as_mut() {
+            match (on, p.listed.is_some()) {
+                (true, false) => p.list(),
+                (false, true) => p.unlist(),
+                _ => {}
             }
-            _ => {}
         }
     }
 
     /// Whether it is announced ([`Output::set_listed`]).
     pub fn listed(&self) -> bool {
-        self.listed.lock_ok().is_some()
+        let p = self.presence.lock_ok();
+        p.as_ref().is_some_and(|p| p.listed.is_some())
     }
 }

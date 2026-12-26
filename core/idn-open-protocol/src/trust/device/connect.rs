@@ -141,7 +141,9 @@ impl Enrollment {
                     let nd = crate::random::secure_random::<32>();
                     // Signed with this device's key: the authority asks no operator about
                     // a key its sender doesn't hold (§E.10.4).
-                    let sig = self.key.sign(&proto::join_proof(&spki, &ca_spki, &c, &nd))?;
+                    let sig = self
+                        .key
+                        .sign(&proto::join_proof(&spki, &ca_spki, &c, &nd))?;
                     proto::send(
                         &mut s,
                         &format!(r#"<idn_nonce n="{}" sig="{}"/>"#, b64(&nd), b64(&sig)),
@@ -203,8 +205,9 @@ impl Enrollment {
                     let mut reply = Element::new("idn_code_confirm");
                     if let Some(d) = mine {
                         // With the proof that this device holds its key (§E.10.10).
-                        let sig =
-                            self.key.sign(&proto::join_proof(&spki, &ca_spki, &na, &side_nd))?;
+                        let sig = self
+                            .key
+                            .sign(&proto::join_proof(&spki, &ca_spki, &na, &side_nd))?;
                         reply = reply
                             .with_attr("confirm", &b64(&d))
                             .with_attr("sig", &b64(&sig));

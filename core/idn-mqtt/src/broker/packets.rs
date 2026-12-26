@@ -75,6 +75,12 @@ async fn read_packet_max(
     }
 }
 
+/// Whether the next packet in `buf`, whole, is a PUBACK (its length is one byte's: a longer
+/// one, with properties of its own, is taken alone).
+pub(super) fn puback_next(buf: &[u8]) -> bool {
+    matches!(buf, [0x40, len, rest @ ..] if *len < 0x80 && rest.len() >= *len as usize)
+}
+
 pub(super) async fn write_packet(
     wr: &mut (impl AsyncWrite + Unpin),
     v4: bool,

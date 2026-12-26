@@ -24,6 +24,7 @@
 
 pub mod archive;
 pub mod cache;
+mod copies;
 pub mod filekinds;
 pub mod index;
 pub mod links;

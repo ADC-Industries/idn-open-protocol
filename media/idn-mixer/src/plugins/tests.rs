@@ -18,6 +18,40 @@ fn a_removed_chains_stuck_mark_goes() {
     assert!(p.errors().is_empty());
 }
 
+/// The chains' latency is asked for each round while the plugins settle after a change and
+/// while a window is open, and once a second after that.
+#[test]
+fn latency_is_asked_for_less_often_once_settled() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    let start = Instant::now();
+    assert!(p.latency_due(start), "just made");
+    // Settled, and asked at `at`: due again a second later, not at the rounds between.
+    let at = start + LATENCY_SETTLES + Duration::from_secs(5);
+    *p.latency_asked.lock_ok() = at;
+    for ms in [250, 500, 750] {
+        assert!(!p.latency_due(at + Duration::from_millis(ms)), "{ms} ms");
+    }
+    assert!(p.latency_due(at + LATENCY_EVERY));
+    // A plugin's window open: each round.
+    p.windows.lock_ok().insert((1, 0));
+    assert!(p.latency_due(at + Duration::from_millis(250)));
+    p.heard()
+        .event(&json!({"event": "editor_closed", "chain": 1, "index": 0}));
+    assert!(!p.latency_due(at + Duration::from_millis(250)));
+    // A parameter moved in a plugin's own window: each round again for a while.
+    *p.moved.lock_ok() = start;
+    p.heard()
+        .event(&json!({"event": "param", "chain": 1, "index": 0, "param": 3, "value": 0.5}));
+    let now = Instant::now();
+    *p.latency_asked.lock_ok() = now;
+    assert!(p.latency_due(now + Duration::from_millis(250)));
+    // Asking counts as asked, with nothing built too.
+    assert!(!p.poll_latency());
+    assert!(*p.latency_asked.lock_ok() >= now);
+}
+
 fn insert(key: &str, state: &str, bypass: bool) -> Insert {
     Insert {
         key: key.into(),
@@ -488,4 +522,110 @@ fn looks_at_the_host_dont_wait_for_a_start() {
     let got = rx.recv_timeout(Duration::from_secs(5));
     drop(starting);
     assert_eq!(got, Ok((false, false)));
+}
+
+/// A plugin changed whose state isn't read is said, by its place, and one the settings
+/// didn't take is read again; what goes with its chain goes.
+#[test]
+fn a_state_not_read_is_said_and_kept_for_later() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    let ins = vec![insert("clap:/a#x", "new", false)];
+    p.built.lock_ok().insert(1, chain(ins));
+    p.dirty.lock_ok().extend([(1, 0), (1, 7), (9, 0)]);
+    let old: Vec<Value> = p
+        .changed_since("not now")
+        .iter()
+        .map(StateOld::json)
+        .collect();
+    let said = json!({"strip": "channel 1", "index": 0, "name": "clap:/a#x",
+        "key": "clap:/a#x", "error": "not now"});
+    assert_eq!(old, [said], "those built only");
+    assert_eq!(p.dirty.lock_ok().len(), 3, "still to be read");
+    // Read, but the settings didn't take it: as before, and marked.
+    p.dirty.lock_ok().clear();
+    let r = ReadState {
+        chain: 1,
+        index: 0,
+        key: "clap:/a#x".into(),
+        state: "new".into(),
+        before: "old".into(),
+    };
+    assert_eq!(p.not_stored(&[r], "busy").len(), 1);
+    assert!(p.built.lock_ok()[&1].inserts[0].state == "old");
+    assert!(p.dirty.lock_ok().contains(&(1, 0)));
+    // One that failed: with the strips' errors until it is read or its chain goes.
+    p.not_read((1, 0), "no room");
+    p.not_read((1, 0), "no room");
+    let errors = p.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["index"], 0);
+    assert!(errors[0]["error"].as_str().unwrap().contains("no room"));
+    assert!(p.load_errors().is_empty());
+    assert_eq!(
+        p.unread.lock_ok()[&(1, 0)].waits.current(),
+        Some(READ_AGAIN.0 * 2)
+    );
+    p.chain_gone(1);
+    assert!(p.errors().is_empty());
+}
+
+/// An export's look at the host: one lost since it began fails it, one before doesn't.
+#[test]
+fn a_host_lost_is_told_to_the_export() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    p.set_aside(1);
+    let wait = Duration::from_secs(30);
+    let export = p.patient(wait);
+    assert_eq!(*p.patience.lock_ok(), Some(wait));
+    export.check().unwrap();
+    p.set_aside(1);
+    assert!(export.check().unwrap_err().contains("plugin host stopped"));
+    drop(export);
+    assert_eq!(*p.patience.lock_ok(), None);
+}
+
+/// A chain whose plugins don't answer the desk is asked again ever more seldom, and is said
+/// after a few times; an answer, or its going, ends it. (Asked each round, it held up the
+/// desk's saves.)
+#[test]
+fn a_chain_that_does_not_answer_is_asked_seldom() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    assert!(p.ask_now(3));
+    p.answered(3, false);
+    assert!(!p.ask_now(3) && p.ask_now(4));
+    assert!(p.errors().is_empty(), "slow, so far");
+    p.answered(3, false);
+    p.answered(3, false);
+    assert_eq!(p.errors()[0]["strip"], strip_name(3));
+    assert!(p.load_errors().is_empty());
+    p.answered(3, true);
+    assert!(p.ask_now(3) && p.errors().is_empty());
+    p.answered(3, false);
+    p.chain_gone(3);
+    assert!(p.ask_now(3));
+}
+
+/// A host that couldn't be started is missed while a plugin is wanted (the watch then tries
+/// again), and not once none is, or the plugins were given up.
+#[test]
+fn a_host_that_could_not_be_started_is_missed() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    assert!(!p.host_missing(), "none wanted yet");
+    let mut s = Settings::new(2);
+    s.channels[0].inserts.push(insert("clap:/a#x", "", false));
+    let _ = p.apply(&s, false);
+    assert!(p.host_missing());
+    *p.given_up.lock_ok() = Some(1);
+    assert!(!p.host_missing());
+    *p.given_up.lock_ok() = None;
+    let _ = p.apply(&Settings::new(2), false);
+    assert!(!p.host_missing());
 }

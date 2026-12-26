@@ -32,11 +32,12 @@ fn wav(path: &Path, rate: u32, planes: &[Vec<f32>]) {
 
 /// The waveform data of a mono track's samples, as the desk writes it.
 fn peaks_file(path: &Path, rate: u32, samples: &[f32]) {
-    let mut b = Vec::new();
-    b.extend_from_slice(b"IDNPEAK1");
-    b.extend_from_slice(&rate.to_le_bytes());
-    b.extend_from_slice(&256u32.to_le_bytes());
-    b.extend_from_slice(&(samples.len() as u64).to_le_bytes());
+    let head = idn_dsp::peaks::Head {
+        rate,
+        per: 256,
+        frames: samples.len() as u64,
+    };
+    let mut b = head.bytes().to_vec();
     let mut p = idn_dsp::peaks::Pairs::new(256);
     p.push(samples, &mut b);
     if let Some((lo, hi)) = p.finish() {
@@ -115,6 +116,34 @@ fn decode(b: &[u8]) -> (ogg::Read, Vec<Vec<f32>>) {
 
 fn rms(x: &[f32]) -> f32 {
     (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+}
+
+/// The mix of tracks one of which holds samples that are no numbers (another program's
+/// float file): silence of that track there, the others as they are.
+#[test]
+fn a_broken_track_leaves_the_mix_the_others() {
+    let (base, s, id) = library("lib-play-broken", 48_000);
+    let dir = base
+        .join("library")
+        .join(crate::recording::FOLDER)
+        .join("Rec");
+    let mut bad = music(48_000, 48_000, 1.0);
+    bad[20_000..20_100].fill(f32::NAN);
+    bad[30_000] = f32::INFINITY;
+    wav(&dir.join("01 Vox.wav"), 48_000, &[bad]);
+    s.rescan();
+    let (sess, _) = s.play_session(&id).unwrap();
+    let mix = sess.sound(Pick::Mix, 0, 48_000, 2).unwrap();
+    let good = music(48_000, 48_000, 1.0);
+    for (i, g) in good.iter().enumerate() {
+        // (Both tracks: twice the sound left, none right. The second alone: once, and
+        // upside down.)
+        let broken = (20_000..20_100).contains(&i) || i == 30_000;
+        let want = if broken { [*g, -*g] } else { [2.0 * g, 0.0] };
+        for (m, w) in mix.iter().zip(want) {
+            assert!((m[i] - w).abs() < 1e-5, "{i}: {} for {w}", m[i]);
+        }
+    }
 }
 
 /// The lag (in samples, −8…8) at which `got` matches `src` from sample `from` best (silence
@@ -661,4 +690,38 @@ fn the_sound_of_odd_wavs() {
         let got = source::part(Bytes::File(path)).ok();
         assert_eq!(got.map(|p| (p.rate, p.data_at, p.frames)), want, "{name}");
     }
+}
+
+/// A token for a recording's playing past its end: refused, and one never given isn't one.
+#[test]
+fn a_token_past_its_end_plays_nothing() {
+    let (_base, s, id) = library("lib-play-ended", 48_000);
+    s.recording_play(&json!({"id": id}), "https://lib.example")
+        .unwrap();
+    let (token, ver) = {
+        let t = s.playback.tokens.lock_ok();
+        let (token, g) = t.iter().next().unwrap();
+        (token.clone(), g.session.ver.clone())
+    };
+    let get = |token: &str| {
+        let path = format!("/lib/{token}/{ver}/recording.json");
+        let r = idn_web::Request {
+            method: "GET".into(),
+            path: path.clone(),
+            query: String::new(),
+            headers: Default::default(),
+            body: Vec::new(),
+            peer: "10.0.0.8".parse().unwrap(),
+            tls: true,
+        };
+        s.playback.answer(&r, &path)
+    };
+    assert_eq!(get(&token).unwrap().status, "200 OK");
+    assert!(get("0123").is_none());
+    if let Some(g) = s.playback.tokens.lock_ok().get_mut(&token) {
+        g.until = idn_common::epoch::secs();
+    }
+    let r = get(&token).unwrap();
+    assert_eq!(r.status, "403 Forbidden");
+    assert!(String::from_utf8_lossy(&r.body).contains("the link has ended"));
 }

@@ -116,6 +116,7 @@ impl NodeCore {
             "primary",
             "position",
             "connector",
+            "adapter",
         ];
         let list = m
             .children_named("display")

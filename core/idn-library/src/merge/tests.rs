@@ -2,7 +2,6 @@ use super::*;
 use crate::META_DIR;
 use crate::index::Set;
 use crate::index::TRASH_DIR;
-use std::time::Duration;
 
 /// Every item's SHA-256 worked out now (not waiting for the background).
 fn hash_all(s: &LibraryServer) {
@@ -67,7 +66,7 @@ fn a_request_with_a_field_it_does_not_know_is_refused() {
     assert!(e.contains("\"ids\""), "{e}");
     for (kind, v) in [
         (kinds::DUPLICATES, json!({"prefer": "x"})),
-        (kinds::RESTORE, json!({"id": "a", "how": "new"})),
+        (kinds::RESTORE, json!({"id": "a", "mode": "new"})),
         (kinds::REPLACED, json!({"id": "a"})),
         (kinds::REPLACED_RESTORE, json!({"id": "a", "of": "b"})),
     ] {
@@ -799,4 +798,167 @@ fn a_set_entrys_item_follows_a_merge_and_an_unmerge() {
         (&json!("entries"), vec![e.clone()])
     );
     drop(s);
+}
+
+/// A copy to another disk given up as the library closes leaves nothing at its place, and
+/// the original as it was.
+#[test]
+fn a_copy_given_up_leaves_nothing() {
+    let base = idn_common::testing::TempDir::new("lib-copy-stop");
+    let (from, to) = (base.join("a.mp4"), base.join("b.mp4"));
+    std::fs::write(&from, b"some bytes").unwrap();
+    let e = copy_until(&from, &to, &AtomicBool::new(true)).unwrap_err();
+    assert!(e.to_string().contains(LIBRARY_CLOSING), "{e}");
+    assert!(from.exists() && !to.exists());
+    copy_until(&from, &to, &AtomicBool::new(false)).unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), b"some bytes");
+}
+
+/// A copy or a move never takes the place of a file that is there already, and what a program
+/// that stopped left part way goes at a look, once it is old.
+#[test]
+fn a_copy_takes_no_files_place_and_old_halves_go() {
+    let base = idn_common::testing::TempDir::new("lib-copy-place");
+    let (from, to) = (base.join("a.mp4"), base.join("b.mp4"));
+    std::fs::write(&from, b"new").unwrap();
+    std::fs::write(&to, b"there").unwrap();
+    let never = AtomicBool::new(false);
+    assert!(copy_until(&from, &to, &never).is_err());
+    assert!(move_file(&from, &to).is_err());
+    assert_eq!(std::fs::read(&to).unwrap(), b"there");
+    assert_eq!(std::fs::read_dir(&*base).unwrap().count(), 2);
+
+    let now = beside(&to);
+    let name = now.file_name().unwrap().to_str().unwrap();
+    assert!(!crate::filekinds::shown_name(name) && !left_copy(name));
+    assert!(left_copy(".idn-copy-1700000000-00ff.part"));
+    assert!(!left_copy("a.part") && !left_copy(".idn-copy-x-00ff.part"));
+    let old = base.join(".idn-copy-1700000000-00ff.part");
+    std::fs::write(&old, b"half").unwrap();
+    std::fs::write(&now, b"half").unwrap();
+    index::look(&base, &BTreeMap::new()).unwrap();
+    assert!(!old.exists() && now.exists());
+}
+
+/// What a copy that was cut short left in a folder goes at the next write there once it is
+/// old, by its name and by its last write; one still written to, a folder and anybody else's
+/// file stay. (Only a look at the library removed them, a week later.)
+#[test]
+fn old_halves_go_when_their_folder_is_written_to() {
+    let base = idn_common::testing::TempDir::new("lib-copy-left");
+    let now = idn_common::epoch::secs();
+    let hour = Duration::from_secs(3600);
+    let put = |name: &str| {
+        let p = base.join(name);
+        std::fs::write(&p, b"half").unwrap();
+        p
+    };
+    // (Begun two hours ago, and written to until now: a slow copy.)
+    let slow = put(&format!(".idn-copy-{}-00aa.part", now - 7200));
+    let fresh = put(&format!(".idn-copy-{now}-00bb.part"));
+    let other = put("clip.part");
+    let folder = base.join(format!(".idn-copy-{}-00cc.part", now - 7200));
+    std::fs::create_dir(&folder).unwrap();
+    clear_left(&base, hour);
+    assert!(slow.exists() && fresh.exists() && other.exists() && folder.exists());
+    // Nothing written to it for longer than that.
+    std::thread::sleep(Duration::from_millis(2100));
+    clear_left(&base, Duration::from_secs(1));
+    assert!(!slow.exists() && !fresh.exists());
+    assert!(other.exists() && folder.exists());
+}
+
+/// Runs `f` while the folder `dir` can't be changed; `false`: it can be all the same (run as
+/// root), nothing run.
+#[cfg(unix)]
+fn unchangeable(dir: &Path, f: impl FnOnce()) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |m: u32| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o500);
+    let probe = dir.join("probe");
+    let refused = std::fs::write(&probe, b"").is_err();
+    if refused {
+        f();
+    }
+    mode(0o700);
+    let _ = std::fs::remove_file(&probe);
+    refused
+}
+
+/// A recording whose folder can't be taken from its place stays whole there, with nothing in
+/// the trash, and a later delete works. (It was copied into the trash, and half of it removed.)
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cant_be_removed_stays_whole() {
+    let base = idn_common::testing::TempDir::new("lib-folder-stays");
+    let recs = base.join("Recordings");
+    let (from, to) = (recs.join("Take"), base.join("trash"));
+    std::fs::create_dir_all(&from).unwrap();
+    for f in ["01.wav", "session.json"] {
+        std::fs::write(from.join(f), b"{}").unwrap();
+    }
+    let whole = |d: &Path| d.join("01.wav").is_file() && d.join("session.json").is_file();
+    let never = AtomicBool::new(false);
+    let ran = unchangeable(&recs, || {
+        assert!(move_to_trash_dir(&from, &to, &never).is_err());
+        assert!(whole(&from) && !to.exists());
+        // The same after a copy to another disk: the copy goes again.
+        copy_dir(&from, &to, &never).unwrap();
+        assert!(remove_moved(&from, &to).is_err());
+        assert!(whole(&from) && !to.exists());
+    });
+    if !ran {
+        return;
+    }
+    move_to_trash_dir(&from, &to, &never).unwrap();
+    assert!(!from.exists() && whole(&to));
+}
+
+/// What can't be removed of a moved folder's original is out of sight, and goes at the next
+/// look that can remove it.
+#[cfg(unix)]
+#[test]
+fn what_is_left_of_a_moved_folder_goes_later() {
+    let base = idn_common::testing::TempDir::new("lib-folder-left");
+    let (from, to) = (base.join("Take"), base.join("moved"));
+    std::fs::create_dir_all(from.join("sub")).unwrap();
+    std::fs::write(from.join("sub/01.wav"), b"x").unwrap();
+    copy_dir(&from, &to, &AtomicBool::new(false)).unwrap();
+    let left = || {
+        std::fs::read_dir(&*base)
+            .unwrap()
+            .flatten()
+            .find(|e| left_copy(&e.file_name().to_string_lossy()))
+            .map(|e| e.path())
+    };
+    let ran = unchangeable(&from.join("sub"), || {
+        remove_moved(&from, &to).unwrap();
+        assert!(!from.exists() && to.join("sub/01.wav").is_file());
+        // (Back where its rights are given back.)
+        std::fs::rename(left().expect("what is left"), &from).unwrap();
+    });
+    if !ran {
+        return;
+    }
+    std::fs::rename(&from, leaving(&from)).unwrap();
+    assert!(left().is_some());
+    index::look(&base, &BTreeMap::new()).unwrap();
+    assert!(left().is_none() && to.exists());
+}
+
+/// A folder counts with all its files when it is copied into the trash.
+#[test]
+fn a_folder_too_big_for_the_trash_is_refused() {
+    let base = idn_common::testing::TempDir::new("lib-folder-room");
+    let from = base.join("Take");
+    std::fs::create_dir(&from).unwrap();
+    // (Its size said, not written: more than any disk has free.)
+    let f = std::fs::File::create(from.join("01.wav")).unwrap();
+    if f.set_len(1 << 43).is_err() {
+        return;
+    }
+    let e = room_in_trash(&from, &base.join("trash")).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{e}");
 }

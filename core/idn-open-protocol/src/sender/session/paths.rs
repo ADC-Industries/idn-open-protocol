@@ -81,64 +81,72 @@ pub(in crate::sender) fn open_quic(
     let a = c.open_media_stream(1, aid);
     // A driver thread hands messages to quinn (which runs on its own threads) and
     // watches for the connection ending.
-    let (tx, rx) = sync_channel::<QuicFrame>(8);
+    let (tx, rx) = QuicQueue::new();
+    let waiting = tx.waiting.clone();
     let failed: Arc<Mutex<Option<String>>> = Default::default();
     let stop = Arc::new(AtomicBool::new(false));
     let broken = Arc::new(AtomicBool::new(false));
     {
         let (failed, stop, broken) = (failed.clone(), stop.clone(), broken.clone());
-        std::thread::spawn(move || {
-            use std::sync::mpsc::RecvTimeoutError;
-            // After HX video was skipped, skip it until a keyframe (§7.1.4); likewise
-            // region updates until a whole picture (§E.15.3).
-            let mut need_key = false;
-            while !stop.load(Ordering::Relaxed) {
-                match rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(frame) => {
-                        let video: u64 = frame
-                            .msgs
-                            .iter()
-                            .filter(|m| m.0)
-                            .map(|m| m.1.len() as u64)
-                            .sum();
-                        let was = need_key;
-                        let key = frame.hx_key.or(frame.regions_whole);
-                        let send_video =
-                            video_goes(video, c.waiting(Kind::Pictures), key, &mut need_key);
-                        if video > 0 && !send_video {
-                            client.skipped.fetch_add(1, Ordering::Relaxed);
-                            // The session had counted it as the receiver's picture: the
-                            // next one is whole. An HX stream broken
-                            // here asks the shared encoder for a keyframe, once.
-                            if frame.regions_whole.is_some() {
-                                broken.store(true, Ordering::Relaxed);
-                            } else if frame.hx_key.is_some()
-                                && !was
-                                && let Some(slot) = client.slot.lock_ok().as_ref()
-                            {
-                                slot.keyframe.store(true, Ordering::Relaxed);
+        std::thread::Builder::new()
+            .name("idn-quic-out".into())
+            .spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError;
+                // After HX video was skipped, skip it until a keyframe (§7.1.4); likewise
+                // region updates until a whole picture (§E.15.3).
+                let mut need_key = false;
+                let mut alone = crate::sender::alone::SoundAlone::new();
+                while !stop.load(Ordering::Relaxed) {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(frame) => {
+                            waiting.taken(&frame);
+                            alone.frame(frame.msgs.iter().any(|m| m.0));
+                            let video: u64 = frame
+                                .msgs
+                                .iter()
+                                .filter(|m| m.0)
+                                .map(|m| m.1.len() as u64)
+                                .sum();
+                            let was = need_key;
+                            let key = frame.hx_key.or(frame.regions_whole);
+                            let send_video =
+                                video_goes(video, c.waiting(Kind::Pictures), key, &mut need_key);
+                            if video > 0 && !send_video {
+                                client.skipped.fetch_add(1, Ordering::Relaxed);
+                                // The session had counted it as the receiver's picture: the
+                                // next one is whole. An HX stream broken
+                                // here asks the shared encoder for a keyframe, once.
+                                if frame.regions_whole.is_some() {
+                                    broken.store(true, Ordering::Relaxed);
+                                } else if frame.hx_key.is_some()
+                                    && !was
+                                    && let Some(slot) = client.slot.lock_ok().as_ref()
+                                {
+                                    slot.keyframe.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            // (Each message's buffer handed on, not copied.)
+                            for (is_video, m) in frame.msgs {
+                                if is_video && !send_video {
+                                    continue;
+                                }
+                                if is_video || c.takes_sound(&m) {
+                                    c.send_message_owned(if is_video { v } else { a }, m);
+                                } else {
+                                    client.audio_dropped.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
-                        // (Each message's buffer handed on, not copied.)
-                        for (is_video, m) in frame.msgs {
-                            if is_video && !send_video {
-                                continue;
-                            }
-                            if is_video || c.takes_sound(&m) {
-                                c.send_message_owned(if is_video { v } else { a }, m);
-                            }
-                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
+                    if let Some(r) = c.closed() {
+                        *failed.lock_ok() = Some(r);
+                        return;
+                    }
                 }
-                if let Some(r) = c.closed() {
-                    *failed.lock_ok() = Some(r);
-                    return;
-                }
-            }
-            c.close();
-        });
+                c.close();
+            })?;
     }
     Ok(Path::Quic {
         tx,
@@ -370,96 +378,102 @@ pub(in crate::sender) fn start_multicast(
     sock.set_multicast_ttl_v4(1)?;
     let tx = Arc::new(FrameQueue::default());
     let rx = FrameRx(tx.clone());
-    std::thread::spawn(move || {
-        let mut seqs = [0u16; 3];
-        // Unencrypted messages' packets, reused from message to message.
-        let mut packets = udp::Packets::default();
-        while !stop.load(Ordering::Relaxed) {
-            if let Some(g) = &group {
-                g.tick();
-            }
-            let Some(f) = rx.0.recv_timeout(Duration::from_millis(200)) else {
-                continue;
-            };
-            // Send each group only while some receiver on multicast needs it.
-            let (high, low) = *demand.lock_ok();
-            if high + low == 0 {
-                continue;
-            }
-            let mut all: Vec<(usize, Vec<u8>)> = Vec::new();
-            // Multicast frames are not scrambled: bit 15 of `type` is clear (§6.4.2).
-            let audio_only = Wants {
-                audio: true,
-                new_format: true,
-                plain: true,
-                ..Default::default()
-            };
-            for (is_video, m) in media_frames_or_skip(
-                &f,
-                &Wants {
-                    video: high > 0,
-                    ..audio_only.clone()
-                },
-                quality,
-                &cache,
-                None,
-            ) {
-                all.push((if is_video { 0 } else { 2 }, m));
-            }
-            if low > 0 {
-                for (_, m) in media_frames_or_skip(
+    std::thread::Builder::new()
+        .name("idn-multicast-out".into())
+        .spawn(move || {
+            let mut seqs = [0u16; 3];
+            // Unencrypted messages' packets, reused from message to message.
+            let mut packets = udp::Packets::default();
+            let mut alone = crate::sender::alone::SoundAlone::new();
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(g) = &group {
+                    g.tick();
+                }
+                let Some(f) = rx.0.recv_timeout(Duration::from_millis(200)) else {
+                    continue;
+                };
+                // Send each group only while some receiver on multicast needs it.
+                let (high, low) = *demand.lock_ok();
+                if high + low == 0 {
+                    continue;
+                }
+                // (Pictures are encoded here: real-time only while the output has none.)
+                alone.frame(super::has_picture(&f));
+                let mut all: Vec<(usize, Vec<u8>)> = Vec::new();
+                // Multicast frames are not scrambled: bit 15 of `type` is clear (§6.4.2).
+                let audio_only = Wants {
+                    audio: true,
+                    new_format: true,
+                    plain: true,
+                    ..Default::default()
+                };
+                for (is_video, m) in media_frames_or_skip(
                     &f,
                     &Wants {
-                        video: true,
-                        new_format: true,
-                        low: true,
-                        plain: true,
-                        ..Default::default()
+                        video: high > 0,
+                        ..audio_only.clone()
                     },
                     quality,
                     &cache,
                     None,
                 ) {
-                    all.push((1, m));
+                    all.push((if is_video { 0 } else { 2 }, m));
                 }
-            }
-            // (Each stream that carried any of this frame.)
-            let mut carried = [false; 3];
-            for (i, m) in all {
-                let (to, id) = [hq, lq, am][i];
-                // In batches, as unicast's (a datagram a system call was about 800 calls
-                // a 1080p picture).
-                let ok = match &group {
-                    // Each data packet sent from its header and its slice of the message.
-                    None => packets
-                        .send_message(&sock, to, &m, id, &mut seqs[i])
-                        .map(|()| m.len()),
-                    // Signed, packetised a little smaller, then sealed (§E.17.3, §E.17.4):
-                    // sealing needs each packet whole.
-                    Some(g) => {
-                        let stream = i as u8;
-                        let m = g.sign_message(stream, &m);
-                        if g.test_drop(&m) {
-                            continue;
-                        }
-                        let size = udp::NDI_DATA_PACKET - crate::mcast::OVERHEAD;
-                        let sealed: Vec<Vec<u8>> = udp::packetize_sized(&m, id, &mut seqs[i], size)
-                            .iter()
-                            .map(|p| g.seal(stream, p))
-                            .collect();
-                        crate::transport::send_batch(&sock, to, &sealed).map(|()| m.len())
+                if low > 0 {
+                    for (_, m) in media_frames_or_skip(
+                        &f,
+                        &Wants {
+                            video: true,
+                            new_format: true,
+                            low: true,
+                            plain: true,
+                            ..Default::default()
+                        },
+                        quality,
+                        &cache,
+                        None,
+                    ) {
+                        all.push((1, m));
                     }
-                };
-                // Counted for the receivers on the stream as it went out (
-                // each had a message made for it alone, thrown away, and counted).
-                if let Ok(bytes) = ok {
-                    sent.message(i, bytes);
-                    carried[i] = true;
                 }
+                // (Each stream that carried any of this frame.)
+                let mut carried = [false; 3];
+                for (i, m) in all {
+                    let (to, id) = [hq, lq, am][i];
+                    // In batches, as unicast's (a datagram a system call was about 800 calls
+                    // a 1080p picture).
+                    let ok = match &group {
+                        // Each data packet sent from its header and its slice of the message.
+                        None => packets
+                            .send_message(&sock, to, &m, id, &mut seqs[i])
+                            .map(|()| m.len()),
+                        // Signed, packetised a little smaller, then sealed (§E.17.3, §E.17.4):
+                        // sealing needs each packet whole.
+                        Some(g) => {
+                            let stream = i as u8;
+                            let m = g.sign_message(stream, &m);
+                            if g.test_drop(&m) {
+                                continue;
+                            }
+                            let size = udp::NDI_DATA_PACKET - crate::mcast::OVERHEAD;
+                            let sealed: Vec<Vec<u8>> =
+                                udp::packetize_sized(&m, id, &mut seqs[i], size)
+                                    .iter()
+                                    .map(|p| g.seal(stream, p))
+                                    .collect();
+                            crate::transport::send_batch(&sock, to, &sealed).map(|()| m.len())
+                        }
+                    };
+                    // Counted for the receivers on the stream as it went out (
+                    // each had a message made for it alone, thrown away, and counted).
+                    if let Ok(bytes) = ok {
+                        sent.message(i, bytes);
+                        carried[i] = true;
+                    }
+                }
+                sent.frame(carried);
             }
-            sent.frame(carried);
-        }
-    });
+        })?;
     Ok((tx, offer))
 }
 

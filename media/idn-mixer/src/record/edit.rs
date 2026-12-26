@@ -628,7 +628,7 @@ impl Edit {
             }
         };
         let mut e = Edit {
-            history: History::load(dir, name, max),
+            history: History::load(dir, name, max).of_list(list.rev, dir, name),
             list,
             dir: dir.to_owned(),
             gesture: None,
@@ -736,6 +736,7 @@ impl Edit {
     /// they were, here and on the disk.
     fn keep(&mut self, work: EditList, mut history: History) -> Result<Delta, Refused> {
         work.save(&self.dir).map_err(Refused::io)?;
+        history.set_rev(work.rev);
         if let Err(e) = history.save(&self.dir, &work.edit) {
             // (The list's file before is the one its save kept beside it: given its name
             // again, which takes no room on the disk.)
@@ -785,7 +786,16 @@ impl Edit {
             return Err(Refused::Other(what.into()));
         }
         work.rev = self.list.rev + 1;
+        let was = history.position();
         let seen = self.keep(work, history)?;
+        // (Its oldest steps may have fallen off as it was saved: the places count from the
+        // ones left.)
+        let gone = was - self.history.position();
+        for t in &mut turns {
+            if let Turn::Forth { step, .. } = t {
+                *step = step.checked_sub(gone).unwrap_or(usize::MAX);
+            }
+        }
         let out = Outcome {
             ripples,
             ..Outcome::default()

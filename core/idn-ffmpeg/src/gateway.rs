@@ -465,18 +465,21 @@ impl Gateway {
                     });
                     groups.push(g.clone());
                     let (ff, g2) = (self.ff.clone(), g.clone());
-                    std::thread::Builder::new()
+                    let started = std::thread::Builder::new()
                         .name("idn-gateway-encode".into())
-                        .spawn(move || g2.encode_loop(ff))?;
+                        .spawn(move || g2.encode_loop(ff));
+                    if let Err(e) = started {
+                        // (Left there, later destinations joined an encode that never ran.)
+                        g.stop.store(true, Ordering::Relaxed);
+                        groups.retain(|x| !Arc::ptr_eq(x, &g));
+                        return Err(e);
+                    }
                     break g;
                 }
             }
         };
         drop(groups);
-        let g2 = group.clone();
-        std::thread::Builder::new()
-            .name("idn-gateway-write".into())
-            .spawn(move || d.write_loop(&g2))?;
+        start_writer(d, group)?;
         Ok(id)
     }
 
@@ -512,9 +515,7 @@ impl Gateway {
             ds.push(d.clone());
         }
         g.keyframe.store(true, Ordering::Relaxed);
-        std::thread::Builder::new()
-            .name("idn-gateway-write".into())
-            .spawn(move || d.write_loop(&g))?;
+        start_writer(d, g)?;
         Ok(id)
     }
 
@@ -570,6 +571,14 @@ impl Gateway {
     /// Recordings stopped whose files aren't finished yet.
     pub fn finishing(&self) -> usize {
         self.stopped.lock_ok().iter().filter(|d| !d.ended()).count()
+    }
+
+    /// The recordings stopped whose files aren't finished yet ([`finishing`](Self::finishing)
+    /// counts them): after a [`close`](Self::close), those it left.
+    pub fn unfinished(&self) -> Vec<DestinationStatus> {
+        let stopped = self.stopped.lock_ok();
+        let left = stopped.iter().filter(|d| !d.ended());
+        left.map(|d| d.status()).collect()
     }
 
     /// Encodes running: one per distinct settings (plus each own-encoder destination).
@@ -669,11 +678,22 @@ impl Gateway {
     /// Stops every destination and waits (at most `timeout`) for each to finish: queued
     /// packets written, recordings closed with their trailer. Dropping the gateway does
     /// the same with a 3 s wait. After it, [`status`](Self::status) has the recordings whose
-    /// files couldn't be finished, and [`finishing`](Self::finishing) says how many still
-    /// weren't.
+    /// files couldn't be finished, and [`unfinished`](Self::unfinished) those whose files
+    /// still weren't.
     pub fn close(&self, timeout: Duration) {
         close_groups(&self.groups, &self.stopped, timeout);
     }
+}
+
+/// Starts the thread that writes for `d`, a destination of `g`; when it can't be, `d` is
+/// taken out again. (It stayed, never ended, and each later close waited for it.)
+fn start_writer(d: Arc<Dest>, g: Arc<Group>) -> io::Result<()> {
+    let (d2, g2) = (d.clone(), g.clone());
+    std::thread::Builder::new()
+        .name("idn-gateway-write".into())
+        .spawn(move || d2.write_loop(&g2))
+        .map(|_| ())
+        .inspect_err(|_| g.dests.lock_ok().retain(|x| x.id != d.id))
 }
 
 /// Tells a destination taken out of its group to stop; a recording still being written is

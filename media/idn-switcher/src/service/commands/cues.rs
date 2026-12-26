@@ -11,7 +11,7 @@ fn cue_from(
     cues: &[(Option<usize>, crate::show::Cue)],
 ) -> Result<crate::show::Cue, String> {
     let all: Vec<_> = cues.iter().map(|c| c.1.clone()).collect();
-    super::super::shows::whole_cue(&mut v, own, &all);
+    super::super::shows::whole_cue(&mut v, own, &all)?;
     crate::show::Cue::from_json(&v).map_err(|e| hide_in_text(&e, &v))
 }
 
@@ -96,7 +96,7 @@ impl Service {
         let mut r = self.show.lock_ok();
         // (Read from the state and sent back: its addresses whole again.)
         let mut given = v["show"].clone();
-        Self::whole_show(&mut given, &r.show);
+        Self::whole_show(&mut given, &r.show)?;
         let show = crate::show::Show::from_json(&given).map_err(|e| hide_in_text(&e, &given))?;
         // (`if_version`: only over the show it was read from.)
         Self::check_show_version(&mut r, v)?;
@@ -184,6 +184,7 @@ impl Service {
             (show, Vec::new())
         } else {
             let saved = self.saved_shows();
+            self.store.known(SHOWS_FILE)?;
             let v = saved.get(&name).ok_or(format!("no show {name:?}"))?;
             crate::show::Show::from_saved_or_err(v).map_err(|(e, _)| e)?
         };
@@ -212,6 +213,7 @@ impl Service {
         // lost.)
         let mut r = self.show.lock_ok();
         let mut saved = self.saved_shows();
+        self.store.known(SHOWS_FILE)?;
         if c.name == "show_delete" {
             saved.remove(&name).ok_or(format!("no show {name:?}"))?;
             return done(self.store.write(SHOWS_FILE, &Value::Object(saved)));
@@ -251,10 +253,24 @@ impl Service {
 
     /// The Planning Center token forgotten.
     pub(super) fn cmd_pco_logout(&self, _c: &Call<'_>) -> Result<Value, String> {
+        use idn_common::fsutil::{remove_set_asides, set_aside_copies};
         // The token gone from the disk: the file, and any copy of it set aside as
-        // damaged.
-        let _ = self.store.remove(PCO_FILE);
-        idn_common::fsutil::remove_set_asides(&self.store.path(PCO_FILE));
+        // damaged. (Both tried before either's failure is answered: it was answered as done
+        // with the token still there.)
+        let gone = self.store.remove(PCO_FILE);
+        let path = self.store.path(PCO_FILE);
+        remove_set_asides(&path);
+        if let Err(e) = gone
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("forgetting the token: removing {PCO_FILE}: {e}"));
+        }
+        if let Some(copy) = set_aside_copies(&path).first() {
+            let name = copy.file_name().unwrap_or_default().to_string_lossy();
+            return Err(format!(
+                "forgetting the token: its copy {name} couldn't be removed"
+            ));
+        }
         Ok(json!({}))
     }
 

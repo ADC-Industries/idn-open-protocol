@@ -334,8 +334,7 @@ impl TxFlows {
             to: group,
             channels,
             bytes,
-            // Fixed at 32 (§6.6).
-            fpp: 32,
+            fpp: crate::flows::FLOW_FPP,
             receiver: String::new(),
             receiver_flow: String::new(),
             multicast: true,
@@ -533,6 +532,66 @@ mod tests {
         s.channels = vec![1, 0, 0, 1];
         let (r, e) = t.answer(&setup_request(2, &s), 4, 48_000);
         assert_eq!((code(r), e), (Some(result::BAD_CHANNEL_OR_FPP), None));
+    }
+
+    /// A flow is changed or stopped only by its own receiver, or by this machine; to
+    /// anyone else there is no such flow.
+    #[test]
+    fn a_stranger_changes_no_flow() {
+        let ip = |last| Some(Ipv4Addr::new(10, 0, 0, last));
+        let code = |r: Option<Vec<u8>>| u16_at(&r.unwrap(), 8);
+        let mut t = TxFlows::new();
+        let set_up = |t: &mut TxFlows| -> Handle {
+            let (r, _) = t.answer_from(&setup_request(1, &setup()), ip(7), 4, 48_000);
+            r.unwrap()[10..16].try_into().unwrap()
+        };
+        let handle = set_up(&mut t);
+        let before = t.clone();
+        let change = change_request(2, handle, &[3]);
+        let stop = stop_request(3, handle);
+        for req in [&change, &stop] {
+            let (r, e) = t.answer_from(req, ip(8), 4, 48_000);
+            assert_eq!((code(r), e), (Some(result::NOT_FOUND), None));
+            assert_eq!(t, before);
+        }
+        let (r, e) = t.answer_from(&change, ip(7), 4, 48_000);
+        assert_eq!(
+            (code(r), e),
+            (Some(result::OK), Some(FlowEvent::Changed(0)))
+        );
+        assert_eq!(t.flows[0].as_ref().unwrap().channels, [3]);
+        let (r, e) = t.answer_from(&stop, ip(7), 4, 48_000);
+        assert_eq!(
+            (code(r), e),
+            (Some(result::OK), Some(FlowEvent::Stopped(0)))
+        );
+        assert_eq!(t.flows[0], None);
+        // This machine may stop it too.
+        let handle = set_up(&mut t);
+        let here = Some(Ipv4Addr::LOCALHOST);
+        let (r, _) = t.answer_from(&stop_request(4, handle), here, 4, 48_000);
+        assert_eq!(code(r), Some(result::OK));
+        assert_eq!(t.flows[0], None);
+    }
+
+    /// An expired flow's number is freed, unless another flow has it since; a multicast
+    /// flow doesn't expire.
+    #[test]
+    fn an_expired_flow_frees_its_number() {
+        let to = |port| std::net::SocketAddr::from((Ipv4Addr::new(10, 0, 0, 7), port));
+        let mut t = TxFlows::new();
+        t.answer(&setup_request(1, &setup()), 4, 48_000);
+        // Set up again meanwhile to another port: that flow is kept.
+        assert!(!t.expired(1, to(14_402)));
+        assert!(t.flows[0].is_some());
+        assert!(t.expired(1, to(14_400)));
+        assert!(t.flows[0].is_none());
+        assert!(!t.expired(1, to(14_400)));
+        assert!(!t.expired(0, to(14_400)) && !t.expired(33, to(14_400)));
+        let group = (Ipv4Addr::new(239, 255, 1, 2), 4321);
+        t.create_multicast(2, None, vec![1], group, 3).unwrap();
+        assert!(!t.expired(2, std::net::SocketAddr::from(group)));
+        assert!(t.flows[1].is_some());
     }
 
     #[test]

@@ -44,19 +44,28 @@ use events::*;
 mod handle;
 mod services;
 mod startup;
-pub use handle::{Handle, PARTS_MOST, STORE_ANSWER_MOST, STORE_CLOSE_MOST};
+pub use handle::{EventsReader, Handle, PARTS_MOST, STORE_ANSWER_MOST, STORE_CLOSE_MOST};
 use services::*;
-pub use startup::start;
 #[cfg(test)]
 use startup::*;
-pub(crate) use startup::{CommandLineFollow, follow_password, open_authority, take_password_note};
+pub(crate) use startup::{
+    CommandLineFollow, follow_password, look_at_marks, not_followed, open_authority,
+    take_password_note,
+};
+pub use startup::{start, start_existing};
 
 /// How a program starts the Site Manager ([`start`]).
 #[derive(Clone)]
 pub struct Config {
     /// Its folder: the site's keys, users, templates, audit, saved routes (§N.11).
     pub dir: PathBuf,
-    /// The keys' passphrase, when they are kept encrypted.
+    /// The site's passphrase: any machine that knows it joins by itself, with no window, code
+    /// or person asked. `None` (as most sites want it): a machine needs a code, a token or
+    /// approval. It does not encrypt the site's keys, which only the folder's permissions
+    /// protect, with or without it. At least 8 characters
+    /// (`idn_open_protocol::secure::MIN_PASSPHRASE`; a shorter one fails the start): someone
+    /// listening on the network can try words against it at their leisure. Once a machine is
+    /// removed from the site it lets nobody in until it is changed.
     pub passphrase: Option<String>,
     /// The discovery server's port (`idn_open_protocol::discovery::ds::DEFAULT_PORT`).
     pub discovery_port: u16,
@@ -92,9 +101,14 @@ pub struct Config {
     /// feeds). `None`: the link server's own ([`crate::link::server::Config::node`]), else
     /// as this program's environment says.
     pub node: Option<String>,
-    /// IDN Voice (§SM.12): one per Site Manager, its HTTPS on `IDN_VOICE_HTTPS` (29203;
-    /// `off`: none) and at `/voice` on the link component's HTTP port when that runs.
+    /// IDN Voice (§SM.12): one per Site Manager, its HTTPS on
+    /// [`voice_https`](Self::voice_https) and at `/voice` on the link component's HTTP port
+    /// when that runs.
     pub voice: bool,
+    /// Voice's HTTPS address: `Some(None)` none, `Some(Some(a))` that one (its port 0: a free
+    /// one, [`Handle::voice_port`] says which). `None`: `IDN_VOICE_HTTPS`, else the API's port
+    /// + 1 on every address (29203 beside the default 29202, and without the API).
+    pub voice_https: Option<Option<std::net::SocketAddr>>,
     /// Text messages in it: `None` as `voice`. `Some(true)` with `voice` off: Voice runs with
     /// messages alone. Neither on: it doesn't run ([`voice_options`](Self::voice_options)).
     pub messaging: Option<bool>,
@@ -102,7 +116,7 @@ pub struct Config {
     /// own; one for the whole process, set before anything here looks for a program (Voice
     /// looks for `idn-codec` once, as it starts). The same folder as a Node in the process
     /// has (`idn_node::host::Config::programs_dir`), whichever starts first: another one
-    /// than is set already fails the start. `None`: as it is.
+    /// than is set already, or one that isn't there, fails the start. `None`: as it is.
     pub programs_dir: Option<PathBuf>,
     /// The name its log lines start with (`[name] …`), to tell several Site Managers in one
     /// process apart; its link component's lines too, in place of that one's own
@@ -131,6 +145,7 @@ impl std::fmt::Debug for Config {
             host,
             node,
             voice,
+            voice_https,
             messaging,
             programs_dir,
             log_name,
@@ -148,6 +163,7 @@ impl std::fmt::Debug for Config {
             .field("host", host)
             .field("node", node)
             .field("voice", voice)
+            .field("voice_https", voice_https)
             .field("messaging", messaging)
             .field("programs_dir", programs_dir)
             .field("log_name", log_name)
@@ -157,6 +173,32 @@ impl std::fmt::Debug for Config {
 }
 
 impl Config {
+    /// A Site Manager in folder `dir` with nothing more asked for: the discovery server on
+    /// its default port and the site announced on mDNS; no API on the network, no link
+    /// component, no Voice, no password set, the machine's certificate left to its Node. Give
+    /// what a program wants over it (`Config { api_port: Some(PANEL_PORT), ..Config::new(dir) }`):
+    /// a field added later then needs no change there.
+    pub fn new(dir: impl Into<PathBuf>) -> Config {
+        Config {
+            dir: dir.into(),
+            passphrase: None,
+            discovery_port: idn_open_protocol::discovery::ds::DEFAULT_PORT,
+            api_port: None,
+            announce: true,
+            open_new_site: None,
+            password: None,
+            restored: false,
+            host: None,
+            node: None,
+            voice: false,
+            voice_https: None,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
+            link: None,
+        }
+    }
+
     /// What Voice is started with: each option sets the site's switch (`voice_on`,
     /// `messaging_on`) only where it differs from the last start's, so a switch changed
     /// while Voice ran stays as it is over a restart.
@@ -189,14 +231,31 @@ pub struct LinkComponent {
     /// Its HTTP address (`/healthz`, `/idn/link`, `/api/…`, `/mqtt`, `/voice`):
     /// `IDN_HTTP`, 0.0.0.0:8080 by default; what a tunnel points at.
     pub http: std::net::SocketAddr,
-    /// The application's API key for `/api/…` (`Authorization: Bearer …`).
+    /// The application's API key for `/api/…` (`Authorization: Bearer …`). A blank one is
+    /// refused ([`Handle::link_error`]).
     pub api_key: String,
     /// The rest: QUIC, the addresses tokens give machines, STUN, port mapping, the
     /// broker's TCP port when the Site Manager has no API to keep it, commands over MQTT.
     /// Its `data_dir` is the Site Manager's ([`Config::dir`]), whatever it says here; its
     /// site authority, store, users, event log and update manager are the Site
-    /// Manager's too.
+    /// Manager's too. What it says as `node` counts only where [`Config::node`] says
+    /// nothing, its `listen.discovery` is this Site Manager's discovery server, and an
+    /// `endpoint` (a Site Manager that is an application's own endpoint) runs on its own
+    /// only: [`start`] refuses one given here.
     pub server: crate::link::server::Config,
+}
+
+impl LinkComponent {
+    /// The link component on HTTP address `http`, with the application's `api_key`, and
+    /// `server` as it is by default: no QUIC, no address tokens could give machines (its
+    /// `listen.public_urls` and `door`).
+    pub fn new(http: std::net::SocketAddr, api_key: impl Into<String>) -> LinkComponent {
+        LinkComponent {
+            http,
+            api_key: api_key.into(),
+            server: crate::link::server::Config::default(),
+        }
+    }
 }
 
 impl std::fmt::Debug for LinkComponent {

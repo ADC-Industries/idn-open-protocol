@@ -39,6 +39,17 @@ use tokio::sync::mpsc;
 /// or body it needs later is copied into it).
 pub type ClipFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
 
+/// What a [`ClipStore`] says is at a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipSize {
+    /// The store can't say.
+    Unknown,
+    /// No object.
+    Missing,
+    /// An object of so many bytes.
+    Bytes(u64),
+}
+
 /// A bucket recordings are kept in (an S3-compatible service), as the host program gives
 /// it. Each call is one request; Voice tries again itself (after a back-off) and bounds
 /// each call's time ([`ClipSettings::timeout`]). Its errors are shown in the health and
@@ -53,6 +64,21 @@ pub trait ClipStore: Send + Sync + 'static {
     fn get(&self, key: &str) -> ClipFuture<'_, Option<Vec<u8>>>;
     /// Whether there is an object at `key` (asked, not fetched).
     fn has(&self, key: &str) -> ClipFuture<'_, bool>;
+    /// What is at `key` (asked, not fetched). Asked after each [`put`](Self::put), before the
+    /// recording's own file, by then its only other copy, is removed. A store that doesn't
+    /// have this is believed.
+    fn size(&self, key: &str) -> ClipFuture<'_, ClipSize> {
+        let _ = key;
+        Box::pin(async { Ok(ClipSize::Unknown) })
+    }
+    /// Up to `len` bytes of the object at `key` from `start`, read back from the store (empty
+    /// when there is none); `None`: not without reading all of it. Asked for the object's
+    /// last bytes after [`size`](Self::size), before the recording's own file is removed. A
+    /// store that doesn't have this is believed.
+    fn piece(&self, key: &str, start: u64, len: u64) -> ClipFuture<'_, Option<Vec<u8>>> {
+        let _ = (key, start, len);
+        Box::pin(async { Ok(None) })
+    }
     /// Removes the object at `key`; one already gone is no error.
     fn delete(&self, key: &str) -> ClipFuture<'_, ()>;
 }
@@ -189,6 +215,29 @@ impl ClipStore for MemoryClips {
         Box::pin(async move {
             self.reached()?;
             Ok(self.objects.lock_ok().contains_key(&key))
+        })
+    }
+
+    fn size(&self, key: &str) -> ClipFuture<'_, ClipSize> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            self.reached()?;
+            let objects = self.objects.lock_ok();
+            Ok(objects
+                .get(&key)
+                .map_or(ClipSize::Missing, |o| ClipSize::Bytes(o.0.len() as u64)))
+        })
+    }
+
+    fn piece(&self, key: &str, start: u64, len: u64) -> ClipFuture<'_, Option<Vec<u8>>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            self.reached()?;
+            let objects = self.objects.lock_ok();
+            let all = objects.get(&key).map_or(&[][..], |o| o.0.as_slice());
+            let from = all.len().min(start as usize);
+            let to = all.len().min(from.saturating_add(len as usize));
+            Ok(Some(all[from..to].to_vec()))
         })
     }
 
@@ -412,6 +461,8 @@ struct Shared {
     last_error: Mutex<Option<String>>,
     /// A nudge the queue had no room for: the marks are read again.
     missed: AtomicBool,
+    /// The recordings whose object was read back short (said; [`SHORT_SAID`] at most).
+    short: Mutex<BTreeSet<u64>>,
 }
 
 impl Shared {
@@ -439,6 +490,7 @@ impl Shared {
             delete_waiting: AtomicU64::new(0),
             last_error: Mutex::new(None),
             missed: AtomicBool::new(false),
+            short: Mutex::default(),
         }
     }
 
@@ -559,8 +611,42 @@ impl Clips {
     }
 }
 
-/// Recording `id`'s object `at`, read where it was put ([`Clips::fetch`]); found in the store
-/// in use with no place noted, that place is noted.
+/// Recordings with a short object noted as said, at most: past it, others are not said.
+const SHORT_SAID: usize = 1000;
+
+/// An error when `file`, recording `id`'s object `at` as `from` gave it, is empty or shorter
+/// than its entry says; said in the log once a recording. (A store that kept its size and
+/// none of its content was answered as a sound of no bytes.)
+async fn whole(sh: &Arc<Shared>, id: u64, at: &ClipAt, from: &str, file: &[u8]) -> io::Result<()> {
+    let key = at.key.clone();
+    // (The entry not read now: only an empty one is told.)
+    let bytes = with_hub(sh, move |h| h.store.transmission(id))
+        .await
+        .and_then(Result::ok)
+        .flatten()
+        .filter(|t| t.object.as_ref() == Some(&key))
+        .and_then(|t| t.object_bytes);
+    if !file.is_empty() && bytes.is_none_or(|n| file.len() as u64 >= n) {
+        sh.short.lock_ok().remove(&id);
+        return Ok(());
+    }
+    let why = match bytes {
+        Some(n) => format!("{from} gave {} of its sound's {n} bytes", file.len()),
+        None => format!("{from} gave none of its sound"),
+    };
+    let first = {
+        let mut said = sh.short.lock_ok();
+        said.len() < SHORT_SAID && said.insert(id)
+    };
+    if first {
+        sh.log(&format!("recording {id}: {why}"));
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidData, why))
+}
+
+/// Recording `id`'s object `at`, read where it was put ([`Clips::fetch`]), an error when that
+/// isn't all of it ([`whole`]); found in the store in use with no place noted, that place is
+/// noted.
 async fn read(sh: Arc<Shared>, id: u64, at: ClipAt) -> io::Result<Vec<u8>> {
     let store = sh.store_of(&at)?;
     let from = at.place.as_ref().or(sh.place.as_ref());
@@ -568,6 +654,7 @@ async fn read(sh: Arc<Shared>, id: u64, at: ClipAt) -> io::Result<Vec<u8>> {
     let got = bounded(sh.settings.timeout, store.get(&at.key)).await;
     match got {
         Ok(Some(file)) => {
+            whole(&sh, id, &at, &from, &file).await?;
             if at.place.is_none()
                 && let Some(place) = sh.place.clone()
             {
@@ -693,6 +780,9 @@ enum Done {
     Nothing(u64),
     /// Not sent now (the bucket, the store): tried again after the back-off.
     Later(u64, String),
+    /// Its file can't be read now, or isn't there while the recordings' folder shows no
+    /// other either (a disk that is away): tried again after a wait of its own.
+    Unread(u64, String),
     /// Can't be made into a clip: left on disk as it is (said), tried again at the next
     /// start.
     Held(u64, String),
@@ -702,8 +792,9 @@ enum Done {
     /// To remove, but where it was put was never noted, and it isn't in the store in use, or
     /// that refuses to say (why): its mark stays, for a start with the store it was made in.
     DeleteElsewhere(ClipAt, String),
-    /// The store's marks: recordings to send, objects to remove.
-    Marks(Vec<u64>, Vec<ClipAt>),
+    /// The store's marks: recordings to send, objects to remove; and why some couldn't be
+    /// read (read again after the back-off).
+    Marks(Vec<u64>, Vec<ClipAt>, Option<String>),
 }
 
 /// The recordings waiting to be sent, with their files' sizes (read once, when each is
@@ -736,10 +827,7 @@ impl Waiting {
 /// The wait after `n` tries (from 1) of one recording's upload or one object's removal
 /// failed: the back-off's, `retry_first` doubled each time up to `retry_max`.
 fn retry_wait(s: &ClipSettings, n: u32) -> Duration {
-    let doubled = s
-        .retry_first
-        .saturating_mul(1u32 << n.saturating_sub(1).min(20));
-    doubled.min(s.retry_max)
+    idn_common::backoff::after(s.retry_first, s.retry_max, n)
 }
 
 /// What failed and waits for its next try, each by itself.
@@ -854,6 +942,9 @@ struct Sending {
     backoff: idn_common::backoff::Backoff,
     /// Nothing is started until then.
     paused: Option<tokio::time::Instant>,
+    /// How often in a row the marks couldn't be read, and when they are read again.
+    marks_failed: u32,
+    marks_due: Option<tokio::time::Instant>,
     /// Its queue's senders are there.
     open: bool,
 }
@@ -879,6 +970,8 @@ impl Sending {
             work: tokio::task::JoinSet::new(),
             backoff,
             paused: None,
+            marks_failed: 0,
+            marks_due: None,
             open: true,
         }
     }
@@ -886,7 +979,8 @@ impl Sending {
     /// The marks read again after a nudge was missed, and what waited long enough queued.
     fn begin_turn(&mut self) {
         let now = tokio::time::Instant::now();
-        if self.open && self.sh.missed.swap(false, Ordering::Relaxed) {
+        let due = self.marks_due.take_if(|d| *d <= now).is_some();
+        if self.open && (self.sh.missed.swap(false, Ordering::Relaxed) || due) {
             self.work.spawn(load_marks(self.sh.clone()));
         }
         if !self.looked && self.sh.hub().is_some() {
@@ -943,10 +1037,15 @@ impl Sending {
 
     /// The next moment something waits for: the pause's end, a failed one's next try.
     fn wake_at(&self) -> Option<tokio::time::Instant> {
-        [self.unsent.next_due(), self.tries.next_due(), self.paused]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.unsent.next_due(),
+            self.tries.next_due(),
+            self.paused,
+            self.marks_due,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Asked to do `j`; `None`: nobody is left to ask.
@@ -985,6 +1084,7 @@ impl Sending {
             }
             Done::Nothing(id) => self.upload_over(id),
             Done::Later(id, e) => self.on_upload_failed(id, e),
+            Done::Unread(id, e) => self.on_unread(id, e),
             Done::Held(id, e) => {
                 self.upload_over(id);
                 self.sh
@@ -993,7 +1093,10 @@ impl Sending {
             Done::Deleted(key) => self.on_deleted(&key),
             Done::DeleteElsewhere(key, why) => self.on_delete_elsewhere(key, why),
             Done::DeleteLater(key, e) => self.on_delete_failed(key, e),
-            Done::Marks(ids, keys) => self.on_marks(ids, keys),
+            Done::Marks(ids, keys, failed) => {
+                self.on_marks(ids, keys);
+                self.on_marks_read(failed);
+            }
         }
     }
 
@@ -1029,6 +1132,20 @@ impl Sending {
             "the bucket: recording {id}: {e} (tried again in {} s)",
             wait.as_secs_f32().ceil()
         ));
+        *self.sh.last_error.lock_ok() = Some(e);
+    }
+
+    /// Recording `id`'s file can't be read now: tried again by itself, the bucket has no
+    /// part in it.
+    fn on_unread(&mut self, id: u64, e: String) {
+        self.sending.remove(&id);
+        let n = self.unsent.failed(&id) + 1;
+        let due = tokio::time::Instant::now() + retry_wait(&self.sh.settings, n);
+        self.unsent.wait(id, n, due);
+        if n == 1 {
+            self.sh
+                .log(&format!("recording {id}: {e} (tried again until it can)"));
+        }
         *self.sh.last_error.lock_ok() = Some(e);
     }
 
@@ -1105,6 +1222,23 @@ impl Sending {
         }
     }
 
+    /// The marks were read; or not all of them (why): again after the back-off, or what they
+    /// name would wait for the next start.
+    fn on_marks_read(&mut self, failed: Option<String>) {
+        let Some(e) = failed else {
+            self.marks_failed = 0;
+            self.marks_due = None;
+            return;
+        };
+        self.marks_failed = self.marks_failed.saturating_add(1);
+        let wait = retry_wait(&self.sh.settings, self.marks_failed);
+        self.marks_due = Some(tokio::time::Instant::now() + wait);
+        if self.marks_failed == 1 {
+            self.sh.log(&format!("{e} (read again until it can)"));
+        }
+        *self.sh.last_error.lock_ok() = Some(e);
+    }
+
     /// The store's marks: what isn't known yet is queued.
     fn on_marks(&mut self, ids: Vec<u64>, keys: Vec<ClipAt>) {
         for id in ids {
@@ -1122,26 +1256,30 @@ impl Sending {
 async fn load_marks(sh: Arc<Shared>) -> Done {
     tokio::task::spawn_blocking(move || {
         let Some(hub) = sh.hub() else {
-            return Done::Marks(Vec::new(), Vec::new());
+            return Done::Marks(Vec::new(), Vec::new(), None);
         };
+        let mut failed = None;
         // (Kept on this machine now: those marked before play from their files, and are
         // sent once there is a bucket again.)
         let ids = if sh.store.is_some() {
             hub.store.clip_uploads().unwrap_or_else(|e| {
-                sh.log(&format!("reading those to send: {e}"));
+                failed = Some(format!("reading those to send: {e}"));
                 Vec::new()
             })
         } else {
             Vec::new()
         };
         let keys = hub.store.clip_deletes().unwrap_or_else(|e| {
-            sh.log(&format!("reading those to remove: {e}"));
+            failed = Some(format!("reading those to remove: {e}"));
             Vec::new()
         });
-        Done::Marks(ids, keys)
+        Done::Marks(ids, keys, failed)
     })
     .await
-    .unwrap_or(Done::Marks(Vec::new(), Vec::new()))
+    .unwrap_or_else(|e| {
+        let why = format!("reading what waits: {e}");
+        Done::Marks(Vec::new(), Vec::new(), Some(why))
+    })
 }
 
 /// A recording made ready to send, or what became of it.
@@ -1177,12 +1315,12 @@ fn prepare(sh: &Shared, id: u64) -> Prepared {
     }
     let frames = match crate::record::read(&sh.dir, id) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && crate::record::is_gone(&sh.dir, id) => {
             sh.log(&format!("recording {id}: no file to send"));
             let _ = hub.store.clip_upload_done(id);
             return Prepared::Done(Done::Nothing(id));
         }
-        Err(e) => return Prepared::Done(Done::Held(id, format!("its file: {e}"))),
+        Err(e) => return Prepared::Done(Done::Unread(id, format!("its file: {e}"))),
     };
     // Stereo when its first packet is (an IEM channel's), else mono: as `/sound` makes it.
     let stereo = frames
@@ -1227,8 +1365,13 @@ async fn deleting(sh: Arc<Shared>, at: ClipAt) -> Done {
         .unwrap_or_else(|e| Done::DeleteElsewhere(at, format!("removing it: {e}")))
 }
 
-/// Sends recording `id`: its entry marked with its object once the bucket confirmed it,
-/// and only then its file removed.
+/// The last bytes of a recording's object read back once it was sent: its last sound.
+const TAIL: usize = 4096;
+
+/// Sends recording `id`: its entry marked with its object once the bucket confirmed it, says
+/// it holds all of it and gives its last bytes back, and only then its file removed. (An
+/// address that answers yes to everything, a proxy or a web page, took each recording and
+/// kept none; so did a store that remembered only the sizes.)
 async fn upload(sh: Arc<Shared>, id: u64) -> Done {
     let Some(store) = sh.store.clone() else {
         return Done::Nothing(id);
@@ -1243,6 +1386,7 @@ async fn upload(sh: Arc<Shared>, id: u64) -> Done {
         Err(e) => return Done::Held(id, format!("making its clip: {e}")),
     };
     let bytes = body.len() as u64;
+    let tail = body[body.len().saturating_sub(TAIL)..].to_vec();
     let place = sh.place.clone();
     let at = ClipAt { key, place };
     let to = at.clone();
@@ -1258,6 +1402,29 @@ async fn upload(sh: Arc<Shared>, id: u64) -> Done {
     }
     if let Err(e) = bounded(sh.settings.timeout, store.put(&at.key, body, CONTENT_TYPE)).await {
         return Done::Later(id, e.to_string());
+    }
+    // (What isn't right there is sent again to the same key; its mark stays till then.)
+    match bounded(sh.settings.timeout, store.size(&at.key)).await {
+        Ok(ClipSize::Bytes(n)) if n == bytes => {}
+        Ok(ClipSize::Unknown) => {}
+        Ok(there) => {
+            let holds = match there {
+                ClipSize::Bytes(n) => format!("{n} of its {bytes} bytes"),
+                _ => "nothing".into(),
+            };
+            let why = format!("the bucket said it took it and holds {holds}");
+            return Done::Later(id, why);
+        }
+        Err(e) => return Done::Later(id, format!("asking what the bucket holds: {e}")),
+    }
+    let (from, len) = (bytes - tail.len() as u64, tail.len() as u64);
+    match bounded(sh.settings.timeout, store.piece(&at.key, from, len)).await {
+        Ok(Some(there)) if there != tail => {
+            let why = "the bucket said it took it and gives back other bytes than were sent";
+            return Done::Later(id, why.into());
+        }
+        Ok(_) => {}
+        Err(e) => return Done::Later(id, format!("reading back what the bucket holds: {e}")),
     }
     let confirmed = {
         let sh = sh.clone();
@@ -1429,7 +1596,7 @@ mod tests {
         assert!(s.wake_at().is_some());
         // Waiting for its next try: not queued a second time, and still counted.
         s.on_job(Some(Job::Upload(1)));
-        s.on_done(Done::Marks(vec![1], Vec::new()));
+        s.on_done(Done::Marks(vec![1], Vec::new(), None));
         assert!(s.uploads.is_empty());
         s.publish();
         assert_eq!(s.sh.waiting.load(Ordering::Relaxed), 1);
@@ -1442,6 +1609,68 @@ mod tests {
         assert_eq!(s.sh.waiting.load(Ordering::Relaxed), 0);
         assert_eq!(s.wake_at(), None);
         assert!(s.sh.last_error.lock_ok().is_none());
+    }
+
+    /// A file that can't be read now waits by itself, the marks too; neither for the next
+    /// start.
+    #[test]
+    fn what_cant_be_read_now_is_tried_again() {
+        let d = idn_common::testing::TempDir::new("voice-clips-unread");
+        let mut s = idle(d.path());
+        s.sending.insert(1);
+        s.on_done(Done::Unread(1, "its file: too many open files".into()));
+        assert!(s.paused.is_none(), "the others go on");
+        assert_eq!((s.unsent.failed(&1), s.unsent.waiting()), (1, 1));
+        s.on_done(Done::Uploaded(1));
+        assert_eq!(s.wake_at(), None);
+        let failed = Some("reading those to send: busy".to_owned());
+        s.on_done(Done::Marks(Vec::new(), Vec::new(), failed));
+        assert!(s.wake_at().is_some());
+        assert!(s.sh.last_error.lock_ok().is_some());
+        s.on_done(Done::Marks(vec![2], Vec::new(), None));
+        assert_eq!(s.wake_at(), None);
+        assert!(s.uploads.contains(&2));
+    }
+
+    /// A recording's file that isn't there while its folder is empty (a disk of its own not
+    /// there yet) keeps its mark, and is sent once the file is back.
+    #[test]
+    fn a_file_whose_disk_is_away_is_sent_once_it_is_back() {
+        let d = idn_common::testing::TempDir::new("voice-clips-disk-away");
+        let mem = Arc::new(MemoryClips::default());
+        let id = {
+            let hub = hub_on(&d, &Arc::new(MemoryClips::default()));
+            hub.store.next_transmission().unwrap()
+        };
+        let file = crate::record::path(d.path(), id);
+        let hub = hub_on(&d, &mem);
+        hub.store
+            .put_transmission_when_recorded(move || Some(transmission(id, Some(1), "ann")));
+        idn_common::testing::wait_for("it was tried", Duration::from_secs(10), || {
+            hub.status()["recordings"]["last_error"].is_string()
+                || !hub.store.clip_uploads().unwrap().is_empty()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(hub.store.clip_uploads().unwrap(), [id]);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut sound = Vec::new();
+        for (n, p) in PACKETS.iter().enumerate() {
+            sound.extend((n as u32 * 20).to_le_bytes());
+            sound.extend((p.len() as u16).to_le_bytes());
+            sound.extend_from_slice(p);
+        }
+        std::fs::write(&file, sound).unwrap();
+        idn_common::testing::wait_for("it is sent", Duration::from_secs(10), || {
+            hub.store.clip_uploads().unwrap().is_empty()
+        });
+        assert!(
+            hub.store
+                .transmission(id)
+                .unwrap()
+                .unwrap()
+                .object
+                .is_some()
+        );
     }
 
     #[test]
@@ -1459,6 +1688,7 @@ mod tests {
         s.on_done(Done::Marks(
             Vec::new(),
             vec![at("a", "one"), at("b", "one"), at("c", "two")],
+            None,
         ));
         // (The one being removed isn't queued again.)
         assert_eq!(s.deletes, BTreeSet::from([at("b", "one"), at("c", "two")]));
@@ -1753,6 +1983,192 @@ mod tests {
         for id in refused {
             assert!(crate::record::path(&d, id).exists(), "kept on disk");
         }
+    }
+
+    /// A bucket that says yes to a recording and keeps only its first bytes, or none of it
+    /// (`keeps`), until `whole`.
+    struct Loses {
+        bucket: Arc<MemoryClips>,
+        keeps: Option<usize>,
+        whole: AtomicBool,
+        puts: AtomicU64,
+    }
+
+    impl ClipStore for Loses {
+        fn put(&self, key: &str, mut body: Vec<u8>, content_type: &str) -> ClipFuture<'_, ()> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            if !self.whole.load(Ordering::SeqCst) {
+                let Some(n) = self.keeps else {
+                    return Box::pin(async { Ok(()) });
+                };
+                body.truncate(n);
+            }
+            self.bucket.put(key, body, content_type)
+        }
+        fn get(&self, key: &str) -> ClipFuture<'_, Option<Vec<u8>>> {
+            self.bucket.get(key)
+        }
+        fn has(&self, key: &str) -> ClipFuture<'_, bool> {
+            self.bucket.has(key)
+        }
+        fn size(&self, key: &str) -> ClipFuture<'_, ClipSize> {
+            self.bucket.size(key)
+        }
+        fn delete(&self, key: &str) -> ClipFuture<'_, ()> {
+            self.bucket.delete(key)
+        }
+    }
+
+    /// A recording's file stays, waiting, until the bucket holds all of it, whatever the
+    /// bucket said to its sending.
+    #[test]
+    fn a_recording_the_bucket_doesnt_hold_keeps_its_file() {
+        for keeps in [Some(5), None] {
+            let d = idn_common::testing::TempDir::new("voice-clips-lost");
+            let store = Arc::new(Loses {
+                bucket: MemoryClips::new(),
+                keeps,
+                whole: AtomicBool::new(false),
+                puts: AtomicU64::new(0),
+            });
+            let hub = Hub::with_recordings(
+                store_in(&d),
+                d.to_path_buf(),
+                Arc::new(NoHost),
+                None,
+                Recordings::Bucket(ClipsConfig {
+                    store: store.clone(),
+                    place: None,
+                    settings: quick(),
+                }),
+                None,
+            )
+            .unwrap();
+            let id = record(&hub, None, "ann");
+            wait_until("sent more than once", || {
+                store.puts.load(Ordering::SeqCst) >= 2
+            });
+            let s = hub.recordings_status();
+            assert_eq!((s.uploaded, s.waiting), (0, 1));
+            assert!(crate::record::path(&d, id).exists());
+            store.whole.store(true, Ordering::SeqCst);
+            wait_until("sent whole", || hub.recordings_status().uploaded == 1);
+            assert!(!crate::record::path(&d, id).exists());
+            assert_eq!(store.bucket.keys().len(), 1);
+        }
+    }
+
+    /// A bucket that remembers what it is sent by its size and gives none of it back, until
+    /// `whole`; `ranges`: it can be asked for a piece.
+    struct Hollow {
+        bucket: Arc<MemoryClips>,
+        ranges: bool,
+        whole: AtomicBool,
+        puts: AtomicU64,
+    }
+
+    impl ClipStore for Hollow {
+        fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> ClipFuture<'_, ()> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.bucket.put(key, body, content_type)
+        }
+        fn get(&self, key: &str) -> ClipFuture<'_, Option<Vec<u8>>> {
+            if self.whole.load(Ordering::SeqCst) {
+                return self.bucket.get(key);
+            }
+            Box::pin(async { Ok(Some(Vec::new())) })
+        }
+        fn has(&self, key: &str) -> ClipFuture<'_, bool> {
+            self.bucket.has(key)
+        }
+        fn size(&self, key: &str) -> ClipFuture<'_, ClipSize> {
+            self.bucket.size(key)
+        }
+        fn piece(&self, key: &str, start: u64, len: u64) -> ClipFuture<'_, Option<Vec<u8>>> {
+            if !self.ranges {
+                return Box::pin(async { Ok(None) });
+            }
+            if self.whole.load(Ordering::SeqCst) {
+                return self.bucket.piece(key, start, len);
+            }
+            Box::pin(async { Ok(Some(Vec::new())) })
+        }
+        fn delete(&self, key: &str) -> ClipFuture<'_, ()> {
+            self.bucket.delete(key)
+        }
+    }
+
+    fn hub_hollow(d: &std::path::Path, ranges: bool) -> (Arc<Hub>, Arc<Hollow>) {
+        let store = Arc::new(Hollow {
+            bucket: MemoryClips::new(),
+            ranges,
+            whole: AtomicBool::new(false),
+            puts: AtomicU64::new(0),
+        });
+        let hub = Hub::with_recordings(
+            store_in(d),
+            d.to_path_buf(),
+            Arc::new(NoHost),
+            None,
+            Recordings::Bucket(ClipsConfig {
+                store: store.clone(),
+                place: None,
+                settings: quick(),
+            }),
+            None,
+        )
+        .unwrap();
+        (hub, store)
+    }
+
+    /// A bucket that has a recording's size and not its content isn't believed: the file
+    /// stays, waiting, until its last bytes come back as they were sent.
+    #[test]
+    fn a_recording_the_bucket_doesnt_give_back_keeps_its_file() {
+        let d = idn_common::testing::TempDir::new("voice-clips-hollow");
+        let (hub, store) = hub_hollow(&d, true);
+        let id = record(&hub, None, "ann");
+        wait_until("sent more than once", || {
+            store.puts.load(Ordering::SeqCst) >= 2
+        });
+        let s = hub.recordings_status();
+        assert_eq!((s.uploaded, s.waiting), (0, 1));
+        assert!(crate::record::path(&d, id).exists());
+        store.whole.store(true, Ordering::SeqCst);
+        wait_until("sent whole", || hub.recordings_status().uploaded == 1);
+        assert!(!crate::record::path(&d, id).exists());
+    }
+
+    /// An object that comes back empty or cut short is an error to whoever reads the
+    /// recording, not a sound without sound, and is noted once.
+    #[test]
+    fn an_object_shorter_than_its_entry_is_an_error() {
+        let d = idn_common::testing::TempDir::new("voice-clips-short");
+        let (hub, store) = hub_hollow(&d, false);
+        let id = record(&hub, None, "ann");
+        wait_until("sent", || hub.recordings_status().uploaded == 1);
+        let short = || hub.clips().unwrap().sh.short.lock_ok().clone();
+        for _ in 0..2 {
+            let e = heard(&hub, id).unwrap_err();
+            assert!(!not_found(&e), "{e}");
+            assert!(e.to_string().contains("gave 0 of"), "{e}");
+            assert_eq!(short(), BTreeSet::from([id]));
+        }
+        store.whole.store(true, Ordering::SeqCst);
+        assert_eq!(heard(&hub, id).unwrap(), PACKETS);
+        assert!(short().is_empty());
+        // Its last byte missing.
+        let key = store.bucket.keys().remove(0);
+        store
+            .bucket
+            .objects
+            .lock_ok()
+            .get_mut(&key)
+            .unwrap()
+            .0
+            .pop();
+        let e = heard(&hub, id).unwrap_err();
+        assert!(e.to_string().contains("gave"), "{e}");
     }
 
     /// A bucket whose code panics for the recordings of `mallory`, and at every removal.

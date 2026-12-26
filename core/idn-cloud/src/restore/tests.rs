@@ -1,6 +1,6 @@
 use super::owed::{OWED_EACH, keep_owed, owed_before};
 use super::plan::{Alike, Here, Version, plan, several, sha256_here, state_at, todo};
-use super::work::{Patience, free_among, restore_with};
+use super::work::{Disk, Miss, OUTAGE, Patience, fetch_patiently, free_among, restore_with};
 use super::*;
 use crate::Remote;
 use crate::backup::READABLE_INDEX;
@@ -14,12 +14,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 fn put(dir: &Path, rel: &str, body: &str, modified: u64) {
-    let p = under(dir, rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(&p, body).unwrap();
-    let f = std::fs::File::options().write(true).open(&p).unwrap();
-    f.set_modified(UNIX_EPOCH + Duration::from_secs(modified))
-        .unwrap();
+    idn_common::testing::put_file(dir, rel, body, Some(modified));
 }
 
 fn read(dir: &Path, rel: &str) -> Option<String> {
@@ -254,6 +249,7 @@ fn a_copys_archived_items_are_counted() {
             &target,
             &Filter::new(&["/.library/**"]),
             None,
+            &Known::default(),
             &|| false,
         )
         .unwrap()
@@ -311,6 +307,7 @@ fn a_merge_fetches_what_is_missing_and_keeps_both_of_what_differs() {
         &target,
         &filter,
         None,
+        &Known::default(),
         &|| false,
     )
     .unwrap();
@@ -411,7 +408,16 @@ fn a_restore_says_what_it_cant_do_and_ends_at_a_stop() {
     let p = place(&dest);
     let filter = Filter::default();
     // No copy there; a day that isn't one.
-    let e = look_through(&p, "IDN/media/other", &target, &filter, None, &|| false).unwrap_err();
+    let e = look_through(
+        &p,
+        "IDN/media/other",
+        &target,
+        &filter,
+        None,
+        &Known::default(),
+        &|| false,
+    )
+    .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::NotFound);
     let e = look_through(
         &p,
@@ -419,6 +425,7 @@ fn a_restore_says_what_it_cant_do_and_ends_at_a_stop() {
         &target,
         &filter,
         Some("last week"),
+        &Known::default(),
         &|| false,
     );
     assert!(e.is_err());
@@ -498,7 +505,7 @@ fn what_is_owed_and_cant_be_read_is_an_error() {
     }
     // A restore begins all the same where the list is only damaged.
     assert!(owed_before(&blocked).is_err());
-    assert!(owed_before(&damaged).unwrap().is_empty());
+    assert!(owed_before(&damaged).unwrap().is_none(), "not known");
     assert!(damaged.exists(), "until the new one is there");
 }
 
@@ -511,7 +518,7 @@ fn a_damaged_list_of_what_is_owed_is_set_aside_by_the_next() {
         std::fs::write(&file, r#"["a.txt", "#).unwrap();
         // (Its own list written over by the next one isn't a damaged one.)
         for _ in 0..2 {
-            keep_owed(&file, &owed);
+            keep_owed(&file, &owed).unwrap();
             assert_eq!(owed_rules(&file).unwrap().len(), owed.len());
             assert_eq!(file.exists(), !owed.is_empty());
             let copies = idn_common::fsutil::set_aside_copies(&file);
@@ -545,11 +552,13 @@ fn a_whole_restore_of_a_plain_folder_puts_what_it_replaces_in_its_own_folder() {
     let ask = Ask {
         location: unlisted(place(&dest).remote().clone(), ""),
         base: "IDN/media/box".into(),
+        own: Some("IDN/media/box".into()),
         target: target.clone(),
         exclude: vec!["/.library/trash/**".into()],
         mode: Mode::Replace,
         as_of: None,
         owed: Some(owed_file(&d, "media")),
+        known: Known::default(),
     };
     // (What an earlier one owed ends with a restore that ends whole.)
     std::fs::write(owed_file(&d, "media"), r#"["a.txt"]"#).unwrap();
@@ -616,7 +625,10 @@ fn a_copy_restored_through_rclone() {
     let temp = d.join("tmp");
     let p = idn_rclone::RclonePlace::new(&r, place(&root).remote(), &temp, &stop);
     let filter = Filter::new(&["/.library/trash/**"]);
-    let pv = look_through(&p, box_, &target, &filter, None, &|| false).unwrap();
+    let pv = look_through(&p, box_, &target, &filter, None, &Known::default(), &|| {
+        false
+    })
+    .unwrap();
     assert_eq!(
         (
             pv.copy_files,
@@ -698,7 +710,16 @@ fn a_file_whose_name_changed_in_case_only_is_not_brought_back_beside_itself() {
         };
         let p = idn_rclone::RclonePlace::new(&r, place(&root).remote(), &d.join("tmp"), &stop);
         let filter = Filter::new(&[] as &[&str]);
-        let pv = look_through(&p, "IDN/media/box", &target, &filter, None, &|| false).unwrap();
+        let pv = look_through(
+            &p,
+            "IDN/media/box",
+            &target,
+            &filter,
+            None,
+            &Known::default(),
+            &|| false,
+        )
+        .unwrap();
         (pv.same, pv.missing, pv.only_here)
     };
     assert_eq!(look(true), (2, 0, 0));
@@ -866,6 +887,7 @@ fn from_a_store_a_file_changed_since_at_the_same_size_is_restored_as_of_the_day(
             &target,
             &Filter::default(),
             as_of,
+            &Known::default(),
             &|| false,
         )
         .unwrap();
@@ -1015,6 +1037,8 @@ fn a_destination_that_goes_away_is_waited_for_and_then_given_up_once() {
                 most: Duration::from_millis(5),
                 total,
             },
+            Some("IDN/media/box"),
+            &Known::default(),
         )
         .unwrap()
     };
@@ -1027,6 +1051,7 @@ fn a_destination_that_goes_away_is_waited_for_and_then_given_up_once() {
     );
     assert!(done.failed.is_empty(), "{:?}", done.failed);
     assert_eq!((done.fetched, done.owed, done.stopped), (4, 0, false));
+    assert!(done.gone.is_none());
     assert_eq!(read(&target, "b.txt").as_deref(), Some("b"));
     // Not back in time.
     let target = d.join("gone");
@@ -1038,6 +1063,7 @@ fn a_destination_that_goes_away_is_waited_for_and_then_given_up_once() {
     assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
     assert!(done.failed[0].contains("run the restore again"));
     assert_eq!((done.fetched, done.owed, done.stopped), (1, 3, false));
+    assert!(done.gone.is_some(), "its location is told");
     assert_eq!(owed_rules(&owed).unwrap(), ["/b.txt", "/c.txt", "/d.txt"]);
     // Run again: the rest.
     let done = run(&place(&dest), &target, Duration::ZERO);
@@ -1159,6 +1185,8 @@ fn a_store_that_goes_away_as_a_merge_run_again_compares_is_waited_for() {
                 most: Duration::from_millis(5),
                 total,
             },
+            Some("IDN/media/box"),
+            &Known::default(),
         )
         .unwrap()
     };
@@ -1198,6 +1226,8 @@ fn a_file_that_was_cut_is_told_of_from_its_beginning() {
             most: Duration::from_millis(5),
             total: Duration::from_secs(60),
         },
+        Some("IDN/media/box"),
+        &Known::default(),
     )
     .unwrap();
     assert_eq!(done.fetched, 1, "{:?}", done.failed);
@@ -1268,11 +1298,13 @@ fn a_restore_is_held_to_the_download_limit() {
     let ask = Ask {
         location: unlisted(place(&dest).remote().clone(), "1B:off"),
         base: "IDN/media/box".into(),
+        own: Some("IDN/media/box".into()),
         target: target.clone(),
         exclude: Vec::new(),
         mode: Mode::Merge,
         as_of: None,
         owed: None,
+        known: Known::default(),
     };
     let began = Instant::now();
     let done = super::run(
@@ -1310,15 +1342,77 @@ fn from_a_store_many_files_are_compared_each_with_its_own() {
     }
     let store = Store(place(&dest), sums);
     let filter = Filter::default();
-    let t = todo(&store, "IDN/media/box", &target, &filter, None, &|| false).unwrap();
+    let t = todo(
+        &store,
+        "IDN/media/box",
+        &target,
+        &filter,
+        None,
+        &Known::default(),
+        &|| false,
+    )
+    .unwrap();
     assert_eq!((t.preview.same, t.preview.differing), (40, 20));
     for (n, (path, _)) in t.differing.iter().enumerate() {
         assert_eq!(*path, format!("{:02}.txt", n * 3));
     }
-    let p = look_through(&store, "IDN/media/box", &target, &filter, None, &|| false).unwrap();
+    let p = look_through(
+        &store,
+        "IDN/media/box",
+        &target,
+        &filter,
+        None,
+        &Known::default(),
+        &|| false,
+    )
+    .unwrap();
     assert_eq!(p, t.preview);
-    let e = look_through(&store, "IDN/media/box", &target, &filter, None, &|| true).unwrap_err();
+    let e = look_through(
+        &store,
+        "IDN/media/box",
+        &target,
+        &filter,
+        None,
+        &Known::default(),
+        &|| true,
+    )
+    .unwrap_err();
     assert_eq!(trouble(&e), Trouble::Stopped);
+}
+
+/// What a look read here isn't read again for the restore after it: only a file that changed
+/// since is, and every file where that is asked for, which finds one damaged on the disk.
+#[test]
+fn from_a_store_a_restore_goes_by_what_the_look_read() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-store-known");
+    let dest = d.join("dest");
+    let target = d.join("media");
+    let mut sums = BTreeMap::new();
+    for name in ["kept.txt", "damaged.txt", "changed.txt"] {
+        let at = format!("IDN/media/box/current/{name}");
+        put(&dest, &at, "copy", JAN2);
+        sums.insert(at, idn_open_protocol::hash::sha256_hex(b"copy"));
+        put(&target, name, "copy", JAN2 - 500);
+    }
+    let store = Store(place(&dest), sums);
+    let filter = Filter::default();
+    let known = Known::default();
+    let differing = |known: &Known| {
+        let base = "IDN/media/box";
+        let t = todo(&store, base, &target, &filter, None, known, &|| false).unwrap();
+        let names = t.differing.into_iter().map(|(p, _)| p);
+        names.collect::<Vec<String>>()
+    };
+    assert!(differing(&known).is_empty());
+    put(&target, "changed.txt", "mine", JAN2 - 400);
+    // (Its size and time as they were: nothing but its bytes tells.)
+    put(&target, "damaged.txt", "c0py", JAN2 - 500);
+    assert_eq!(differing(&known), ["changed.txt"]);
+    let check = Known {
+        check_files: true,
+        ..known.clone()
+    };
+    assert_eq!(differing(&check), ["changed.txt", "damaged.txt"]);
 }
 
 /// Things done several at once: each once, no more at a time than said; an error or a stop
@@ -1455,7 +1549,16 @@ fn as_of_a_day_with_nothing_in_the_copy_nothing_is_changed() {
     for from in [&folder as &dyn Place, &store] {
         let day = Some("2029-12-01");
         let filter = Filter::default();
-        let p = look_through(from, "IDN/media/box", &target, &filter, day, &|| false).unwrap();
+        let p = look_through(
+            from,
+            "IDN/media/box",
+            &target,
+            &filter,
+            day,
+            &Known::default(),
+            &|| false,
+        )
+        .unwrap();
         assert_eq!((p.copy_files, p.missing, p.only_here), (0, 0, 2));
         assert_eq!(p.need(), 0);
         let go = |mode| {
@@ -1570,6 +1673,8 @@ fn a_file_cut_short_never_becomes_a_restored_one() {
                 most: Duration::from_millis(5),
                 total: Duration::from_secs(60),
             },
+            Some("IDN/media/box"),
+            &Known::default(),
         )
         .unwrap()
     };
@@ -1614,6 +1719,8 @@ fn a_file_cut_short_never_becomes_a_restored_one() {
             most: Duration::from_millis(5),
             total: Duration::from_secs(60),
         },
+        Some("IDN/media/box"),
+        &Known::default(),
     )
     .unwrap();
     assert_eq!((done.aside, done.fetched, done.owed), (1, 1, 1));
@@ -1622,4 +1729,434 @@ fn a_file_cut_short_never_becomes_a_restored_one() {
         read(&other.join(REPLACED_DIR).join(kept), "a.txt").as_deref(),
         Some("mine")
     );
+}
+
+/// The copy `base` of `dest` merged into `target`, for `host`.
+fn merged(
+    dest: &Path,
+    base: &str,
+    target: &Path,
+    host: &dyn Host,
+    owed: &Path,
+    own: Option<&str>,
+) -> Done {
+    restore_with(
+        &place(dest),
+        base,
+        target,
+        &Filter::default(),
+        Mode::Merge,
+        None,
+        host,
+        &mut |_| Ok(()),
+        &|| false,
+        Some(owed),
+        OUTAGE,
+        own,
+        &Known::default(),
+    )
+    .unwrap()
+}
+
+/// A merge of another machine's copy leaves what an earlier restore owes owed, as long as
+/// this machine's copy has it: the next copy would take it for deleted.
+#[test]
+fn what_an_earlier_restore_owes_stays_owed_after_a_merge_of_another_copy() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-owed-kept");
+    let (dest, target, owed) = (d.join("dest"), d.join("media"), d.join("owed.json"));
+    put(&dest, "IDN/media/box/current/b.txt", "two", JAN2);
+    put(&dest, "IDN/media/other/current/c.txt", "three", JAN2);
+    std::fs::write(&owed, r#"["b.txt", "x.txt"]"#).unwrap();
+    let plain = Plain::new(&target);
+    let from = |base: &str, own: Option<&str>| merged(&dest, base, &target, &plain, &owed, own);
+    // Where its own copy is isn't known: all that isn't here.
+    let done = from("IDN/media/other", None);
+    assert_eq!((done.fetched, done.owed), (1, 2), "{:?}", done.failed);
+    assert_eq!(owed_rules(&owed).unwrap(), ["/b.txt", "/x.txt"]);
+    let done = from("IDN/media/other", Some("IDN/media/box"));
+    assert_eq!((done.fetched, done.owed), (0, 1), "{:?}", done.failed);
+    assert_eq!(owed_rules(&owed).unwrap(), ["/b.txt"]);
+    assert!(owed_warning(&owed).contains("run the restore again"));
+    let done = from("IDN/media/box", Some("IDN/media/box"));
+    assert_eq!((done.fetched, done.owed), (1, 0), "{:?}", done.failed);
+    assert_eq!(owed_warning(&owed), "");
+}
+
+/// A disk that has room when asked at first, and for one file.
+struct Fills(Plain, AtomicUsize);
+
+impl Host for Fills {
+    fn aside(&self, p: &str, coming: bool) -> io::Result<()> {
+        self.0.aside(p, coming)
+    }
+    fn free(&self, p: &str) -> String {
+        self.0.free(p)
+    }
+    fn room(&self, _: u64) -> io::Result<()> {
+        match self.1.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => Ok(()),
+            _ => Err(io::Error::other("no room")),
+        }
+    }
+}
+
+/// A disk that fills up meanwhile ends the restore, said once, the rest owed.
+#[test]
+fn a_disk_that_fills_up_ends_the_restore_once() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-full");
+    let (dest, target, owed) = (d.join("dest"), d.join("media"), d.join("owed.json"));
+    for n in ["a", "b", "c"] {
+        put(&dest, &format!("IDN/media/box/current/{n}.txt"), n, JAN2);
+    }
+    let base = "IDN/media/box";
+    let host = Fills(Plain::new(&target), AtomicUsize::new(0));
+    let done = merged(&dest, base, &target, &host, &owed, Some(base));
+    assert_eq!((done.fetched, done.owed), (1, 2));
+    assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+    assert!(
+        done.failed[0].contains("when there is room"),
+        "{:?}",
+        done.failed
+    );
+    assert_eq!(owed_rules(&owed).unwrap(), ["/b.txt", "/c.txt"]);
+}
+
+/// A library that takes nothing now.
+struct TakesNone(Plain);
+
+impl Host for TakesNone {
+    fn aside(&self, p: &str, coming: bool) -> io::Result<()> {
+        self.0.aside(p, coming)
+    }
+    fn free(&self, p: &str) -> String {
+        self.0.free(p)
+    }
+    fn coming(&self, _: &[(String, u64)]) -> io::Result<()> {
+        Err(io::Error::other("the disk is away"))
+    }
+}
+
+/// A restore refused at its start says why as its error too, not only among what failed; a
+/// file that couldn't be brought is no such error.
+#[test]
+fn a_restore_refused_at_its_start_says_why_as_its_error() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-refused");
+    let (dest, target, owed) = (d.join("dest"), d.join("media"), d.join("owed.json"));
+    for n in ["a", "b"] {
+        put(&dest, &format!("IDN/media/box/current/{n}.txt"), n, JAN2);
+    }
+    let base = "IDN/media/box";
+    let host = TakesNone(Plain::new(&target));
+    let done = merged(&dest, base, &target, &host, &owed, Some(base));
+    assert_eq!((done.fetched, done.owed), (0, 2));
+    assert_eq!(done.failed, ["the disk is away"]);
+    assert_eq!(done.error(), Some("the disk is away"));
+    let full = Fills(Plain::new(&target), AtomicUsize::new(0));
+    let done = merged(&dest, base, &target, &full, &owed, Some(base));
+    assert_eq!((done.fetched, done.failed.len()), (1, 1));
+    assert_eq!(done.error(), None);
+}
+
+/// The folder's disk goes away once a file came.
+#[cfg(target_os = "linux")]
+struct Unplugged<'a>(Plain, &'a Path);
+
+#[cfg(target_os = "linux")]
+impl Host for Unplugged<'_> {
+    fn aside(&self, p: &str, coming: bool) -> io::Result<()> {
+        self.0.aside(p, coming)
+    }
+    fn free(&self, p: &str) -> String {
+        self.0.free(p)
+    }
+    fn fetched(&self, _: &str) {
+        // (Another file system at its path, which takes no file.)
+        std::fs::remove_file(self.1).unwrap();
+        std::os::unix::fs::symlink("/proc", self.1).unwrap();
+    }
+}
+
+/// The disk the folder is on goes away: nothing is put on what is at its path then.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_restore_ends_when_the_disk_here_goes_away() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-unplugged");
+    let (dest, target, owed) = (d.join("dest"), d.join("media"), d.join("owed.json"));
+    for n in ["a", "b", "c"] {
+        put(&dest, &format!("IDN/media/box/current/{n}.txt"), n, JAN2);
+    }
+    std::fs::create_dir(d.join("disk")).unwrap();
+    std::os::unix::fs::symlink(d.join("disk"), &target).unwrap();
+    let base = "IDN/media/box";
+    let host = Unplugged(Plain::new(&target), &target);
+    let done = merged(&dest, base, &target, &host, &owed, Some(base));
+    assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+    assert!(done.failed[0].contains("went away"), "{:?}", done.failed);
+    assert_eq!((done.fetched, done.owed), (1, 2));
+    assert_eq!(owed_rules(&owed).unwrap(), ["/b.txt", "/c.txt"]);
+}
+
+/// Stopped right after something was put aside: the file that went with it is owed too.
+#[test]
+fn a_file_that_went_with_one_put_aside_is_owed_at_a_stop() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-attached-stop");
+    let (dest, target, owed) = (d.join("dest"), d.join("media"), d.join("owed.json"));
+    put(&dest, "IDN/media/box/current/film.srt", "said", JAN2);
+    put(&target, "film.srt", "said", JAN2);
+    put(&target, "film.mp4", "only here", JAN2);
+    let done = restore(
+        &place(&dest),
+        "IDN/media/box",
+        &target,
+        &Filter::default(),
+        Mode::Replace,
+        None,
+        &Attached(&target),
+        &mut |_| Ok(()),
+        &|| !target.join("film.mp4").exists(),
+        Some(&owed),
+    )
+    .unwrap();
+    assert!(done.stopped);
+    assert_eq!((done.fetched, done.owed), (0, 1));
+    assert_eq!(owed_rules(&owed).unwrap(), ["/film.srt"]);
+}
+
+/// Work that ended with a part done as its place went away is no sign that the place is well.
+#[test]
+fn a_place_that_went_away_under_the_work_is_told_as_failing() {
+    use idn_storage::{Scope, State, THIS_MACHINE};
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-health");
+    std::fs::create_dir(d.join("dest")).unwrap();
+    let storage = Storage::at(&d.join("state"));
+    let remote = place(&d.join("dest")).remote().clone();
+    let l = Location::new("Dest", remote, Scope::Machine(THIS_MACHINE.into()), "").unwrap();
+    storage.locations().add(l.clone()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let work = |gone: bool| {
+        let lost = |_: &()| gone.then(|| told(Trouble::NotReached, "it went away"));
+        with_place(&storage, &l, &stop, lost, |_, _| Ok(())).unwrap();
+        storage.health(&l.id).state
+    };
+    assert_eq!(work(false), State::Ok);
+    assert_eq!(work(true), State::Failing);
+    assert_eq!(work(false), State::Ok);
+}
+
+/// A link in the restored folder that leads out of it is not written through: that file is
+/// said to have failed, the others come, and what is put aside doesn't leave by one either.
+#[cfg(unix)]
+#[test]
+fn a_restore_writes_through_no_link() {
+    use std::os::unix::fs::symlink;
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-links");
+    let (dest, target, other) = (d.join("dest"), d.join("media"), d.join("other"));
+    put(&dest, "IDN/media/box/current/sub/a.txt", "theirs", JAN2);
+    put(&dest, "IDN/media/box/current/b.txt", "fine", JAN2);
+    put(&target, "mine.txt", "mine", JAN2);
+    std::fs::create_dir_all(&other).unwrap();
+    symlink(&other, target.join("sub")).unwrap();
+    let run = |mode| {
+        restore(
+            &place(&dest),
+            "IDN/media/box",
+            &target,
+            &Filter::default(),
+            mode,
+            None,
+            &Plain::new(&target),
+            &mut |_| Ok(()),
+            &|| false,
+            None,
+        )
+        .unwrap()
+    };
+    let done = run(Mode::Merge);
+    assert_eq!((done.fetched, done.failed.len()), (1, 1), "{done:?}");
+    assert!(done.failed[0].starts_with("sub/a.txt: "), "{done:?}");
+    assert_eq!(read(&target, "b.txt").as_deref(), Some("fine"));
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+    // A link at the file's own place: said to be one, as it stands in the way of every run.
+    symlink(other.join("none"), target.join("c.txt")).unwrap();
+    put(&dest, "IDN/media/box/current/c.txt", "theirs", JAN2);
+    let done = run(Mode::Merge);
+    let said = done.failed.iter().find(|f| f.starts_with("c.txt: "));
+    assert!(
+        said.is_some_and(|f| f.contains("a link is at its place")),
+        "{done:?}"
+    );
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+    // The folder things are put aside in: a link too.
+    symlink(&other, target.join(REPLACED_DIR)).unwrap();
+    let done = run(Mode::Replace);
+    assert_eq!(done.aside, 0, "{done:?}");
+    assert_eq!(read(&target, "mine.txt").as_deref(), Some("mine"));
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+}
+
+/// A place whose `a.txt` never ends, whatever its listing says.
+struct Endless(FolderPlace);
+
+impl Place for Endless {
+    fn reach(&self, folder: &str) -> io::Result<()> {
+        self.0.reach(folder)
+    }
+    fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+        self.0.files(dir, each)
+    }
+    fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.0.folders(dir)
+    }
+    fn size(&self, path: &str) -> io::Result<Option<u64>> {
+        self.0.size(path)
+    }
+    fn put(
+        &self,
+        _: &str,
+        _: &Path,
+        _: idn_rclone::place::PutAs<'_>,
+        _: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        panic!("a restore writes nothing there")
+    }
+    fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+        panic!("a restore moves nothing there")
+    }
+    fn remove(&self, _: &str) -> io::Result<()> {
+        panic!("a restore removes nothing there")
+    }
+    fn remove_all(&self, _: &str) -> io::Result<()> {
+        panic!("a restore removes nothing there")
+    }
+    fn read(
+        &self,
+        path: &str,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        if !path.ends_with("/a.txt") {
+            return self.0.read(path, sink);
+        }
+        // (Ended here too, or a restore that goes on would never end.)
+        for _ in 0..100_000 {
+            sink(&[b'x'; 4096])?;
+        }
+        panic!("read on and on")
+    }
+    fn keeps_times(&self) -> bool {
+        self.0.keeps_times()
+    }
+}
+
+/// What a place sends beyond the size it listed isn't taken in: the fetch ends there and
+/// leaves nothing. Where it listed none, the room here is asked for as it comes.
+#[test]
+fn a_file_without_end_is_given_up() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-endless");
+    let dest = d.join("dest");
+    put(&dest, "IDN/media/box/current/a.txt", "1", JAN2);
+    let there = Endless(place(&dest));
+    let target = d.join("media");
+    let mut came = 0;
+    let from = "IDN/media/box/current/a.txt";
+    let to = target.join("a.txt");
+    let e = fetch(&there, from, &target, &to, 1, JAN2, &mut |n| {
+        came += n;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+    assert_eq!(came, 0);
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+
+    let mut beyond = Beyond::new(0);
+    let asked = std::cell::Cell::new(0);
+    let room = |_: u64| {
+        asked.set(asked.get() + 1);
+        if asked.get() < 3 {
+            Ok(())
+        } else {
+            Err(io::Error::other("no room"))
+        }
+    };
+    let mut here = 0;
+    let e = loop {
+        here += 1 << 20;
+        if let Err(e) = beyond.came(here, &room) {
+            break e;
+        }
+    };
+    assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+    assert!(here <= 131 << 20, "{here}");
+
+    // An index larger than one may be isn't held.
+    let e = read_index(&there, from, 1 << 20, &mut |_| Ok(())).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+}
+
+/// A file isn't fetched, nor tried again, once the disk it goes to went away: its folders
+/// were made anew by their path, and it came whole onto the disk under the mount point.
+#[test]
+fn nothing_is_fetched_onto_what_lies_under_a_disk_that_went() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-disk-went");
+    let (dest, target) = (d.join("dest"), d.join("target"));
+    put(&dest, "copy/big/a.bin", "a file", JAN2);
+    std::fs::create_dir_all(&target).unwrap();
+    let to = target.join("big/a.bin");
+    let fetch = |disk: &Disk<'_>| {
+        fetch_patiently(
+            &place(&dest),
+            "copy",
+            "copy/big/a.bin",
+            disk,
+            &to,
+            6,
+            JAN2,
+            &mut |_, _| Ok(()),
+            &|| false,
+            OUTAGE,
+        )
+    };
+    let got = fetch(&Disk::gone(&target));
+    assert!(matches!(&got, Err(Miss::File(e)) if e.to_string().contains("went away")));
+    assert!(!target.join("big").exists());
+    assert!(fetch(&Disk::of(&target)).is_ok());
+    assert_eq!(read(&target, "big/a.bin").as_deref(), Some("a file"));
+}
+
+/// A disk that goes while a file comes: the file isn't put in its place, isn't begun again
+/// and leaves nothing behind. (Its part read as not found, so it was begun again: its folder
+/// made by its path on the disk under the mount point, and the file fetched whole into it.)
+#[test]
+fn a_file_under_way_as_its_disk_goes_is_not_put_under_it() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-disk-went-meanwhile");
+    let (dest, target) = (d.join("dest"), d.join("target"));
+    put(&dest, "copy/big/a.bin", "a file", JAN2);
+    std::fs::create_dir_all(&target).unwrap();
+    let to = target.join("big/a.bin");
+    let asked = std::cell::Cell::new(0);
+    // There as the file is begun, gone once it has come.
+    let there = || {
+        asked.set(asked.get() + 1);
+        match asked.get() {
+            1 => Ok(()),
+            _ => Err(io::Error::other("the disk went away")),
+        }
+    };
+    let got = super::work::fetch_while(
+        &place(&dest),
+        "copy/big/a.bin",
+        &target,
+        &to,
+        6,
+        JAN2,
+        &mut |_| Ok(()),
+        &there,
+    );
+    assert!(got.unwrap_err().to_string().contains("went away"));
+    assert_eq!(asked.get(), 2, "not begun again");
+    assert!(!to.exists());
+    let left: Vec<_> = std::fs::read_dir(target.join("big"))
+        .map(|l| l.map(|e| e.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
 }

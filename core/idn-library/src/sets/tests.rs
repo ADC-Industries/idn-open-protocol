@@ -5,6 +5,7 @@ use std::sync::Arc;
 fn who(role: &str, user: &str) -> Caller {
     Caller {
         machine: String::new(),
+        fingerprint: String::new(),
         user: user.into(),
         role: role.into(),
     }
@@ -185,16 +186,25 @@ fn sets_are_made_nested_listed_moved_and_never_inside_themselves() {
         json!({"id": monday, "parent": chain[MAX_SET_DEPTH - 2]}),
     )
     .unwrap();
-    // A viewer makes none.
-    assert!(
-        ask(
-            &lib,
-            &who("viewer", ""),
-            kinds::SET_MAKE,
-            json!({"name": "v"})
-        )
-        .is_err()
-    );
+    // A viewer makes none and changes none, refused as for any other change.
+    let no = |kind: &str, v: Value| ask(&lib, &who("viewer", ""), kind, v).unwrap_err();
+    for (kind, v) in [
+        (kinds::SET_MAKE, json!({"name": "v"})),
+        (kinds::SET_MAKE, json!({"name": "v", "parent": sunday})),
+        (kinds::SET_CHANGE, json!({"id": sunday, "name": "v"})),
+        (kinds::SET_DELETE, json!({"id": sunday})),
+        (
+            kinds::SET_ITEMS,
+            json!({"id": sunday, "how": "add", "ids": []}),
+        ),
+        (
+            kinds::SET_ENTRY_MAKE,
+            json!({"set": sunday, "kind": "show", "name": "v"}),
+        ),
+        (kinds::SET_FOLDER_MAKE, json!({"set": sunday, "name": "v"})),
+    ] {
+        assert_eq!(no(kind, v), LIBRARY_VIEWER, "{kind}");
+    }
     lib.close().unwrap();
 }
 
@@ -872,7 +882,7 @@ fn entries_are_made_changed_and_deleted() {
         json!({"set": s, "kind": "show", "name": "x"}),
     )
     .unwrap_err();
-    assert!(e.contains("not allowed"), "{e}");
+    assert_eq!(e, LIBRARY_VIEWER);
     let owned = make(&lib, &op, json!({"name": "Owned", "holder": "show-app"}));
     let e = ask(
         &lib,
@@ -1225,7 +1235,7 @@ fn folders_are_made_renamed_and_deleted_both_ways() {
         json!({"set": s, "name": "x"}),
     )
     .unwrap_err();
-    assert!(e.contains("not allowed"), "{e}");
+    assert_eq!(e, LIBRARY_VIEWER);
 
     // At most so deep.
     let mut chain = vec![folder(&lib, &op, &s, "level 1", "")];
@@ -1983,6 +1993,53 @@ fn where_things_are_carries_its_own_times() {
     lib.close().unwrap();
 }
 
+/// A deleted set's events are shown to those who could see it, its deletion too, and to
+/// nobody else.
+#[test]
+fn a_deleted_sets_events_stay_with_who_could_see_it() {
+    let base = idn_common::testing::TempDir::new("lib-sets-gone");
+    let (lib, _, _) = library(&base);
+    let (admin, ann, ben) = (
+        who("admin", ""),
+        who("operator", "ann"),
+        who("operator", "ben"),
+    );
+    let since = lib.index.lock_ok().seq();
+    let s = make(
+        &lib,
+        &admin,
+        json!({"name": "Shut", "rights": {"see": ["ann"], "edit": []}}),
+    );
+    let inner = make(&lib, &admin, json!({"name": "In it", "parent": s}));
+    ask(
+        &lib,
+        &admin,
+        kinds::SET_DELETE,
+        json!({"id": s, "with_children": true}),
+    )
+    .unwrap();
+    let seen = |w: &Caller| -> Vec<(String, String)> {
+        let v = ask(&lib, w, kinds::SET_CHANGES, json!({"since": since})).unwrap();
+        let text = |x: &Value| x.as_str().unwrap_or("").to_owned();
+        v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (text(&e["set"]), text(&e["what"])))
+            .collect()
+    };
+    assert!(seen(&ben).is_empty());
+    for w in [&ann, &admin] {
+        let events = seen(w);
+        for id in [&s, &inner] {
+            assert!(
+                events.contains(&(id.clone(), "deleted".to_owned())),
+                "{events:?}"
+            );
+        }
+    }
+}
+
 /// Every set event names its set, its new `rev` and its place; a change of more than
 /// [`MAX_SET_EVENT_IDS`] ids comes as several events, all but the last with `"more":
 /// true`. `set_changes` gives the sets' events after a place (of one set when named),
@@ -2166,7 +2223,7 @@ fn a_copy_s_sets_are_merged_or_put_in_place() {
     ask(&lib, &op, kinds::SET_DELETE, json!({ "id": monday })).unwrap();
     let local = make(&lib, &op, json!({"name": "Only here"}));
     // Merged: Monday and Easter added, Easter under Sunday as it is here.
-    assert_eq!(lib.take_sets(&copy, false), 2);
+    assert_eq!(lib.take_sets(&copy, false).unwrap(), 2);
     let s = one(&lib, &op, &sunday);
     assert_eq!(s["name"], "Sunday here");
     assert_eq!(strs(&s["items"]), vec![ids[3].clone()]);
@@ -2184,10 +2241,14 @@ fn a_copy_s_sets_are_merged_or_put_in_place() {
     assert!(top.contains(&monday) && top.contains(&local) && top.contains(&sunday));
     assert_eq!(told(&lib, easter).last().unwrap()["what"], "made");
     assert_eq!(told(&lib, &sunday).last().unwrap()["what"], "order");
-    assert_eq!(lib.take_sets(&copy, false), 0, "nothing more to add");
+    assert_eq!(
+        lib.take_sets(&copy, false).unwrap(),
+        0,
+        "nothing more to add"
+    );
     // Replaced: Sunday as the copy has it (the one here kept as a version); the others
     // the same as the copy's; the one only here left.
-    assert_eq!(lib.take_sets(&copy, true), 1);
+    assert_eq!(lib.take_sets(&copy, true).unwrap(), 1);
     let s = one(&lib, &op, &sunday);
     assert_eq!(s["name"], "Sunday");
     assert_eq!(strs(&s["items"]), vec![ids[0].clone(), ids[1].clone()]);
@@ -2215,9 +2276,11 @@ fn a_set_changed_during_a_restore_keeps_the_items_still_coming() {
         "items": [{"id": coming, "path": "back.mp4", "size": 4, "mtime": 1_000_000}],
         "sets": [{"id": set, "name": "Easter", "items": [ids[0], coming, ids[1]], "rev": 1}],
         "top_sets": [set]});
-    let back = lib.expect_back(&copy, &[("back.mp4".into(), "back.mp4".into())]);
+    let back = lib
+        .expect_back(&copy, &[("back.mp4".into(), "back.mp4".into())])
+        .unwrap();
     assert_eq!(back.expected, 1);
-    assert_eq!(lib.take_sets(&copy, false), 1);
+    assert_eq!(lib.take_sets(&copy, false).unwrap(), 1);
     let kept = || lib.index.lock_ok().sets[set].items.clone();
     let of = |l: &[&str]| l.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
     for (how, id, then) in [

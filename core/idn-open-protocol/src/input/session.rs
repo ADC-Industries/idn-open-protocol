@@ -166,7 +166,7 @@ pub(super) struct Source {
     /// With [`InputConfig::picture_rate`]: the SpeedHQ pictures decoded.
     pub(super) thin: Option<crate::thin::Thin>,
     /// The open AAC decoder and its AudioSpecificConfig (§E.19.2).
-    pub(super) aac: Option<(Vec<u8>, Box<dyn crate::codec::AudioDecoder>)>,
+    pub(super) aac: crate::codec::AacIn,
     /// The last picture's and block's headers, and the way media came last.
     pub(super) last_video: Option<VideoHeader>,
     pub(super) last_audio: Option<AudioHeader>,
@@ -196,7 +196,7 @@ impl Source {
             hdr_match: false,
             skip_second_field: false,
             thin: rate.and_then(crate::thin::Thin::new),
-            aac: None,
+            aac: Default::default(),
             last_video: None,
             last_audio: None,
             last_via: "inline",

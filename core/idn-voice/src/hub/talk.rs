@@ -99,11 +99,28 @@ impl Hub {
                     .get(&id)
                     .is_some_and(|s| s.who.user && !st.answering(&s.who, name));
                 drop(st);
-                wanted.then(|| self.store.user_settings(name).instant_from)
+                wanted.then(|| {
+                    let own = self.store.try_user_settings(name);
+                    own.map(|s| s.instant_from)
+                })
             }
             _ => None,
         };
         let mut st = self.st.lock_ok();
+        self.talk_start_locked(&mut st, id, target, n, takes_instant)
+    }
+
+    /// [`talk_start`](Self::talk_start) under the hub's lock. `takes_instant`: who takes
+    /// instant calls from the person spoken to, as read before it (none: read here if it
+    /// comes to that).
+    pub(super) fn talk_start_locked(
+        &self,
+        st: &mut State,
+        id: Sid,
+        target: Target,
+        n: u32,
+        takes_instant: Option<std::io::Result<InstantFrom>>,
+    ) -> Result<(), Refusal> {
         if st.stopping {
             return Err(Code::NotRunning.why("Voice is stopping"));
         }
@@ -116,12 +133,12 @@ impl Hub {
                 return Err(Code::TooMany.why("too many talk starts: wait a moment"));
             }
         }
-        self.stop_talk_locked(&mut st, id, reason::talk::REPLACED);
+        self.stop_talk_locked(st, id, reason::talk::REPLACED);
         let Some(s) = st.sessions.get(&id) else {
             return Err(gone());
         };
         let who = s.who.clone();
-        Self::need(&st, &who, target.channel(), Feature::Voice)?;
+        Self::need(st, &who, target.channel(), Feature::Voice)?;
         let dispatch = is_dispatch(&who, &st.settings);
         let mut until = None;
         let mut users: Vec<String> = Vec::new();
@@ -139,32 +156,32 @@ impl Hub {
                     Target::Driver(_, key) => Some(key.as_str()),
                     _ => None,
                 };
-                conversation = line::conversation(&st, &who, *c, driver)?;
+                conversation = line::conversation(st, &who, *c, driver)?;
                 if let Some(key) = driver {
-                    Self::need_voice_of(&st, key)?;
+                    Self::need_voice_of(st, key)?;
                 }
                 if let Some(limit) = st.channels.get(c).and_then(Channel::half_duplex) {
                     // The channel's floor; in a dispatch line the conversation's own, and
                     // none for an announcement (drivers who talk then talk on).
                     let floor = (*c, conversation.as_ref().map(|x| x.key.clone()));
-                    let kept = conversation.is_some() || !line::is_line(&st, *c);
+                    let kept = conversation.is_some() || !line::is_line(st, *c);
                     if kept
                         && let Some(&holder) = st.floor.get(&floor)
                         && holder != id
                         && st.sessions.contains_key(&holder)
                     {
-                        if !dispatch || kept_by_dispatch(&st, holder) {
+                        if !dispatch || kept_by_dispatch(st, holder) {
                             let by = st.sessions[&holder].who.name.clone();
                             let mut m = json!({"t": "busy", "channel": c, "by": by});
-                            line::tag(&st, &mut m, *c, conversation.as_ref());
+                            line::tag(st, &mut m, *c, conversation.as_ref());
                             send(s, m);
                             return Err(Code::Busy.why("busy"));
                         }
                         // Priority: the floor taken from the other.
-                        self.stop_talk_locked(&mut st, holder, reason::talk::TAKEN);
+                        self.stop_talk_locked(st, holder, reason::talk::TAKEN);
                         if let Some(h) = st.sessions.get(&holder) {
                             let mut m = json!({"t": "taken", "channel": c, "by": who.name});
-                            line::tag(&st, &mut m, *c, conversation.as_ref());
+                            line::tag(st, &mut m, *c, conversation.as_ref());
                             send(h, m);
                         }
                     }
@@ -183,9 +200,9 @@ impl Hub {
                 let mut chans = Self::talk_channels(s, &target);
                 // (The channels with their voice off aren't reached; with no other, why.)
                 let one = chans.first().copied();
-                chans.retain(|c| Self::on(&st, &who, Some(*c), Feature::Voice));
+                chans.retain(|c| Self::on(st, &who, Some(*c), Feature::Voice));
                 if chans.is_empty() && one.is_some() {
-                    Self::need(&st, &who, one, Feature::Voice)?;
+                    Self::need(st, &who, one, Feature::Voice)?;
                 }
                 // (A dispatch line it reaches as an announcement: it has no floor there.)
                 let one_floor = |c: &u32| {
@@ -197,7 +214,7 @@ impl Hub {
                     .filter_map(|c| {
                         one_floor(c)?;
                         let holder = st.floor.get(&(*c, None)).filter(|h| **h != id)?;
-                        kept_by_dispatch(&st, *holder)
+                        kept_by_dispatch(st, *holder)
                             .then(|| (*c, st.sessions[holder].who.name.clone()))
                     })
                     .collect();
@@ -218,7 +235,7 @@ impl Hub {
                     if let Some(&holder) = st.floor.get(&(c, None))
                         && holder != id
                     {
-                        self.stop_talk_locked(&mut st, holder, reason::talk::TAKEN);
+                        self.stop_talk_locked(st, holder, reason::talk::TAKEN);
                         if let Some(h) = st.sessions.get(&holder) {
                             send(h, json!({"t": "taken", "channel": c, "by": who.name}));
                         }
@@ -234,7 +251,7 @@ impl Hub {
                 let answering = st.answering(&who, name);
                 // Whom the talker's assignment lets it talk to (the site's program's);
                 // answering back into talk just had from them is always allowed.
-                if !answering && !people::reaches(&st, &who, who.direct.talk_to, name) {
+                if !answering && !people::reaches(st, &who, who.direct.talk_to, name) {
                     return Err(Code::NotAllowed.why("not allowed to talk to them directly"));
                 }
                 if !answering {
@@ -247,9 +264,19 @@ impl Hub {
                         .values()
                         .filter(|x| x.who.answers_to(name))
                         .find_map(|x| x.who.direct.instant_from);
-                    let takes = fixed
-                        .or(takes_instant)
-                        .unwrap_or_else(|| self.store.user_settings(name).instant_from);
+                    // Theirs not readable now: refused for now, never the default (which
+                    // let anyone through to who takes no such calls).
+                    let own = || {
+                        let own = self.store.try_user_settings(name);
+                        own.map(|s| s.instant_from)
+                    };
+                    let takes = match fixed {
+                        Some(fixed) => fixed,
+                        None => takes_instant.unwrap_or_else(own).map_err(|_| {
+                            Code::Busy
+                                .why(format!("{name}'s settings can't be read now: try again"))
+                        })?,
+                    };
                     let allowed = match takes {
                         InstantFrom::Anyone => true,
                         InstantFrom::Dispatch => dispatch,
@@ -262,7 +289,7 @@ impl Hub {
                 if !st.sessions.values().any(|x| x.who.answers_to(name)) {
                     return Err(Code::Conflict.why(format!("{name} isn't on")));
                 }
-                Self::need_voice_of(&st, name)?;
+                Self::need_voice_of(st, name)?;
                 users.push(name.clone());
                 st.answerable
                     .insert((name.clone(), me.clone()), Instant::now());
@@ -295,7 +322,7 @@ impl Hub {
         let start_ms = now_ms();
         let mut chans = Self::talk_channels(s, &target);
         chans.retain(|c| {
-            !left_out.iter().any(|(l, _)| l == c) && Self::on(&st, &who, Some(*c), Feature::Voice)
+            !left_out.iter().any(|(l, _)| l == c) && Self::on(st, &who, Some(*c), Feature::Voice)
         });
         let mut rec_targets: Vec<(Option<u32>, Vec<String>)> = chans
             .iter()
@@ -304,6 +331,23 @@ impl Hub {
             .collect();
         if !users.is_empty() {
             rec_targets.push((None, users.clone()));
+        }
+        // A guest's only up to the day's minutes, and not on a disk almost full (told of by
+        // itself).
+        if !who.user
+            && who.feed.is_none()
+            && let Some(c) = rec_targets.first().and_then(|(c, _)| *c)
+        {
+            let state = &mut *st;
+            let had = state.sessions.get(&id).map_or(0, |s| s.guest_recorded);
+            let off = guests::off(&state.settings);
+            let over = state.guests_recorded.over(c, had, &state.settings);
+            if off || over.is_some() || self.recorder.disk_low().is_some() {
+                rec_targets.clear();
+            }
+            if let Some(which) = over.filter(|_| !off) {
+                self.guests_unrecorded(&mut state.guests_recorded, which);
+            }
         }
         for (channel, to) in rec_targets {
             let Ok(tid) = self.store.next_transmission() else {
@@ -341,6 +385,8 @@ impl Hub {
                 heard: None,
                 recordings,
                 rec,
+                guest_ms: 0,
+                guest_bytes: 0,
                 n,
                 up_seq: None,
                 up_datagrams: false,
@@ -353,7 +399,7 @@ impl Hub {
             });
         }
         let key = conversation.as_ref().map(|c| c.key.as_str());
-        Self::talkers_changed(&st, &chans, key);
+        Self::talkers_changed(st, &chans, key);
         if let Some(s) = st.sessions.get(&id) {
             let mut m = json!({"t": "talking", "on": true, "n": n,
                 "latency": latency.as_str(), "frame_ms": latency.frame_ms()});
@@ -364,18 +410,18 @@ impl Hub {
                 m["left_out"] = l.collect();
             }
             if let Some(c) = target.channel() {
-                line::tag(&st, &mut m, c, conversation.as_ref());
+                line::tag(st, &mut m, c, conversation.as_ref());
             }
             send(s, m);
         }
-        let mut ev = json!({"event": "talk_start", "from": who.name, "target": target_json(&st, &target), "time_ms": start_ms});
+        let mut ev = json!({"event": "talk_start", "from": who.name, "target": target_json(st, &target), "time_ms": start_ms});
         // Who talks for good, as `talkers` gives it (null for a guest or a program).
         ev["key"] = json!((who.user && who.feed.is_none()).then(|| who.key()));
         if let Some(h) = &who.handset {
             ev["handset"] = json!(h.name);
         }
         if let Some(c) = target.channel() {
-            line::tag(&st, &mut ev, c, conversation.as_ref());
+            line::tag(st, &mut ev, c, conversation.as_ref());
         }
         self.host.publish("events", &ev, false);
         Ok(())
@@ -408,6 +454,7 @@ impl Hub {
             for id in talking {
                 self.stop_talk_locked(&mut st, id, reason::talk::LEFT);
             }
+            self.write_sos_locked(&mut st);
         }
         self.recorder.settle();
         // (The entries wait for their files, and this for the entries. One that can't be
@@ -570,6 +617,19 @@ impl Hub {
             self.datagram_dropped();
             return;
         }
+        // (Before anyone's queue or a recording has it: large packets, many a second, filled
+        // both.)
+        let per_s = match s.who.feed {
+            Some(_) => FEED_BYTES_PER_S,
+            None => SOUND_BYTES_PER_S,
+        };
+        if !s.sound.allow(data.len(), per_s) {
+            match up {
+                Some(_) => self.datagram_dropped(),
+                None => self.stream_sound_dropped(),
+            }
+            return;
+        }
         // The packets the client numbered but that never came (lost datagrams): skipped
         // in the outgoing numbers too, so listeners' jitter buffers see them as a loss.
         let mut gap = 0;
@@ -606,6 +666,23 @@ impl Hub {
         let body: Arc<[u8]> = Arc::from(data);
         if let Some(r) = t.rec.as_mut() {
             r.frame(&body);
+            // A guest's counts, and is recorded no further past the day's minutes.
+            if !s.who.user
+                && s.who.feed.is_none()
+                && let Some(c) = t.target.channel()
+            {
+                t.guest_bytes += body.len() as u64;
+                let ms = guests::talk_ms(t.started.elapsed(), t.guest_bytes);
+                let more = ms.saturating_sub(t.guest_ms);
+                t.guest_ms += more;
+                s.guest_recorded += more;
+                st.guests_recorded.add(c, more);
+                let over = st.guests_recorded.over(c, s.guest_recorded, &st.settings);
+                if let Some(which) = over {
+                    self.unreach(t, c);
+                    self.guests_unrecorded(&mut st.guests_recorded, which);
+                }
+            }
         }
         s.seq = s.seq.wrapping_add(gap).wrapping_add(1);
         let seq = s.seq;
@@ -778,6 +855,23 @@ fn target_json(st: &State, t: &Target) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A talker's bytes: a burst goes, then no more than so many a second.
+    #[test]
+    fn a_talkers_bytes_are_limited() {
+        let mut r = ByteRate::default();
+        let taken = (0..500)
+            .filter(|_| r.allow(4000, SOUND_BYTES_PER_S))
+            .count();
+        assert!((32..40).contains(&taken), "{taken}");
+        // As speech goes, at the highest rate and four times as fast: all of it.
+        let mut r = ByteRate::default();
+        assert!((0..400).all(|_| r.allow(160, SOUND_BYTES_PER_S)));
+        // A second on, a second's worth again.
+        r.held = SOUND_BYTES_PER_S * SOUND_BURST_S;
+        r.at = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(r.allow(4000, SOUND_BYTES_PER_S));
+    }
 
     /// A recording cut short is listed as such, as long as what its file holds; a whole
     /// one as long as the talk; one whose file holds nothing isn't listed.

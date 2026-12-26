@@ -60,9 +60,11 @@ pub(crate) struct OfferAsk {
     pub when: String,
     /// One machine first, the rest once its install is done.
     pub staged: bool,
+    /// Also to machines with a newer version installed.
+    pub downgrade: bool,
 }
 
-/// `POST /api/updates {product, version, to?, when?, staged?}` (admins): the release sent
+/// `POST /api/updates {product, version, to?, when?, staged?, downgrade?}` (admins): the release sent
 /// by `by` ([`Updates::send`](crate::updates::Updates::send); a machine on the LAN is sent
 /// it there, waiting on its answer; on its link when the LAN gives none): `{machines, via:
 /// {machine: lan | link}, held, unanswered, refused: [{machine, why}], job}`.
@@ -81,6 +83,7 @@ pub(crate) async fn updates_offer(
             &ask.to,
             &ask.when,
             ask.staged,
+            ask.downgrade,
             &by,
         ))
     })

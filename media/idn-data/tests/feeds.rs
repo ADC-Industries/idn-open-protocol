@@ -140,6 +140,81 @@ fn a_refused_feeds_error_reaches_receivers_without_its_key() {
     assert_eq!(feeds.state()["feeds"][0]["error"], json!(error));
 }
 
+/// A feed changed while its old address is still being read: the late answer isn't taken for
+/// the new address's, which is read next; and a feed renamed goes by its new name.
+#[test]
+fn a_feed_changed_while_it_is_read_is_read_again() {
+    use idn_common::testing::wait_for;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    // (The server here is this machine's own.)
+    idn_data::LOCAL_FEEDS.store(true, Ordering::Relaxed);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap();
+    let asked = Arc::new(AtomicBool::new(false));
+    let (go, held) = mpsc::channel::<()>();
+    let held = Arc::new(Mutex::new(held));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { break };
+            let (seen, held) = (seen.clone(), held.clone());
+            std::thread::spawn(move || {
+                let mut b = [0u8; 1024];
+                let n = c.read(&mut b).unwrap_or(0);
+                let old = b[..n].starts_with(b"GET /old");
+                if old {
+                    seen.store(true, Ordering::Relaxed);
+                    let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+                let body = if old { "Title\nold\n" } else { "Title\nnew\n" };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        link: Some(LinkConfig::ephemeral()),
+        ..Default::default()
+    })
+    .unwrap();
+    let feeds = Feeds::start(publisher, None).unwrap();
+    let feed = |name: &str, path: &str| {
+        let from = format!("http://{at}/{path}.csv");
+        Feed::from_json(&json!({"name": name, "from": from, "every": 3600})).unwrap()
+    };
+    feeds.add(feed("Scores", "old")).unwrap();
+    wait_for("the old address read", Duration::from_secs(10), || {
+        asked.load(Ordering::Relaxed)
+    });
+    feeds.set("Scores", feed("Scores", "new")).unwrap();
+    go.send(()).unwrap();
+    let title = |feeds: &Feeds| feeds.state()["feeds"][0]["sample"][0]["Title"].clone();
+    wait_for("the new address read", Duration::from_secs(10), || {
+        let now = title(&feeds);
+        assert_ne!(now, "old");
+        now == "new"
+    });
+
+    feeds.add(feed("Other", "new")).unwrap();
+    assert!(feeds.set("Scores", feed("Other", "new")).is_err());
+    assert!(feeds.set("None", feed("None", "new")).is_err());
+    feeds.set("Scores", feed("Goals", "new")).unwrap();
+    let s = feeds.state();
+    assert_eq!(s["feeds"][0]["name"], "Goals");
+    let source = s["feeds"][0]["source"].as_str().unwrap();
+    assert!(source.ends_with("(Data: Goals)"), "{source}");
+    wait_for("the renamed feed read", Duration::from_secs(10), || {
+        title(&feeds) == "new"
+    });
+}
+
 fn feeds_port(feeds: &Feeds) -> u16 {
     feeds.state()["feeds"][0]["port"].as_u64().unwrap() as u16
 }

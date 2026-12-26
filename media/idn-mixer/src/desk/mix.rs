@@ -54,7 +54,9 @@ impl Desk {
                     .zip(&c.mute_groups)
                     .any(|(g, on)| *on && g.on);
             let live = if muted { 0.0 } else { 1.0 };
-            let fader = db(level) * live;
+            // (Worked out once: every send after the fader takes it.)
+            let post = db(level);
+            let fader = post * live;
             // Where it sits: a pair's sides hard left and right, by the balance.
             let place = |p: f32| {
                 // Kept within the range (a pair's balance from OSC or the API at 50 made
@@ -98,7 +100,7 @@ impl Desk {
                 let pre = pre_of(sd, b.pre);
                 (from[2 + 2 * k], from[3 + 2 * k]) = (tap_src(sd.tap), tap_src(sd.tap));
                 let g = if sd.on {
-                    db(sd.level) * live * if pre { 1.0 } else { db(level) }
+                    db(sd.level) * live * if pre { 1.0 } else { post }
                 } else {
                     0.0
                 };
@@ -129,7 +131,7 @@ impl Desk {
                     from[MONITOR + 2 * GROUPS + 2 * k],
                     from[MONITOR + 2 * GROUPS + 2 * k + 1],
                 ) = (t, t);
-                let g = db(sd.level) * live * if pre { 1.0 } else { db(level) };
+                let g = db(sd.level) * live * if pre { 1.0 } else { post };
                 let (l, r) = sd.pan.map_or((pl, pr), place);
                 want[MONITOR + 2 * GROUPS + 2 * k] = g * l;
                 want[MONITOR + 2 * GROUPS + 2 * k + 1] = g * r;
@@ -143,7 +145,7 @@ impl Desk {
                     from[MONITOR + 2 * GROUPS + 2 * FX],
                     from[MONITOR + 2 * GROUPS + 2 * FX + 1],
                 ) = (t, t);
-                let g = db(sd.level) * live * if pre { 1.0 } else { db(level) };
+                let g = db(sd.level) * live * if pre { 1.0 } else { post };
                 let (l, r) = sd.pan.map_or((pl, pr), place);
                 want[MONITOR + 2 * GROUPS + 2 * FX] = g * l;
                 want[MONITOR + 2 * GROUPS + 2 * FX + 1] = g * r;

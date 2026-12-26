@@ -428,9 +428,7 @@ pub mod win {
         if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
             return false;
         }
-        let win = std::env::var_os("SystemRoot")
-            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        let Ok(b) = std::fs::read(win.join("INF").join(&lower)) else {
+        let Ok(b) = std::fs::read(idn_common::win::system_root().join("INF").join(&lower)) else {
             return false;
         };
         // ANSI or UTF-16 (little-endian), as INF files are.

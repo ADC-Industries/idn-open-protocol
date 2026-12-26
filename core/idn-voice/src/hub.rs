@@ -24,9 +24,11 @@ mod data;
 mod drivers;
 mod enrol;
 pub mod frames;
+mod guests;
 mod handsets;
 mod line;
 mod messages;
+pub(crate) mod out;
 mod people;
 mod presence;
 mod publish;
@@ -107,6 +109,9 @@ pub struct Who {
     /// about again every few seconds ([`crate::Host::is_program`]); the session ends once
     /// the key no longer holds (changed or withdrawn).
     pub program_key: Option<SiteToken>,
+    /// The login it signed in with (Voice's own, or the host's session), asked about
+    /// again every few seconds; the session ends once it is logged out or past its time.
+    pub login: Option<StillIn>,
     /// A person the site's program signed in ([`crate::model::Person`]): `name` is the
     /// name it gave, `ident` `person:<its id>`.
     pub person: Option<PersonTag>,
@@ -145,6 +150,16 @@ impl std::fmt::Debug for SiteToken {
     }
 }
 
+/// Whether the login a session was opened with still holds.
+#[derive(Clone)]
+pub struct StillIn(pub idn_web::StillAllowed);
+
+impl std::fmt::Debug for StillIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StillIn(…)")
+    }
+}
+
 impl Who {
     /// Who the session is, for everything that is someone's (direct messages, calls,
     /// instant talk, recordings, settings, presence): a site user's name, a handset's
@@ -159,6 +174,7 @@ impl Who {
         self.user
             && self.feed.is_none()
             && self.key() == target
+            && !target.starts_with(store::FORMER_PREFIX)
             && self.handset.is_some() == is_handset_key(target)
             && self.person.is_some() == is_person_key(target)
     }
@@ -252,6 +268,9 @@ struct Talk {
     recordings: Vec<Transmission>,
     /// Their files, written by the hub's [`record::Writer`] (none: nothing recorded).
     rec: Option<Recorder>,
+    /// A guest's: how long it counts as recorded so far, and its bytes.
+    guest_ms: u64,
+    guest_bytes: u64,
     /// The client's number for this talk (`talk`'s `n`; 0: none given): its datagrams
     /// carry it, and only those of the talk in progress are taken (§V.14).
     n: u32,
@@ -293,9 +312,9 @@ struct Session {
     /// each change of a switch, of its roles or of who it is ([`Hub::switches_follow`]), so
     /// each sound packet asks nothing more.
     features: Features,
-    /// Its JSON (and replays): never dropped (a client that falls 10,000 behind is
-    /// closed instead, ws.rs).
-    tx: tokio::sync::mpsc::UnboundedSender<Out>,
+    /// Its JSON (and replays): none dropped for a client that reads (one that falls too far
+    /// behind, in messages or bytes, is closed instead: [`out`]).
+    tx: out::OutTx,
     /// Its WebSocket's sound (the fallback and reliable path).
     frames: Arc<FrameQueue>,
     /// Which connection it is on: a resumed handset's goes up by one, so the connection
@@ -326,6 +345,21 @@ struct Session {
     /// Its last calls: [`CALLS_PER_MINUTE`] at most (each rings the callee and writes the
     /// audit).
     calls: RateWindow,
+    /// Its sound's bytes lately: [`SOUND_BYTES_PER_S`] at most, a feed's
+    /// [`FEED_BYTES_PER_S`].
+    sound: ByteRate,
+    /// A guest's talk recorded so far, ms ([`guests`]).
+    guest_recorded: u64,
+    /// Its last joins: [`JOINS_PER_MINUTE`] at most, or twice the site's channels (each
+    /// goes through every session under the hub's lock).
+    joins: RateWindow,
+    /// What it last had read for it from the store or the site's users (histories, missed
+    /// talks, the users): [`LOOKUPS_PER_MINUTE`] at most.
+    lookups: RateWindow,
+    /// Its last replays: [`REPLAYS_PER_MINUTE`] at most.
+    replays: RateWindow,
+    /// The recordings whose replay by it was audited, and when: once a minute each.
+    replays_audited: HashMap<u64, Instant>,
     /// Its app data's last requests: the site's `data_per_min` at most.
     asked: RateWindow,
     /// The app data that waits for its connection (a new one at each resume: nothing is
@@ -339,9 +373,8 @@ struct Session {
 struct RateWindow(std::collections::VecDeque<Instant>);
 
 impl RateWindow {
-    /// Whether one more is allowed now, `limit` in the last minute at most (`None`: no
-    /// limit, a channel's program); if so, it is counted.
-    fn allow(&mut self, limit: Option<usize>) -> bool {
+    /// Whether nothing was counted in the last minute.
+    fn is_idle(&mut self) -> bool {
         while self
             .0
             .front()
@@ -349,6 +382,13 @@ impl RateWindow {
         {
             self.0.pop_front();
         }
+        self.0.is_empty()
+    }
+
+    /// Whether one more is allowed now, `limit` in the last minute at most (`None`: no
+    /// limit, a channel's program); if so, it is counted.
+    fn allow(&mut self, limit: Option<usize>) -> bool {
+        self.is_idle();
         if limit.is_some_and(|l| self.0.len() >= l) {
             return false;
         }
@@ -356,6 +396,39 @@ impl RateWindow {
         true
     }
 }
+
+/// The bytes of a session's sound lately, to hold it to so many a second: a bucket that
+/// empties at that rate and holds [`SOUND_BURST_S`] of it.
+#[derive(Default)]
+struct ByteRate {
+    held: f64,
+    at: Option<Instant>,
+}
+
+impl ByteRate {
+    /// Whether `n` more are taken now, at `per_s` a second; if so, they are counted.
+    fn allow(&mut self, n: usize, per_s: f64) -> bool {
+        let now = Instant::now();
+        if let Some(at) = self.at.replace(now) {
+            let gone = now.duration_since(at).as_secs_f64() * per_s;
+            self.held = (self.held - gone).max(0.0);
+        }
+        if self.held + n as f64 > per_s * SOUND_BURST_S {
+            return false;
+        }
+        self.held += n as f64;
+        true
+    }
+}
+
+/// Bytes of sound a second taken from a talker: four times real time (a handset's backlog
+/// after a dead zone) at 128 kbit/s. More is dropped, counted: each packet goes to every
+/// listener's queue and into the recordings.
+const SOUND_BYTES_PER_S: f64 = 64_000.0;
+/// The same from a channel's program (an in-ear feed in stereo).
+const FEED_BYTES_PER_S: f64 = 256_000.0;
+/// How many seconds of it may come at once.
+const SOUND_BURST_S: f64 = 2.0;
 
 /// Messages a session may send in a minute (§V.2).
 pub(crate) const MESSAGES_PER_MINUTE: usize = 30;
@@ -366,6 +439,19 @@ pub(crate) const TALK_STARTS_PER_MINUTE: usize = 120;
 
 /// Calls a session may make in a minute, as many as messages (§V.2).
 pub(crate) const CALLS_PER_MINUTE: usize = 30;
+
+/// Joins a session may make in a minute, where the site's channels don't ask for more: a
+/// client coming back joins each of its channels again.
+pub(crate) const JOINS_PER_MINUTE: usize = 120;
+
+/// Histories, missed talks and user lists a session may ask for in a minute: each reads the
+/// store or the site's users.
+pub(crate) const LOOKUPS_PER_MINUTE: usize = 120;
+/// The same for a guest.
+pub(crate) const GUEST_LOOKUPS_PER_MINUTE: usize = 60;
+
+/// Replays a session may start in a minute: each reads a recording whole.
+pub(crate) const REPLAYS_PER_MINUTE: usize = 30;
 
 struct Call {
     a: Sid,
@@ -417,8 +503,12 @@ struct State {
     /// SOS alerts not yet acknowledged, by number (§V.13).
     alerts: BTreeMap<u64, sos::Alert>,
     next_alert: u64,
+    /// The times dispatch was last told of an SOS, by whose it is (`sos_per_min`).
+    sos_told: HashMap<String, RateWindow>,
     /// Sound frames dropped for WebSocket listeners too far behind, since the start.
     frames_dropped: u64,
+    /// Guests' talk recorded today.
+    guests_recorded: guests::GuestsRecorded,
     /// Where Voice's QUIC is offered (§V.14), if its listener runs.
     link_offer: Option<crate::link::LinkOffer>,
     /// The number of the last offer made: a listener clears the offer only if it is still
@@ -542,12 +632,19 @@ pub struct Hub {
     /// start (§V.14). Counted without `st`.
     datagrams_dropped: AtomicU64,
     /// Sound packets on sessions' streams (WebSocket or link) past
-    /// [`MAX_STREAM_SOUND_PER_S`], since the start. Counted without `st`.
+    /// [`MAX_STREAM_SOUND_PER_S`] and its burst, since the start. Counted without `st`.
     stream_sound_dropped: AtomicU64,
     /// The program that takes app data, and what it is to be told.
     data: data::DataSide,
+    /// Other origins whose pages may use this Voice ([`crate::VoiceConfig::origins`]), each
+    /// in [`crate::origin_form`].
+    origins: Mutex<Vec<String>>,
     /// The thread that removes what is past its time ([`Hub::start_cleaner`]).
     cleaner: cleanup::Cleaner,
+    /// The store didn't take what is past its expiry: when it is written again.
+    expiring: Mutex<Option<(idn_common::backoff::Backoff, Instant)>>,
+    /// The hub's own work that panicked, said once until it runs through ([`Hub::guarded`]).
+    panicked: idn_common::log::Troubles,
 }
 
 /// Sound datagrams a session's link connection may send a second (§V.14); the rest are
@@ -558,8 +655,14 @@ pub const MAX_DATAGRAMS_PER_S: u32 = 200;
 /// Sound packets a session's stream (its WebSocket, or its stream on the link) may carry a
 /// second (§V.8); the rest are dropped (and counted) before anything is locked, as each
 /// takes the hub's lock. A handset's backlog after a dead zone goes at 4× real time, 400
-/// a second in 10 ms frames: room for that and a burst, not for a flood.
+/// a second in 10 ms frames: room for that, not for a flood.
 pub const MAX_STREAM_SOUND_PER_S: u32 = 500;
+
+/// Sound packets a session's stream may bring at once beyond that rate (10 s of 10 ms
+/// frames): what a link held up for some seconds delivers in one go. (More than a second's
+/// worth of it was dropped, and a talker's words with it: what the server has read is
+/// never sent again.)
+pub const MAX_STREAM_SOUND_BURST: u32 = 1000;
 
 /// [`Hub::export_slot`] held: let go when dropped.
 pub struct ExportSlot(Arc<Hub>);
@@ -573,6 +676,13 @@ impl Drop for ExportSlot {
 /// Milliseconds since 1970.
 pub(crate) fn now_ms() -> i64 {
     idn_common::epoch::millis() as i64
+}
+
+/// The refusal of a change the store didn't take: a failure here, never the caller's mistake
+/// nor "no such thing", and nothing is changed. (Revoking a handset was answered "not found"
+/// then, while the handset stayed signed in.)
+pub(crate) fn unkept(e: std::io::Error) -> Refusal {
+    Code::Internal.why(format!("not kept: {e}"))
 }
 
 /// The refusal of a session that is no more.
@@ -785,7 +895,10 @@ impl Hub {
             datagrams_dropped: AtomicU64::new(0),
             stream_sound_dropped: AtomicU64::new(0),
             data: Default::default(),
+            origins: Mutex::default(),
             cleaner: Default::default(),
+            expiring: Mutex::default(),
+            panicked: idn_common::log::Troubles::new(),
         });
         // What the store has marked to send or remove is taken up now.
         if let Some(c) = &hub.clips {
@@ -813,8 +926,9 @@ impl Hub {
         self.clips.as_ref()
     }
 
-    /// Recordings whose sound ends before their talk did, since the start: the disk didn't
-    /// take the file whole, or the program had ended during the talk and the recording was
+    /// Recordings whose sound ends before their talk did or lacks a piece of it, since the
+    /// start: the disk didn't take the file whole or in time, the recording reached the
+    /// largest it may be, or the program had ended during the talk and the recording was
     /// listed at this start (each one kept is marked `cut_short`).
     pub fn recordings_cut_short(&self) -> u64 {
         self.recorder.cut_short()
@@ -878,6 +992,16 @@ impl Hub {
     /// Sound packets on sessions' streams dropped past their rate since the start.
     pub fn stream_sounds_dropped(&self) -> u64 {
         self.stream_sound_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Pages of these origins may use this Voice too, from now on ([`crate::origin_form`]).
+    pub(crate) fn set_origins(&self, origins: Vec<String>) {
+        *self.origins.lock_ok() = origins;
+    }
+
+    /// Whether `origin`, as a browser gives it, is on that list.
+    pub(crate) fn origin_listed(&self, origin: &str) -> bool {
+        crate::origin_form(origin).is_some_and(|o| self.origins.lock_ok().contains(&o))
     }
 
     pub fn settings(&self) -> Settings {

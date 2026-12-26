@@ -98,6 +98,10 @@ pub struct NodeStatus {
     pub remembered_sites: Vec<crate::server::RememberedSite>,
     /// Remembered sites' auto-switch is on (the host's choice or the setting).
     pub sites_auto_switch: bool,
+    /// How long the active site is out of reach before that (seconds), and how many sites
+    /// are remembered at most.
+    pub sites_switch_after: u64,
+    pub sites_max: u32,
     /// Programs holding the auto-switch back (§N.43.5): "program: reason" each.
     pub sites_holds: Vec<String>,
     /// The routing matrix's data (idn-routing.md §A.6).
@@ -170,11 +174,12 @@ pub struct Capture {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SiteLink {
     pub mode: String,
-    pub address: String,
-    pub port: String,
     pub limit: String,
     pub groups: String,
     pub sound: String,
+    /// Sources straight from their machines from this many Mbit/s, or `off`; "" the
+    /// default.
+    pub direct: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -222,7 +227,14 @@ pub struct NetAudio {
     pub desk_name: String,
     pub desk_block: String,
     pub desk_outputs: String,
+    /// The Site Manager only reads the network's devices (this device isn't locked by it).
     pub read_only: bool,
+    /// No controller may change this device.
+    #[serde(default)]
+    pub locked: bool,
+    /// The IPv4 addresses whose controllers may, separated by commas (empty: any).
+    #[serde(default)]
+    pub controllers: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -230,6 +242,8 @@ pub struct Apps {
     pub switcher: bool,
     pub mixer: bool,
     pub display: bool,
+    /// The display service from boot, no one logged on.
+    pub display_boot: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -320,6 +334,9 @@ pub struct ClockSettings {
     pub domain: u8,
     pub protocol: String,
     pub priority: Option<u8>,
+    /// The clocks it may follow, by identity, separated by commas (empty: any).
+    #[serde(default)]
+    pub leader: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]

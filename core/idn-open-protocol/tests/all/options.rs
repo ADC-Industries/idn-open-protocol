@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// A device named `name`, its state in `dir`, joining through `server` with the site's
-/// passphrase "hall": back once enrolled and connected.
+/// site's passphrase: back once enrolled and connected.
 fn device(server: &str, dir: &Path, name: &str) -> Arc<Enrollment> {
-    let e = Enrollment::start(device_config(server, dir, name, Some("hall"))).unwrap();
+    let e = Enrollment::start(device_config(server, dir, name, Some("hall passphrase"))).unwrap();
     wait_connected(&e);
     e
 }
@@ -27,7 +27,7 @@ fn member(site: &Site, name: &str) -> Arc<Enrollment> {
 
 #[test]
 fn options_reach_devices() {
-    let site = site("opts", Some("hall"));
+    let site = site("opts", Some("hall passphrase"));
     let authority = &site.authority;
     let _desk = member(&site, "Desk (App)");
     let plain = member(&site, "Narthex (App)");

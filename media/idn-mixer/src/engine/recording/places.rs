@@ -8,14 +8,13 @@
 //! channel: `peaks_done`, `peaks_failed`, `recording_moved`, `recording_move_failed`.
 
 use super::*;
+use crate::engine::offline::DESK_MAX;
 use crate::record::{self, peaks};
-use idn_library::recording::{NamedFiles, RecordingFolder};
+use idn_library::recording::{FolderSeen, NamedFiles, RecordingFolder, library_there};
 use idn_open_protocol::node::folders::OwnFolder;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// A recording's saved desk settings read, at most (bytes; plugins' states included).
-const DESK_MAX: u64 = 256 << 20;
 /// The peaks' level when none is asked for (samples a pair).
 const PEAKS_LEVEL: u32 = peaks::LEVELS[1];
 
@@ -33,6 +32,22 @@ fn own_recordings(c: &ConsoleConfig) -> PathBuf {
             .unwrap_or_else(|| idn_common::paths::program_dir("mixer"))
             .join("recordings")
     })
+}
+
+/// [`Console::library_recordings`].
+fn library_recordings(sh: &Shared) -> Option<PathBuf> {
+    let library = sh.places.library.lock_ok();
+    library
+        .as_ref()
+        .map(|r| r.join(idn_library::recording::FOLDER))
+}
+
+/// [`Console::recordings_dir`].
+pub(in crate::engine) fn recordings_dir(sh: &Shared) -> PathBuf {
+    let library = sh.desk.lock_ok().settings().recordings_place == "library";
+    library_recordings(sh)
+        .filter(|_| library)
+        .unwrap_or_else(|| own_recordings(&sh.cfg))
 }
 
 /// What the desk has of its own for the machine's cloud backup: its recordings folder
@@ -55,6 +70,29 @@ pub(in crate::engine) struct Places {
     peaks_job: Arc<Mutex<Option<PathBuf>>>,
     /// The folders of recordings being moved (both ends), renamed or deleted.
     moving: Arc<Mutex<BTreeSet<PathBuf>>>,
+    /// The folders outside the library as they were when last looked at.
+    seen: Arc<FolderSeen>,
+    /// The place a recording was refused in, its disk not there, and why.
+    refused: Mutex<Option<(PathBuf, String)>>,
+}
+
+/// What tells whether a place's disk is there, for the background jobs too.
+#[derive(Clone)]
+pub(in crate::engine) struct Disks {
+    library: Option<PathBuf>,
+    seen: Arc<FolderSeen>,
+}
+
+impl Disks {
+    /// Refused while the disk of `dir` isn't there: as the library refuses, for a folder in
+    /// it; as the folder was at the last look, for another.
+    pub(in crate::engine) fn there(&self, dir: &Path) -> Result<(), String> {
+        match self.library.as_deref().filter(|l| dir.starts_with(l)) {
+            Some(library) => library_there(library),
+            None => self.seen.check(dir),
+        }
+        .map_err(|e| e.to_string())
+    }
 }
 
 impl Places {
@@ -63,7 +101,38 @@ impl Places {
             library: Mutex::new(library),
             peaks_job: Arc::default(),
             moving: Arc::default(),
+            seen: Arc::default(),
+            refused: Mutex::default(),
         }
+    }
+
+    pub(in crate::engine) fn disks(&self) -> Disks {
+        Disks {
+            library: self.library.lock_ok().clone(),
+            seen: self.seen.clone(),
+        }
+    }
+
+    /// Refused while the disk of `root`, where a recording is about to go, isn't there;
+    /// remembered for [`Places::away`].
+    pub(super) fn ready(&self, root: &Path) -> Result<(), String> {
+        let r = self.disks().there(root);
+        *self.refused.lock_ok() = r.clone().err().map(|e| (root.to_owned(), e));
+        r
+    }
+
+    /// The place a recording was refused in and why, until its disk is back (looked at
+    /// again now) or recordings go in another: `root` is where they go.
+    pub(in crate::engine) fn away(&self, root: &Path) -> Option<(PathBuf, String)> {
+        let dir = self.refused.lock_ok().as_ref().map(|(d, _)| d.clone())?;
+        // (The disk asked with nothing locked.)
+        let now = if dir == root {
+            self.disks().there(&dir).err().map(|e| (dir, e))
+        } else {
+            None
+        };
+        self.refused.lock_ok().clone_from(&now);
+        now
     }
 
     /// Whether the peaks of the recording in `dir` are being made.
@@ -124,12 +193,17 @@ impl Console {
     /// What moves and deletions of recordings cut short by a stop left in the places
     /// taken away, in the background.
     pub(in crate::engine) fn clear_left(&self) {
-        let places = self.recording_places();
+        let (places, disks) = (self.recording_places(), self.shared.places.disks());
         // (No thread: cleared at the next start.)
         let _ = std::thread::Builder::new()
             .name("idn-mixer-left".into())
             .spawn(move || {
                 for (_, dir) in places {
+                    // (The first look at each: what it holds now is what it is told by.)
+                    if let Err(e) = disks.there(&dir) {
+                        idn_open_protocol::log::log(&format!("mixer: {}: {e}", dir.display()));
+                        continue;
+                    }
                     let n = record::moving::clear_left(&dir);
                     if n > 0 {
                         idn_open_protocol::log::log(&format!(
@@ -149,12 +223,7 @@ impl Console {
 
     /// The media library's recordings folder, when this machine has a library.
     pub fn library_recordings(&self) -> Option<PathBuf> {
-        self.shared
-            .places
-            .library
-            .lock_ok()
-            .as_ref()
-            .map(|r| r.join(idn_library::recording::FOLDER))
+        library_recordings(&self.shared)
     }
 
     /// The desk's own recordings folder (§M.13): the configured one, else `recordings` in
@@ -175,11 +244,7 @@ impl Console {
     /// Where new recordings go (§M.34): the library's recordings, with a library and
     /// `recordings_place` `"library"`; else the desk's folder.
     pub fn recordings_dir(&self) -> PathBuf {
-        let library = self.shared.desk.lock_ok().settings().recordings_place == "library";
-        match self.library_recordings() {
-            Some(l) if library => l,
-            _ => self.folder_recordings(),
-        }
+        recordings_dir(&self.shared)
     }
 
     /// The recordings' places, the library's first: each its name and folder.
@@ -199,15 +264,20 @@ impl Console {
     /// ones, §M.36) and its edit lists (`edits`, the same, §M.37).
     pub fn recordings(&self) -> Vec<Value> {
         let mut all = Vec::new();
+        let disks = self.shared.places.disks();
         for (place, dir) in self.recording_places() {
+            // (Looked at: what it holds now tells later that its disk went.)
+            let _ = disks.there(&dir);
             for (t, mut v) in record::recordings_by_time(&dir) {
                 v["place"] = json!(place);
                 if let Some(name) = v["name"].as_str().map(str::to_owned) {
                     let local = self.local_versions(dir.join(&name));
-                    let mixes = NamedFiles::Mix.listing(&dir.join(&name), Some(local.as_path()));
-                    v["mixes"] = json!(mixes);
-                    let edits = NamedFiles::Edit.listing(&dir.join(&name), Some(local.as_path()));
-                    v["edits"] = json!(edits);
+                    // (Those with the recording are listed already.)
+                    for (key, kind) in [("mixes", NamedFiles::Mix), ("edits", NamedFiles::Edit)] {
+                        if !kind.names(&local).is_empty() {
+                            v[key] = json!(kind.listing(&dir.join(&name), Some(&local)));
+                        }
+                    }
                 }
                 all.push((t, v));
             }
@@ -316,11 +386,11 @@ impl Console {
         let s: Settings =
             serde_json::from_value(v).map_err(|e| format!("its desk settings: {e}"))?;
         let name = name.trim();
+        file_known(&self.shared, SNAPSHOTS_FILE)?;
         snapshots::check_new(&*self.shared.snapshots.lock_ok(), name, "snapshot")?;
         let (n, outputs) = self.shared.desk.lock_ok().shape();
         let s = snapshots::as_snapshot(s.normalised(n, outputs), include_iem);
-        self.shared.snapshots.lock_ok().insert(name.to_owned(), s);
-        self.save_snapshots()?;
+        self.keep_snapshot(name, s)?;
         self.changed();
         Ok(())
     }
@@ -328,7 +398,9 @@ impl Console {
     /// Track `track`'s peaks (its number as the recording's `session.json` gives it: its
     /// channel) in recording `recording`, from sample `from` to `to`, a pair every `level`
     /// samples (default 4096): `{"rate", "level", "from", "frames", "growing", "min",
-    /// "max"}`. Read while it records too; `frames` what its pairs cover until its desk
+    /// "max", "truncated"}`. At most [`peaks::PAIRS_MAX`] pairs: a longer range ends early
+    /// with `truncated` true (ask again from `from + level × pairs`, or more coarsely).
+    /// Read while it records too; `frames` what its pairs cover until its desk
     /// finishes it (all that was written, when that desk stopped before it finished),
     /// `growing` while the recording is being made ([`record::being_made`]). With `edit`
     /// (§M.37), on the timeline of the recording's edit list of that name: made from the
@@ -369,6 +441,7 @@ impl Console {
             "growing": r.growing && record::being_made(&dir),
             "min": r.min,
             "max": r.max,
+            "truncated": r.truncated,
         }))
     }
 
@@ -405,9 +478,9 @@ impl Console {
             * base;
         let from = from.unwrap_or(0) / level * level;
         let end = to.map_or(frames, |t| t.min(frames));
-        let pairs = usize::try_from(end.div_ceil(level).saturating_sub(from / level))
-            .unwrap_or(peaks::PAIRS_MAX)
-            .min(peaks::PAIRS_MAX);
+        let all =
+            usize::try_from(end.div_ceil(level).saturating_sub(from / level)).unwrap_or(usize::MAX);
+        let pairs = all.min(peaks::PAIRS_MAX);
         let level32 = u32::try_from(level).map_err(|_| "level: too large".to_owned())?;
         let (min, max) = lane_peaks(
             &through.plan,
@@ -428,6 +501,7 @@ impl Console {
             "growing": record::being_made(dir),
             "min": min,
             "max": max,
+            "truncated": all > pairs,
             "edit": through.list.edit,
             "edit_rev": through.list.rev,
         }))
@@ -498,8 +572,9 @@ impl Console {
     /// background: `recording_moved` or `recording_move_failed` when it ends. It is in the
     /// new place whole or not at all ([`record::moving`]). Refused while it records, plays
     /// in the soundcheck, has its peaks made, or an export of it runs or waits, and when
-    /// `to` has a recording of that name. (This desk's local mix versions of it stay
-    /// with it: they are kept by its id, or its folder's name, which the move keeps.)
+    /// `to` has a recording of that name or its disk isn't there. (This desk's local mix
+    /// versions of it stay with it: they are kept by its id, or its folder's name, which
+    /// the move keeps.)
     pub fn recording_move(&self, recording: &str, to: &str) -> Result<(), String> {
         name_ok(recording)?;
         let library = || {
@@ -515,6 +590,8 @@ impl Console {
         if from == target || !from.is_dir() {
             return Err(format!("no recording {recording:?} to move to the {to}"));
         }
+        let disks = self.shared.places.disks();
+        disks.there(&to_base)?;
         if target.exists() {
             return Err(format!("the {to} has a recording {recording:?} already"));
         }
@@ -528,7 +605,15 @@ impl Console {
         std::thread::Builder::new()
             .name("idn-mixer-move".into())
             .spawn(move || {
-                let moved = record::moving::move_dir(&from, &target);
+                // (Looked at again: its disk may have gone since.)
+                let moved = disks.there(&to_base).and_then(|()| {
+                    // (The library keeps room free on its disk; the desk's own folder doesn't.)
+                    let keep = match to.as_str() {
+                        "library" => idn_library::server::KEEP_FREE,
+                        _ => 0,
+                    };
+                    record::moving::move_dir(&from, &target, keep).map_err(|e| e.to_string())
+                });
                 drop(held);
                 events.put(match moved {
                     Ok(()) => idn_web::problems::event(
@@ -541,7 +626,7 @@ impl Console {
                         "recording_move_failed",
                         "warning",
                         &format!("{name} not moved to the {to}: {e}"),
-                        json!({"recording": name, "to": to, "error": e.to_string()}),
+                        json!({"recording": name, "to": to, "error": e}),
                     ),
                 });
             })

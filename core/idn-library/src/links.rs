@@ -140,18 +140,7 @@ pub fn content_type(path: &Path) -> &'static str {
 /// The last part of `name` (a library path, a recording's file) as a link's last part:
 /// every byte but letters, digits and `-_.~` percent-encoded.
 pub fn url_name(name: &str) -> String {
-    name.rsplit('/')
-        .next()
-        .unwrap_or("item")
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
+    idn_common::text::percent_encode(name.rsplit('/').next().unwrap_or("item"), "")
 }
 
 #[cfg(test)]

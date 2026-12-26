@@ -166,7 +166,8 @@ impl Hub {
         let recordings = self.recordings_status();
         let writes = self.store.write_status();
         let (settings_error, set_aside) = (self.settings_error(), self.set_aside());
-        let st = self.st.lock_ok();
+        let mut st = self.st.lock_ok();
+        let guests_unrecorded = Self::guest_limits_reached(&mut st);
         json!({
             "sessions": st.sessions.len(),
             "users": Self::presence(&st),
@@ -184,6 +185,7 @@ impl Hub {
             "sos": st.alerts.values().map(sos::Alert::json).collect::<Vec<_>>(),
             "recordings": recordings,
             "recordings_cut_short": self.recordings_cut_short(),
+            "guests_unrecorded": guests_unrecorded,
             "set_aside": set_aside,
             "store": writes,
             "settings_error": settings_error,

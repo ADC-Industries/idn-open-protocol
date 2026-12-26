@@ -132,7 +132,7 @@ impl Decoder {
             // No picture larger than 8K (8192x4320) from the stream's own description:
             // a header saying 1080p could carry parameters of 16000x16000, gigabytes a
             // picture.
-            c.max_pixels = 8192 * 4320;
+            c.max_pixels = idn_open_protocol::shq::Limits::MAX_PIXELS as i64;
             if let Some(hw) = device {
                 hw.attach(ctx);
             }

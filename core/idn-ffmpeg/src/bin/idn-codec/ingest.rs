@@ -5,7 +5,7 @@
 use super::*;
 
 pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
-    use idn_ffmpeg::ingest::{Ingest, IngestConfig};
+    use idn_ffmpeg::ingest::{Ingest, IngestConfig, MAX_CHANNELS};
     let (mut name, mut port, mut secs, mut mdns, mut no_node) =
         (None::<String>, 0u16, u64::MAX, None, false);
     let mut status = false;
@@ -16,6 +16,12 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
             "--port" => port = args.value("--port"),
             "--no-pass-through" => cfg.pass_through = false,
             "--timeout" => cfg.timeout = Duration::from_secs(args.value::<u64>("--timeout").max(1)),
+            "--channels" => {
+                cfg.channels = args.value("--channels");
+                if !(1..=MAX_CHANNELS).contains(&cfg.channels) {
+                    args.fail(&format!("--channels: 1 to {MAX_CHANNELS}"));
+                }
+            }
             "--seconds" => secs = args.value("--seconds"),
             "--no-mdns" => mdns = Some(false),
             "--no-node" => no_node = true,
@@ -39,7 +45,7 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
         .filter(|u| u.contains("://"))
         .unwrap_or_else(|| {
             args.fail(
-                "IDN_CODEC_INGEST_URL: a stream's address, e.g. srt://0.0.0.0:9000?mode=listener",
+                "IDN_CODEC_INGEST_URL: a stream's address, e.g. srt://0.0.0.0:9000?mode=listener&passphrase=…",
             )
         });
     // All that is ever shown of it: its scheme and host.
@@ -53,7 +59,20 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
             .to_owned()
     });
     let node = (!no_node)
-        .then(|| idn_open_protocol::node::Node::connect("idn ingest").ok())
+        .then(|| {
+            // (For the program that started it, as its other states.)
+            let said = |why: &str| {
+                eprintln!(
+                    "{}",
+                    idn_open_protocol::cli::waiting_for_node("idn ingest", why)
+                );
+                if status {
+                    let state = format!("waiting: the IDN Node doesn't answer ({why})");
+                    eprintln!("status {}", serde_json::json!({ "state": state }));
+                }
+            };
+            idn_open_protocol::cli::node_to_send_with("idn ingest", said, || false)
+        })
         .flatten();
     let ff = Arc::new(Ffmpeg::probe());
     let p = Publisher::new(PublisherConfig {
@@ -88,8 +107,10 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
                 "status {}",
                 serde_json::json!({
                     "state": st.state, "video": st.video, "pictures": st.pictures,
-                    "reconnects": st.reconnects, "receivers": i.output().receivers(),
+                    "reconnects": st.reconnects, "refused": st.refused,
+                    "receivers": i.output().receivers(),
                     "port": i.output().port(), "name": i.output().name(),
+                    "source_channels": st.source_channels, "sent_channels": st.sent_channels,
                 })
             );
             continue;
@@ -100,13 +121,17 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
         }
         (said, said_at) = (st.state.clone(), Instant::now());
         let line = format!(
-            "{} | {} | pass-through: {} | {} pictures, {} receiver(s), {} reconnect(s)",
+            "{} | {} | pass-through: {} | sound: {} | {} pictures, {} receiver(s), {} reconnect(s)",
             st.state,
             st.video.as_deref().unwrap_or("-"),
             match &st.pass_through {
                 Some(Ok(c)) => c.name().to_owned(),
                 Some(Err(e)) => format!("no ({e})"),
                 None => "-".into(),
+            },
+            match (st.source_channels, st.sent_channels) {
+                (Some(has), Some(sent)) => format!("{has} channel(s), sent as {sent}"),
+                _ => "-".into(),
             },
             st.pictures,
             i.output().receivers(),

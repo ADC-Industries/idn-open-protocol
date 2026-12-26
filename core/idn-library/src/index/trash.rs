@@ -5,6 +5,13 @@ use super::*;
 /// What a protected item is refused with: then who protected it.
 pub const PROTECTED: &str = "protected";
 
+/// Whether object `key` is what an item is archived as under `under`: that object itself, or
+/// one of a recording's (`KEY/FILE`).
+pub(crate) fn is_object_of(key: &str, under: &str) -> bool {
+    key.strip_prefix(under)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Refused for entry `e` when it is protected ([`Entry::protected`]): it can't be
 /// deleted, replaced, merged away or removed by a rule until unprotected.
 pub(crate) fn protected_refusal(e: &Entry) -> Result<(), String> {
@@ -21,17 +28,77 @@ pub(crate) fn protected_refusal(e: &Entry) -> Result<(), String> {
     }
 }
 
+/// A look at whether an item is a recording still being made ([`Index::growing_look`]).
+pub(crate) enum GrowingLook {
+    /// A recording's folder.
+    Folder(Option<PathBuf>),
+    /// A file, by the library's folder and its path in it.
+    File(PathBuf, String),
+}
+
+impl GrowingLook {
+    /// Whether it is, looked at now.
+    pub(crate) fn now(&self) -> bool {
+        match self {
+            GrowingLook::Folder(d) => d.as_deref().is_some_and(crate::recording::growing),
+            GrowingLook::File(dir, path) => crate::recording::path_growing(dir, path),
+        }
+    }
+}
+
 impl Index {
-    /// Refused for entry `e`, a recording still being made ([`crate::recording::growing`]).
+    /// Refused for entry `e`, a recording still being made ([`crate::recording::growing`],
+    /// [`crate::recording::path_growing`]).
     pub(crate) fn not_growing(&self, e: &Entry) -> Result<(), String> {
-        let growing = e.kind == crate::recording::KIND
-            && self
-                .full(&e.path)
-                .is_some_and(|d| crate::recording::growing(&d));
-        if growing {
+        if self.growing_look(e).now() {
             return Err(crate::recording::GROWING.into());
         }
         Ok(())
+    }
+
+    /// Where to look whether entry `e` is a recording still being made, for a look with the
+    /// index let go.
+    pub(crate) fn growing_look(&self, e: &Entry) -> GrowingLook {
+        if e.kind == crate::recording::KIND {
+            GrowingLook::Folder(self.full(&e.path))
+        } else {
+            GrowingLook::File(self.dir.clone(), e.path.clone())
+        }
+    }
+
+    /// Refused for library path `path` in an indexed folder that isn't there now
+    /// ([`Root::there`]), or is [`out`](Self::out) of reach: a change to it would be made on
+    /// the disk under its mount point.
+    pub(crate) fn share_here(&self, path: &str) -> Result<(), String> {
+        let Some(rest) = path.strip_prefix('@') else {
+            return Ok(());
+        };
+        let n = rest.split_once('/').map_or(rest, |(n, _)| n);
+        match self.roots.get(n) {
+            None => Ok(()),
+            Some(r) => {
+                let why = self.out(n).or_else(|| {
+                    // (One with nothing in it is the share itself while it has no items.)
+                    let bare = || empty_dir(&r.path) && self.has_items_in(n);
+                    (!r.mounted() || bare()).then(|| reach::NOT_MOUNTED.to_owned())
+                });
+                match why {
+                    Some(w) => Err(r.away(n, &w)),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Whether any item's file is in indexed folder `name`.
+    pub(super) fn has_items_in(&self, name: &str) -> bool {
+        self.items.values().any(|e| {
+            e.archived.is_none()
+                && e.path
+                    .strip_prefix('@')
+                    .and_then(|p| p.split_once('/'))
+                    .is_some_and(|(n, _)| n == name)
+        })
     }
 
     /// Where folder `folder` is (its place on disk, its library path): the library's own
@@ -50,7 +117,9 @@ impl Index {
             {
                 return Err("folder: inside a recording (its files are its own)".into());
             }
-            return Ok((self.dir.join(&f), f));
+            let at = self.dir.join(&f);
+            self.stays_in(&at).map_err(|e| e.to_string())?;
+            return Ok((at, f));
         };
         let (n, sub) = rest.split_once('/').unwrap_or((rest, ""));
         let r = self
@@ -60,13 +129,45 @@ impl Index {
         if !r.write {
             return Err(READ_ONLY_SHARE.into());
         }
+        self.share_here(folder)?;
         let sub = safe_folder(sub).ok_or(FOLDER_RULE)?;
         let lib = if sub.is_empty() {
             format!("@{n}")
         } else {
             format!("@{n}/{sub}")
         };
-        Ok((r.path.join(&sub), lib))
+        let at = r.path.join(&sub);
+        self.stays_in(&at).map_err(|e| e.to_string())?;
+        Ok((at, lib))
+    }
+
+    /// Refused when the place `at`, in the library's own folder or an indexed one by its
+    /// name, is led out of it by a link on the way. (Whoever may put files in the media folder
+    /// may put a link there: the library wrote through it with its own rights, more than
+    /// theirs where it runs as the system's service.)
+    pub(crate) fn stays_in(&self, at: &Path) -> std::io::Result<()> {
+        let base = std::iter::once(&self.dir)
+            .chain(self.roots.values().map(|r| &r.path))
+            .find(|b| at.starts_with(b));
+        if base.is_some_and(|b| idn_common::fsutil::stays_inside(b, at)) {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{}: a link leads out of the library's folder", at.display()),
+        ))
+    }
+
+    /// The folder `at` ([`stays_in`](Self::stays_in)) made if missing.
+    pub(crate) fn make_folder(&self, at: &Path) -> std::io::Result<()> {
+        self.stays_in(at)?;
+        let new: Vec<&Path> = at.ancestors().take_while(|d| !d.exists()).collect();
+        std::fs::create_dir_all(at)?;
+        // (On the disk too, as what is moved into it: not every share can.)
+        for d in new.iter().filter_map(|d| d.parent()) {
+            let _ = idn_common::fsutil::sync_dir(d);
+        }
+        Ok(())
     }
 
     /// Sets indexed folder `name`'s switches (those given): `write` (the library may
@@ -107,10 +208,14 @@ impl Index {
         if path.starts_with(&self.dir) || self.dir.starts_with(path) {
             return Err("an indexed folder can't hold the library or be inside it".into());
         }
+        self.silent.remove(name);
+        self.lost.remove(name);
+        self.unmounted.remove(name);
         self.roots.insert(
             name.to_owned(),
             Root {
                 path: path.to_owned(),
+                mount: reach::mount_of(path),
                 ..Default::default()
             },
         );
@@ -121,6 +226,9 @@ impl Index {
     pub fn remove_root(&mut self, name: &str) -> Result<(), String> {
         self.roots.remove(name).ok_or("no such indexed folder")?;
         self.shares.borrow_mut().remove(name);
+        self.silent.remove(name);
+        self.lost.remove(name);
+        self.unmounted.remove(name);
         let prefix = format!("@{name}/");
         let gone: Vec<String> = self
             .items
@@ -165,17 +273,22 @@ impl Index {
         Ok(())
     }
 
+    /// Whether recordings a video switcher made are in the library's cloud backup, as every
+    /// other item is (by default).
+    pub fn backup_switcher_recordings(&self) -> bool {
+        !self.switcher_recordings_out
+    }
+
+    /// Sets [`backup_switcher_recordings`](Self::backup_switcher_recordings).
+    pub fn set_backup_switcher_recordings(&mut self, on: bool) {
+        self.switcher_recordings_out = !on;
+    }
+
     /// Deletes item `id` (by `by`) into the trash: refused while anyone holds it in use
     /// (named in the error; [`delete_in_use`](Self::delete_in_use) overrides that).
     pub fn delete(&mut self, id: &str, by: &str) -> Result<(), String> {
+        self.may_delete(id, None)?;
         let id = &self.resolve(id).to_owned();
-        let holders = self.holders(id);
-        if !holders.is_empty() {
-            return Err(format!(
-                "in use by {} (deleting it anyway needs its name typed back)",
-                holders.join(", ")
-            ));
-        }
         self.move_to_trash(id, by, "removed")?;
         crate::filekinds::after_delete(self, id, by);
         Ok(())
@@ -191,15 +304,8 @@ impl Index {
         by: &str,
         confirm: &str,
     ) -> Result<Vec<String>, String> {
+        self.may_delete(id, Some(confirm))?;
         let id = &self.resolve(id).to_owned();
-        let e = self.items.get(id).ok_or("no such item")?;
-        let name = e.path.rsplit('/').next().unwrap_or(&e.path);
-        let typed = confirm.trim();
-        if typed.is_empty() || (typed != name && typed != id) {
-            return Err(format!(
-                "to delete an item in use, type its name ({name}) or id back"
-            ));
-        }
         let holders = self.holders(id);
         let kind = if holders.is_empty() {
             "removed"
@@ -211,29 +317,64 @@ impl Index {
         Ok(holders)
     }
 
-    pub(crate) fn move_to_trash(
-        &mut self,
-        id: &str,
-        by: &str,
-        kind: &'static str,
-    ) -> Result<(), String> {
+    /// Refused while item `id` is held in use and nothing is typed back for it (`confirm`),
+    /// or something else than its file's name or its id is.
+    pub(crate) fn may_delete(&self, id: &str, confirm: Option<&str>) -> Result<(), String> {
+        let id = self.resolve(id);
+        let Some(typed) = confirm else {
+            let holders = self.holders(id);
+            if holders.is_empty() {
+                return Ok(());
+            }
+            return Err(format!(
+                "in use by {} (deleting it anyway needs its name typed back)",
+                holders.join(", ")
+            ));
+        };
+        let e = self.items.get(id).ok_or("no such item")?;
+        let name = e.path.rsplit('/').next().unwrap_or(&e.path);
+        let typed = typed.trim();
+        if typed.is_empty() || (typed != name && typed != id) {
+            return Err(format!(
+                "to delete an item in use, type its name ({name}) or id back"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Item `id`, when the library may move its file into the trash.
+    pub(crate) fn may_trash(&self, id: &str) -> Result<Entry, String> {
         let e = self.items.get(id).cloned().ok_or("no such item")?;
         protected_refusal(&e)?;
         if !self.may_write(&e.path) {
             return Err(READ_ONLY_SHARE.to_owned() + ": delete it there");
         }
         self.not_growing(&e)?;
+        Ok(e)
+    }
+
+    pub(crate) fn move_to_trash(
+        &mut self,
+        id: &str,
+        by: &str,
+        kind: &'static str,
+    ) -> Result<(), String> {
+        let e = self.may_trash(id)?;
         // An archived item has no file here: its object stays in the bucket for the
         // trash's days, then goes ([`crate::archive`]). An archived recording's folder
         // (its small files), if it is still there, goes into the trash as any recording's.
         let folder_here =
             e.kind == crate::recording::KIND && self.full(&e.path).is_some_and(|d| d.is_dir());
         if e.archived.is_none() || folder_here {
+            self.share_here(&e.path)?;
             let into = self.trash_dir_of(&e.path).join(id);
-            std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
+            self.make_folder(&into).map_err(|x| x.to_string())?;
             let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
             let from = self.full(&e.path).ok_or("no such folder")?;
-            crate::merge::move_file(&from, &into.join(name)).map_err(|x| x.to_string())?;
+            if let Err(x) = self.move_to_trash_dir(&from, &into.join(name)) {
+                let _ = std::fs::remove_dir(&into);
+                return Err(x.to_string());
+            }
         }
         self.take(id);
         self.trash.insert(
@@ -327,9 +468,24 @@ impl Index {
             .filter(|(_, t)| t.at < old && t.entry.archived.is_none())
             .map(|(id, t)| (id.clone(), self.trashed_at(&t.entry.path, id)))
             .collect();
+        let mut kept = 0;
+        // (One of an indexed folder out of reach waits for it: where its files are can't be
+        // looked at.)
+        let ids = ids.into_iter().filter(|(id, _)| {
+            let away = self
+                .trash
+                .get(id)
+                .is_some_and(|t| self.path_out(&t.entry.path));
+            kept += usize::from(away);
+            !away
+        });
+        let ids: Vec<(String, PathBuf)> = ids.collect();
         for (id, dir) in ids {
-            let _ = std::fs::remove_dir_all(dir);
-            self.trash.remove(&id);
+            if self.removed_for_good(&dir) {
+                self.trash.remove(&id);
+            } else {
+                kept += 1;
+            }
         }
         // (An item's bytes kept as a version go with it.)
         let files: Vec<String> = self
@@ -338,10 +494,69 @@ impl Index {
             .filter(|r| r.at < old && r.file())
             .map(|r| r.id.clone())
             .collect();
+        let mut held = BTreeSet::new();
         for id in files {
-            self.drop_version_file(&id);
+            if !self.drop_version_file(&id) {
+                held.insert(id);
+            }
         }
-        self.replaced.retain(|_, r| r.at >= old);
+        self.replaced
+            .retain(|id, r| r.at >= old || held.contains(id));
+        if kept + held.len() > 0 {
+            idn_open_protocol::log::log(&format!(
+                "library: {} files past the trash's days can't be removed now: tried again in an \
+                 hour",
+                kept + held.len()
+            ));
+        }
+    }
+
+    /// The trash's folder `dir` of one item removed: whether it is gone. One not found on a
+    /// share that isn't there isn't. (Forgotten all the same, its files stayed on the share
+    /// for ever.) Nor one on a share out of reach, or that doesn't answer: tried again later.
+    pub(crate) fn removed_for_good(&self, dir: &Path) -> bool {
+        let gone = |dir: &Path, there: &dyn Fn() -> bool| match std::fs::remove_dir_all(dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => there(),
+            Err(_) => false,
+        };
+        let share = self.roots.iter().find(|(_, r)| dir.starts_with(&r.path));
+        let Some((name, root)) = share else {
+            return gone(dir, &|| true);
+        };
+        if self.out(name).is_some() {
+            return false;
+        }
+        let (dir, root) = (dir.to_owned(), root.clone());
+        let share = root.path.clone();
+        reach::within(&share, move |_| gone(&dir, &|| root.there())).unwrap_or(false)
+    }
+
+    /// Whether library path `path` is in an indexed folder [`out`](Self::out) of reach.
+    pub(crate) fn path_out(&self, path: &str) -> bool {
+        path.strip_prefix('@')
+            .and_then(|p| p.split_once('/'))
+            .is_some_and(|(n, _)| self.out(n).is_some())
+    }
+
+    /// What was deleted or replaced while the clock had no date yet (a machine whose clock
+    /// lost its time starts years ago) dated `now`: its days in the trash begin. Whether there
+    /// was any.
+    pub(crate) fn date_the_undated(&mut self, now: u64) -> bool {
+        /// The start of 2024: before any of this software ran.
+        const DATED: u64 = 1_704_067_200;
+        if now < DATED {
+            return false;
+        }
+        let mut any = false;
+        let at = self.trash.values_mut().map(|t| &mut t.at);
+        for at in at.chain(self.replaced.values_mut().map(|r| &mut r.at)) {
+            if *at < DATED {
+                *at = now;
+                any = true;
+            }
+        }
+        any
     }
 
     /// The archived items in the trash longer than its days: (id, where its bytes are),
@@ -355,7 +570,8 @@ impl Index {
             .collect()
     }
 
-    /// Whether an item but `id`, here, in the trash or kept aside, is archived under `key`.
+    /// Whether an item but `id`, here, in the trash or kept aside, is archived under `key`, or
+    /// `key` is one of the objects of a recording that is.
     /// (Kept aside: an archived recording of a copy, until its small files are here. Its
     /// sound could be deleted with the trash's entry of it during a long restore.)
     pub(crate) fn holds_object(&self, key: &str, id: &str) -> bool {
@@ -363,7 +579,12 @@ impl Index {
             .values()
             .chain(self.trash.values().map(|t| &t.entry))
             .chain(self.gone.iter().map(|(e, ..)| e))
-            .any(|e| e.id != id && e.archived.as_ref().is_some_and(|a| a.key == key))
+            .any(|e| {
+                e.id != id
+                    && e.archived
+                        .as_ref()
+                        .is_some_and(|a| is_object_of(key, &a.key))
+            })
     }
 
     /// Whether the object (a recording's: each of its objects) that `a` names, item `id`'s,
@@ -376,8 +597,65 @@ impl Index {
 
     /// The object `key`, in `place`, is needed no more: noted to be deleted.
     pub(crate) fn note_unneeded(&mut self, key: String, place: Option<ObjectPlace>) {
-        let u = Unneeded { key, place };
+        let u = Unneeded {
+            key,
+            place,
+            item: None,
+        };
         self.unneeded.insert(u.name(), u);
+    }
+
+    /// The object `key`, in `place`, is about to be sent for item `id`: noted as needed no
+    /// more until the item is marked as archived under it ([`sent`](Self::sent)). (A program
+    /// that ended between the two left the object in the bucket for good.)
+    pub(crate) fn note_sending(&mut self, key: String, place: ObjectPlace, id: &str) {
+        let u = Unneeded {
+            key,
+            place: Some(place),
+            item: Some(id.to_owned()),
+        };
+        self.unneeded.insert(u.name(), u);
+    }
+
+    /// The object `key`, in `place`, isn't noted any more: it is an item's now, or not there.
+    pub(crate) fn sent(&mut self, key: String, place: ObjectPlace) {
+        let u = Unneeded {
+            key,
+            place: Some(place),
+            item: None,
+        };
+        self.unneeded.remove(&u.name());
+    }
+
+    /// Whether item `id` has its bytes elsewhere than in an object that was being sent for it
+    /// when the program ended: its file here or in the trash, or an object it is archived
+    /// under. `Some(false)`: the item isn't known here (that object may be the only copy of
+    /// another library's). `None`: not to be said now (its file isn't to be seen).
+    pub(crate) fn has_its_bytes(&self, id: &str) -> Option<bool> {
+        let there = |e: &Entry, at: Option<PathBuf>| {
+            if e.archived.is_some() {
+                return Some(true);
+            }
+            let (at, was) = (at?, (e.size, e.mtime));
+            let recording = e.kind == crate::recording::KIND;
+            let as_kept = move |_: &reach::Steps| {
+                if recording {
+                    crate::recording::stat(&at).is_ok_and(|(size, _)| size == was.0)
+                } else {
+                    std::fs::metadata(&at).is_ok_and(|m| (m.len(), mtime_of(&m)) == was)
+                }
+            };
+            self.on_disk(&e.path, as_kept).filter(|kept| *kept)
+        };
+        if let Some(e) = self.get(id) {
+            there(e, self.full(&e.path))
+        } else if let Some(t) = self.trash.get(id) {
+            there(&t.entry, Some(self.trashed_at(&t.entry.path, id)))
+        } else if self.gone.iter().any(|(e, ..)| e.id == id) {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     /// The objects noted while the library had no archive set are in `place`. Whether there

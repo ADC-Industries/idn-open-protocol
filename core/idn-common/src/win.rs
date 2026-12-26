@@ -3,6 +3,24 @@
 
 use windows_sys::Win32::System::Registry::{HKEY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW};
 
+/// Windows' own folder (`%SystemRoot%`; `C:\Windows` where that isn't set, or is empty: a
+/// path from it would be taken from the current folder).
+pub fn system_root() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows"),
+            std::path::PathBuf::from,
+        )
+}
+
+/// One of Windows' own programs (`icacls.exe`, `WindowsPowerShell\v1.0\powershell.exe`) by
+/// its full path in `%SystemRoot%\System32`: by its bare name, the first one found on the
+/// search path would run, as whoever runs this one (SYSTEM, for a service).
+pub fn system_tool(name: &str) -> std::path::PathBuf {
+    system_root().join("System32").join(name)
+}
+
 /// `s` as UTF-16 ending in a NUL, for a `…W` function's string.
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()

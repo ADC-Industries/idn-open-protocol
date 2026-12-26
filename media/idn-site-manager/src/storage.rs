@@ -25,10 +25,11 @@
 //! [`Storage`] in its own folder.
 
 use super::*;
+use idn_common::fsutil::{Unread, read_or_busy};
 use idn_storage::health::worst;
 use idn_storage::{
-    Health, LINK_STORAGE, Listed, LiveMode, LiveRule, Location, Order, SITE_MANAGER, Scope,
-    State as Works, Storage, locations,
+    Allowed, Health, LINK_STORAGE, Listed, LiveMode, LiveRule, Location, Order, SITE_MANAGER,
+    Scope, State as Works, Storage, locations,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +74,11 @@ struct Running {
     /// What each machine was sent and said, by its fingerprint.
     machines: BTreeMap<String, Machine>,
     orders: Orders,
+    /// Whether the file of the orders, and that of the machines, couldn't be read: while one
+    /// can't be, no order is given and nothing is sent to a machine
+    /// ([`SiteStorage::known`]).
+    orders_unread: Unread,
+    machines_unread: Unread,
     /// A Google sign-in under way, and since when.
     sign_in: Option<(std::time::Instant, idn_rclone::drive::SignIn)>,
 }
@@ -140,13 +146,24 @@ impl Machine {
     }
 }
 
-/// The machines kept in `file`, with what each last said it uses.
-fn load_machines(file: &Path) -> BTreeMap<String, Machine> {
-    let v = idn_common::fsutil::load_json::<Value>(file).unwrap_or_else(|e| {
-        idn_open_protocol::log::log(&format!("storage: {e}: what the machines use isn't known"));
-        None
-    });
-    let v = v.unwrap_or_default();
+/// The machines kept in `file`, with what each last said it uses; `Err` ([`Code::Busy`]): it
+/// can't be read now, and stays.
+fn load_machines(file: &Path) -> Result<Option<BTreeMap<String, Machine>>, SiteError> {
+    let v = kept_in(file, "what the machines use isn't known")?;
+    Ok(v.map(|v| machines_of(&v)))
+}
+
+/// What `file` keeps; when it can't be used, that and what that means (`so`) in the log.
+fn kept_in(file: &Path, so: &str) -> Result<Option<Value>, SiteError> {
+    read_or_busy(
+        file,
+        |why| idn_open_protocol::log::log(&format!("storage: {why}: {so}")),
+        |b| serde_json::from_slice(b).ok(),
+    )
+}
+
+/// The machines of `v`, as [`machines_json`] gave them.
+fn machines_of(v: &Value) -> BTreeMap<String, Machine> {
     let all = v["machines"].as_object().into_iter().flatten();
     all.filter_map(|(fp, m)| {
         let mut machine = Machine::default();
@@ -216,103 +233,6 @@ pub(crate) fn place_error(e: &io::Error, before: &str) -> SiteError {
     idn_storage::code_of(e).why(format!("{before}{e}"))
 }
 
-/// Whether the change `v` of the location `l` makes it another place, with other files in it:
-/// not a new sign-in, nor another way to the same place.
-pub(crate) fn moves(l: &Listed, v: &Value) -> Result<bool, SiteError> {
-    if v["remote"].is_null() {
-        return Ok(false);
-    }
-    let new = l.remote_after(v)?;
-    let old = match &l.location {
-        Ok(old) => old.remote.to_json(),
-        Err(_) => l.public["remote"].clone(),
-    };
-    if l.location.is_err() && old["kind"] == "rclone" && new["kind"] == "rclone" {
-        // (All that is known of the old one is where its text begins.)
-        let begins = |r: &Value| text(r, "fs").split(',').next().map(str::to_owned);
-        return Ok(begins(&old) != begins(&new));
-    }
-    Ok(place_of(&old) != place_of(&new))
-}
-
-/// Where a place's files are, of its settings `r`: what is left out is how it is signed in to
-/// and reached.
-fn place_of(r: &Value) -> Value {
-    let path = |k: &str| text(r, k).trim_matches('/').to_owned();
-    let name = |k: &str| text(r, k).to_lowercase();
-    match text(r, "kind") {
-        "folder" => json!(["folder", text(r, "path").trim_end_matches(['/', '\\'])]),
-        "smb" => {
-            let port = r["port"].as_u64().filter(|p| *p != 0).unwrap_or(445);
-            json!(["smb", name("host"), port, name("share"), path("path")])
-        }
-        "s3" => {
-            let endpoint = name("endpoint");
-            let host = endpoint.split_once("://").map_or(&*endpoint, |(_, h)| h);
-            // (Without an address, the provider's own.)
-            let store = match host.trim_end_matches('/') {
-                "" => match &*name("provider") {
-                    "" | "aws" => "aws".to_owned(),
-                    p => p.to_owned(),
-                },
-                h => h.to_owned(),
-            };
-            json!(["s3", store, text(r, "bucket"), path("path")])
-        }
-        "drive" => {
-            let folder = Some(path("folder")).filter(|f| !f.is_empty());
-            let folder = folder.unwrap_or_else(|| "IDN".to_owned());
-            json!(["drive", folder, text(r, "shared_drive")])
-        }
-        "rclone" => rclone_place(text(r, "fs")),
-        other => json!([other]),
-    }
-}
-
-/// [`place_of`] an rclone remote, as rclone writes it (`:sftp,host=nas,user=a,pass=…:path`):
-/// its options without those of the sign-in, and its path.
-fn rclone_place(fs: &str) -> Value {
-    const SIGN_IN: &[&str] = &["user", "username", "domain", "client_id", "key_file"];
-    let (lead, rest) = match fs.strip_prefix(':') {
-        Some(rest) => (":", rest),
-        None => ("", fs),
-    };
-    let (mut options, mut path) = (Vec::new(), None);
-    let (mut from, mut quote) = (0, None);
-    for (i, c) in rest.char_indices() {
-        match (quote, c) {
-            (Some(q), _) if q == c => quote = None,
-            (Some(_), _) => {}
-            (None, '\'' | '"') => quote = Some(c),
-            (None, ',') => {
-                options.push(&rest[from..i]);
-                from = i + 1;
-            }
-            (None, ':') => {
-                options.push(&rest[from..i]);
-                path = Some(&rest[i + 1..]);
-                break;
-            }
-            _ => {}
-        }
-    }
-    if path.is_none() {
-        options.push(&rest[from..]);
-    }
-    let first = format!("{lead}{}", options.remove(0));
-    options.retain(|o| {
-        let of_sign_in = o.split_once('=').is_some_and(|(k, _)| SIGN_IN.contains(&k));
-        !of_sign_in && idn_rclone::rc::secrets_in(o).is_empty()
-    });
-    options.sort_unstable();
-    json!([
-        "rclone",
-        first,
-        options,
-        path.map(|p| p.trim_end_matches('/'))
-    ])
-}
-
 /// The scope of the location `l` once `v` (a change's fields) is made to it.
 fn scope_after(l: &Listed, v: &Value) -> Scope {
     let now = match &l.scope {
@@ -341,10 +261,14 @@ struct Orders {
 }
 
 impl Orders {
-    fn load(file: &Path) -> Orders {
-        let v = idn_common::fsutil::load_json::<Value>(file)
-            .unwrap_or_default()
-            .unwrap_or_default();
+    /// The orders kept in `file`; `Err` ([`Code::Busy`]): it can't be read now, and stays.
+    fn load(file: &Path) -> Result<Option<Orders>, SiteError> {
+        // (It was silent: transfers paused for the site went on, with no word why.)
+        let v = kept_in(file, "the orders to pause or slow transfers aren't known")?;
+        Ok(v.map(|v| Orders::from_json(&v)))
+    }
+
+    fn from_json(v: &Value) -> Orders {
         let machines = v["machines"].as_object().into_iter().flatten();
         Orders {
             site: Order::from_json(&v["site"]).ok(),
@@ -406,18 +330,49 @@ impl Drop for Asking {
 impl SiteStorage {
     /// Of the Site Manager whose folder is `dir`.
     pub(super) fn new(dir: &Path) -> SiteStorage {
-        let orders = Orders::load(&dir.join(ORDERS_FILE));
-        let machines = load_machines(&dir.join(MACHINES_FILE));
+        let (orders, orders_unread) = Unread::start(Orders::load(&dir.join(ORDERS_FILE)));
+        let (machines, machines_unread) = Unread::start(load_machines(&dir.join(MACHINES_FILE)));
         SiteStorage {
             here: Storage::at(dir),
             dir: dir.to_owned(),
             running: Mutex::new(Running {
                 orders,
                 machines,
+                orders_unread,
+                machines_unread,
                 ..Default::default()
             }),
             saving: Mutex::default(),
         }
+    }
+
+    /// Before an order is given or a machine is sent anything: a file that couldn't be read is
+    /// tried again and taken up. The error ([`Code::Busy`]): one still can't be. (Sent then, a
+    /// machine would let go of the locations it uses, and end a pause.)
+    fn known(&self) -> Result<(), SiteError> {
+        let mut r = self.running.lock_ok();
+        let orders = || Orders::load(&self.dir.join(ORDERS_FILE));
+        if let Some(orders) = r.orders_unread.again(orders)? {
+            r.orders = orders;
+        }
+        let machines = || load_machines(&self.dir.join(MACHINES_FILE));
+        if let Some(machines) = r.machines_unread.again(machines)? {
+            r.machines = machines;
+        }
+        Ok(())
+    }
+
+    /// [`SiteStorage::known`] for the poll: whether both are, tried again a few seconds apart.
+    fn known_now(&self) -> bool {
+        let due = {
+            let r = self.running.lock_ok();
+            let both = [r.orders_unread, r.machines_unread];
+            if !both.iter().any(Unread::is) {
+                return true;
+            }
+            both.iter().any(Unread::due)
+        };
+        due && self.known().is_ok()
     }
 
     /// The outages found here are told as the Site Manager's events, and a change of the
@@ -702,7 +657,7 @@ impl State {
             r.sign_in.take_if(|(at, _)| at.elapsed() >= SIGN_IN_LIFE)
         };
         drop(expired);
-        if !self.storage.in_use() {
+        if !self.storage.known_now() || !self.storage.in_use() {
             return;
         }
         let Some(link) = self.link_side.lock_ok().clone() else {
@@ -786,6 +741,7 @@ impl State {
         hash: String,
         wait: Duration,
     ) -> Result<Value, SiteError> {
+        self.storage.known()?;
         let whole = item.get("locations").is_some();
         let answer = match link.request(fp, LINK_STORAGE, item.to_string().into_bytes(), wait) {
             Ok((st, body)) if st == idn_link::wire::ST_OK => serde_json::from_slice(&body)
@@ -820,6 +776,10 @@ impl State {
     fn storage_live_here(&self) {
         let order = {
             let r = self.storage.running.lock_ok();
+            // (Not known: the one followed before the start holds on.)
+            if r.orders_unread.is() {
+                return;
+            }
             r.orders.of(SITE_MANAGER).cloned()
         };
         if let Err(e) = self.storage.here.follow_live(order) {
@@ -876,18 +836,19 @@ impl State {
 
     /// `storage.location_change {id, name?, remote?, scope?, machine?, limit?, force?,
     /// moved?}` → `{ok, location}`: the fields given ([`Location::changed`]).
-    /// Refused as [`State::storage_may_change`] says.
+    /// Refused as [`State::storage_scope_stays`] and [`Storage::change`] say: a location in use
+    /// isn't taken from who uses it.
     pub(super) fn storage_change(&self, v: &Value) -> Result<Value, SiteError> {
         if let Some(m) = v["machine"].as_str() {
             self.storage_known(m)?;
         }
-        self.storage_may_change(v)?;
-        let list = self.storage.here.locations();
-        let before = list.listed(text(v, "id")).and_then(|l| l.location.ok());
-        let l = list
-            .change(text(v, "id"), v)
+        let (before, there) = self.storage_scope_stays(v)?;
+        let l = self
+            .storage
+            .here
+            .change(&before.id, v, &Allowed::ANY, &there)
             .map_err(|e| place_error(&e, ""))?;
-        if before.is_none_or(|b| b.remote != l.remote) {
+        if !before.location.is_ok_and(|b| b.remote == l.remote) {
             self.storage.forget_failures(&l.id);
         }
         self.log(&format!("storage: location {} changed", l.name));
@@ -895,14 +856,13 @@ impl State {
     }
 
     /// An error where the change `v` (`storage.location_change`'s) would take a location in
-    /// use from who uses it: from a machine by another scope (`force`: all the same; from a
-    /// feature here never), or from all of them by another place (`moved`: the files are there
-    /// already, or may be left behind). A new sign-in alone is no such change.
-    fn storage_may_change(&self, v: &Value) -> Result<(), SiteError> {
+    /// use from who uses it by another scope: from a machine (`force`: all the same), or from
+    /// a feature here (never). Else the location as it is now, and its users on the machines
+    /// (`MACHINE: FEATURE`).
+    fn storage_scope_stays(&self, v: &Value) -> Result<(Listed, Vec<String>), SiteError> {
         let id = text(v, "id");
-        let Some(l) = self.storage.here.locations().listed(id) else {
-            return Ok(()); // (The change itself says so.)
-        };
+        let l = self.storage.here.locations().known(id);
+        let l = l.map_err(|e| place_error(&e, ""))?;
         let here = self.storage.here.used_by(id);
         let there = {
             let names = self.storage_machines();
@@ -910,7 +870,9 @@ impl State {
             used_on(&r.machines, &names, id, &l.scope)
         };
         let scope = scope_after(&l, v);
-        if !here.is_empty() && !is_for(&scope, SITE_MANAGER) {
+        // (Only another scope: the cloud copy may go to a machine's own location, whose limit,
+        // name or sign-in was then refused as if it were taken away here.)
+        if scope != l.scope && !here.is_empty() && !is_for(&scope, SITE_MANAGER) {
             return Err(Code::InUse.why(format!(
                 "scope: {} is in use here by: {}; give these another location first",
                 l.name,
@@ -927,17 +889,8 @@ impl State {
                 lose.join(", ")
             )));
         }
-        let mut users = here;
-        users.extend(there.into_iter().map(|(_, u)| u));
-        if !users.is_empty() && !says(v, "moved") && moves(&l, v)? {
-            return Err(Code::InUse.why(format!(
-                "remote: {} is in use by: {}, and this is another place (\"moved\": true: the \
-                     files were moved there, or may be left behind)",
-                l.name,
-                users.join(", ")
-            )));
-        }
-        Ok(())
+        let there = there.into_iter().map(|(_, u)| u).collect();
+        Ok((l, there))
     }
 
     /// `storage.location_remove {id, force?}`: refused while a feature here or on a machine
@@ -945,11 +898,9 @@ impl State {
     /// machines use.
     pub(super) fn storage_remove(&self, v: &Value) -> Result<Value, SiteError> {
         let id = text(v, "id");
-        let listed = self.storage.here.locations().listed(id);
-        let mut there = match &listed {
-            Some(l) => self.storage_users(id, &l.scope),
-            None => Vec::new(),
-        };
+        let listed = self.storage.here.locations().known(id);
+        let listed = listed.map_err(|e| place_error(&e, ""))?;
+        let mut there = self.storage_users(id, &listed.scope);
         let forced = says(v, "force") && !there.is_empty();
         let whatever = match forced {
             true => format!(", though in use by: {}", there.join(", ")),
@@ -967,7 +918,7 @@ impl State {
         })?;
         self.log(&format!(
             "storage: location {} removed{whatever}",
-            listed.map(|l| l.name).unwrap_or_default()
+            listed.name
         ));
         Ok(json!({"ok": true}))
     }
@@ -1002,14 +953,15 @@ impl State {
             return Err("name: the new location's (or id: the one signed in to again)".into());
         }
         if !id.is_empty() {
-            let l = self.storage.here.locations().listed(id);
-            let l = l.ok_or_else(|| no_location(id))?;
+            let given = signed_in(v, "{}");
+            let (l, there) = self.storage_scope_stays(&given)?;
             if l.kind != "drive" {
                 return Err(format!("id: {} is no Google Drive", l.name).into());
             }
-        }
-        if !id.is_empty() {
-            self.storage_may_change(&signed_in(v, "{}"))?;
+            self.storage
+                .here
+                .may_change(id, &given, &there)
+                .map_err(|e| place_error(&e, ""))?;
         }
         let si = self
             .storage
@@ -1140,6 +1092,7 @@ impl State {
         if let Some(m) = machine {
             self.storage_known(m)?;
         }
+        self.storage.known()?;
         let live = {
             let mut r = self.storage.running.lock_ok();
             r.orders.give(machine, rule.as_ref());

@@ -8,11 +8,15 @@ pub(super) fn listen(mut args: idn_open_protocol::cli::Args) {
     let (mut port, mut secs, mut no_node) = (LISTEN_PORT, u64::MAX, false);
     let mut cfg = ViewerConfig {
         password: idn_common::switches::value("IDN_LISTEN_PASSWORD"),
+        per_address: idn_common::switches::value("IDN_LISTEN_PER_ADDRESS")
+            .and_then(|n| n.trim().parse().ok()),
         ..Default::default()
     };
     while let Some(a) = args.next() {
         match a.as_str() {
             "--port" => port = args.value("--port"),
+            "--bind" => cfg.bind = Some(args.value("--bind")),
+            "--per-address" => cfg.per_address = Some(args.value("--per-address")),
             "--title" => cfg.title = Some(args.value("--title")),
             "--kbps" => cfg.listen_kbps = Some(args.value("--kbps")),
             "--password" => {

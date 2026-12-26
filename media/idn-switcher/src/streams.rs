@@ -29,7 +29,15 @@ pub struct StreamStatus {
     pub reconnects: u64,
     /// Receivers of its source (the switcher among them).
     pub receivers: u64,
+    /// The channels its sound has, and those it is sent as (`None`: no sound yet).
+    pub source_channels: Option<u64>,
+    pub sent_channels: Option<u64>,
 }
+
+/// The channels a stream's sound is sent as unless more are asked for (stereo), and the
+/// most.
+pub const CHANNELS: u32 = 2;
+pub const MAX_CHANNELS: u32 = 8;
 
 /// How long a stream input's program has to end once its input is closed.
 const GOODBYE: Duration = Duration::from_secs(1);
@@ -43,12 +51,22 @@ const INGEST_URL: &str = "IDN_CODEC_INGEST_URL";
 pub struct StreamIn {
     _keeper: Keeper,
     port: u16,
+    channels: u32,
     status: Arc<Mutex<StreamStatus>>,
 }
 
 impl StreamIn {
-    /// Starts taking `url` in as the source `name` with the program `exe`.
-    pub fn start(exe: &Path, url: &str, name: &str) -> std::io::Result<StreamIn> {
+    /// Starts taking `url` in as the source `name` with the program `exe`, its sound sent
+    /// as `channels` (1 to [`MAX_CHANNELS`]; more than two: the stream's own, unmixed). It
+    /// waits for the machine's IDN Node, which its source's encryption comes from, unless
+    /// `no_node`.
+    pub fn start(
+        exe: &Path,
+        url: &str,
+        name: &str,
+        channels: u32,
+        no_node: bool,
+    ) -> std::io::Result<StreamIn> {
         // A fixed port, so the input finds it again after a restart: one the system never
         // hands out by itself, so no other socket takes it between restarts.
         let port = idn_common::net::kept_port();
@@ -68,10 +86,13 @@ impl StreamIn {
                 name.to_owned(),
                 "--port".to_owned(),
                 port.to_string(),
+                "--channels".to_owned(),
+                channels.to_string(),
                 "--status".to_owned(),
                 // It ends when this process does, however it ends (its input closes).
                 "--parent-pipe".to_owned(),
             ])
+            .args(no_node.then(|| "--no-node".to_owned()))
             .env(INGEST_URL, url)
             .stdin_goodbye(GOODBYE)
             .mask(move |line| line.replace(&whole, &shown))
@@ -91,6 +112,8 @@ impl StreamIn {
                         s.pictures = v["pictures"].as_u64().unwrap_or(0);
                         s.reconnects = v["reconnects"].as_u64().unwrap_or(0);
                         s.receivers = v["receivers"].as_u64().unwrap_or(0);
+                        s.source_channels = v["source_channels"].as_u64();
+                        s.sent_channels = v["sent_channels"].as_u64();
                         if s.state == "receiving" {
                             kept.ran_well();
                         }
@@ -111,6 +134,7 @@ impl StreamIn {
         Ok(StreamIn {
             _keeper: Keeper::start(spec),
             port,
+            channels,
             status,
         })
     }
@@ -118,6 +142,11 @@ impl StreamIn {
     /// Where the switcher takes it from.
     pub fn address(&self) -> String {
         format!("127.0.0.1:{}", self.port)
+    }
+
+    /// The channels its sound was asked to be sent as.
+    pub fn channels(&self) -> u32 {
+        self.channels
     }
 
     /// How it is doing.
@@ -141,7 +170,7 @@ mod tests {
             &exe,
             format!(
                 "#!/bin/sh\necho x >> {c}\n\
-                 echo 'status {{\"state\":\"receiving\",\"video\":\"h264 1280x720\",\"pictures\":25,\"reconnects\":1,\"receivers\":1}}' >&2\n\
+                 echo 'status {{\"state\":\"receiving\",\"video\":\"h264 1280x720\",\"pictures\":25,\"reconnects\":1,\"receivers\":1,\"source_channels\":6,\"sent_channels\":2}}' >&2\n\
                  sleep 1\necho 'idn-codec: the stream ended' >&2\n",
                 c = count.display()
             ),
@@ -149,7 +178,14 @@ mod tests {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let s = StreamIn::start(&exe, "srt://:9000?mode=listener", "Stream 1").unwrap();
+        let s = StreamIn::start(
+            &exe,
+            "srt://:9000?mode=listener",
+            "Stream 1",
+            CHANNELS,
+            false,
+        )
+        .unwrap();
         assert!(s.address().starts_with("127.0.0.1:"));
         let within = Duration::from_secs(10);
         wait_for("the first status line", within, || {
@@ -158,6 +194,7 @@ mod tests {
         let st = s.status();
         assert_eq!(st.video.as_deref(), Some("h264 1280x720"));
         assert_eq!((st.pictures, st.reconnects, st.receivers), (25, 1, 1));
+        assert_eq!((st.source_channels, st.sent_channels), (Some(6), Some(2)));
         wait_for("its end, with the reason", within, || {
             s.status().state == "stopped: the stream ended"
         });
@@ -169,7 +206,7 @@ mod tests {
     }
 
     /// The stream's address reaches its program in the environment, never on its command
-    /// line (which everyone on the machine can read).
+    /// line (which everyone on the machine can read); the channels asked for are there.
     #[test]
     fn the_address_is_not_on_the_command_line() {
         let dir = idn_common::testing::TempDir::new("idn-sw-stream-env");
@@ -188,7 +225,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let url = "rtsp://user:secret@10.0.0.9/live";
-        let _s = StreamIn::start(&exe, url, "Stream 1").unwrap();
+        let s = StreamIn::start(&exe, url, "Stream 1", 6, true).unwrap();
+        assert_eq!(s.channels(), 6);
         assert!(idn_common::testing::wait_until(
             Duration::from_secs(5),
             || args.exists()
@@ -198,6 +236,8 @@ mod tests {
             args.starts_with("ingest --name Stream 1 --port "),
             "{args:?}"
         );
+        assert!(args.contains(" --channels 6 "), "{args:?}");
+        assert!(args.trim_end().ends_with(" --no-node"), "{args:?}");
         assert!(
             !args.contains("secret") && !args.contains("10.0.0.9"),
             "{args:?}"

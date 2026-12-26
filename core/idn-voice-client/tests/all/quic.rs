@@ -76,9 +76,10 @@ pub(crate) struct Fake {
     /// Every `auth` frame it got.
     pub(crate) auths: Arc<Mutex<Vec<Value>>>,
     schemes: Arc<Mutex<Vec<SignatureScheme>>>,
-    /// Off: each sign-in is answered with an error.
-    #[cfg_attr(not(feature = "quic-server-tests"), allow(dead_code))]
+    /// Off: each sign-in is answered with an error, `refusal`.
     pub(crate) open: Arc<AtomicBool>,
+    /// The error's text and code.
+    pub(crate) refusal: Arc<Mutex<(&'static str, &'static str)>>,
     /// On: a signed-in connection gets nothing more (a path that died without a word).
     pub(crate) mute: Arc<AtomicBool>,
     _endpoint: quinn::Endpoint,
@@ -138,13 +139,19 @@ pub(crate) fn fake(rt: &tokio::runtime::Runtime) -> Fake {
     let addr = endpoint.local_addr().unwrap();
     let auths: Arc<Mutex<Vec<Value>>> = Arc::default();
     let open = Arc::new(AtomicBool::new(true));
+    let refusal = Arc::new(Mutex::new((
+        "QUIC is off on this site: use the WebSocket",
+        "not_running",
+    )));
     let mute = Arc::new(AtomicBool::new(false));
     // Where the link is, as the server's hello says it (§12).
     let quic = json!({"port": addr.port(), "addrs": [addr.to_string()], "cert_sha256": pin});
     let (ep, a2, o2, m2) = (endpoint.clone(), auths.clone(), open.clone(), mute.clone());
+    let r2 = refusal.clone();
     rt.spawn(async move {
         while let Some(inc) = ep.accept().await {
-            tokio::spawn(serve(inc, a2.clone(), o2.clone(), m2.clone(), quic.clone()));
+            let (a, o, r, m) = (a2.clone(), o2.clone(), r2.clone(), m2.clone());
+            tokio::spawn(serve(inc, a, o, r, m, quic.clone()));
         }
     });
     Fake {
@@ -153,6 +160,7 @@ pub(crate) fn fake(rt: &tokio::runtime::Runtime) -> Fake {
         auths,
         schemes,
         open,
+        refusal,
         mute,
         _endpoint: endpoint,
     }
@@ -164,6 +172,7 @@ async fn serve(
     inc: quinn::Incoming,
     auths: Arc<Mutex<Vec<Value>>>,
     open: Arc<AtomicBool>,
+    refusal: Arc<Mutex<(&'static str, &'static str)>>,
     mute: Arc<AtomicBool>,
     quic: Value,
 ) {
@@ -177,12 +186,9 @@ async fn serve(
     let auth: Value = serde_json::from_slice(&auth).unwrap();
     auths.lock_ok().push(auth.clone());
     if !open.load(Ordering::SeqCst) {
-        write(
-            &mut send,
-            0,
-            br#"{"t":"error","what":"auth","error":"QUIC is off on this site: use the WebSocket"}"#,
-        )
-        .await;
+        let (error, code) = *refusal.lock_ok();
+        let m = json!({"t": "error", "what": "auth", "error": error, "code": code});
+        write(&mut send, 0, m.to_string().as_bytes()).await;
         let _ = send.finish();
         tokio::time::sleep(Duration::from_millis(200)).await;
         return;
@@ -332,6 +338,54 @@ fn a_wrong_pin_is_refused_before_the_credential_goes() {
     );
     assert!(!ev.all().iter().any(|e| matches!(e, Event::Connected(_))));
     assert_eq!(c.transport(), None);
+    c.close();
+}
+
+/// Each of the server's refusals of a sign-in ends a client that has QUIC alone, with the
+/// server's code (one told in words it didn't know was tried again for ever, and the app
+/// never asked for a new sign-in). QUIC off is no such refusal.
+#[test]
+fn a_refused_sign_in_ends_a_quic_only_client() {
+    let rt = runtime();
+    let f = fake(&rt);
+    f.open.store(false, Ordering::SeqCst);
+    let start = || {
+        client(
+            &json!({"credential": "idnp1.p1.secret"}),
+            json!({"link": [f.addr.to_string()], "link_cert_sha256": f.pin, "transport": "quic"}),
+        )
+    };
+    for why in [
+        "not an enrolled handset (revoked, or enrolled again)",
+        "not a credential of this site",
+        "not a sign-in of this site (withdrawn, replaced or expired)",
+    ] {
+        *f.refusal.lock_ok() = (why, "not_signed_in");
+        let (c, ev) = start();
+        ev.wait(
+            "the error",
+            0,
+            S5,
+            |e| matches!(e, Event::Error { error, code: Some(code), .. } if error == why && code == "not_signed_in"),
+        );
+        ev.wait(
+            "closed",
+            0,
+            S5,
+            |e| matches!(e, Event::Closed { why: w } if w == why),
+        );
+        assert!(
+            !(ev.all().iter()).any(|e| matches!(e, Event::Reconnecting { .. })),
+            "{why}"
+        );
+        c.close();
+    }
+    *f.refusal.lock_ok() = ("QUIC is off on this site: use the WebSocket", "not_running");
+    let (c, ev) = start();
+    ev.wait("tried again", 0, S5, |e| {
+        matches!(e, Event::Reconnecting { .. })
+    });
+    assert!(!(ev.all().iter()).any(|e| matches!(e, Event::Closed { .. })));
     c.close();
 }
 

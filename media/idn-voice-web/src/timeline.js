@@ -24,6 +24,9 @@ import { clampSpeed } from './stretch.js';
 import { TimeMap } from './timemap.js';
 import { WorkletHost, decode, errText, toArrayBuffer } from './worklet-host.js';
 
+/** The most entries the server gives a page, whatever is asked for. */
+const PAGE_MOST = 1000;
+
 export const TIMELINE_DEFAULTS = Object.freeze({
   aheadMs: 30_000,
   keepDecodedMs: 120_000,
@@ -570,7 +573,9 @@ export class RecordingTimeline extends Emitter {
   // ------------------------------------------------------------------ loading
 
   async _listAll(sinceMs, untilMs) {
-    const limit = Math.max(1, Math.floor(this.options.pageLimit));
+    // (A page asked for longer than the server gives came back "short" and was taken for the
+    // last: older recordings were missing.)
+    const limit = Math.min(PAGE_MOST, Math.max(1, Math.floor(this.options.pageLimit)));
     const all = new Map();
     let before;
     for (;;) {

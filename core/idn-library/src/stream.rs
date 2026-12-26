@@ -8,9 +8,10 @@
 //! - `{"op": "request", "kind"}`, then a frame with the payload: one of the library's
 //!   requests ([`kinds`](crate::kinds)), answered with a frame of the reply's payload
 //!   after an `ok`;
-//! - `{"op": "fetch", "id", "have", "version"}` (what the client holds from an earlier
-//!   try, if anything): answered `{"st": "ok", "name", "size", "version", "from"}`, then
-//!   the file's bytes from `from` on, as they are (no frames);
+//! - `{"op": "fetch", "id", "have", "version", "token"?}` (what the client holds from an
+//!   earlier try, if anything, and the site token of the user it fetches for): answered
+//!   `{"st": "ok", "name", "size", "version", "from"}`, then the file's bytes from `from`
+//!   on, as they are (no frames);
 //! - `{"op": "push", "id", "name", "size", "version"}` (an upload the `upload` request
 //!   offered): answered `{"st": "ok", "from"}`; the client sends the bytes from `from`
 //!   on, as they are, and the server answers once more when the file is in and checked.
@@ -19,6 +20,7 @@
 //! knows its machine), never from the client's own words.
 
 use crate::server::LibraryServer;
+use idn_common::code::Code;
 use idn_open_protocol::channel::{FileInfo, FileSink, Peer, Reply};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
@@ -180,7 +182,7 @@ impl LibraryServer {
         stream: &mut dyn LibraryStream,
     ) -> io::Result<()> {
         let id = head["id"].as_str().unwrap_or("");
-        let path = match self.file_for(from, id) {
+        let path = match self.file_for(from, id, head["token"].as_str()) {
             Ok(Some(p)) => p,
             Ok(None) => {
                 return write_json(stream, &json!({"st": "unknown", "error": "no such item"}));
@@ -193,7 +195,15 @@ impl LibraryServer {
         // hashed in the background).
         let version = match self.version_of(id) {
             Some(v) => v,
-            None => crate::index::sha256_of(&path, 0)?,
+            None => match crate::index::sha256_of_until(&path, 0, &self.work.stop) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Err(why) = self.go_on() {
+                        write_json(stream, &json!({"st": "error", "error": why}))?;
+                    }
+                    return Err(self.or_closing(e));
+                }
+            },
         };
         // Resumed only after the same file's bytes.
         let have = head["have"].as_u64().unwrap_or(0);
@@ -216,6 +226,8 @@ impl LibraryServer {
         let mut left = size - from;
         let mut buf = vec![0u8; 256 * 1024];
         while left > 0 {
+            // (The library closes: the client goes on from what it has, another time.)
+            self.go_on().map_err(|e| Code::NotRunning.io(e))?;
             let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
             let n = f.read(&mut buf[..want])?;
             if n == 0 {
@@ -317,7 +329,7 @@ fn answer(v: Value) -> io::Result<Result<Value, Reply>> {
 
 fn failed(r: Reply) -> io::Error {
     match r {
-        Reply::Error(e) => io::Error::other(e),
+        Reply::Error(e) => crate::reach::refusal(e),
         Reply::Refused => io::Error::new(io::ErrorKind::PermissionDenied, "the library refused"),
         _ => io::Error::new(io::ErrorKind::NotFound, "the library has no such file"),
     }
@@ -355,11 +367,12 @@ impl Streams {
         }
     }
 
-    /// The file `id` into `sink`, resumed after what it holds; `progress` gets (bytes,
-    /// total).
+    /// The file `id` into `sink`, resumed after what it holds, for the user of site token
+    /// `token`; `progress` gets (bytes, total).
     pub(crate) fn fetch(
         &self,
         id: &str,
+        token: Option<&str>,
         sink: &mut dyn FileSink,
         progress: &mut dyn FnMut(u64, u64),
     ) -> io::Result<()> {
@@ -367,10 +380,11 @@ impl Streams {
         let mut s = self.0.dial(true)?;
         s.set_read_timeout(Some(FILE_WAIT));
         let (have, version) = held.clone().unwrap_or_default();
-        write_json(
-            s.as_mut(),
-            &json!({"op": "fetch", "id": id, "have": have, "version": version}),
-        )?;
+        let mut ask = json!({"op": "fetch", "id": id, "have": have, "version": version});
+        if let Some(t) = token {
+            ask["token"] = json!(t);
+        }
+        write_json(s.as_mut(), &ask)?;
         let v = answer(read_json(s.as_mut())?)?.map_err(failed)?;
         let info = FileInfo {
             id: id.to_owned(),
@@ -607,6 +621,105 @@ mod tests {
         }
     }
 
+    /// A stream whose reads fail after `left` bytes (a connection cut).
+    struct Short {
+        inner: Box<dyn LibraryStream>,
+        left: usize,
+    }
+
+    impl Read for Short {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.left == 0 {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            let want = buf.len().min(self.left);
+            let n = self.inner.read(&mut buf[..want])?;
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    impl Write for Short {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl LibraryStream for Short {
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+            self.inner.set_read_timeout(timeout);
+        }
+    }
+
+    /// A fetch cut part way goes on once from the bytes it has; cut again it fails, and the
+    /// next fetch goes on from there. One that was stopped isn't tried again.
+    #[test]
+    fn a_fetch_cut_part_way_goes_on_once() {
+        let base = idn_common::testing::TempDir::new("lib-streams-fetch-cut");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes: Vec<u8> = (0..700_000u32).map(|i| (i % 249) as u8).collect();
+        std::fs::write(dir.join("Long.mp4"), &bytes).unwrap();
+        let server = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let inner = served(&server);
+        // How many of the next file streams are cut, and how many were opened.
+        let cuts = Arc::new(AtomicU64::new(1));
+        let opened = Arc::new(AtomicU64::new(0));
+        let (cuts2, opened2) = (cuts.clone(), opened.clone());
+        let dial = move |bulk: bool| -> io::Result<Box<dyn LibraryStream>> {
+            let s = inner.dial(bulk)?;
+            if !bulk {
+                return Ok(s);
+            }
+            opened2.fetch_add(1, Ordering::Relaxed);
+            let cut = cuts2.load(Ordering::Relaxed);
+            if cut == 0 {
+                return Ok(s);
+            }
+            cuts2.store(cut - 1, Ordering::Relaxed);
+            Ok(Box::new(Short {
+                inner: s,
+                left: 200_000,
+            }))
+        };
+        let lib = Library::over(dial, Duration::from_secs(5)).unwrap();
+        let id = lib.catalog().unwrap().items[0].id.clone();
+        let fetch = |to: &Path| {
+            let mut told = Vec::new();
+            let r = lib.fetch(&id, to, &mut |n, _| told.push(n));
+            (r, told)
+        };
+
+        let to = base.join("once.mp4");
+        let (r, told) = fetch(&to);
+        r.unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), bytes);
+        assert_eq!(opened.swap(0, Ordering::Relaxed), 2);
+        assert!(told.is_sorted(), "from the start again: {told:?}");
+        assert_eq!(told.last(), Some(&(bytes.len() as u64)));
+
+        cuts.store(2, Ordering::Relaxed);
+        let to = base.join("twice.mp4");
+        assert!(fetch(&to).0.is_err());
+        assert_eq!(opened.swap(0, Ordering::Relaxed), 2);
+        assert!(!to.exists());
+        let (r, told) = fetch(&to);
+        r.unwrap();
+        assert!(told[0] > 300_000, "{told:?}");
+        assert_eq!(std::fs::read(&to).unwrap(), bytes);
+        assert_eq!(opened.swap(0, Ordering::Relaxed), 1);
+
+        // Stopped as the first bytes come (asked before the connection, then at them).
+        let asked = AtomicU64::new(0);
+        let stop = || asked.fetch_add(1, Ordering::Relaxed) >= 1;
+        let r = lib.fetch_until(&id, &base.join("stopped.mp4"), &stop, &mut |_, _| {});
+        assert!(r.is_err());
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
+    }
+
     /// An upload whose push is cut part way goes on after what the library holds: the
     /// file arrives whole and checked, and the bytes before the cut aren't sent again.
     #[test]
@@ -720,5 +833,28 @@ mod tests {
         let mut rest = Vec::new();
         let _ = s.read_to_end(&mut rest);
         assert!(rest.is_empty());
+    }
+
+    /// A file fetched while its version is still being worked out: the library's close ends
+    /// it at once, and the client is told why.
+    #[test]
+    fn a_fetch_ends_when_the_library_closes() {
+        let base = idn_common::testing::TempDir::new("lib-close-fetch");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        // (Its bytes take minutes to read, and no room on the disk.)
+        let big = std::fs::File::create(dir.join("Big.mp4")).unwrap();
+        big.set_len(1 << 38).unwrap();
+        let server = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let id = server.id_of("Big.mp4").unwrap();
+        let mut s = served(&server).dial(false).unwrap();
+        let head = json!({"op": "fetch", "id": format!("{}{id}", crate::FILE_PREFIX)});
+        write_json(&mut *s, &head).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        server.close().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5)));
+        let a = read_json(&mut *s).unwrap();
+        assert_eq!(a["st"], "error");
+        assert_eq!(a["error"], idn_common::code::LIBRARY_CLOSING);
     }
 }

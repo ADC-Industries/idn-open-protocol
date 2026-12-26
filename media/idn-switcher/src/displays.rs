@@ -161,13 +161,33 @@ fn service_call(cmd: &str, body: &Value) -> Result<(), String> {
     Err(format!("the display service: {why}"))
 }
 
+/// The screens listed now in the display service's `state`, as [`Displays::list`] gives
+/// them. The service puts a listed screen's number, size, place and modes beside its `id`;
+/// one saved but not there now has none of them.
+fn listed(state: &Value) -> Vec<Value> {
+    state["screens"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| x["number"].is_u64())
+        .map(|x| {
+            json!({
+                "screen": x["number"], "name": x["id"],
+                "width": x["width"], "height": x["height"],
+                "refresh_mhz": (x["refresh_hz"].as_f64().unwrap_or(0.0) * 1000.0).round(),
+                "x": x["x"], "y": x["y"], "modes": x["modes"],
+            })
+        })
+        .collect()
+}
+
 /// The display service's screen for `s`, in its state.
 fn service_screen<'a>(state: &'a Value, s: &Screen) -> Option<&'a Value> {
     let list = state["screens"].as_array()?;
     match s.service_ref() {
         Value::Number(n) => list
             .iter()
-            .find(|x| x["listed"]["number"].as_u64() == n.as_u64()),
+            .find(|x| x["number"].is_u64() && x["number"].as_u64() == n.as_u64()),
         r => list.iter().find(|x| x["id"] == r),
     }
 }
@@ -281,22 +301,14 @@ impl Displays {
     /// "refresh_mhz", "x", "y", "modes"}]}`), and the virtual camera.
     pub fn list(&self) -> Result<Value, String> {
         let state = service_state()?;
-        let screens: Vec<Value> = state["screens"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| {
-                let l = x.get("listed").filter(|l| l.is_object())?;
-                Some(json!({
-                    "screen": l["number"], "name": x["id"],
-                    "width": l["width"], "height": l["height"],
-                    "refresh_mhz": (l["refresh_hz"].as_f64().unwrap_or(0.0) * 1000.0).round(),
-                    "x": l["x"], "y": l["y"], "modes": l["modes"],
-                }))
-            })
-            .collect();
-        Ok(json!({"screens": screens, "vcam": VCAM}))
+        Ok(json!({"screens": listed(&state), "vcam": VCAM}))
     }
+}
+
+/// Whether the display service has anything to do for this switcher: a screen to show, or one
+/// it still shows (`ours`) to clear. (The virtual camera isn't its.)
+fn needs_service(want: &[Screen], ours: &BTreeMap<String, Screen>) -> bool {
+    !ours.is_empty() || want.iter().any(|s| !s.is_vcam())
 }
 
 /// Brings the screens in line with what is wanted: the display service's feeds and sound,
@@ -304,6 +316,13 @@ impl Displays {
 fn tend(inner: &Inner) {
     let want = inner.want.lock_ok().clone();
     tend_vcam(inner, want.iter().find(|s| s.is_vcam()));
+    if !needs_service(&want, &inner.ours.lock_ok()) {
+        // Nothing to show or to clear, as at the start: the service isn't asked (it was,
+        // every 2 s on every machine).
+        inner.errors.lock_ok().clear();
+        *inner.service.lock_ok() = Err(NO_SERVICE.to_owned());
+        return;
+    }
     let state = service_state();
     // (The calls made with no lock held: the status reads these meanwhile.)
     let mut failed = BTreeMap::new();
@@ -431,6 +450,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_service_is_asked_only_for_screens() {
+        let s = |screen: &str| Screen {
+            screen: screen.into(),
+            output: "H (Switcher)".into(),
+            audio: None,
+        };
+        let none = BTreeMap::new();
+        assert!(!needs_service(&[], &none));
+        assert!(!needs_service(&[s(VCAM)], &none), "the camera isn't its");
+        assert!(needs_service(&[s(VCAM), s("2")], &none));
+        // One no longer wanted, still to be cleared.
+        assert!(needs_service(&[], &BTreeMap::from([("2".into(), s("2"))])));
+    }
+
+    #[test]
     fn screens_are_named_as_the_display_service_takes_them() {
         let s = |screen: &str| Screen {
             screen: screen.into(),
@@ -446,18 +480,27 @@ mod tests {
         a.audio = Some(String::new());
         assert_eq!(a.service_audio()["device"], "default");
         let state = json!({"screens": [
-            {"id": "DP-2", "listed": {"number": 1}, "feed": ""},
-            {"id": "HDMI-A-1", "listed": {"number": 2}, "feed": "H (Switcher)"}
+            {"id": "DP-2", "connected": true, "feed": "", "number": 1,
+             "width": 1920, "height": 1080, "refresh_hz": 59.94, "x": 0, "y": 0, "modes": []},
+            {"id": "HDMI-A-1", "connected": true, "feed": "H (Switcher)", "number": 2,
+             "width": 3840, "height": 2160, "refresh_hz": 60.0, "x": 1920, "y": 0, "modes": []},
+            {"id": "DP-9", "connected": false, "feed": ""}
         ]});
         assert_eq!(service_screen(&state, &s("2")).unwrap()["id"], "HDMI-A-1");
-        assert_eq!(
-            service_screen(&state, &s("DP-2")).unwrap()["listed"]["number"],
-            1
-        );
+        assert_eq!(service_screen(&state, &s("DP-2")).unwrap()["number"], 1);
         assert_eq!(
             service_screen(&state, &s("kms:HDMI-A-1")).unwrap()["feed"],
             "H (Switcher)"
         );
         assert!(service_screen(&state, &s("3")).is_none());
+        // The switcher's own list: the screens there now, not the one only saved.
+        let all = listed(&state);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(
+            all[0],
+            json!({"screen": 1, "name": "DP-2", "width": 1920, "height": 1080,
+                   "refresh_mhz": 59_940.0, "x": 0, "y": 0, "modes": []})
+        );
+        assert_eq!((&all[1]["screen"], &all[1]["x"]), (&json!(2), &json!(1920)));
     }
 }

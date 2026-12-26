@@ -29,6 +29,8 @@ pub struct Denoiser {
     settled: bool,
     /// The last frame's voice probability, 0–1.
     voice: f32,
+    /// Where in a frame it began ([`Denoiser::placed`]).
+    place: usize,
 }
 
 impl Default for Denoiser {
@@ -38,20 +40,32 @@ impl Default for Denoiser {
 }
 
 impl Clone for Denoiser {
-    /// A fresh denoiser (the network's state starts again, a frame of silence first).
+    /// A fresh denoiser (the network's state starts again, a frame of silence first), at
+    /// the same place.
     fn clone(&self) -> Self {
-        Denoiser::new()
+        Denoiser::placed(self.place)
     }
 }
 
 impl Denoiser {
     pub fn new() -> Denoiser {
+        Denoiser::placed(0)
+    }
+
+    /// One whose first frame is whole `place` samples (0 to [`FRAME`] − 1) sooner, its delay
+    /// the same: several that run in step, each with a place of its own, do their frames'
+    /// work in different blocks.
+    pub fn placed(place: usize) -> Denoiser {
+        let place = place % FRAME;
+        let mut pending = Vec::with_capacity(FRAME);
+        pending.resize(place, 0.0);
         Denoiser {
             state: nnnoiseless::DenoiseState::new(),
-            pending: Vec::with_capacity(FRAME),
-            ready: std::iter::repeat_n(0.0, FRAME).collect(),
+            pending,
+            ready: std::iter::repeat_n(0.0, FRAME - place).collect(),
             settled: false,
             voice: 0.0,
+            place,
         }
     }
 
@@ -163,7 +177,7 @@ impl Default for RateDenoiser {
 impl Clone for RateDenoiser {
     /// A fresh one at the same rate (as [`Denoiser`]'s clone).
     fn clone(&self) -> Self {
-        RateDenoiser::new(self.rate)
+        RateDenoiser::placed(self.rate, self.net.place)
     }
 }
 
@@ -171,6 +185,12 @@ impl RateDenoiser {
     /// For sound at `rate` (one of IDN's, `node::rate::RATES`; another is taken as
     /// 48000).
     pub fn new(rate: u32) -> RateDenoiser {
+        RateDenoiser::placed(rate, 0)
+    }
+
+    /// As [`RateDenoiser::new`], its network's frames begun at `place`
+    /// ([`Denoiser::placed`]; samples at 48 kHz).
+    pub fn placed(rate: u32, place: usize) -> RateDenoiser {
         let rate = if idn_open_protocol::node::rate::valid(rate) {
             rate
         } else {
@@ -178,7 +198,7 @@ impl RateDenoiser {
         };
         RateDenoiser {
             rate,
-            net: Denoiser::new(),
+            net: Denoiser::placed(place),
             conv: (rate != NETWORK_RATE).then(|| Conv::new(rate)).flatten(),
         }
     }
@@ -333,20 +353,41 @@ mod tests {
                 (seed as f32 / u32::MAX as f32 - 0.5) * 0.8
             })
             .collect();
-        let mut y = x.clone();
-        let mut d = Denoiser::new();
-        for chunk in y.chunks_mut(96) {
-            d.run(chunk);
+        // (Wherever in a frame it began.)
+        for place in [0, 1, 297, FRAME - 1] {
+            let mut y = x.clone();
+            let mut d = Denoiser::placed(place);
+            for chunk in y.chunks_mut(96) {
+                d.run(chunk);
+            }
+            let corr = |lag: usize| -> f64 {
+                (24_000..44_000)
+                    .map(|i| x[i - lag] as f64 * y[i] as f64)
+                    .sum()
+            };
+            let best = (0..4 * FRAME)
+                .max_by(|a, b| corr(*a).abs().total_cmp(&corr(*b).abs()))
+                .unwrap();
+            assert_eq!(best, LATENCY, "begun at {place}: {best} samples late");
         }
-        let corr = |lag: usize| -> f64 {
-            (24_000..44_000)
-                .map(|i| x[i - lag] as f64 * y[i] as f64)
-                .sum()
-        };
-        let best = (0..4 * FRAME)
-            .max_by(|a, b| corr(*a).abs().total_cmp(&corr(*b).abs()))
-            .unwrap();
-        assert_eq!(best, LATENCY, "the sound comes out {best} samples late");
+    }
+
+    /// Each at a place of its own does its frame's work in a block of its own, and never
+    /// runs out of sound to give.
+    #[test]
+    fn placed_apart_they_work_in_different_blocks() {
+        const BLOCK: usize = 120;
+        let mut all: Vec<Denoiser> = (0..4).map(|k| Denoiser::placed(k * BLOCK)).collect();
+        for block in 0..16 {
+            let mut busy = 0;
+            for d in &mut all {
+                let before = d.pending.len();
+                d.run(&mut [0.1; BLOCK]);
+                busy += usize::from(d.pending.len() < before);
+                assert_eq!(d.pending.len() + d.ready.len(), FRAME, "block {block}");
+            }
+            assert_eq!(busy, 1, "block {block}");
+        }
     }
 
     #[test]

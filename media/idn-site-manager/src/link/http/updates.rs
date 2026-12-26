@@ -179,6 +179,8 @@ pub(super) struct OfferBody {
     when: String,
     #[serde(default = "one_first")]
     staged: bool,
+    #[serde(default)]
+    downgrade: bool,
 }
 
 fn every_machine() -> serde_json::Value {
@@ -210,6 +212,7 @@ pub(super) async fn updates_offer(
         to,
         when: b.when,
         staged: b.staged,
+        downgrade: b.downgrade,
     };
     match crate::site_api::machine_admin::updates_offer(&app.sm, ask, c.name).await {
         Ok(v) => Json(v).into_response(),

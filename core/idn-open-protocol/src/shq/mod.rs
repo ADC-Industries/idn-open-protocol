@@ -136,12 +136,32 @@ pub struct Limits {
     pub max_pixels: u64,
 }
 
+impl Limits {
+    /// The longest side of a picture anywhere in IDN.
+    pub const MAX_SIDE: u32 = 8192;
+    /// The most pixels a decoder takes from a stream (8K).
+    pub const MAX_PIXELS: u64 = 8192 * 4320;
+    /// What an input takes unless told otherwise (DCI 4K, either orientation).
+    pub const INPUT: Limits = Limits {
+        max_width: 4096,
+        max_height: 4096,
+        max_pixels: 4096 * 2160,
+    };
+
+    /// Whether a picture of `width` × `height` is within them.
+    pub fn takes(&self, width: u32, height: u32) -> bool {
+        width <= self.max_width
+            && height <= self.max_height
+            && u64::from(width) * u64::from(height) <= self.max_pixels
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            max_width: 8192,
-            max_height: 8192,
-            max_pixels: 8192 * 4320,
+            max_width: Self::MAX_SIDE,
+            max_height: Self::MAX_SIDE,
+            max_pixels: Self::MAX_PIXELS,
         }
     }
 }

@@ -807,11 +807,14 @@ fn an_adaptive_stream_follows_a_slow_upload() {
         .args(["-f", "null", "-"])
         .output()
         .unwrap();
-    // (The null output's notes on its own time base, rounding frame times, aside.)
+    // (The null output's notes on its own time base, rounding frame times, aside; FFmpeg's
+    // "Last message repeated" follows such a note.)
     let errors: Vec<&str> = std::str::from_utf8(&out.stderr)
         .unwrap()
         .lines()
-        .filter(|l| !l.contains("non monotonically increasing dts"))
+        .filter(|l| {
+            !l.contains("non monotonically increasing dts") && !l.contains("Last message repeated")
+        })
         .collect();
     assert!(errors.is_empty(), "decoding: {errors:?}");
 }

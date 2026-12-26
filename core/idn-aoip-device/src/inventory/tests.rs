@@ -139,17 +139,17 @@ fn receive_pages() {
     );
 }
 
-/// Transmit names, layout A: `n` names "tN" from channel 1.
-fn tx_names_a(n: usize) -> Vec<u8> {
+/// Transmit names, layout A: `n` names "tN" from channel `start`.
+fn tx_names_a(start: u16, n: usize) -> Vec<u8> {
     let mut body = vec![0, 0];
     let first = 12 + n * 6;
     let mut strings = Vec::new();
     for i in 0..n {
         let at = (first + strings.len()) as u16;
         body.extend_from_slice(&[0, 0]);
-        body.extend_from_slice(&(i as u16 + 1).to_be_bytes());
+        body.extend_from_slice(&(start + i as u16).to_be_bytes());
         body.extend_from_slice(&at.to_be_bytes());
-        strings.extend_from_slice(format!("t{}", i + 1).as_bytes());
+        strings.extend_from_slice(format!("t{}", usize::from(start) + i).as_bytes());
         strings.push(0);
     }
     body.extend(strings);
@@ -158,16 +158,23 @@ fn tx_names_a(n: usize) -> Vec<u8> {
 
 #[test]
 fn transmit_names() {
-    let names = parse_tx_names(&tx_names_a(3)).unwrap();
+    let names = parse_tx_names(&tx_names_a(1, 3), 1).unwrap();
     assert_eq!(
         names,
         vec![(1, "t1".into()), (2, "t2".into()), (3, "t3".into())]
     );
     assert_eq!(
-        parse_tx_names(&reply(0x27FF, op::TX_NAMES, 1, &[0, 0])),
+        parse_tx_names(&reply(0x27FF, op::TX_NAMES, 1, &[0, 0]), 1),
         Ok(vec![])
     );
-    assert!(parse_tx_names(&reply(0x27FF, op::TX_NAMES, MORE, &[0, 0])).is_err());
+    assert!(parse_tx_names(&reply(0x27FF, op::TX_NAMES, MORE, &[0, 0]), 1).is_err());
+    // A page from channel 33: held to start there, not at 1.
+    let page = tx_names_a(33, 2);
+    assert_eq!(
+        parse_tx_names(&page, 33),
+        Ok(vec![(33, "t33".into()), (34, "t34".into())])
+    );
+    assert!(parse_tx_names(&page, 1).is_err());
     // Layout B: capacity 4, two named, channels 3 and 1.
     let mut body = vec![4, 2];
     let min = 12 + 2 * 6;
@@ -176,11 +183,11 @@ fn transmit_names() {
     body.extend_from_slice(&[0, 0, 0, 1]);
     body.extend_from_slice(&(min as u16 + 3).to_be_bytes());
     body.extend_from_slice(b"t3\0t1\0");
-    let names = parse_tx_names(&reply(0x27FF, op::TX_NAMES, 1, &body)).unwrap();
+    let names = parse_tx_names(&reply(0x27FF, op::TX_NAMES, 1, &body), 1).unwrap();
     assert_eq!(names, vec![(3, "t3".into()), (1, "t1".into())]);
     // A channel twice: refused.
     body[6..8].copy_from_slice(&3u16.to_be_bytes());
-    assert!(parse_tx_names(&reply(0x27FF, op::TX_NAMES, 1, &body)).is_err());
+    assert!(parse_tx_names(&reply(0x27FF, op::TX_NAMES, 1, &body), 1).is_err());
 }
 
 /// A transmit page, layout A: `n` channels from `start`, a terminator when under 32,

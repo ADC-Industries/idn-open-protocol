@@ -239,6 +239,56 @@ fn an_absurd_sample_rate_is_refused() {
     lane.push_all(48_000, &block);
     assert_eq!(lane.stats().source_rate, 48_000);
 }
+/// A source whose samples are no numbers, or infinite, is silence in the sum: the other
+/// source plays as if alone, and a loud sample within the limit keeps its level.
+#[test]
+fn a_broken_source_leaves_the_others_their_sound() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let cfg = LaneConfig {
+            latency_ms: 20,
+            max_correction_ppm: 1000.0,
+            ..Default::default()
+        };
+        let device = Arc::new(Mixer {
+            lanes: Mutex::new(Vec::new()),
+            lanes_gen: AtomicU64::new(0),
+            grave: Mutex::new(Vec::new()),
+            cb_lanes: Mutex::new((u64::MAX, Vec::new())),
+            sync: Arc::default(),
+            block: Arc::new(AtomicU32::new(0)),
+            block_window: AtomicU32::new(0),
+            window_at: AtomicU64::new(0),
+            frames_out: AtomicU64::new(0),
+            errors: Arc::new(AtomicU64::new(0)),
+            between: false,
+            dev_ch: 2,
+            dev_rate: 48000,
+            name: "test".into(),
+            cb_mono: Arc::new(AtomicI64::new(0)),
+            out_delay_ns: Arc::new(AtomicI64::new(0)),
+            through: false,
+            site_paced: Arc::new(AtomicBool::new(false)),
+            card: Arc::default(),
+        });
+        let good = Lane::new(&device, &cfg, "test".into());
+        let broken = Lane::new(&device, &cfg, "test".into());
+        let mut out = vec![0f32; 480 * 2];
+        for _ in 0..21 {
+            good.push(48000, &[vec![0.25; 480]], &[(0, 0)]);
+            // (Its second channel loud, and a number: held to the limit, not silenced.)
+            broken.push(48000, &[vec![bad; 480], vec![1e30; 480]], &[(0, 0), (1, 1)]);
+            device.fill(&mut out);
+        }
+        assert!(out.iter().all(|s| s.is_finite()), "{bad}: {:?}", &out[..8]);
+        let frame = &out[200 * 2..201 * 2];
+        assert!((frame[0] - 0.25).abs() < 1e-3, "{bad}: {frame:?}");
+        assert!(
+            (frame[1] - idn_common::pcm::CLEAN_MOST).abs() < 0.1,
+            "{bad}: {frame:?}"
+        );
+    }
+}
+
 /// Two sources on one 4-channel device, each in its own lane with its own map: the
 /// device plays their sum, each on its channels (idn-routing.md §A.9, 4).
 #[test]
@@ -259,6 +309,7 @@ fn lanes_sum_on_their_own_channels() {
         window_at: AtomicU64::new(0),
         frames_out: AtomicU64::new(0),
         errors: Arc::new(AtomicU64::new(0)),
+        between: false,
         dev_ch: 4,
         dev_rate: 48000,
         name: "test".into(),
@@ -307,21 +358,23 @@ fn lanes_sum_on_their_own_channels() {
     let frame = &out[200 * 4..201 * 4];
     assert!((frame[2] - 0.9).abs() < 1e-3, "{frame:?}");
     assert!((frame[3] + 0.5).abs() < 1e-3, "{frame:?}");
-    // A lane dropped plays out what it held, faded (5 ms at most), then leaves the device.
+    // A lane dropped plays out what it held (a device block at most, whole), faded at its
+    // end (5 ms at most), then leaves the device.
     drop(b);
     assert_eq!(device.lanes.lock_ok().len(), 2);
-    let mut out = vec![0f32; 480 * 4];
-    device.fill(&mut out);
-    let ch3: Vec<f32> = out.iter().skip(3).step_by(4).copied().collect();
+    let mut ch3 = Vec::new();
+    for _ in 0..2 {
+        let mut out = vec![0f32; 480 * 4];
+        device.fill(&mut out);
+        ch3.extend(out.iter().skip(3).step_by(4).copied());
+    }
     assert!(
-        ch3[0] < -0.4 && ch3[240..].iter().all(|v| v.abs() < 1e-6),
+        ch3[0] < -0.4 && ch3[720..].iter().all(|v| v.abs() < 1e-6),
         "{:?}",
         &ch3[..8]
     );
     assert!(
-        ch3[..240]
-            .windows(2)
-            .all(|w| w[1].abs() <= w[0].abs() + 1e-6),
+        ch3.windows(2).all(|w| w[1].abs() <= w[0].abs() + 1e-6),
         "faded out"
     );
     assert_eq!(device.lanes.lock_ok().len(), 1);

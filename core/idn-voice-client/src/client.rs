@@ -436,7 +436,7 @@ impl Client {
             let f = &mut f[..chunk.len()];
             self.pull_speaker_f32(f);
             for (o, v) in chunk.iter_mut().zip(f.iter()) {
-                *o = (v * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+                *o = idn_common::pcm::to_i16(*v);
             }
         }
     }

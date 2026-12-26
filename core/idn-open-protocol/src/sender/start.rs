@@ -2,6 +2,11 @@
 //! the threads that accept and serve receivers.
 
 use super::*;
+use crate::access::limits::{ConnSlot, ConnSlots, Full};
+
+/// The full name and the encryption a sender goes on with, once given
+/// ([`Sender::set_site`]).
+pub(super) type LaterSite = Arc<Mutex<Option<(String, crate::secure::SecureConfig)>>>;
 
 impl Sender {
     /// Listens on `port` (0: the next free port of IDN's media range whose UDP twin is
@@ -23,7 +28,8 @@ impl Sender {
         // The link listens on UDP at the same port number (§E.11.1). If that port is
         // taken, the sender doesn't announce `link/1` (§E.11.2).
         let (link_tx, link_rx) = std::sync::mpsc::channel::<crate::link::Accepted>();
-        let link = link_server(&cfg, on, port, twin, link_tx);
+        let site: LaterSite = Default::default();
+        let link = link_server(&cfg, &site, on, port, twin, link_tx);
         if link.is_none() {
             cfg.link = None;
         }
@@ -32,7 +38,8 @@ impl Sender {
             shared,
             multicast,
             codec_hub,
-        } = Output::start(cfg)?;
+        } = Output::start(cfg, site.clone())?;
+        let mc_demand = shared.mc_demand.clone();
         let mc_group = shared.announcement.as_ref().and_then(|a| a.group.clone());
         // What the sender keeps of it: the door takes the rest with it.
         let (clients, stop) = (shared.clients.clone(), shared.stop.clone());
@@ -42,7 +49,7 @@ impl Sender {
         let door = Door {
             listener: l,
             links: link_rx,
-            by_ip: Default::default(),
+            places: ConnSlots::new(MAX_SESSIONS, MAX_SESSIONS),
             output: shared,
         };
         let accepting = std::thread::spawn(move || door.run());
@@ -53,6 +60,7 @@ impl Sender {
             accepting: Mutex::new(Some(accepting)),
             totals,
             multicast,
+            mc_demand,
             mc_group,
             codec_hub,
             cache,
@@ -75,7 +83,15 @@ impl Sender {
             metadata_out: std::sync::OnceLock::new(),
             _on_signal: on_signal,
             link,
+            site,
         })
+    }
+
+    /// Goes on under the full name `name` with the encryption `secure`: for every receiver
+    /// that comes in from now on, those here as they are. (For a sender that refused every
+    /// receiver so far.)
+    pub(crate) fn set_site(&self, name: String, secure: crate::secure::SecureConfig) {
+        *self.site.lock_ok() = Some((name, secure));
     }
 }
 
@@ -111,6 +127,7 @@ fn depart_on_shutdown(
 /// taken (said in the log).
 fn link_server(
     cfg: &SenderConfig,
+    site: &LaterSite,
     on: std::net::Ipv4Addr,
     port: u16,
     twin: Option<std::net::UdpSocket>,
@@ -122,10 +139,17 @@ fn link_server(
     // between, and the sender ran without the link.)
     let sock = match twin {
         Some(s) => Ok(s),
-        None => std::net::UdpSocket::bind((on, port)),
+        // (Tried again for a moment: a sender closed just before on this port may still
+        // hold it.)
+        None => crate::quic::bind_udp(on, port),
+    };
+    let (first, site) = (cfg.secure.clone(), site.clone());
+    let secure = move || {
+        let later = site.lock_ok().as_ref().map(|(_, s)| s.clone());
+        later.or_else(|| first.clone())
     };
     sock.and_then(|sock| {
-        crate::link::LinkServer::bind_socket(sock, lc.clone(), cfg.secure.clone(), move |a| {
+        crate::link::LinkServer::bind_socket(sock, lc.clone(), secure, move |a| {
             let _ = tx.lock_ok().send(a);
         })
     })
@@ -172,7 +196,7 @@ struct Output {
 
 impl Output {
     /// Looks for the encoders, then starts the multicast stream where `cfg` has one.
-    fn start(cfg: SenderConfig) -> io::Result<Self> {
+    fn start(cfg: SenderConfig, site: LaterSite) -> io::Result<Self> {
         let color = Arc::new(Mutex::new(cfg.color.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let mc_demand: Arc<Mutex<(usize, usize)>> = Default::default();
@@ -196,6 +220,7 @@ impl Output {
         Ok(Output {
             shared: Shared {
                 cfg,
+                site,
                 clients: Default::default(),
                 stop,
                 metadata: Default::default(),
@@ -205,6 +230,7 @@ impl Output {
                 totals: Default::default(),
                 tally_hub: Default::default(),
                 identify_in: Default::default(),
+                unproven: Default::default(),
                 color,
             },
             multicast,
@@ -217,6 +243,7 @@ impl Output {
 /// ([`Shared::session`]) and what is its own.
 struct Shared {
     cfg: SenderConfig,
+    site: LaterSite,
     clients: Arc<Mutex<Vec<ClientSlot>>>,
     stop: Arc<AtomicBool>,
     metadata: Arc<Mutex<Vec<(String, String, Trust)>>>,
@@ -226,6 +253,7 @@ struct Shared {
     totals: Arc<SendTotals>,
     tally_hub: Arc<TallyHub>,
     identify_in: IdentifyQueue,
+    unproven: Arc<std::sync::atomic::AtomicUsize>,
     color: Arc<Mutex<crate::ext::ColorInfo>>,
 }
 
@@ -266,10 +294,14 @@ impl Shared {
                 shared: client.clone(),
             });
         }
+        let mut cfg = self.cfg.clone();
+        if let Some((name, secure)) = self.site.lock_ok().clone() {
+            (cfg.name, cfg.secure) = (name, Some(secure));
+        }
         SessionStart {
             sock,
             peer,
-            cfg: self.cfg.clone(),
+            cfg,
             frames,
             stop: self.stop.clone(),
             metadata: self.metadata.clone(),
@@ -277,28 +309,8 @@ impl Shared {
             mc_demand: self.mc_demand.clone(),
             cache: self.cache.clone(),
             client,
+            unproven: self.unproven.clone(),
             link,
-        }
-    }
-}
-
-/// Sessions running, per address ([`crate::access::limits::address_key`]).
-type ByAddress = Arc<Mutex<BTreeMap<IpAddr, usize>>>;
-
-/// A session's place among those of its address, given back when it goes.
-struct Place {
-    by_ip: ByAddress,
-    key: IpAddr,
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let mut m = self.by_ip.lock_ok();
-        if let Some(n) = m.get_mut(&self.key) {
-            *n -= 1;
-            if *n == 0 {
-                m.remove(&self.key);
-            }
         }
     }
 }
@@ -307,7 +319,8 @@ impl Drop for Place {
 struct Door {
     listener: TcpListener,
     links: std::sync::mpsc::Receiver<crate::link::Accepted>,
-    by_ip: ByAddress,
+    /// The sessions' places, in all and per address (as every server counts them).
+    places: ConnSlots,
     output: Shared,
 }
 
@@ -339,26 +352,24 @@ impl Door {
     }
 
     /// A place for a session with `peer`, or why there is none. Bounded: sessions in all and
-    /// per address (each costs two threads and, once media flows, an encode).
-    fn place(&self, peer: SocketAddr) -> Result<Place, String> {
-        // Per address as every server counts (an IPv6 host by its /64).
-        let key = crate::access::limits::address_key(peer.ip());
-        let mut m = self.by_ip.lock_ok();
-        let total: usize = m.values().sum();
-        let mine = m.entry(key).or_default();
-        let local = total < MAX_SESSIONS
-            && *mine >= MAX_SESSIONS_PER_ADDRESS
-            && idn_common::net::path_to(peer.ip()) == idn_common::net::Path::Local;
-        if let Some(why) = session_refused(total, *mine, local) {
-            if *mine == 0 {
-                m.remove(&key);
-            }
-            return Err(why);
+    /// per address (each costs two threads and, once media flows, an encode). One address is
+    /// held to 16 so a single machine can't take a sender's every place; this machine's own
+    /// programs (a multiview, displays, a recorder beside the sender) only to the total (20
+    /// receivers on the sender's machine: the last 4 were refused).
+    fn place(&self, peer: SocketAddr) -> Result<ConnSlot, String> {
+        let ip = peer.ip();
+        let take = |each| self.places.take_with(ip, MAX_SESSIONS, each);
+        let mut place = take(MAX_SESSIONS_PER_ADDRESS);
+        if place.as_ref().is_err_and(|full| *full == Full::Address)
+            && idn_common::net::path_to(ip) == idn_common::net::Path::Local
+        {
+            place = take(MAX_SESSIONS);
         }
-        *mine += 1;
-        Ok(Place {
-            by_ip: self.by_ip.clone(),
-            key,
+        place.map_err(|full| match full {
+            Full::All => format!("too many connections ({} in all)", self.places.held()),
+            Full::Address => {
+                format!("too many connections from that address ({MAX_SESSIONS_PER_ADDRESS})")
+            }
         })
     }
 
@@ -380,16 +391,18 @@ impl Door {
         };
         let _ = sock.set_nonblocking(false);
         let start = self.output.session(sock, peer, link);
-        let spawned = std::thread::Builder::new().spawn(move || {
-            let _place = place;
-            if let Err(e) = serve(start) {
-                if e.kind() == io::ErrorKind::PermissionDenied {
-                    log_refusal(&format!("receiver {peer}: {e}"));
-                } else {
-                    crate::log::log(&format!("receiver {peer}: {e}"));
+        let spawned = std::thread::Builder::new()
+            .name("idn-session".into())
+            .spawn(move || {
+                let _place = place;
+                if let Err(e) = serve(start) {
+                    if e.kind() == io::ErrorKind::PermissionDenied {
+                        log_refusal(&format!("receiver {peer}: {e}"));
+                    } else {
+                        crate::log::log(&format!("receiver {peer}: {e}"));
+                    }
                 }
-            }
-        });
+            });
         if let Err(e) = spawned {
             // Out of threads: refuse this one (its slot closes with its queue, its place
             // goes with the thread that wasn't) and keep accepting.
@@ -428,7 +441,7 @@ mod tests {
         let door = Door {
             listener,
             links,
-            by_ip: Default::default(),
+            places: ConnSlots::new(MAX_SESSIONS, MAX_SESSIONS),
             output: Shared {
                 cfg: SenderConfig {
                     name: "HOST (DOOR)".into(),
@@ -449,6 +462,7 @@ mod tests {
                     route: None,
                     identify: false,
                 },
+                site: Default::default(),
                 clients: Default::default(),
                 stop: Default::default(),
                 metadata: Default::default(),
@@ -458,17 +472,31 @@ mod tests {
                 totals: Default::default(),
                 tally_hub: Default::default(),
                 identify_in: Default::default(),
+                unproven: Default::default(),
                 color: Default::default(),
             },
         };
         let peer = SocketAddr::from(([192, 0, 2, 7], 5000));
-        let mut held: Vec<Place> = (0..MAX_SESSIONS_PER_ADDRESS)
+        let mut held: Vec<ConnSlot> = (0..MAX_SESSIONS_PER_ADDRESS)
             .map(|_| door.place(peer).expect("room"))
             .collect();
-        assert!(door.place(peer).is_err(), "no more from this address");
+        let why = |peer| door.place(peer).err();
+        assert_eq!(
+            why(peer).as_deref(),
+            Some("too many connections from that address (16)")
+        );
         held.pop();
         held.push(door.place(peer).expect("room again"));
         held.clear();
-        assert!(door.by_ip.lock_ok().is_empty());
+        assert_eq!(door.places.held(), 0);
+        // This machine's own are held to the total alone.
+        let own = SocketAddr::from(([127, 0, 0, 1], 5000));
+        held.extend((0..MAX_SESSIONS).map(|_| door.place(own).expect("room for its own")));
+        for full in [own, peer] {
+            assert_eq!(
+                why(full).as_deref(),
+                Some("too many connections (64 in all)")
+            );
+        }
     }
 }

@@ -342,9 +342,8 @@ impl Shared {
         }
         // (An app that only talks: let go at once.)
         if self.cfg.listen {
-            self.speaker
-                .lock_ok()
-                .put((f.kind, f.talker, f.channel), f.seq, f.packet.to_vec());
+            let key = (f.kind, f.talker, f.channel);
+            crate::speaker::put(&self.speaker, key, f.seq, f.packet.to_vec());
         }
     }
 
@@ -461,7 +460,12 @@ impl Shared {
                 out.hello = true;
                 out.quic_offered = v["link"]["quic"].is_object();
             }
-            "pong" => out.pong = self.outbox.lock_ok().pong().map(|(_, bytes)| bytes),
+            "pong" => {
+                let answered = self.outbox.lock_ok().pong();
+                if let Some(ping) = answered {
+                    self.uplink.lock_ok().pong(ping, Instant::now());
+                }
+            }
             "bye" => out.bye = Some(v["why"].as_str().unwrap_or("ended").to_owned()),
             "joined" => {
                 self.on_joined(channel);
@@ -632,8 +636,6 @@ pub(crate) struct Handled {
     pub bye: Option<String>,
     /// A `hello` or `link` came (timings may have changed).
     pub hello: bool,
-    /// A `pong` came (the oldest ping answered): the bytes written up to that ping.
-    pub pong: Option<u64>,
     /// A `link` message offered QUIC (the site turned it on again).
     pub quic_offered: bool,
 }

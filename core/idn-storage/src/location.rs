@@ -256,7 +256,7 @@ pub(crate) fn is_guest(user: &str) -> bool {
 }
 
 /// The text setting `k` of `r`; "" when it isn't there.
-fn text<'a>(r: &'a Value, k: &str) -> &'a str {
+pub(crate) fn text<'a>(r: &'a Value, k: &str) -> &'a str {
     r[k].as_str().unwrap_or("").trim()
 }
 

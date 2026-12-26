@@ -103,6 +103,17 @@ pub(crate) const CARRIER_VALUE: &str = idn_mqtt::topic::NODE_CARRIER;
 /// Writes an entry in the site's one audit: (by whom, the machine, the action, detail).
 pub type Audit = Arc<dyn Fn(&str, &str, &str, Value) + Send + Sync>;
 
+/// The updates' entries in the audit `users` keeps, each naming its machine.
+pub(crate) fn audit_of(users: &Arc<crate::users::Users>) -> Audit {
+    let users = users.clone();
+    Arc::new(move |by: &str, fp: &str, action: &str, mut detail: Value| {
+        if !fp.is_empty() {
+            detail["machine"] = fp.into();
+        }
+        users.audit(by, "", action, &detail, None);
+    })
+}
+
 /// What a way knows of a machine for an update.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UpdateFacts {
@@ -130,7 +141,16 @@ pub trait UpdateWay: Send + Sync {
     /// `token` for its pieces, on the link held until it connects. How it went: taken (on
     /// the link: held), refused with why, or no answer (then the next way that reaches it
     /// is tried: a lab check).
-    fn send(&self, fp: &str, r: &Release, token: &str, when: &str, by: &str) -> Tried<()>;
+    /// `downgrade`: asked for also where a newer one is installed.
+    fn send(
+        &self,
+        fp: &str,
+        r: &Release,
+        token: &str,
+        when: &str,
+        downgrade: bool,
+        by: &str,
+    ) -> Tried<()>;
     /// Whether it reaches machine `fp` now (the LAN: its Node reporting; the link:
     /// connected), as against only knowing it (the link's record of a machine away).
     fn connected(&self, fp: &str) -> bool;
@@ -180,6 +200,9 @@ struct Job {
     product: String,
     version: String,
     when: String,
+    /// Sent also to a machine with a newer version installed.
+    #[serde(default)]
+    downgrade: bool,
     token: String,
     /// Who started it (the audit of what goes over the link).
     by: String,
@@ -480,15 +503,26 @@ impl UpdateWay for LanWay {
         crate::reach::node_reporting(&self.authority, fp)
     }
 
-    fn send(&self, fp: &str, r: &Release, token: &str, when: &str, _by: &str) -> Tried<()> {
+    fn send(
+        &self,
+        fp: &str,
+        r: &Release,
+        token: &str,
+        when: &str,
+        downgrade: bool,
+        _by: &str,
+    ) -> Tried<()> {
         let b64 = |b: &[u8]| idn_common::text::base64(b);
-        let e = Element::new("update")
+        let mut e = Element::new("update")
             .with_attr("version", &r.manifest.version)
             .with_attr("when", when)
             .with_attr("port", &self.port.to_string())
             .with_attr("token", token)
             .with_attr("manifest", &b64(&r.manifest_bytes))
             .with_attr("signature", &b64(&r.signature));
+        if downgrade {
+            e = e.with_attr("downgrade", "true");
+        }
         // No answer in time (or not on its trust connection): tried the other way.
         match self.authority.update_node(fp, e, Duration::from_secs(10)) {
             Ok(reply) => match answer(Ok(reply)) {

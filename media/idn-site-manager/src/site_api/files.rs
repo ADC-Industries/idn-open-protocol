@@ -34,6 +34,17 @@ pub(crate) fn refused(e: FileRefused) -> ApiError {
     }
 }
 
+/// A file as `GET /api/files` lists it.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Listed {
+    #[serde(flatten)]
+    info: FileInfo,
+    /// A machine offered it and it isn't here whole yet: its room is promised (`time_ms`: when
+    /// it was offered). Left out for a file that is here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    waiting: bool,
+}
+
 /// `PUT /api/files/{id}?name=` (operators): the upload `body` streamed to disk as file
 /// `id`, named `name` (its id when not given), by `by` ([`SiteManager::put_file`]:
 /// `length`, the body's when said, reserved from the start); audited `file.put`. Its
@@ -67,8 +78,14 @@ where
 
 /// `GET /api/files` (operators): the files kept, oldest first (`from`: the machine's
 /// fingerprint; absent for an upload).
-pub(crate) async fn files_list(sm: &SiteManager) -> Result<Vec<FileInfo>, ApiError> {
-    off_workers(sm, |sm| Ok(sm.files())).await
+pub(crate) async fn files_list(sm: &SiteManager) -> Result<Vec<Listed>, ApiError> {
+    off_workers(sm, |sm| {
+        let as_listed = |waiting| move |info| Listed { info, waiting };
+        let kept = sm.files().into_iter().map(as_listed(false));
+        let waiting = sm.files_waiting().into_iter().map(as_listed(true));
+        Ok(kept.chain(waiting).collect())
+    })
+    .await
 }
 
 /// `GET /api/files/{id}` (operators): file `id` opened, with the description of exactly

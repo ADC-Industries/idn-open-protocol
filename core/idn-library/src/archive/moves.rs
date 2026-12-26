@@ -2,10 +2,9 @@
 //! back. An item's own file is moved as a recording's sound files are: a list of one file,
 //! its path in the item "" and its object's key the item's.
 
-use super::location::Pace;
 use super::{ARCHIVE_DIR, ArchiveSettings, Bucket, JobError, object_type, recordings, said};
 use crate::META_DIR;
-use crate::index::{self, Archived, ArchivedFile, Entry};
+use crate::index::{self, Archived, ArchivedFile, Entry, ObjectPlace};
 use crate::recording as rec;
 use crate::server::LibraryServer;
 use idn_common::sync::LockOk as _;
@@ -21,6 +20,10 @@ use std::time::{Duration, Instant};
 /// The most keys looked at for one nothing is under; the next is taken without a look. (Each
 /// has its own random part: a store that says something is there every time is wrong.)
 const KEYS_LOOKED_AT: usize = 20;
+
+/// What a job fails with while the index can't be written.
+pub(super) const NOT_WRITTEN: &str =
+    "the library's index couldn't be written (the log says why): not archived";
 
 /// How often a job's progress is told on the feed, at most.
 const PROGRESS_EVERY: Duration = Duration::from_secs(2);
@@ -81,21 +84,59 @@ fn failed(file: &str, why: impl fmt::Display) -> JobError {
     })
 }
 
-/// The objects of `files` under `key` deleted again (an item not archived after all): what
-/// fails is left (said in the log).
-fn take_back(bucket: &Arc<dyn Bucket>, key: &str, files: &[ArchivedFile]) {
-    for f in files {
-        let k = object_key(key, &f.file);
-        if let Err(e) = bucket.remove(&k) {
-            idn_open_protocol::log::log(&format!(
-                "library: {k}: sent for an item not archived, not deleted from the bucket: {}",
-                said(&e)
-            ));
-        }
-    }
-}
-
 impl LibraryServer {
+    /// Item `id`'s `files` about to be sent under `key` to `place`: noted as objects needed no
+    /// more until the item is marked, so that they are deleted when that never comes.
+    fn note_sending(
+        &self,
+        id: &str,
+        key: &str,
+        files: &[ArchivedFile],
+        place: &ObjectPlace,
+    ) -> Result<(), JobError> {
+        let mut ix = self.index.lock_ok();
+        for f in files {
+            ix.note_sending(object_key(key, &f.file), place.clone(), id);
+        }
+        if self.saved_whether(&ix) {
+            return Ok(());
+        }
+        for f in files {
+            ix.sent(object_key(key, &f.file), place.clone());
+        }
+        self.touched(&ix);
+        Err(JobError::Fail(NOT_WRITTEN.into()))
+    }
+
+    /// `files` under `key` not archived after all: the first `sent` of them deleted again. One
+    /// that can't be stays noted, to be deleted later; the others are noted no more.
+    fn take_back(
+        &self,
+        bucket: &Arc<dyn Bucket>,
+        key: &str,
+        files: &[ArchivedFile],
+        sent: usize,
+        place: &ObjectPlace,
+    ) {
+        let mut gone = Vec::new();
+        for (i, f) in files.iter().enumerate() {
+            let k = object_key(key, &f.file);
+            let done = if i < sent { bucket.remove(&k) } else { Ok(()) };
+            match done {
+                Ok(()) => gone.push(k),
+                Err(e) => idn_open_protocol::log::log(&format!(
+                    "library: {k}: sent for an item not archived, not deleted from the bucket now: {}",
+                    said(&e)
+                )),
+            }
+        }
+        let mut ix = self.index.lock_ok();
+        for k in gone {
+            ix.sent(k, place.clone());
+        }
+        self.saved(&ix);
+    }
+
     /// The job under way's progress: kept for the status and an open's answer, and told
     /// on the feed (`kind`) at most every [`PROGRESS_EVERY`] (`told`: when last) and at
     /// its end.
@@ -134,7 +175,8 @@ impl LibraryServer {
 
     /// [`archive_one`](Self::archive_one)'s work, to `bucket`. An item's own file and a
     /// recording's sound files go the same way: each file's SHA-256 worked out, the item's
-    /// key claimed ([`claim_key`](Self::claim_key)), each sent under it and its size checked,
+    /// key claimed ([`claim_key`](Self::claim_key)) and noted
+    /// ([`note_sending`](Self::note_sending)), each sent under it and its size checked,
     /// then (all still as they were, a recording still not in use) the entry marked, a
     /// recording's with its files and its facts, the index written, and only then the files
     /// removed: when it can't be written, the item stays here and the job fails. A refusal of
@@ -215,7 +257,9 @@ impl LibraryServer {
             return Err(fail("a recording with no sound files in its folder"));
         }
         let key = self.claim_key(&set, &want, &root, bucket.as_ref())?;
-        self.send(&want.id, &root, &key, &files, bucket, stop)?;
+        let place = set.place();
+        self.note_sending(&want.id, &key, &files, &place)?;
+        self.send(&want.id, &root, &key, &files, bucket, &place, stop)?;
         // The entry marked and written, then the files removed (all under the index: a look
         // at the folder meanwhile keeps the item as it was).
         let mut ix = self.index.lock_ok();
@@ -235,7 +279,7 @@ impl LibraryServer {
         let free = !recording || (!root.join(rec::LOCK).is_file() && rec::locked(&root).is_empty());
         if !same || !still || !free {
             drop(ix);
-            take_back(bucket, &key, &files);
+            self.take_back(bucket, &key, &files, files.len(), &place);
             return Err(fail(if recording {
                 "it changed or was opened while it was sent: not archived"
             } else {
@@ -258,17 +302,19 @@ impl LibraryServer {
             e.rev += 1;
         }
         ix.tell("archived", &want.id, Some(told));
+        // (Noted no more in the same write.)
+        for f in &files {
+            ix.sent(object_key(&key, &f.file), place.clone());
+        }
         if !self.saved_whether(&ix) {
             // (The files stay. The objects too for now, noted to be deleted once the index is
             // written: a write that failed may still have left the mark on the disk.)
             ix.back_from_archive(&want.id, want.mtime);
             for f in &files {
-                ix.note_unneeded(object_key(&key, &f.file), Some(set.place()));
+                ix.note_sending(object_key(&key, &f.file), place.clone(), &want.id);
             }
             self.touched(&ix);
-            return Err(fail(
-                "the library's index couldn't be written (the log says why): not archived",
-            ));
+            return Err(fail(NOT_WRITTEN));
         }
         for f in &files {
             if let Err(e) = std::fs::remove_file(file_at(&root, &f.file)) {
@@ -287,7 +333,9 @@ impl LibraryServer {
     }
 
     /// `files` of item `id` (its file or folder: `root`) sent under `key` one after the
-    /// other, the progress told over all of them, each one's size in the bucket checked.
+    /// other, the progress told over all of them, each one's size in the bucket checked. A
+    /// refusal takes back what was sent ([`take_back`](Self::take_back), `place`).
+    #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
         id: &str,
@@ -295,6 +343,7 @@ impl LibraryServer {
         key: &str,
         files: &[ArchivedFile],
         bucket: &Arc<dyn Bucket>,
+        place: &ObjectPlace,
         stop: &AtomicBool,
     ) -> Result<(), JobError> {
         let go_on = || !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed);
@@ -309,22 +358,21 @@ impl LibraryServer {
                 content_type: object_type(&at.to_string_lossy()),
                 ..Default::default()
             };
-            let mut pace = Pace::sending(bucket.as_ref());
-            let sent = bucket.put(&k, &at, with, &mut |done, _| {
+            let sent = bucket.send(&k, &at, with, &go_on, &mut |done, _| {
                 self.progress("archive_progress", id, before + done, total, &mut told);
-                pace.keep(done, &go_on)
+                true
             });
             if let Err(e) = sent {
                 let e = JobError::of(&e);
                 if matches!(e, JobError::Fail(_)) {
-                    take_back(bucket, key, &files[..i]);
+                    self.take_back(bucket, key, files, i, place);
                 }
                 return Err(e);
             }
             match bucket.size(&k) {
                 Ok(Some(n)) if n == f.size => {}
                 Ok(_) => {
-                    take_back(bucket, key, &files[..=i]);
+                    self.take_back(bucket, key, files, i + 1, place);
                     let mut why = "the bucket holds another size than was sent".to_owned();
                     if !f.file.is_empty() {
                         why.push_str(&format!(" ({})", f.file));
@@ -465,6 +513,20 @@ impl LibraryServer {
                 f.file.as_str()
             })
         };
+        // (Asked first, less what an earlier try has fetched.)
+        let have = |f: &ArchivedFile| {
+            let whole = tmp_of(f);
+            let mut part = whole.clone().into_os_string();
+            part.push(".part");
+            [whole, PathBuf::from(part)]
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .max()
+                .unwrap_or(0)
+        };
+        let owed = files.iter().map(|f| f.size.saturating_sub(have(f))).sum();
+        self.fits(owed).map_err(JobError::Fail)?;
         self.fetch_back(&want.id, &a.key, &files, &tmp_of, &bucket, stop)?;
         let mut ix = self.index.lock_ok();
         let now = ix.get(&want.id).cloned();
@@ -499,7 +561,8 @@ impl LibraryServer {
                 continue;
             }
             if let Some(d) = place.parent() {
-                std::fs::create_dir_all(d).map_err(|e| JobError::Fail(e.to_string()))?;
+                ix.make_folder(d)
+                    .map_err(|e| JobError::Fail(e.to_string()))?;
             }
             crate::merge::move_file(&tmp_of(f), &place).map_err(|e| failed(&f.file, e))?;
         }
@@ -571,10 +634,10 @@ impl LibraryServer {
                 ("recording", format!(" of {}", f.file))
             };
             if !had {
-                let mut pace = Pace::fetching(bucket.as_ref(), &tmp);
-                let got = bucket.fetch(&object_key(key, &f.file), &tmp, &mut |done, _| {
+                let from = object_key(key, &f.file);
+                let got = bucket.bring(&from, &tmp, &go_on, &mut |done, _| {
                     self.progress("restore_progress", id, before + done, total, &mut told);
-                    pace.keep(done, &go_on)
+                    true
                 });
                 match got {
                     Ok(true) => {}
@@ -583,7 +646,15 @@ impl LibraryServer {
                             "its archived copy{of} isn't in the bucket"
                         )));
                     }
-                    Err(e) => return Err(JobError::of(&e)),
+                    Err(e) => {
+                        if crate::archive::no_room(&e) {
+                            // (What was fetched goes too: the disk needs the room.)
+                            let mut part = tmp.clone().into_os_string();
+                            part.push(".part");
+                            let _ = std::fs::remove_file(PathBuf::from(part));
+                        }
+                        return Err(JobError::of(&e));
+                    }
                 }
                 if stop.load(Ordering::Relaxed) {
                     return Err(stopped());

@@ -40,6 +40,16 @@ impl Interfaces {
     /// responder and by the NDI sources' browser (whose main one is the unspecified
     /// address, as it always asked through while there was no interface).
     pub fn now(&self) -> Vec<Interface> {
+        self.of(ifaces::ipv4_multicast_interfaces)
+    }
+
+    /// [`now`](Self::now), from the program's shared look ([`ifaces::Watch`]).
+    pub fn watched(&self) -> Vec<Interface> {
+        self.of(ifaces::watched)
+    }
+
+    /// These interfaces, `all` giving every multicast-capable one.
+    fn of(&self, all: fn() -> Vec<Interface>) -> Vec<Interface> {
         let fixed = |addr: Ipv4Addr| {
             vec![Interface {
                 name: String::new(),
@@ -51,7 +61,7 @@ impl Interfaces {
         match *self {
             Interfaces::One(a) => fixed(a),
             Interfaces::All { main } => {
-                let v = ifaces::ipv4_multicast_interfaces();
+                let v = all();
                 match main {
                     _ if !v.is_empty() => v,
                     Some(a) => fixed(a),
@@ -148,22 +158,24 @@ impl Net {
 
     /// The interfaces wanted now.
     fn wanted(&self) -> Vec<Interface> {
-        self.mode.now()
+        self.mode.watched()
     }
 
     /// Joins the interfaces that came up and leaves those gone; returns the new ones.
     pub(super) fn rescan(&self) -> Vec<Ipv4Addr> {
         let now = self.wanted();
         let mut cur = self.ifaces.lock_ok();
+        // The ones gone first: an interface's new address can't join the group while its old
+        // one is still in.
+        for c in cur.iter().filter(|c| !now.iter().any(|n| n.addr == c.addr)) {
+            let _ = self.sock.leave_multicast_v4(&MDNS_GROUP, &c.addr);
+        }
         let added: Vec<Ipv4Addr> = now
             .iter()
             .map(|i| i.addr)
             .filter(|a| !cur.iter().any(|c| c.addr == *a))
             .filter(|a| self.sock.join_multicast_v4(&MDNS_GROUP, a).is_ok())
             .collect();
-        for c in cur.iter().filter(|c| !now.iter().any(|n| n.addr == c.addr)) {
-            let _ = self.sock.leave_multicast_v4(&MDNS_GROUP, &c.addr);
-        }
         *cur = now
             .into_iter()
             .filter(|n| added.contains(&n.addr) || cur.iter().any(|c| c.addr == n.addr))

@@ -18,6 +18,19 @@ impl NodeCore {
         self.put_routes(changes, &[])
     }
 
+    /// The routes kept, tried again now and then after they couldn't be read; the programs
+    /// offering the receivers are told what they are.
+    pub(super) fn take_up_routes(&self) {
+        let path = self.site_file("routes.xml");
+        let taken = {
+            let mut held = self.routes.lock_ok();
+            held.look_again(&path).then(|| held.receivers())
+        };
+        for name in taken.into_iter().flatten() {
+            self.push_routes(&name);
+        }
+    }
+
     /// Route changes and receivers' latencies (`None`: the program's own) put in together:
     /// on a copy of the table, saved once, then in force and told to the programs offering
     /// the receivers. A save that fails leaves all of them out (a save that failed left
@@ -28,8 +41,11 @@ impl NodeCore {
         changes: &[RouteChange],
         latencies: &[(String, Option<u32>)],
     ) -> io::Result<()> {
+        let path = self.site_file("routes.xml");
         let (changed, latencies_changed) = {
             let mut held = self.routes.lock_ok();
+            // (Refused while the routes kept can't be read: they would be saved over.)
+            let taken = held.read_again(&path)?;
             let mut t = held.clone();
             let mut changed: Vec<String> = changes
                 .iter()
@@ -41,12 +57,15 @@ impl NodeCore {
                 .filter(|(receiver, ms)| t.set_latency(receiver, *ms))
                 .collect();
             changed.extend(latencies_changed.iter().map(|(r, _)| r.clone()));
-            changed.sort();
-            changed.dedup();
             if !changed.is_empty() {
-                t.save(&self.site_file("routes.xml"))?;
+                t.save(&path)?;
                 *held = t;
             }
+            if taken {
+                changed.extend(held.receivers());
+            }
+            changed.sort();
+            changed.dedup();
             (changed, latencies_changed)
         };
         for c in changes {
@@ -171,6 +190,9 @@ impl NodeCore {
     /// (Re)starts the membership from the settings: after a start, or a change of the
     /// name, server or passphrase.
     pub(super) fn rebuild_member(&self) {
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
         let s = self.settings();
         let mut m = Member::default();
         let site = s.psk.as_ref().and_then(|k| match SiteKey::from_psk(k) {
@@ -230,14 +252,33 @@ impl NodeCore {
             m.site = site;
         }
         m.slot = slot;
-        let old = std::mem::replace(&mut *self.member.write_ok(), m);
+        let old = {
+            let mut held = self.member.write_ok();
+            // (Looked at under the lock the end takes after it says so: no membership is
+            // left running once the Node has ended.)
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::mem::replace(&mut *held, m)
+        };
         // Another site's (switched or left, §N.43): the one replaced ends now. Its connection
         // lingered, and a site switched away from could still act through it (its
         // revocation deleted that site's certificate). The same site's (a new name) lingers
         // as before: the Site Manager's change is answered on it.
+        let another = old.slot != self.member.read_ok().slot;
         if let Some(e) = old.enrollment
-            && old.slot != self.member.read_ok().slot
+            && another
         {
+            // Its remote sessions first: each has a connection of its own, on which the site
+            // left kept seeing the screen.
+            let remote = self
+                .remote_support
+                .lock_ok()
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            if let Some(r) = remote {
+                r.stop_all();
+            }
             e.close();
         }
     }

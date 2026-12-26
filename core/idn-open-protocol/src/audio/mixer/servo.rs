@@ -216,6 +216,10 @@ pub(crate) fn servo_second(
         let n = shared.fill_n.load(Ordering::Relaxed);
         if n > 0 {
             fill_ms = shared.fill_sum.load(Ordering::Relaxed) as f64 / n as f64 / per_ms;
+            // (Less what the callbacks counted in on average of the source's next block:
+            // `between`.)
+            let block = shared.made_block.load(Ordering::Relaxed);
+            fill_ms -= between::centre(block) / per_ms;
         }
         let due = servo_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
         if due && n > 0 {

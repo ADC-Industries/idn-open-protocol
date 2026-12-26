@@ -355,6 +355,66 @@ mod tests {
         assert_eq!(s.bump(), 1);
     }
 
+    /// Product info as §4.4 lays it out: 336 bytes, zero but for these.
+    #[test]
+    fn product_info_bytes() {
+        let mut want = vec![0u8; 336];
+        want[0x00..0x03].copy_from_slice(b"IDN");
+        want[0x08..0x10].copy_from_slice(b"IDN-AoIP");
+        want[0x1C..0x20].copy_from_slice(&[1, 2, 0x03, 0x04]);
+        want[0x2C..0x2F].copy_from_slice(b"IDN");
+        want[0xAC..0xB4].copy_from_slice(b"idn-aoip");
+        assert_eq!(product(&dev(), (1, 2, 0x0304)), want);
+    }
+
+    /// Network status as §4.5 lays it out: 64 bytes.
+    #[test]
+    fn network_status_bytes() {
+        let mut d = dev();
+        d.identity.mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        d.identity.link_mbps = 1000;
+        d.identity.netmask = Ipv4Addr::new(255, 255, 254, 0);
+        d.identity.gateway = Ipv4Addr::new(10, 0, 0, 1);
+        let mut want = vec![
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // fixed
+            0x03, 0xE8, // 1000 Mbit/s
+            0x00, 0x01, // fixed
+            0x02, 0x11, 0x22, 0x33, 0x44, 0x55, // MAC
+            10, 0, 0, 7, // address
+            255, 255, 254, 0, // netmask
+            10, 0, 0, 1, // gateway
+            10, 0, 0, 1, // DNS: the gateway again
+            0x00, 0x18, 0x00, 0x30, // then 28 zeros
+        ];
+        want.extend([0; 28]);
+        assert_eq!(want.len(), 64);
+        assert_eq!(network(&d), want);
+    }
+
+    /// Clock status as §4.6 lays it out: 112 bytes, locked and not; and the short fixed
+    /// answer of §4.2's table.
+    #[test]
+    fn clock_status_bytes() {
+        let mut d = dev();
+        d.identity.mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let leader = [0xA0, 0xA1, 0xA2, 0xFF, 0xFE, 0xA3, 0xA4, 0xA5];
+        let mut want = vec![
+            0x00, 0x03, 0x00, 0x03, // locked
+            0x00, 0x00, 0x00, 0x9F, // fixed
+            0xFF, 0xFF, 0xFF, 0xF4, // −12 ppb
+            0x02, 0x11, 0x22, 0x33, 0x44, 0x55, // MAC
+            0x00, 0x00, // fixed
+            0xA0, 0xA1, 0xA2, 0xFF, 0xFE, 0xA3, 0xA4, 0xA5, // the leader
+            0xA0, 0xA1, 0xA2, 0xFF, 0xFE, 0xA3, 0xA4, 0xA5, // and again
+        ];
+        want.extend([0; 76]);
+        assert_eq!(want.len(), 112);
+        assert_eq!(clock(&d, true, -12, leader), want);
+        want[..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        assert_eq!(clock(&d, false, -12, leader), want);
+        assert_eq!(clear_config(), [0, 0, 0, 3, 0, 0, 0, 0]);
+    }
+
     #[test]
     fn requests_matched() {
         let d = dev();

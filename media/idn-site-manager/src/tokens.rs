@@ -26,7 +26,7 @@ pub use keys::{
     KEEP_API_KEYS, KEEP_LOGIN_TOKENS, keep_api_keys_asked, keep_login_tokens_asked,
     mark_logins_off, restore_note, switch_off_api_keys,
 };
-pub(crate) use keys::{mend_revoked_keys, note_has, switch_off_logins_at_start};
+pub(crate) use keys::{KeyUses, note_has, stop_revoked_keys_at_start, switch_off_logins_at_start};
 #[cfg(test)]
 use revoke::*;
 pub(crate) use revoke::{
@@ -169,13 +169,13 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// A token not taken is no sign-in, whatever is wrong with it; the users not read now, our
-/// own fault.
+/// A token not taken is no sign-in, whatever is wrong with it; users that can't be
+/// read now: tried again later.
 impl From<Refused> for SiteError {
     fn from(e: Refused) -> SiteError {
         let code = match &e {
             Refused::Token(_) => Code::NotSignedIn,
-            Refused::Unreadable(_) => Code::Internal,
+            Refused::Unreadable(_) => Code::Busy,
         };
         code.why(e.to_string())
     }

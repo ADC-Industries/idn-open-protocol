@@ -89,3 +89,35 @@ impl EnrolTries {
         forget_old(&mut self.all, now);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wrong codes are held to the site's total whatever addresses they come from; a right
+    /// one gives back its own place alone; a minute later there is room again.
+    #[test]
+    fn enrolment_is_limited_over_all_addresses() {
+        let mut t = EnrolTries::default();
+        let from = |n: u8| IpAddr::from([192, 0, 2, n]);
+        let first = t.attempt(from(1), 5, 4).unwrap();
+        for n in 2..=4 {
+            assert!(t.attempt(from(n), 5, 4).is_some());
+        }
+        assert!(t.attempt(from(5), 5, 4).is_none(), "the site's total");
+        t.succeeded(first);
+        let again = t.attempt(from(6), 5, 4);
+        assert!(again.is_some(), "the right one's place");
+        assert!(
+            t.attempt(from(7), 5, 4).is_none(),
+            "the wrong ones count on"
+        );
+        // A minute on.
+        let past = MINUTE + Duration::from_secs(1);
+        for at in &mut t.all {
+            *at = at.checked_sub(past).unwrap();
+        }
+        assert!(t.attempt(from(7), 5, 4).is_some());
+        assert_eq!(t.all.len(), 1);
+    }
+}

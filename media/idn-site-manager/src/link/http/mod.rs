@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, post, put};
 use axum::{Json, Router};
+use idn_common::code::{Code, Refusal};
 use idn_web::{self as web, TrustedProxies};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -18,6 +19,7 @@ use std::time::Duration;
 
 mod api;
 mod app_data;
+mod conns;
 mod dead;
 mod files;
 mod remote;
@@ -28,6 +30,7 @@ mod streams;
 mod updates;
 pub(crate) mod voice;
 use api::*;
+pub use conns::{HTTP_CONNECTIONS, HTTP_PER_ADDRESS, HttpLimits, http_refused, serve_until};
 use dead::*;
 use remote::*;
 use site::*;
@@ -44,7 +47,7 @@ struct App {
     /// The storage locations ([`storage`]), for a sidecar or an application's endpoint;
     /// `None`: the LAN API has them.
     storage: Option<std::sync::Arc<idn_storage::Storage>>,
-    /// Voice's routes are mounted at `/voice` here (phones are told this origin).
+    /// Voice's routes are mounted at `/voice` here (phones are told this origin once it runs).
     voice_here: bool,
 }
 
@@ -60,19 +63,24 @@ pub struct RouterOptions {
     /// IDN Voice (§SM.12) at `/voice`, started here with its own ports (a sidecar's),
     /// unless `voice_routes` gives the Site Manager's own.
     pub voice: bool,
-    /// The Site Manager's Voice, already running ([`crate::host`]): its routes mounted at
+    /// The Site Manager's Voice, already started ([`crate::host`]): its routes mounted at
     /// `/voice` (one Voice per Site Manager).
     pub voice_routes: Option<Router>,
     /// Whose forwarded-address headers are believed.
     pub trust: TrustedProxies,
 }
 
+/// The most bytes of one message on a machine's WebSocket link, whose client nobody has
+/// vouched for until the TLS inside is up: the link writes a TLS record (16 KB) at a time.
+const LINK_WS_MESSAGE: usize = 128 << 10;
+
 /// The HTTP port served: `router` on `listener` (bound by the caller), each request
 /// knowing its peer's address, until `true` is sent on the stop returned (connections
 /// still open then finish). TCP_NODELAY: Voice's packets (§V.8) and the API's live
 /// updates go at once, not held by Nagle until the last one is acknowledged (up to 40 ms,
 /// profile round 8); little unsent in the socket ([`idn_open_protocol::mux::limit_unsent`]),
-/// so a link's realtime streams pass its bulk ones on the WebSocket. Call on a runtime.
+/// so a link's realtime streams pass its bulk ones on the WebSocket. Within the environment's
+/// limits ([`HttpLimits::from_env`]). Call on a runtime.
 pub fn serve(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -80,22 +88,22 @@ pub fn serve(
     tokio::sync::watch::Sender<bool>,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
-    use axum::serve::ListenerExt as _;
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-        idn_open_protocol::mux::limit_unsent(tcp);
-    });
+    serve_with(listener, router, HttpLimits::from_env())
+}
+
+/// [`serve`], within `limits`.
+pub fn serve_with(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    limits: HttpLimits,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let (go, mut gone) = tokio::sync::watch::channel(false);
-    let served = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = gone.wait_for(|g| *g).await;
-        })
-        .await
-    });
+    let served = tokio::spawn(serve_until(listener, router, limits, async move {
+        let _ = gone.wait_for(|g| *g).await;
+    }));
     (go, served)
 }
 
@@ -375,8 +383,18 @@ async fn link(
             "too many links from this address",
         );
     }
+    // (Too many upgraded already whose TLS inside isn't done.)
+    if !app.sm.link_has_room(&from) {
+        return idn_web::axum::refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            idn_web::Code::Busy,
+            "busy: too many links being set up; try again",
+        );
+    }
     ws.protocols([idn_link::transport::WS_PROTOCOL])
-        .max_message_size(1 << 20)
+        // (Anyone's until the TLS inside: a message is a part of a TLS record's bytes.)
+        .max_message_size(LINK_WS_MESSAGE)
+        .max_frame_size(LINK_WS_MESSAGE)
         .on_upgrade(move |socket| async move { app.sm.link_ws(socket, from).await })
 }
 
@@ -531,6 +549,58 @@ fn require(app: &App, h: &HeaderMap, need: Role) -> Result<Caller, Response> {
     };
     c.need(app, need)?;
     Ok(c)
+}
+
+/// How often the right to what stays open is looked at again ([`Holder::until_ended`]).
+const HOLDER_LOOK_EVERY: Duration = Duration::from_secs(2);
+
+/// Who holds something that stays open after its request (a screen session, a stream into a
+/// machine): what their right to it is asked by while it lasts. (No `Debug`: the token is a
+/// secret.)
+#[derive(Clone)]
+struct Holder {
+    /// The access token or named key it was opened with; `None`: the application's own API
+    /// key, which nothing withdraws while the Site Manager runs.
+    token: Option<String>,
+    /// The role it takes.
+    need: Role,
+}
+
+impl Holder {
+    /// Whoever made the request with the headers `h`, for what takes the role `need`.
+    fn of(app: &App, h: &HeaderMap, need: Role) -> Holder {
+        Holder {
+            token: (!key_given(&app.key, h)).then(|| web::bearer(h).unwrap_or_default().to_owned()),
+            need,
+        }
+    }
+
+    /// Why what they hold ends now (§SM.3.2); `None`: it goes on. Signed out, removed or their
+    /// password or role changed (their tokens are withdrawn then), the token or named key at
+    /// its end or taken back, or their role too low for it. Users that can't be read now end it
+    /// too, as they refuse a new one. (From memory, but for a look at whether the users' file
+    /// changed.)
+    fn ended(&self, sm: &SiteManager) -> Option<Refusal> {
+        let token = self.token.as_deref()?;
+        let Some(now) = sm.site_api_token(token) else {
+            return Some(Code::NotSignedIn.why("you aren't signed in any more: this ends"));
+        };
+        (now.role < self.need)
+            .then(|| Code::NotAllowed.why("your role can't do that any more: this ends"))
+    }
+
+    /// Waits until their right ends ([`ended`](Self::ended), asked at once and then every
+    /// [`HOLDER_LOOK_EVERY`]): why.
+    async fn until_ended(&self, sm: &SiteManager) -> Refusal {
+        let mut look = tokio::time::interval(HOLDER_LOOK_EVERY);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            look.tick().await;
+            if let Some(why) = self.ended(sm) {
+                return why;
+            }
+        }
+    }
 }
 
 /// What machines sent left out of `v` (a journal event, a dead letter) for a caller below

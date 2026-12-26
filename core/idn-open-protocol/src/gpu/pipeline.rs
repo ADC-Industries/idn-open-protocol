@@ -104,6 +104,15 @@ pub fn shader<'a>(
     })
 }
 
+/// A shader is being compiled: what the GPU's driver takes for it is given back to the
+/// system once no more have come for a moment. (Without its cache on disk a driver took
+/// hundreds of MB to compile them; freed, that stayed with the process. Given back at the
+/// start alone, it left out the shaders made when first used: a preview, an output's
+/// encoder, a decoder.)
+fn compiled() {
+    idn_common::memory::trim_soon();
+}
+
 /// A pipeline's layout: the one group.
 fn pipeline_layout(
     device: &wgpu::Device,
@@ -141,6 +150,7 @@ pub fn compute_pipelines<'a, const N: usize>(
 ) -> [wgpu::ComputePipeline; N] {
     let module = shader(device, label, source);
     let layout = pipeline_layout(device, label, layout);
+    compiled();
     mains.map(|main| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
@@ -164,6 +174,7 @@ pub fn render_pipeline(
     target: wgpu::ColorTargetState,
 ) -> wgpu::RenderPipeline {
     let layout = pipeline_layout(device, label, layout);
+    compiled();
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(&layout),

@@ -62,6 +62,7 @@ usage: idn-node run [--user] [--state DIR] [--endpoint PATH] [--panel-port N] [-
                    [video-encoding=auto|offer|cpu|force] [video-decoding=auto|gpu|software]
                    [video-ndi=speedhq|h264|hevc] [video-precision=exact|fast]
                    [clock=on|off] [clock-domain=N] [clock-protocol=auto|v2|v1|both] [clock-priority=N|auto]
+                   [clock-leader=ID,ID (the only clocks it may follow; empty: any)]
                    [audio-rate=44100|48000|96000|site]
                    [audio-mic=on|off] [audio-mic-name=NAME] [audio-mic-device=DEV]
                    [audio-speaker=on|off] [audio-speaker-name=NAME]
@@ -171,7 +172,9 @@ usage: idn-node run [--user] [--state DIR] [--endpoint PATH] [--panel-port N] [-
              device's channels directly, for mixing live (netaudio-desk-name,
              netaudio-desk-block=32|64|128|256, netaudio-desk-outputs=N: the desk on
              the first N channels, routes on the rest); netaudio-read-only=true makes the
-             site's network devices read only from the Site Manager.
+             site's network devices read only from the Site Manager;
+             netaudio-locked=true lets no controller change this device,
+             netaudio-controllers=ADDRESS,ADDRESS those there only (empty: any).
              routers=\"Lobby=BOOTH (Program); Stage=\" runs routers from boot: sources
              with no media of their own whose receivers (IDN or NDI) are sent to the
              source each names, and follow it when it is switched (route=\"Lobby=CAM-1
@@ -181,7 +184,7 @@ usage: idn-node run [--user] [--state DIR] [--endpoint PATH] [--panel-port N] [-
              approve-programs=on: a program not seen before signs nothing (no encryption, no
              site sessions, no settings) until allowed with program-allow=PATH (its
              executable, as `idn-node status` shows) or through the Node's API;
-             program-block=PATH refuses it, program-forget=PATH asks again. The IDN programs
+             program-block=PATH refuses it (with approve-programs off too), program-forget=PATH asks again. The IDN programs
              installed next to idn-node are allowed by themselves.
              clock…: the site clock (PTP): on by default, domain 0, priority1 automatic
              (200 on the machine hosting the site's server, else 248; real grandmasters
@@ -760,6 +763,10 @@ fn status() -> std::io::Result<()> {
                 "{line}, PTP v1 and v2 (automatic: a bridge to the v1 equipment heard here)"
             ),
             (p, _) => format!("{line}, PTP {p}"),
+        };
+        let line = match ca("leader").as_str() {
+            "" => line,
+            l => format!("{line}, follows only {l}"),
         };
         // The jitter and a bridge's two time domains.
         let line = match ca("jitter_ns").as_str() {

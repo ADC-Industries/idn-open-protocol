@@ -213,6 +213,17 @@ impl Rate {
         gone
     }
 
+    /// Goes on in place of `old`, for the same source with chunks of another size: the same
+    /// channels in use, and what waited there for a chunk. The filter starts empty, so the
+    /// channels fade in as ones back in use do; the caller fades out what `old` gave last.
+    pub(crate) fn take_over(&mut self, old: &Rate) {
+        for c in 0..self.channels {
+            self.used[c] = old.is_used(c);
+            self.fade_in[c] = if self.used[c] { FADE_IN } else { 0 };
+        }
+        self.push(&old.pending);
+    }
+
     /// Sets the ratio relative to the nominal one (1.0 = nominal), ramped over the next
     /// chunk so nothing clicks.
     pub fn set_relative(&mut self, rel: f64) {

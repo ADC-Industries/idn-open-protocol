@@ -16,7 +16,7 @@ impl Index {
     }
 
     /// The rights that hold for set `id`: its top-level set's.
-    pub(super) fn set_rights(&self, id: &str) -> Option<&Rights> {
+    pub(crate) fn set_rights(&self, id: &str) -> Option<&Rights> {
         self.sets.get(self.set_top(id))?.rights.as_ref()
     }
 
@@ -27,6 +27,19 @@ impl Index {
                 None => true,
                 Some(r) => listed(&r.see, who) || listed(&r.edit, who),
             }
+    }
+
+    /// Whether `who` may see the set event `c`: as the set's rights are now, or for a set
+    /// that is gone as they were when it was told. (A gone set's events were shown to
+    /// everyone.)
+    pub(crate) fn may_see_event(&self, who: &Caller, c: &crate::index::Change) -> bool {
+        if self.sets.contains_key(&c.id) {
+            return self.may_see_set(who, &c.id);
+        }
+        who.admin()
+            || c.rights
+                .as_ref()
+                .is_none_or(|r| listed(&r.see, who) || listed(&r.edit, who))
     }
 
     /// Whether `who` may change set `id` (its owner aside).
@@ -336,7 +349,7 @@ impl Index {
             .filter(|_| self.may_see_set(who, id))
             .ok_or(NO_SUCH_SET)?;
         if !self.may_edit_set(who, id) {
-            return Err(format!("not allowed to change set {:?}", s.name));
+            return Err(not_theirs(who, s));
         }
         owner_ok(s, who, v)?;
         Ok(s)
@@ -350,7 +363,7 @@ impl Index {
             .filter(|_| self.may_see_set(who, id))
             .ok_or_else(|| format!("{NO_SUCH_SET} (parent {id})"))?;
         if !self.may_edit_set(who, id) {
-            return Err(format!("not allowed to change set {:?}", s.name));
+            return Err(not_theirs(who, s));
         }
         owner_ok(s, who, v)
     }
@@ -586,7 +599,7 @@ impl Index {
         let events: Vec<Value> = events
             .into_iter()
             .filter(|c| only.is_none_or(|s| c.id == s))
-            .filter(|c| self.may_see_set(who, &c.id))
+            .filter(|c| self.may_see_event(who, c))
             .map(crate::server::event_json)
             .collect();
         Ok(json!({"events": events, "seq": self.seq()}))

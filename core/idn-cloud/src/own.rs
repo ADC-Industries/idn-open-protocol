@@ -11,6 +11,8 @@
 //!   remembered here ([`Sent`]) and, for a file not remembered, the store's copy counts
 //!   as the same when it has the size and was put there no earlier than the file was
 //!   last changed.
+//! - A file renamed here isn't sent again to a store that copies one itself ([`copies`]): the
+//!   store makes the new one from the one under the old path, which then goes as one deleted.
 //! - What is replaced goes to the run's `removed` folder once the new file is whole in the
 //!   destination ([`Place::replace`]), and what was deleted here at the end, once every file
 //!   was sent: a run ended at any point leaves each file's old or new version in
@@ -34,14 +36,18 @@
 //!   neither sent nor, when the destination has it, removed.
 //! - A file whose name a copy can't keep (not UTF-8, or with a `\` in it) is passed over
 //!   and named ([`Progress::skipped`]); the others are copied.
+//! - A file that is here but whose details can't be read is neither sent nor taken for
+//!   deleted: the others are sent, nothing is moved away, and the run fails naming it.
 //! - A folder that lost all, or more than a share, of the files its copy has is taken for
 //!   a disk that isn't there, not for a cleaned-out folder: the run fails, and the copy
 //!   stays as it was ([`held_back`]).
 
 pub(crate) mod case;
+pub(crate) mod copies;
 pub(crate) mod filter;
 
 use crate::backup::HOLD_BACK_MIN_FILES;
+use copies::{Brought, Copies, Gone};
 pub(crate) use filter::Filter;
 use idn_common::sync::LockOk as _;
 use idn_rclone::path::{join, under};
@@ -49,7 +55,7 @@ use idn_rclone::place::{
     Entry, Place, PutAs, Trouble, folder_on_its_way, on_its_way, rename_case, rename_folder_case,
     replaced_by, told, trouble,
 };
-use idn_rclone::walk::{Found, walk};
+use idn_rclone::walk::{Found, device_of, walk};
 pub(crate) use idn_storage::Limiter;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -67,6 +73,9 @@ pub(crate) struct Progress {
     pub bytes: u64,
     /// Files sent whole.
     pub files: u64,
+    /// Files the store copied itself instead ([`copies`]), and their bytes, which weren't sent.
+    pub copied: u64,
+    pub copied_bytes: u64,
     /// The largest file on its way: its path, its size and the speed it goes at (bytes
     /// a second).
     pub flight: Option<(String, u64, f64)>,
@@ -105,6 +114,8 @@ pub(crate) struct Sent {
     file: PathBuf,
     files: HashMap<String, (u64, u64)>,
     unsaved: usize,
+    /// A save failed, and the log says so.
+    said: bool,
 }
 
 impl Sent {
@@ -127,6 +138,7 @@ impl Sent {
             file: file.to_owned(),
             files,
             unsaved: 0,
+            said: false,
         }
     }
 
@@ -135,12 +147,14 @@ impl Sent {
         let v = json!({"files": self.files.iter()
             .map(|(k, (s, m))| (k.clone(), json!([s, m])))
             .collect::<serde_json::Map<String, Value>>()});
-        if let Some(dir) = self.file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = self.file.with_extension("tmp");
-        if std::fs::write(&tmp, v.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.file);
+        if let Err(e) = idn_common::fsutil::write_quick(&self.file, v.to_string())
+            && !self.said
+        {
+            self.said = true;
+            idn_open_protocol::log::log(&format!(
+                "backup: what was sent can't be noted (files may be sent again): {}: {e}",
+                self.file.display()
+            ));
         }
     }
 
@@ -208,7 +222,7 @@ impl Flights {
 /// and every [`LOOK_EVERY`] ([`Flights::look`]). Returns once none is on its way: whether the
 /// copy was cut.
 fn at_once(
-    most: usize,
+    mut most: usize,
     count: usize,
     progress: &mut Progress,
     look: &mut dyn FnMut(&Progress) -> bool,
@@ -228,13 +242,24 @@ fn at_once(
                     break;
                 }
                 let (n, say) = (next, say.clone());
-                threads.spawn(move || {
+                let began = std::thread::Builder::new().spawn_scoped(threads, move || {
                     let done = catch_unwind(AssertUnwindSafe(|| one(n, flights)));
                     let done = done.unwrap_or_else(|_| Err(io::Error::other("broke off")));
                     let _ = say.send((n, done));
                 });
-                next += 1;
-                busy += 1;
+                match began {
+                    Ok(_) => {
+                        next += 1;
+                        busy += 1;
+                    }
+                    // (No thread to be had: as many at once as run now, this one after them.)
+                    Err(_) if busy > 0 => most = busy,
+                    Err(e) => {
+                        let e = io::Error::new(e.kind(), format!("no thread to send it: {e}"));
+                        ended(n, Err(e), progress);
+                        more = false;
+                    }
+                }
             }
             if busy == 0 {
                 return flights.is_cut();
@@ -265,7 +290,8 @@ fn at_once(
 
 /// The folder `source` copied into `base/current` of `place`, leaving out what `filter`
 /// names: new and changed files sent, what they replace and what is no longer in
-/// `source` moved to `base/removed/STAMP`. At most `limit` a second.
+/// `source` moved to `base/removed/STAMP`. At most `limit` a second. `copies`: the store's
+/// own, for files renamed here; `None`: they are sent.
 ///
 /// `look` is called between files and, while some are on their way, every half second at
 /// most, with what was done so far: `true` from it ends the copy ([`End::Cut`]).
@@ -280,6 +306,7 @@ fn at_once(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     place: &dyn Place,
+    copies: Option<&Copies>,
     limit: &Limiter,
     source: &Path,
     filter: &Filter,
@@ -295,7 +322,15 @@ pub(crate) fn sync(
     if look(&progress) {
         return Err(End::Cut);
     }
-    let (local, skipped) = files_here(source, filter)?;
+    // (Taken for a place that tells `A` from `a`, a file renamed so was moved away after it
+    // was sent.)
+    place.known()?;
+    let device = std::fs::metadata(source).ok().and_then(|m| device_of(&m));
+    let Here {
+        files: local,
+        skipped,
+        unread,
+    } = files_here(source, filter)?;
     progress.skipped = skipped;
     // What the destination has now.
     let mut there: HashMap<String, (u64, u64)> = HashMap::new();
@@ -304,7 +339,7 @@ pub(crate) fn sync(
     loop {
         // (Folders a run cut short left between two names.)
         let mut between: BTreeSet<String> = BTreeSet::new();
-        place.files(&current, &mut |e| {
+        let listed = place.files(&current, &mut |e| {
             if let Some(dir) = folder_on_its_way(&e.path).filter(|d| !between.contains(*d)) {
                 between.insert(dir.to_owned());
             }
@@ -314,7 +349,11 @@ pub(crate) fn sync(
                 there.insert(e.path, (e.size, e.modified));
             }
             Ok(())
-        })?;
+        });
+        match listed {
+            Err(e) if trouble(&e) == Trouble::Stopped => return Err(End::Cut),
+            other => other?,
+        }
         // (One of that name here is a folder like any other.)
         between.retain(|d| !local.iter().any(|f| is_in(&f.path, d)));
         if finished || between.is_empty() {
@@ -362,6 +401,8 @@ pub(crate) fn sync(
     if look(&progress) {
         return Err(End::Cut);
     }
+    // (What is here and can't be read now isn't gone.)
+    there.retain(|p, _| !unread.iter().any(|(u, _)| p == u || is_in(p, u)));
     let time_of = |path: &str, modified: u64| {
         if exact {
             Some(modified)
@@ -437,6 +478,14 @@ pub(crate) fn sync(
             sent.put(&f.path, f.size, f.modified);
         }
     }
+    // What a file to be sent may be copied from, in the store.
+    let gone = copies.map(|copies| {
+        let files = there.iter().filter(|(p, _)| !filter.excludes(p));
+        let files = files.map(|(p, (size, _))| (p.as_str(), *size, sent.files.get(p).map(|s| s.1)));
+        (copies, Gone::of(&current, files))
+    });
+    // Those the store copied, by their numbers.
+    let by_store: Mutex<HashSet<usize>> = Mutex::default();
     let mut errors: Vec<String> = Vec::new();
     // What kind of trouble the first of them is: whether it is the place's.
     let mut first = Trouble::Other;
@@ -471,10 +520,21 @@ pub(crate) fn sync(
             sum: true,
         };
         let to = join(&current, to);
-        if *had {
-            place.replace(&to, &join(&removed, &f.path), &from, with, &mut moved)
-        } else {
-            place.put(&to, &from, with, &mut moved)
+        let keep = had.then(|| join(&removed, &f.path));
+        let brought = match &gone {
+            Some((copies, gone)) => {
+                let stop = || flights.is_cut();
+                copies.bring(place, gone, f, &from, &to, keep.as_deref(), &stop)?
+            }
+            None => Brought::No,
+        };
+        match (brought, &keep) {
+            (Brought::Whole, _) => {
+                by_store.lock_ok().insert(n);
+                Ok(())
+            }
+            (Brought::No, Some(keep)) => place.replace(&to, keep, &from, with, &mut moved),
+            _ => place.put(&to, &from, with, &mut moved),
         }
     };
     let cut = at_once(
@@ -487,8 +547,13 @@ pub(crate) fn sync(
             let f = todo[n].0;
             match put {
                 Ok(()) => {
-                    progress.bytes += f.size;
-                    progress.files += 1;
+                    if by_store.lock_ok().remove(&n) {
+                        progress.copied += 1;
+                        progress.copied_bytes += f.size;
+                    } else {
+                        progress.bytes += f.size;
+                        progress.files += 1;
+                    }
                     if !exact {
                         sent.put(&f.path, f.size, f.modified);
                     }
@@ -498,7 +563,16 @@ pub(crate) fn sync(
                 Err(e)
                     if e.kind() == io::ErrorKind::NotFound && !under(source, &f.path).exists() =>
                 {
-                    true
+                    // (Unless they all are: its disk went away. Taken for so many files
+                    // deleted, the run ended well with nothing sent.)
+                    let there = still_there(source, device);
+                    if !there && errors.is_empty() {
+                        errors.push(format!(
+                            "{} went away while it was copied (is its disk there?)",
+                            source.display()
+                        ));
+                    }
+                    there
                 }
                 Err(e) => {
                     if errors.is_empty() {
@@ -516,7 +590,7 @@ pub(crate) fn sync(
         return Err(End::Cut);
     }
     // The names that changed only in their letters' case.
-    if errors.is_empty() {
+    if errors.is_empty() && unread.is_empty() {
         let name_anew = |n: usize, flights: &Flights| {
             let (old, new) = (join(&current, &cased[n].0), join(&current, &cased[n].1));
             rename_case(place, &old, &new, &mut || flights.is_cut())
@@ -545,7 +619,7 @@ pub(crate) fn sync(
     }
     // What is no longer here, moved away: only when every file was looked at, and never
     // what the job leaves out.
-    if errors.is_empty() {
+    if errors.is_empty() && unread.is_empty() {
         let mut gone: Vec<&String> = there.keys().filter(|p| !filter.excludes(p)).collect();
         gone.sort();
         let move_away = |n: usize, flights: &Flights| {
@@ -591,7 +665,7 @@ pub(crate) fn sync(
     }
     // The folders whose names changed only in their letters' case, one after the other: only
     // files that belong in them are left there, and none is on its way.
-    if errors.is_empty() && !old_folders.is_empty() {
+    if errors.is_empty() && unread.is_empty() && !old_folders.is_empty() {
         let (kept, able) = (Mutex::new(Vec::new()), place.renames_folders());
         let anew: Vec<(&String, &String)> = old_folders.iter().rev().collect();
         let name_anew = |n: usize, flights: &Flights| {
@@ -625,6 +699,8 @@ pub(crate) fn sync(
     }
     sent.save();
     let _ = look(&progress);
+    let unread = unread.iter();
+    errors.extend(unread.map(|(path, why)| format!("{path}: can't be read ({why})")));
     match errors.len() {
         0 => Ok(()),
         1 => Err(End::Failed(told(first, errors.remove(0)))),
@@ -633,6 +709,13 @@ pub(crate) fn sync(
             format!("{} (and {} more files failed)", errors[0], n - 1),
         ))),
     }
+}
+
+/// Whether the folder `source`, on `device` when it was listed, is still that one and holds
+/// something: its disk gone, it isn't there, or is the empty folder it was mounted on.
+fn still_there(source: &Path, device: Option<u64>) -> bool {
+    std::fs::metadata(source).is_ok_and(|m| device_of(&m) == device)
+        && std::fs::read_dir(source).is_ok_and(|mut l| l.next().is_some_and(|e| e.is_ok()))
 }
 
 /// The folder `dir` of `current`, left between two names by a run that was cut short
@@ -835,24 +918,42 @@ pub(crate) fn clear_leftovers(
     }
 }
 
-/// Every file of `source` that `filter` doesn't leave out, sorted by path, and those a
-/// copy can't hold because of their names ([`Found::Odd`]), as they can be shown; a folder
-/// with such a name whole, ending in `/`. A folder the filter leaves out whole isn't
-/// looked into.
-fn files_here(source: &Path, filter: &Filter) -> io::Result<(Vec<Entry>, Vec<String>)> {
+/// What a folder to be copied holds ([`files_here`]).
+struct Here {
+    /// Its files, sorted by path.
+    files: Vec<Entry>,
+    /// Those a copy can't hold because of their names ([`Found::Odd`]), as they can be shown;
+    /// a folder with such a name whole, ending in `/`.
+    skipped: Vec<String>,
+    /// Those whose details can't be read ([`Found::Unread`]), each with why.
+    unread: Vec<(String, String)>,
+}
+
+/// Every file of `source` that `filter` doesn't leave out. A folder the filter leaves out
+/// whole isn't looked into.
+fn files_here(source: &Path, filter: &Filter) -> io::Result<Here> {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
+    let mut unread = Vec::new();
     walk(source, &|dir| !filter.excludes_folder(dir), &mut |f| {
         match f {
             Found::File(e) if !filter.excludes(&e.path) => out.push(e),
             Found::Odd(p) if p.ends_with('/') || !filter.excludes(&p) => skipped.push(p),
+            Found::Unread(p, why) if !filter.excludes(&p) && !filter.excludes_folder(&p) => {
+                unread.push((p, why));
+            }
             _ => {}
         }
         Ok(())
     })?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     skipped.sort();
-    Ok((out, skipped))
+    unread.sort();
+    Ok(Here {
+        files: out,
+        skipped,
+        unread,
+    })
 }
 
 #[cfg(test)]

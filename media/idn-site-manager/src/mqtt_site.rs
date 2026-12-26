@@ -10,7 +10,8 @@
 //! - `idn/<machine>/report` (retained): one machine as the machine list shows it (§SM.7:
 //!   how it is connected, its Node's report — programs, clock, links, video — its link
 //!   record, its health values and what needs attention), `<machine>` its topic
-//!   (`crate::topics`);
+//!   (`crate::topics`); published as it changes, its running numbers (ages, load, health
+//!   values, the link's figures) with that and else once a minute;
 //! - `idn/site/events`: the site's events in one schema (`{"event", "time_ms", "id",
 //!   "machine", "fingerprint", "name", …}`), from the site's journal (`crate::journal`),
 //!   which publishes every event it keeps here.
@@ -19,6 +20,7 @@
 //! open to logged-in clients (an outside system's own topics, by convention under a name
 //! of its choosing).
 
+use crate::saved::{Kept, read_kept, unread};
 use crate::topics::Topics;
 use idn_common::sync::LockOk as _;
 use idn_mqtt::{Broker, Msg, Role, topic};
@@ -27,7 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// The broker's runtime's worker threads (it waits on the network).
 const MQTT_WORKERS: usize = 2;
@@ -56,16 +59,59 @@ struct Running {
     accept: tokio::task::JoinHandle<()>,
 }
 
+/// The broker's TCP port: listening, or not yet though it is on.
+#[derive(Default)]
+struct Port {
+    running: Option<Running>,
+    /// The address tried again until it can be bound ([`SiteMqtt::listen_until`]); `None`:
+    /// none is, as it listens where it should, or is off.
+    wanted: Option<SocketAddr>,
+    /// Why it doesn't listen there; empty: it does, or is off.
+    error: String,
+}
+
+impl Port {
+    /// What was going on given up: the listener that ran, for the caller to end.
+    fn clear(&mut self) -> Option<Running> {
+        self.wanted = None;
+        self.error.clear();
+        self.running.take()
+    }
+}
+
+/// The waits before the broker's port is tried again: the first and the longest.
+const AGAIN: (std::time::Duration, std::time::Duration) = (
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(60),
+);
+
+/// How often a machine's report is published when only its running numbers moved (ages,
+/// load, health values, its link's figures): what else changes goes at the next round.
+/// (Every machine's was published, and written to the disk, every round.)
+const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What was last published of the machines.
+#[derive(Default)]
+struct Said {
+    /// The machine list, as sent.
+    list: Option<Vec<u8>>,
+    /// Each machine's report by its topic level: its hash without the running numbers
+    /// ([`crate::status::machine_hash`]) and when it was published; `None`: the broker has
+    /// one from before this start, whose numbers are old, so it is published once whatever
+    /// it says.
+    reports: BTreeMap<String, Option<(u64, Instant)>>,
+}
+
 /// The site's broker: off, or listening.
 pub struct SiteMqtt {
     dir: PathBuf,
     /// (Shut down safely wherever the Site Manager's last reference goes.)
     rt: idn_common::runtime::OwnedRuntime,
     broker: Broker,
-    running: Mutex<Option<Running>>,
-    /// The machines as last published (topic → JSON), to publish only what changed.
-    said: Mutex<BTreeMap<String, String>>,
-    /// The machines' reports the broker kept from before this start read back into `said`
+    port: Arc<Mutex<Port>>,
+    /// The machines as last published, to publish only what changed.
+    said: Mutex<Said>,
+    /// The topics of the reports the broker kept from before this start read into `said`
     /// (at the first publish): a machine removed or renamed while the Site Manager was
     /// down has its old report cleared too (it stayed for good).
     read_back: std::sync::atomic::AtomicBool,
@@ -108,8 +154,8 @@ impl SiteMqtt {
             dir: dir.to_owned(),
             rt,
             broker,
-            running: Mutex::new(None),
-            said: Mutex::new(BTreeMap::new()),
+            port: Arc::default(),
+            said: Mutex::default(),
             read_back: std::sync::atomic::AtomicBool::new(false),
             topics,
             topics_said: Mutex::default(),
@@ -117,10 +163,8 @@ impl SiteMqtt {
             log_name,
         };
         let s = m.settings();
-        if s["on"].as_bool() == Some(true)
-            && let Err(e) = m.listen(s["listen"].as_str().unwrap_or(DEFAULT_LISTEN))
-        {
-            m.log(&format!("site MQTT: {e}"));
+        if s["on"].as_bool() == Some(true) {
+            m.listen_until(s["listen"].as_str().unwrap_or(DEFAULT_LISTEN));
         }
         Ok(m)
     }
@@ -130,23 +174,44 @@ impl SiteMqtt {
         crate::link::server::log_as(self.log_name.as_deref(), msg);
     }
 
-    /// `{"on", "listen", "users", "clients", "listening"}`.
+    /// What `mqtt.json` holds. A damaged file is set aside; one that can't be read now stays
+    /// where it is, and nothing is saved over it. Either is said once.
+    fn saved(&self) -> Kept<Value> {
+        let file = settings_path(&self.dir);
+        let read = read_kept(&file, |b| serde_json::from_slice(b).ok());
+        let why = match &read {
+            Kept::Read(_) => None,
+            Kept::Damaged(why) | Kept::Unread(why) => Some(why.as_str()),
+        };
+        if idn_common::log::file_trouble(&file, why) {
+            self.log(&format!("site MQTT: {}", why.unwrap_or_default()));
+        }
+        read
+    }
+
+    /// `{"on", "listen", "users", "clients", "listening"}`; `error` too while the settings
+    /// can't be read (`on` and `listen` then as it runs), and while it is on and its port
+    /// can't be had (it is tried again until it can).
     pub fn settings(&self) -> Value {
-        // (A damaged file is set aside and said, not read as "off" and saved over.)
-        let saved = idn_common::fsutil::load_json::<Value>(&settings_path(&self.dir))
-            .unwrap_or_else(|e| {
-                self.log(&format!("site MQTT: {e}"));
-                None
-            });
-        let mut v = saved.unwrap_or_else(|| json!({ "on": false, "listen": DEFAULT_LISTEN }));
+        let mut v = match self.saved() {
+            Kept::Read(Some(v)) => v,
+            Kept::Read(None) | Kept::Damaged(_) => json!({"on": false, "listen": DEFAULT_LISTEN}),
+            Kept::Unread(why) => {
+                let at = self.port.lock_ok().running.as_ref().map(|r| r.listen);
+                json!({
+                    "on": at.is_some(),
+                    "listen": at.map_or_else(|| DEFAULT_LISTEN.to_owned(), |a| a.to_string()),
+                    "error": why,
+                })
+            }
+        };
         v["users"] = json!(self.broker.users().unwrap_or_default());
         v["clients"] = json!(self.broker.clients());
-        v["listening"] = json!(
-            self.running
-                .lock_ok()
-                .as_ref()
-                .map(|r| r.listen.to_string())
-        );
+        let port = self.port.lock_ok();
+        v["listening"] = json!(port.running.as_ref().map(|r| r.listen.to_string()));
+        if !port.error.is_empty() && v["error"].is_null() {
+            v["error"] = json!(port.error);
+        }
         v
     }
 
@@ -159,11 +224,14 @@ impl SiteMqtt {
         // failed while the broker was on), and taken again if the new
         // address can't be.
         let old = {
-            let mut r = self.running.lock_ok();
-            if r.as_ref().is_some_and(|x| x.listen == addr) {
+            let mut p = self.port.lock_ok();
+            if p.running.as_ref().is_some_and(|x| x.listen == addr) {
+                // (Another one no longer tried for.)
+                p.wanted = None;
+                p.error.clear();
                 return Ok(());
             }
-            r.take()
+            p.clear()
         };
         let bind = |a: SocketAddr| {
             self.rt.block_on(async {
@@ -201,34 +269,130 @@ impl SiteMqtt {
         let accept = self
             .rt
             .spawn(accept(l, self.broker.clone(), true, self.log_name.clone()));
-        if let Some(old) = self.running.lock_ok().replace(Running { listen, accept }) {
+        let before = {
+            let mut p = self.port.lock_ok();
+            let before = p.clear();
+            p.running = Some(Running { listen, accept });
+            before
+        };
+        if let Some(old) = before {
             old.accept.abort();
         }
         self.log(&format!("site MQTT: listening on {listen}"));
         Ok(())
     }
 
-    /// Turns the broker on (at `listen`) or off, and keeps it so.
-    pub fn set(&self, on: bool, listen: &str) -> io::Result<()> {
-        let listen = if listen.trim().is_empty() {
-            DEFAULT_LISTEN
-        } else {
-            listen.trim()
+    /// Listens at `listen`, as the broker is on there: a port that can't be had now is tried
+    /// again, 1 s to a minute apart, until it can, or until the broker is turned off, given
+    /// another address or let go of. Meanwhile [`settings`](Self::settings) says why. (One
+    /// try at the start, then a line in the log and a site without its broker.)
+    fn listen_until(&self, listen: &str) {
+        let Err(e) = self.listen(listen) else {
+            return;
         };
-        if on {
-            self.listen(listen)?;
-        } else if let Some(old) = self.running.lock_ok().take() {
-            // Off means off: no new connections, and the connected ones told and closed
-            // (they stayed).
-            old.accept.abort();
-            self.broker.disconnect_all();
+        self.log(&format!("site MQTT: {e}"));
+        let addr = listen.parse::<SocketAddr>().ok();
+        {
+            let mut p = self.port.lock_ok();
+            p.error = e.to_string();
+            p.wanted = addr;
         }
+        // (An address that isn't one never works: said, not tried again.)
+        let Some(addr) = addr else {
+            return;
+        };
+        let (port, broker, name) = (
+            self.port.clone(),
+            self.broker.clone(),
+            self.log_name.clone(),
+        );
+        self.rt.spawn(async move {
+            let mut again = idn_common::backoff::Backoff::new(AGAIN.0, AGAIN.1);
+            loop {
+                tokio::time::sleep(again.next()).await;
+                if port.lock_ok().wanted != Some(addr) {
+                    return;
+                }
+                let got = tokio::net::TcpListener::bind(addr).await;
+                let mut p = port.lock_ok();
+                // (Turned off, or elsewhere, meanwhile: this one is let go of again.)
+                if p.wanted != Some(addr) {
+                    return;
+                }
+                match got.and_then(|l| l.local_addr().map(|at| (l, at))) {
+                    Ok((l, at)) => {
+                        let old = p.clear();
+                        p.running = Some(Running {
+                            listen: at,
+                            accept: tokio::spawn(accept(l, broker, true, name.clone())),
+                        });
+                        drop(p);
+                        if let Some(old) = old {
+                            old.accept.abort();
+                        }
+                        crate::link::server::log_as(
+                            name.as_deref(),
+                            &format!("site MQTT: listening on {at}"),
+                        );
+                        return;
+                    }
+                    Err(e) => p.error = format!("the MQTT port {addr}: {e}"),
+                }
+            }
+        });
+    }
+
+    /// Turned on at `addr` as the start settings ask, and kept so: a port that can't be had
+    /// yet is tried again ([`listen_until`](Self::listen_until)).
+    pub(crate) fn turn_on(&self, addr: SocketAddr) -> io::Result<()> {
+        if let Kept::Unread(why) = self.saved() {
+            return Err(unread(&why).into());
+        }
+        let listen = addr.to_string();
+        self.listen_until(&listen);
+        self.save(true, &listen)
+    }
+
+    fn save(&self, on: bool, listen: &str) -> io::Result<()> {
         idn_common::fsutil::write_atomic(
             &settings_path(&self.dir),
             &serde_json::to_vec_pretty(&json!({ "on": on, "listen": listen })).unwrap_or_default(),
         )?;
         crate::files::changed(&self.dir);
         Ok(())
+    }
+
+    /// Turns the broker on (at `listen`) or off, and keeps it so. Refused while its settings
+    /// can't be read (what was given over what is there, unseen, turned a site's broker off).
+    pub fn set(&self, on: bool, listen: &str) -> io::Result<()> {
+        if let Kept::Unread(why) = self.saved() {
+            return Err(unread(&why).into());
+        }
+        let listen = if listen.trim().is_empty() {
+            DEFAULT_LISTEN
+        } else {
+            listen.trim()
+        };
+        if on {
+            if let Err(e) = self.listen(listen) {
+                // (On at an address whose port was still tried for: that one goes on.)
+                let kept = self.settings();
+                if !self.running() && kept["on"] == true {
+                    self.listen_until(kept["listen"].as_str().unwrap_or(DEFAULT_LISTEN));
+                }
+                return Err(e);
+            }
+        } else {
+            // (Its port no longer tried for either.)
+            let old = self.port.lock_ok().clear();
+            if let Some(old) = old {
+                // Off means off: no new connections, and the connected ones told and closed
+                // (they stayed).
+                old.accept.abort();
+                self.broker.disconnect_all();
+            }
+        }
+        self.save(on, listen)
     }
 
     /// Adds (or changes) a login.
@@ -243,7 +407,7 @@ impl SiteMqtt {
     /// Whether the broker listens (the machines are published only then, or with the link
     /// component).
     pub fn running(&self) -> bool {
-        self.running.lock_ok().is_some()
+        self.port.lock_ok().running.is_some()
     }
 
     /// Whether the site's machines are published ([`publish_machines`](Self::publish_machines)):
@@ -264,13 +428,20 @@ impl SiteMqtt {
     }
 
     /// The site's machines from the API's status (its `machines`): each given its topic
-    /// level, and published where they changed while [`publishes`](Self::publishes).
+    /// level, and published where they changed while [`publishes`](Self::publishes); one
+    /// whose running numbers alone moved every [`REPORT_EVERY`]. All of it in one write of
+    /// the broker's store.
     pub fn publish_machines(&self, status: &Value) {
+        self.publish_at(status, Instant::now());
+    }
+
+    /// [`publish_machines`](Self::publish_machines) at the time `at`; how many messages.
+    fn publish_at(&self, status: &Value, at: Instant) -> usize {
         let publishing = self.publishes();
         let empty = Vec::new();
         let machines = status["machines"].as_array().unwrap_or(&empty);
         let mut list = Vec::new();
-        let mut now: BTreeMap<String, String> = BTreeMap::new();
+        let mut now: BTreeMap<String, &Value> = BTreeMap::new();
         // By fingerprint, never in the order the site enrolled them: two machines whose
         // names give the same level are told apart by which comes first here, so the same
         // machines give the same topics however the site's list is ordered. One machine
@@ -295,22 +466,19 @@ impl SiteMqtt {
             if before != why {
                 self.log(&format!("site MQTT: a new machine's topic not kept: {why}"));
             }
-            return;
+            return 0;
         };
         for (m, level) in here.into_iter().zip(levels) {
             list.push(json!({
                 "name": m["name"], "topic": level, "fingerprint": m["fingerprint"],
                 "kind": m["kind"], "online": m["online"] == true,
             }));
-            now.insert(level, m.to_string());
+            now.insert(level, m);
         }
         // (Not published: `said` is left as it is, so all is published once it is.)
         if !publishing {
-            return;
+            return 0;
         }
-        let publish = |topic: &str, payload: Vec<u8>, retain: bool| {
-            let _ = self.broker.publish(&Msg::new(topic, payload, 1, retain));
-        };
         let mut said = self.said.lock_ok();
         if !self
             .read_back
@@ -320,35 +488,39 @@ impl SiteMqtt {
                 if let Some(level) = topic::report_of(&m.topic)
                     && !m.payload.is_empty()
                 {
-                    said.entry(level.to_owned())
-                        .or_insert_with(|| String::from_utf8_lossy(&m.payload).into_owned());
+                    said.reports.entry(level.to_owned()).or_insert(None);
                 }
             }
         }
-        let list_text = serde_json::to_vec(&list).unwrap_or_default();
-        if said.get("") != Some(&String::from_utf8_lossy(&list_text).into_owned()) {
-            publish(topic::SITE_MACHINES, list_text.clone(), true);
-            said.insert(
-                String::new(),
-                String::from_utf8_lossy(&list_text).into_owned(),
-            );
+        let mut msgs = Vec::new();
+        let list = serde_json::to_vec(&list).unwrap_or_default();
+        if said.list.as_ref() != Some(&list) {
+            msgs.push(Msg::new(topic::SITE_MACHINES, list.clone(), 1, true));
+            said.list = Some(list);
         }
-        for (level, text) in &now {
-            if said.get(level) != Some(text) {
-                publish(&topic::report(level), text.clone().into_bytes(), true);
-                said.insert(level.clone(), text.clone());
+        for (level, m) in &now {
+            let hash = crate::status::machine_hash(m);
+            let same = said.reports.get(level).copied().flatten();
+            if same
+                .is_some_and(|(h, t)| h == hash && at.saturating_duration_since(t) < REPORT_EVERY)
+            {
+                continue;
             }
+            let text = m.to_string().into_bytes();
+            msgs.push(Msg::new(&topic::report(level), text, 1, true));
+            said.reports.insert(level.clone(), Some((hash, at)));
         }
         // Machines gone from the site: their retained topic cleared.
-        let gone: Vec<String> = said
-            .keys()
-            .filter(|k| !k.is_empty() && !now.contains_key(*k))
-            .cloned()
-            .collect();
-        for level in gone {
-            publish(&topic::report(&level), Vec::new(), true);
-            said.remove(&level);
-        }
+        said.reports.retain(|level, _| {
+            let here = now.contains_key(level);
+            if !here {
+                msgs.push(Msg::new(&topic::report(level), Vec::new(), 1, true));
+            }
+            here
+        });
+        // (Still under the hold: two rounds at once would publish in either order.)
+        self.broker.publish_all(&msgs);
+        msgs.len()
     }
 
     pub fn broker(&self) -> &Broker {

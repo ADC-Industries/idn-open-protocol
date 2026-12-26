@@ -442,7 +442,9 @@ impl Display {
         } else {
             serde_json::from_str(body).map_err(|e| e.to_string())?
         };
-        self.service.command_by(name, &body, "app")
+        self.service
+            .command_by(name, &body, "app")
+            .map_err(String::from)
     }
 
     /// The display service's state (its screens, feeds, settings and status).
@@ -631,7 +633,7 @@ mod jni_api {
 
     use super::{Config, Display, VERSION};
     use jni::objects::{JByteArray, JClass, JObject, JString};
-    use jni::sys::{jboolean, jint, jlong, jstring};
+    use jni::sys::{jint, jlong, jstring};
     use jni::{Env, EnvUnowned};
     use std::time::Duration;
 
@@ -699,20 +701,6 @@ mod jni_api {
     ) -> jstring {
         guard(&mut env, std::ptr::null_mut(), |env| {
             out(env, Some(VERSION.to_owned()))
-        })
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeProbe<'l>(
-        mut env: EnvUnowned<'l>,
-        _class: JClass<'l>,
-        source: JString<'l>,
-    ) -> jboolean {
-        guard(&mut env, false, |env| {
-            let Some(source) = string(env, &source) else {
-                return false;
-            };
-            super::probe(&source).is_ok()
         })
     }
 
@@ -1144,6 +1132,70 @@ mod tests {
         c.outbox_max_mb = Some(8);
         assert!(Display::start(c).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each native method the Kotlin class declares is exported under its name with its
+    /// types, and none more. (A name that isn't found ends the app at its first call, and
+    /// other types read the wrong values.)
+    #[test]
+    fn the_kotlin_native_methods_are_the_exports() {
+        // (name, the parameters' JNI types, the result's), sorted.
+        type Native = (String, Vec<String>, String);
+        let jni = |t: &str| match t.trim().trim_end_matches('?') {
+            "Long" => "jlong",
+            "Int" => "jint",
+            "String" => "JString",
+            "ByteArray" => "JByteArray",
+            "android.view.Surface" => "JObject",
+            t => panic!("a type this test doesn't know: {t:?}"),
+        };
+        let mut declared: Vec<Native> =
+            include_str!("../android/src/org/idn/android/IdnDisplay.kt")
+                .split("external fun ")
+                .skip(1)
+                .map(|d| {
+                    let line = d.lines().next().unwrap();
+                    let (name, rest) = line.split_once('(').unwrap();
+                    let (params, result) = rest.split_once(')').unwrap();
+                    let params = params
+                        .split(',')
+                        .filter_map(|p| p.split_once(':'))
+                        .map(|(_, t)| jni(t).to_owned())
+                        .collect();
+                    let result = match result.trim().strip_prefix(':').map(jni) {
+                        // (A string given back is a raw reference.)
+                        Some("JString") => "jstring",
+                        Some(t) => t,
+                        None => "",
+                    };
+                    (name.to_owned(), params, result.to_owned())
+                })
+                .collect();
+        // (Without the tests: their own words aren't exports.)
+        let rust = include_str!("lib.rs").split("mod tests {").next().unwrap();
+        let mut exported: Vec<Native> = rust
+            .split("Java_org_idn_android_IdnDisplay_")
+            .skip(1)
+            .map(|d| {
+                // `NAME<'l>(`, its parameters (the first two are the call's own), `)`, and
+                // its result before `{`.
+                let (name, rest) = d.split_once("<'l>(").unwrap();
+                let (params, after) = rest.split_once(')').unwrap();
+                let params = params
+                    .split(',')
+                    .filter_map(|p| p.split_once(':'))
+                    .map(|(_, t)| t.trim().trim_end_matches("<'l>").to_owned())
+                    .skip(2)
+                    .collect();
+                let result = after.split('{').next().unwrap().trim();
+                let result = result.trim_start_matches("->").trim();
+                (name.to_owned(), params, result.to_owned())
+            })
+            .collect();
+        declared.sort();
+        exported.sort();
+        assert!(!declared.is_empty());
+        assert_eq!(declared, exported);
     }
 
     /// The Kotlin side refuses a payload over the link's limit before it is copied across.

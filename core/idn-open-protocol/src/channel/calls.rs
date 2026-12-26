@@ -14,28 +14,15 @@ impl Channel {
                 "the channel needs site trust: this device is not enrolled",
             )
         })?;
-        let mut server = creds.server_config(ALPN)?;
-        server.max_early_data_size = 0;
-        // The same TLS over TCP, where UDP is blocked (§E.12.8).
-        let tcp_server = Arc::new(server.clone());
-        let server =
-            quinn::crypto::rustls::QuicServerConfig::try_from(server).map_err(io::Error::other)?;
-        let mut sc = quinn::ServerConfig::with_crypto(Arc::new(server));
-        sc.transport_config(transport());
-        let client = creds.client_config(ALPN)?;
-        let tcp_client = cfg.tcp.then(|| Arc::new(client.clone()));
-        let client =
-            quinn::crypto::rustls::QuicClientConfig::try_from(client).map_err(io::Error::other)?;
-        let mut cc = quinn::ClientConfig::new(Arc::new(client));
-        cc.transport_config(transport());
+        let (tls, sc) = Tls::of(creds)?;
         // Port 0: the next free one of IDN's media range (peers connect in).
         let sock = if cfg.port == 0 {
             idn_common::ports::media_udp(Ipv4Addr::UNSPECIFIED.into())?
         } else {
-            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, cfg.port))?
+            crate::quic::bind_udp(Ipv4Addr::UNSPECIFIED, cfg.port)?
         };
         let port = sock.local_addr()?.port();
-        let mut endpoint = {
+        let endpoint = {
             let _g = crate::quic::runtime().enter();
             quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
@@ -44,7 +31,6 @@ impl Channel {
                 Arc::new(quinn::TokioRuntime),
             )?
         };
-        endpoint.set_default_client_config(cc);
         // TCP on the same port number (§E.12.8); a number TCP can't have: none.
         let listener = if cfg.tcp && !cfg.client_only {
             let _g = crate::quic::runtime().enter();
@@ -76,7 +62,8 @@ impl Channel {
             status_server: cfg.status_server.clone(),
             hashes: Mutex::new(BTreeMap::new()),
             announced: (!cfg.client_only).then_some(port),
-            tcp_client,
+            tls: Mutex::new(tls),
+            tcp: cfg.tcp,
             tcp_port,
             tcp_retry: clamp_tcp_retry(cfg.tcp_retry),
             stall: cfg.stall.max(Duration::from_secs(1)),
@@ -91,12 +78,7 @@ impl Channel {
         let weak = Arc::downgrade(&ch);
         crate::quic::runtime().spawn(accept_loop(endpoint, weak.clone()));
         if let Some(l) = listener {
-            crate::quic::runtime().spawn(tcp_accept_loop(
-                l,
-                tcp_server,
-                weak.clone(),
-                ch.tcp_stop.clone(),
-            ));
+            crate::quic::runtime().spawn(tcp_accept_loop(l, weak.clone(), ch.tcp_stop.clone()));
         }
         crate::quic::runtime().spawn(reaper(weak));
         Ok(ch)
@@ -305,18 +287,30 @@ impl Channel {
         sink: &mut dyn FileSink,
         progress: &mut dyn FnMut(u64, u64),
     ) -> io::Result<FileInfo> {
-        self.fetch_via(None, from, id, None, sink, progress)
+        self.fetch_for(from, id, None, sink, progress)
+    }
+
+    /// As [`fetch`](Self::fetch), for the user whose site token is `token`: the holder's
+    /// application gets it with the ask ([`Handler::file`]; the site's media library then
+    /// names the user in its listened-to log).
+    pub fn fetch_for(
+        &self,
+        from: &str,
+        id: &str,
+        token: Option<&str>,
+        sink: &mut dyn FileSink,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> io::Result<FileInfo> {
+        self.fetch_via(None, from, Wanted::file(id, token), sink, progress)
     }
 
     /// [`fetch`](Self::fetch), over `first` first (the connection a push came on): the
     /// device's endpoints in turn until one has the file.
-    /// `offered`: a push's offer (its size and version): the file fetched must be that one.
     pub(super) fn fetch_via(
         &self,
         first: Option<Wire>,
         from: &str,
-        id: &str,
-        offered: Option<&FileInfo>,
+        want: Wanted<'_>,
         sink: &mut dyn FileSink,
         progress: &mut dyn FnMut(u64, u64),
     ) -> io::Result<FileInfo> {
@@ -350,8 +344,7 @@ impl Channel {
                 let busy = self.transfer(from, &used);
                 let r = crate::quic::runtime().block_on(fetch_into(
                     conn,
-                    id,
-                    offered,
+                    want,
                     &mut *sink,
                     &mut *progress,
                     self.stall,

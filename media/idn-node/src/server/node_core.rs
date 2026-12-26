@@ -40,9 +40,16 @@ impl NodeCore {
         let _ = idn_common::fsutil::private_dir(dir);
         // Temporary files a write left behind (the Node stopped mid-write): cleared.
         idn_common::fsutil::remove_stale_temps_once(dir);
-        let settings = Settings::load(&dir.join(SETTINGS_FILE));
+        // (One that can't be read now is said by the watch, among the problems.)
+        let (settings, damaged, settings_unread) =
+            match Settings::load_told(&dir.join(SETTINGS_FILE)) {
+                Ok((s, damaged)) => (s, damaged, None),
+                Err(e) => (Settings::while_unread(), None, Some(e.to_string())),
+            };
         // Remembered sites (§N.43): the machine's own settings kept apart from the start.
-        if let Err(e) = sites::make_own_settings(dir, &settings) {
+        if settings_unread.is_none()
+            && let Err(e) = sites::make_own_settings(dir, &settings)
+        {
             idn_common::log::log_or_stderr(&format!(
                 "idn-node: sites: the machine's own settings: {e}"
             ));
@@ -68,7 +75,7 @@ impl NodeCore {
         }
         // Typed events (§N.41): to the Site Manager as alerts carrying them, once a minute
         // at most per event and subject.
-        let alerts: Arc<Mutex<VecDeque<Alert>>> = Arc::default();
+        let alerts: Arc<super::alerts::Queue> = Arc::default();
         let problem_events = idn_web::problems::Events::new();
         {
             let q = alerts.clone();
@@ -90,6 +97,8 @@ impl NodeCore {
         let core = Arc::new(NodeCore {
             dir: dir.to_owned(),
             settings: Mutex::new(settings),
+            settings_unread: Mutex::new(settings_unread),
+            settings_lost: Mutex::default(),
             changing: Mutex::new(()),
             making_slot: Mutex::new(()),
             records: sites::RecordCache::default(),
@@ -114,6 +123,7 @@ impl NodeCore {
             clock: Mutex::new((None, (0, 0), None)),
             clock_auto: Mutex::new((false, std::time::Instant::now())),
             clock_joined: Mutex::default(),
+            clock_said: Mutex::default(),
             offsets: Mutex::default(),
             node_services: Mutex::new(BTreeMap::new()),
             alerts: alerts.clone(),
@@ -130,11 +140,18 @@ impl NodeCore {
             site_holds: Mutex::default(),
             on_leave: Mutex::default(),
             own_site_manager: Mutex::default(),
+            auto_site_override: Default::default(),
+            clock_ports_held: AtomicBool::new(false),
+            address_looked: Mutex::default(),
+            revoked_said: Mutex::default(),
             damaged_said: Mutex::default(),
             joined_again: Mutex::default(),
             link_state: Mutex::default(),
             link_status: Mutex::default(),
+            site_ask: Mutex::default(),
             sql_states: Mutex::default(),
+            link_troubles: Mutex::default(),
+            on_settings_read: Mutex::default(),
             token_join: Mutex::default(),
             cancel_join: Mutex::default(),
             pushed_settings: Mutex::default(),
@@ -162,15 +179,27 @@ impl NodeCore {
                 .membership(move || weak.upgrade()?.enrollment())
                 .build()
         });
+        core.media.set_kept_out(vec![dir.to_owned()]);
         // An offline desk asked for by a machine of the site (§N.49).
         core.media.set_desk_requests({
             let weak = Arc::downgrade(&core);
-            Arc::new(move |payload: &[u8]| weak.upgrade().map(|c| c.offline_desk_asked(payload)))
+            Arc::new(
+                move |from: &idn_open_protocol::channel::Peer, payload: &[u8]| {
+                    Some(
+                        weak.upgrade()?
+                            .offline_desk_asked(&from.fingerprint, payload),
+                    )
+                },
+            )
         });
         // The library's transcripts on request (the `transcripts` feature): whisper at the
         // lowest priority in a worker program, its models in `models` in the state folder.
         #[cfg(feature = "transcripts")]
         core.media.set_transcriber(library_transcriber(dir));
+        // A document that was damaged, or is gone while sites are remembered.
+        if core.settings_unread().is_none() {
+            core.settle_lost_settings(damaged);
+        }
         // A server set by hand with no slot: the site there, as setting it makes it.
         core.take_server_without_slot();
         core.listen_for_links();
@@ -208,9 +237,30 @@ impl NodeCore {
         Ok(core)
     }
 
+    /// The media library stopped, first of all as the service ends ([`shutdown`](Self::shutdown)
+    /// stops it too): what waits for the Node's threads then doesn't wait for a long request
+    /// of the library's they are at.
+    pub(crate) fn stop_library(&self) {
+        self.media.stop();
+    }
+
     /// Stops the background work (the service is ending).
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let first = !self.stop.swap(true, Ordering::Relaxed);
+        // When the site was last active, kept in memory until now. (Once: a second call
+        // may come when another Node runs in the folder. Behind a change under way only
+        // briefly: it is a time shown, up to an hour older then.)
+        let tries = if first { 50 } else { 0 };
+        for _ in 0..tries {
+            if let Ok(_one_at_a_time) = self.changing.try_lock() {
+                self.save_last_active(None);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // (A change being saved ends first, and none is saved after: `commit` looks under
+        // the same lock. One went on in a folder another Node ran in by then.)
+        drop(self.settings.lock_ok());
         self.media.stop();
         self.pairs.stop();
         self.clock.lock_ok().0 = None;
@@ -273,6 +323,72 @@ impl NodeCore {
             self.log(&format!("site manager: {e}"));
         }
         Ok(dir)
+    }
+
+    /// Why the settings document can't be read, while the Node runs without it.
+    pub(super) fn settings_unread(&self) -> Option<String> {
+        self.settings_unread.lock_ok().clone()
+    }
+
+    /// Refused ([`Code::Busy`]) while the settings document can't be read: a change would be
+    /// made to the defaults the Node runs on meanwhile, not to the machine's settings.
+    pub(super) fn settings_known(&self) -> io::Result<()> {
+        match self.settings_unread() {
+            None => Ok(()),
+            Some(why) => Err(Code::Busy.io(format!(
+                "this machine's settings can't be read now, so nothing is changed: {why}"
+            ))),
+        }
+    }
+
+    /// The settings document looked at again after a start that couldn't read it: once it
+    /// reads, it is in force as if it had read at the start (its site too). The ports
+    /// already open stay for this run.
+    pub(super) fn take_up_settings(&self) {
+        if self.settings_unread().is_none() {
+            return;
+        }
+        let Some(one_at_a_time) = self.changing.try_lock_ok() else {
+            return;
+        };
+        let (mut s, damaged) = match Settings::load_told(&self.dir.join(SETTINGS_FILE)) {
+            Ok(read) => read,
+            Err(e) => {
+                *self.settings_unread.lock_ok() = Some(e.to_string());
+                return;
+            }
+        };
+        if let Err(e) = sites::make_own_settings(&self.dir, &s) {
+            self.log(&format!("sites: the machine's own settings: {e}"));
+        }
+        {
+            let mut held = self.settings.lock_ok();
+            s.saved_ports = Some((s.panel_port, s.lan_port));
+            s.panel_port = held.panel_port;
+            // (The network's panel follows its setting; one given for this run stays.)
+            if held.lan_port != LAN_PANEL_PORT {
+                s.lan_port = held.lan_port;
+            }
+            s.services_now = held.services_now.clone();
+            *held = s;
+        }
+        *self.settings_unread.lock_ok() = None;
+        self.settle_lost_settings(damaged);
+        self.take_server_without_slot_held();
+        *self.routes.lock_ok() = RouteTable::load(&self.site_file("routes.xml"));
+        self.rebuild_member();
+        self.apply_library();
+        self.restart_clock();
+        let _ = self.events.send(self.clock_element().to_xml());
+        let _ = self.events.send(self.identity().to_xml());
+        // The link's modules and its local MQTT endpoint, which found nothing in them at the
+        // start. (With `changing` let go: they read through the sites. They stayed off until
+        // the next start.)
+        drop(one_at_a_time);
+        let f = self.on_settings_read.lock_ok().clone();
+        if let Some(f) = f {
+            f();
+        }
     }
 
     /// The current settings.
@@ -435,12 +551,22 @@ impl NodeCore {
     }
 
     /// Locked by the site (N4, idn-site-manager.md §SM.3), as it holds now: only while the machine belongs to
-    /// a site that hasn't revoked or denied it. A machine the site dropped, or one whose
-    /// site is gone (its server unset), is the machine's own again; else nothing on it
-    /// could ever unlock it.
+    /// a site, on the LAN or over the link alone, that hasn't revoked or denied it. A machine
+    /// the site dropped, or one with no site any more (none active, no server set), is the
+    /// machine's own again; else nothing on it could ever unlock it. (A machine that joined
+    /// by a token has no server set: its site's lock counted for nothing.)
     pub fn site_locked(&self) -> bool {
         let s = self.settings();
-        if !s.site_lock || s.server.is_none() {
+        if !s.site_lock || (s.site.is_none() && s.server.is_none()) {
+            return false;
+        }
+        // Over the link alone, a membership that was revoked has no certificate to start
+        // from: after a restart its record says so, or the certificate gone.
+        if self.link_only_site(&s)
+            && let Some(slot) = &s.site
+            && (self.record(slot).revoked
+                || !idn_common::fsutil::still_there(&self.slot_dir(slot).join("device.crt")))
+        {
             return false;
         }
         let m = self.member.read_ok();
@@ -525,6 +651,12 @@ impl NodeCore {
         *self.node_services.lock_ok() = states;
     }
 
+    /// How many services are reported now.
+    #[cfg(test)]
+    pub(crate) fn node_services_reported(&self) -> usize {
+        self.node_services.lock_ok().len()
+    }
+
     /// The panel port for this run only (a command-line override).
     pub fn set_panel_port(&self, port: u16) {
         let mut s = self.settings.lock_ok();
@@ -591,6 +723,7 @@ impl NodeCore {
                 .why("this machine is locked by its site: its Site Manager removes it"));
         }
         let _one_at_a_time = self.changing.lock_ok();
+        self.settings_known()?;
         let before = self.settings();
         if self.runs_own_site_now(&before) {
             return Err(Code::Conflict
@@ -599,9 +732,9 @@ impl NodeCore {
         // Saved first, both files, then acted on: told the site and its settings handed
         // back before a save that then failed, the machine was half out of its site, and
         // `own.toml` unsaved kept `auto_site` on, to join again at the next start.
-        let mut s = self.compose(&before, None);
+        let mut s = self.compose(&before, None)?;
         s.auto_site = false;
-        let own_before = self.own_settings();
+        let own_before = self.own_settings()?;
         let mut own = own_before.clone();
         own.auto_site = false;
         self.save_own(&own)
@@ -635,9 +768,11 @@ impl NodeCore {
         );
         if let Err(e) = saved {
             // (Still in the site: its own settings as they were, as far as can be.)
-            let _ = self.save_own(&own_before);
+            self.put_back_own(&own_before);
             return Err(Refusal::from(e).said(|e| format!("saving: {e}")));
         }
+        // (In no site by choice, whichever was active before the settings were lost.)
+        self.site_known();
         // A token join still waiting to be admitted ends too (the usual way to cancel one:
         // the machine in no site yet).
         self.cancel_waiting_join();
@@ -778,7 +913,7 @@ impl NodeCore {
             .server
             .ok_or_else(|| Code::NoSite.io("update: not in a site"))?;
         let piece = update::pieces_from_site_manager(&host, e, &manifest).map_err(refused)?;
-        let core = self.clone();
+        let (core, stopping) = (self.clone(), self.clone());
         update::run_offer(
             &self.dir,
             self.service,
@@ -794,6 +929,7 @@ impl NodeCore {
                 // (The Node's status has it: `update_progress`.)
                 tell: Box::new(|_: &update::Progress| {}),
                 log: Box::new(move |l: &str| core.log(l)),
+                stopped: Arc::new(move || stopping.stop.load(Ordering::Relaxed)),
             },
         )
     }

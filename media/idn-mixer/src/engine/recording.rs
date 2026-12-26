@@ -7,19 +7,21 @@ use super::*;
 mod in_use;
 mod places;
 pub(super) use in_use::To;
-pub(super) use places::{Places, works_locked};
+pub(super) use places::{Places, recordings_dir, works_locked};
 #[cfg(test)]
 mod tests;
-
-/// Recording starts take turns on it; a rate restart holds it from its check to its end, so
-/// no recording starts in between (one started then was cut by the exit).
-pub(super) static STARTING: Mutex<()> = Mutex::new(());
 
 /// The desk's settings now as a recording keeps them (`desk.json`, `desk-end.json`): as a
 /// snapshot holds them, with the IEM mixes and marks. `within`: the longest its plugins
 /// are asked for their states (one not asked in time has the state it was last saved with).
 fn desk_file(sh: &Shared, within: Option<Duration>) -> Result<Vec<u8>, String> {
-    let now = snapshots::snapshot_form(sh, within);
+    let (now, old) = snapshots::snapshot_form(sh, within);
+    for o in &old {
+        idn_open_protocol::log::log(&format!(
+            "mixer: a recording's desk settings have a plugin's state from before: {}",
+            o.json()
+        ));
+    }
     serde_json::to_vec_pretty(&now).map_err(|e| e.to_string())
 }
 
@@ -49,8 +51,12 @@ impl Console {
     /// Starts a multitrack recording (§M.13) of `channels` (from 1; `None`: those on the
     /// desk), each channel's input as it comes, into a new folder (`name`, or the date and
     /// time) where [`Console::recordings_dir`] says, in the desk's `record_format`, with
-    /// the desk's settings (§M.34): the folder's name. Refused while an export runs or
-    /// waits: it takes the desk from its clock, and the recording would miss that time.
+    /// the desk's settings (§M.34): the folder's name (`name` made safe for the disk, and
+    /// with a number after it when there is one of that name). A channel the desk doesn't
+    /// have is refused; one for the musicians' ears only, or with no input, isn't
+    /// recorded. Refused while an export runs or
+    /// waits: it takes the desk from its clock, and the recording would miss that time. And
+    /// while the disk of where it goes isn't there: it went into the empty mount point.
     pub fn record_start(
         &self,
         channels: Option<Vec<usize>>,
@@ -60,11 +66,11 @@ impl Console {
         // The files are made with the recorder's lock not held: the clock thread takes it
         // every block, and creating 64 WAV files on a slow disk was a dropout at the start of
         // every recording. Starts take turns on a lock of their own.
-        let _one = STARTING.lock_ok();
+        let _one = sh.starting.lock_ok();
         if sh.recorder.lock_ok().is_some() {
             return Err("already recording".into());
         }
-        // (`render` looks for a recording with `STARTING` held too: one of the two is first.)
+        // (`render` looks for a recording with `starting` held too: one of the two is first.)
         if sh.render.pending() {
             return Err(super::render::NO_RECORDING.into());
         }
@@ -76,13 +82,18 @@ impl Console {
         };
         let chosen: Vec<usize> = match channels {
             // Each channel once, in order: one given twice wrote two tracks into one file.
-            Some(c) => c
-                .into_iter()
-                .filter(|&c| c >= 1 && c <= s.channels.len())
-                .map(|c| c - 1)
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect(),
+            Some(c) => {
+                let n = s.channels.len();
+                // (Left out without a word, a take lacked a channel asked for.)
+                if let Some(c) = c.iter().find(|c| !(1..=n).contains(*c)) {
+                    return Err(format!("channels: there is no channel {c} (1 to {n})"));
+                }
+                c.into_iter()
+                    .map(|c| c - 1)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            }
             None => (0..s.channels.len()).filter(|&i| active[i]).collect(),
         };
         // (Not those for the musicians' ears only, §M.32.)
@@ -100,6 +111,7 @@ impl Console {
             })
             .collect();
         let root = self.recordings_dir();
+        sh.places.ready(&root)?;
         std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
         let block = self.shared.desk.lock_ok().block();
         // The desk's settings as it starts, kept with it (§M.34).
@@ -130,10 +142,21 @@ impl Console {
     /// Stops the recording, its files finished: how it went.
     pub fn record_stop(&self) -> Result<Value, String> {
         // (No recording starts until this one's moves are ended too: one started in between
-        // had none written.)
-        let _one = STARTING.lock_ok();
-        let st = end_recording(&self.shared, None, || self.moves_recording(false))
-            .ok_or("not recording")?;
+        // had none written. Let go of before its files are finished: a disk that hangs then
+        // holds up no other start.)
+        let one = self.shared.starting.lock_ok();
+        let taken = || {
+            self.moves_recording(false);
+            drop(one);
+        };
+        let st = end_recording(&self.shared, None, taken).ok_or("not recording")?;
+        // (Its folder looked at with a recording in it: told by when its disk goes. Not
+        // waited for: a disk that hangs held the answer until it was back.)
+        let (disks, dir) = (self.shared.places.disks(), self.recordings_dir());
+        let look = std::thread::Builder::new().name("idn-mixer-folder-look".into());
+        let _ = look.spawn(move || {
+            let _ = disks.there(&dir);
+        });
         self.bump();
         Ok(st)
     }
@@ -173,8 +196,11 @@ impl Console {
         };
         // The one before let go outside the lock: its drop joins its reader thread, and
         // the clock takes this lock every block.
+        let played = sc.as_ref().map(|s| s.inputs.clone()).unwrap_or_default();
         let old = std::mem::replace(&mut *sh.soundcheck.lock_ok(), sc);
         drop(old);
+        // Its inputs' channels are in use while it is loaded, routed or not.
+        sh.desk.lock_ok().set_played(&played);
         // An offline desk plays its mix moves (§M.35); an edit list open on another
         // recording is closed (§M.37).
         self.moves_source(name);

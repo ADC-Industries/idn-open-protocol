@@ -29,21 +29,12 @@ fn several_site_managers_in_one_process_stop_without_a_panic() {
                 let dir = idn_common::testing::TempDir::new(&format!("idn-sm-many-{round}-{i}"));
                 let site = start(
                     Config {
-                        dir: dir.to_path_buf(),
-                        passphrase: None,
                         discovery_port: idn_common::testing::test_port(),
                         api_port: Some(idn_common::testing::test_port()),
                         announce: false,
-                        open_new_site: None,
                         password: Some("a-long-site-password".into()),
-                        restored: false,
-                        host: None,
-                        node: None,
                         voice: true,
-                        messaging: None,
-                        programs_dir: None,
-                        log_name: None,
-                        link: None,
+                        ..Config::new(dir.to_path_buf())
                     },
                     |_| {},
                 )

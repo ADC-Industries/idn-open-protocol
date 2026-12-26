@@ -120,7 +120,8 @@ pub struct RemoteAccess {
     #[serde(default)]
     pub site_media: SiteMedia,
     /// Why the saved DDNS and tunnel tokens can't be read now (read only): whether one is
-    /// set isn't known then, and a change is refused.
+    /// set isn't known then, and a change is refused. Or why one of them isn't used (it was
+    /// given for other settings): saved again with its token, it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_error: Option<String>,
 }
@@ -147,6 +148,68 @@ struct RemoteTokens {
     ddns: Option<String>,
     #[serde(default)]
     tunnel: Option<String>,
+    /// The provider, server and user the DDNS token was given for, and the tunnel's mode and
+    /// name: beside other settings (the change that gave it was cut off before they were
+    /// kept) a token isn't used. (It went to the provider set before.) Not in the file:
+    /// taken as this site's settings'.
+    #[serde(default)]
+    ddns_for: Option<(String, Option<String>, Option<String>)>,
+    #[serde(default)]
+    tunnel_for: Option<(String, Option<String>)>,
+}
+
+impl RemoteTokens {
+    /// The tokens of `ddns` and `tunnel`, with what each is for.
+    fn of(ddns: Option<&DdnsAccess>, tunnel: Option<&TunnelAccess>) -> RemoteTokens {
+        RemoteTokens {
+            ddns: ddns.and_then(|d| d.token.clone()),
+            tunnel: tunnel.and_then(|t| t.token.clone()),
+            ddns_for: ddns.map(ddns_goes_to),
+            tunnel_for: tunnel.map(tunnel_goes_to),
+        }
+    }
+
+    /// The DDNS token when it is `d`'s.
+    fn ddns_of(&self, d: &DdnsAccess) -> Option<&String> {
+        let its = self.ddns_for.as_ref().is_none_or(|f| *f == ddns_goes_to(d));
+        self.ddns.as_ref().filter(|_| its)
+    }
+
+    /// The tunnel's token when it is `t`'s.
+    fn tunnel_of(&self, t: &TunnelAccess) -> Option<&String> {
+        let its = self
+            .tunnel_for
+            .as_ref()
+            .is_none_or(|f| *f == tunnel_goes_to(t));
+        self.tunnel.as_ref().filter(|_| its)
+    }
+
+    /// Why a token of these isn't used with the settings `r`, for people; `None`: each is.
+    fn misfit(&self, r: &SavedRemote) -> Option<String> {
+        let ddns = r.ddns.as_ref();
+        let tunnel = r.tunnel.as_ref();
+        let what = if self.ddns.is_some() && ddns.is_some_and(|d| self.ddns_of(d).is_none()) {
+            "DDNS"
+        } else if self.tunnel.is_some() && tunnel.is_some_and(|t| self.tunnel_of(t).is_none()) {
+            "tunnel"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "the {what} token saved was given for other settings (a change was cut off): it \
+             isn't used; save remote access again with its token"
+        ))
+    }
+}
+
+/// Where the DDNS token of `d` goes.
+fn ddns_goes_to(d: &DdnsAccess) -> (String, Option<String>, Option<String>) {
+    (d.provider.clone(), d.server.clone(), d.user.clone())
+}
+
+/// What the tunnel token of `t` is for.
+fn tunnel_goes_to(t: &TunnelAccess) -> (String, Option<String>) {
+    (t.mode.clone(), t.host.clone())
 }
 
 /// The tokens in the state folder `dir` (none saved: none). The error: they can't be read
@@ -170,14 +233,14 @@ fn read_tokens(dir: &std::path::Path, log_name: Option<&str>) -> io::Result<Remo
 }
 
 impl SavedRemote {
-    /// As saved, with the tokens `t`.
+    /// As saved, with those of the tokens `t` that are for them.
     fn with_tokens(&self, t: RemoteTokens) -> SavedRemote {
         let mut r = self.clone();
         if let Some(d) = r.ddns.as_mut() {
-            d.token = t.ddns;
+            d.token = t.ddns_of(d).cloned();
         }
         if let Some(x) = r.tunnel.as_mut() {
-            x.token = t.tunnel;
+            x.token = t.tunnel_of(x).cloned();
         }
         r
     }
@@ -194,6 +257,7 @@ const TOKENS_AGAIN: Duration = Duration::from_secs(10);
 /// How a service is reached from off site.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Reached {
     /// On the door's UDP port (forwarded, mapped or punched).
     Yes,
@@ -333,7 +397,7 @@ impl SiteManager {
         let s = self.saved_settings();
         let r = self.reach();
         let ((ddns, tunnel), tokens_error) = match self.remote_saved_or_env(&s) {
-            Ok(r) => (r, None),
+            Ok(r) => (r, self.tokens_misfit(&s)),
             // (The settings all the same, without the tokens.)
             Err(e) => {
                 let r = s.remote.clone().unwrap_or_default();
@@ -413,10 +477,7 @@ impl SiteManager {
                 return Err(no.code.io(no.text));
             }
         };
-        let t = RemoteTokens {
-            ddns: ra.ddns.as_ref().and_then(|d| d.token.clone()),
-            tunnel: ra.tunnel.as_ref().and_then(|t| t.token.clone()),
-        };
+        let t = RemoteTokens::of(ra.ddns.as_ref(), ra.tunnel.as_ref());
         idn_common::fsutil::write_private(&tokens_at, &serde_json::to_vec(&t).unwrap_or_default())?;
         let mut media_changed = false;
         let kept = self.update_settings(|s| {
@@ -458,6 +519,13 @@ impl SiteManager {
         Ok(())
     }
 
+    /// Why a saved token isn't used ([`RemoteTokens::misfit`]).
+    fn tokens_misfit(&self, s: &SavedSettings) -> Option<String> {
+        let cfg = &self.0.cfg;
+        let t = read_tokens(&cfg.data_dir, cfg.log_name.as_deref()).ok()?;
+        t.misfit(s.remote.as_ref()?)
+    }
+
     /// DDNS and tunnel as saved through the API, else as the start settings say (the API's
     /// win, §SM.2.6). The error: saved, and their tokens can't be read now.
     fn remote_saved_or_env(
@@ -491,10 +559,7 @@ impl SiteManager {
             cfg.off_site.ddns.as_ref().map(DdnsAccess::of),
             cfg.off_site.tunnel.as_ref().map(TunnelAccess::of),
         );
-        let tokens = RemoteTokens {
-            ddns: ddns.as_ref().and_then(|d| d.token.clone()),
-            tunnel: tunnel.as_ref().and_then(|t| t.token.clone()),
-        };
+        let tokens = RemoteTokens::of(ddns.as_ref(), tunnel.as_ref());
         let kept = idn_common::fsutil::write_private(
             &cfg.data_dir.join(REMOTE_TOKENS),
             &serde_json::to_vec(&tokens).unwrap_or_default(),
@@ -589,7 +654,11 @@ impl SiteManager {
 
     /// The saved DDNS and tunnel settings to run. The error: their tokens can't be read now.
     fn saved_remote(&self) -> io::Result<(Option<ddns::Settings>, Option<tunnel::Settings>)> {
-        let (d, t) = self.remote_saved_or_env(&self.saved_settings())?;
+        let saved = self.saved_settings();
+        let (d, t) = self.remote_saved_or_env(&saved)?;
+        if let Some(why) = self.tokens_misfit(&saved) {
+            self.log(&format!("site manager: remote access: {why}"));
+        }
         let http = self
             .0
             .cfg
@@ -729,6 +798,36 @@ mod tests {
         std::fs::write(&file, b"{\"tunn").unwrap();
         assert!(read_tokens(&d, None).unwrap().tunnel.is_none());
         assert_eq!(idn_common::fsutil::set_aside_copies(&file).len(), 1);
+    }
+
+    /// A token beside settings it wasn't given for isn't used, and that is said; one from a
+    /// file that doesn't say is.
+    #[test]
+    fn a_token_goes_only_where_it_was_given_for() {
+        let d = |provider: &str| DdnsAccess {
+            provider: provider.into(),
+            token: Some("t0ken".into()),
+            ..Default::default()
+        };
+        let set = |provider: &str| SavedRemote {
+            ddns: Some(d(provider)),
+            tunnel: None,
+        };
+        let kept = || {
+            let t = RemoteTokens::of(Some(&d("cloudflare")), None);
+            serde_json::from_slice::<RemoteTokens>(&serde_json::to_vec(&t).unwrap()).unwrap()
+        };
+        let token = |r: SavedRemote| r.ddns.unwrap().token;
+        assert_eq!(kept().misfit(&set("cloudflare")), None);
+        assert_eq!(
+            token(set("cloudflare").with_tokens(kept())).as_deref(),
+            Some("t0ken")
+        );
+        assert!(kept().misfit(&set("duckdns")).unwrap().contains("DDNS"));
+        assert_eq!(token(set("duckdns").with_tokens(kept())), None);
+        let before: RemoteTokens = serde_json::from_str(r#"{"ddns": "t0ken"}"#).unwrap();
+        assert_eq!(before.misfit(&set("duckdns")), None);
+        assert!(token(set("duckdns").with_tokens(before)).is_some());
     }
 
     /// A tunnel set through the API has no program of its own: the one its host said is

@@ -79,7 +79,7 @@ impl DiscoveryServer {
 
     /// A Discovery Server with no authority of its own whose trust connections (joining,
     /// renewal, the CRL, options) are handed to `relay` with their hello: a remote site's
-    /// server, its trust carried by the site link (idn-remote.md X.12.2).
+    /// server, its trust carried by the site link (idn-node.md §N.14.2).
     pub fn start_with_relay(
         port: u16,
         relay: Arc<dyn Fn(TcpStream, Vec<u8>) + Send + Sync>,

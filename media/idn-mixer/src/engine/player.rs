@@ -3,6 +3,7 @@
 //! their inputs; its commands, its state, and its part of the clock's block.
 
 use super::*;
+use crate::player::track::Cache;
 use crate::player::{Player, PlayerConfig, PlayerEvent, Route};
 
 #[cfg(test)]
@@ -31,6 +32,24 @@ const COMMANDS: [&str; 9] = [
 /// change no setting of the desk's; a service is played through a locked desk).
 pub(super) fn works_locked(cmd: &str) -> bool {
     cmd != "player_patch" && COMMANDS.contains(&cmd)
+}
+
+/// How much of the tracks converted to the desk's rate is kept, GB, when
+/// `IDN_MIXER_PLAYER_CACHE_GB` doesn't say.
+const CACHE_GB: u64 = 20;
+
+/// The most kept of the tracks converted to the desk's rate, bytes. (A number that can't
+/// be read is said, and the default taken: the player plays all the same.)
+fn cache_max() -> u64 {
+    const NAME: &str = "IDN_MIXER_PLAYER_CACHE_GB";
+    let gb = idn_common::switches::value(NAME).and_then(|v| {
+        let n = v.trim().parse().ok();
+        if n.is_none() {
+            idn_open_protocol::log::log(&format!("mixer: {NAME}: a whole number, not {v:?}"));
+        }
+        n
+    });
+    gb.unwrap_or(CACHE_GB).saturating_mul(1_000_000_000)
 }
 
 impl Console {
@@ -86,7 +105,10 @@ impl Console {
                 tracks: tracks.to_vec(),
                 rate: self.player_rate(),
                 block,
-                cache: self.state_or_program_dir().join("player-cache"),
+                cache: Cache {
+                    dir: self.state_or_program_dir().join("player-cache"),
+                    max: cache_max(),
+                },
             },
             Box::new(move |e: PlayerEvent| {
                 events.put(idn_web::problems::event(e.name, e.level, &e.text, e.fields));

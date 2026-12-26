@@ -93,6 +93,86 @@ const PTP_LOST_GRACE: Duration = Duration::from_secs(10);
 /// packet: the clock's lock and a copy of its grandmaster's name).
 const PTP_STAT_EVERY: Duration = Duration::from_secs(1);
 
+/// The first packet after site time `now`: its first sample, in media-clock samples (site
+/// time × rate), at a multiple of the `per` samples a packet has.
+fn packet_after(now: Ns, per: i64, rate: u32) -> i64 {
+    let samples = (now * rate as Ns / 1_000_000_000) as i64;
+    samples / per * per + per
+}
+
+/// The site time of media-clock sample `next`.
+fn site_time_of(next: i64, rate: u32) -> Ns {
+    next as Ns * 1_000_000_000 / rate as Ns
+}
+
+/// The RTP timestamp of a packet whose first sample is media-clock sample `next` (§A67.3:
+/// the media clock plus the stream's offset, its low 32 bits).
+fn rtp_timestamp(next: i64, offset: u32) -> u32 {
+    (next as u32).wrapping_add(offset)
+}
+
+/// What the sender does about its next packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Send,
+    /// Not due for this many nanoseconds.
+    Wait(u64),
+    /// Its time is no longer near now: on from now ([`packet_after`]), counted.
+    Skip,
+}
+
+/// What is done about a packet of `per` samples due in `wait` nanoseconds.
+fn next_step(wait: i64, per: i64, rate: u32) -> Step {
+    if wait > 50_000_000 + 8 * per * 1_000_000_000 / rate as i64 {
+        // Due far ahead: site time stepped back (the sender slept through it, and through
+        // its stop).
+        Step::Skip
+    } else if wait > 0 {
+        Step::Wait(wait as u64)
+    } else if wait < -50_000_000 {
+        // Far behind (a stall, or the clock stepped).
+        Step::Skip
+    } else {
+        Step::Send
+    }
+}
+
+/// The description brought up to the site clock's grandmaster `gm` at `now` (`None`: no
+/// clock followed; `lost`: since when): whether it changed, with a new version, and is to
+/// be announced again ([`Aes67Sender::follow_clock`]'s rule).
+fn clock_followed(
+    sdp: &mut Sdp,
+    lost: &mut Option<Instant>,
+    gm: Option<&str>,
+    now: Instant,
+) -> bool {
+    let Some(gm) = gm else {
+        if sdp.ptp.is_none() {
+            return false;
+        }
+        let since = *lost.get_or_insert(now);
+        if now.saturating_duration_since(since) < PTP_LOST_GRACE {
+            return false;
+        }
+        sdp.ptp = None;
+        sdp.version += 1;
+        *lost = None;
+        return true;
+    };
+    *lost = None;
+    if sdp
+        .ptp
+        .as_ref()
+        .is_some_and(|(g, _)| g.eq_ignore_ascii_case(gm))
+    {
+        return false;
+    }
+    // The site clock runs PTP's default domain (idn-clock.md).
+    sdp.ptp = Some((gm.to_owned(), 0));
+    sdp.version += 1;
+    true
+}
+
 impl Aes67Sender {
     pub fn start(cfg: &SendConfig) -> io::Result<Aes67Sender> {
         let iface = local_address(cfg.interface);
@@ -117,7 +197,8 @@ impl Aes67Sender {
             ptime_us: ptime_us(cfg.rate),
             ptp: gm.map(|g| (g, domain)),
             offset: 0,
-            source: Some(iface),
+            // (Without a network, or to one address, the system picks what it sends from.)
+            source: (group.is_multicast() && !iface.is_loopback()).then_some(iface),
         };
         let sock = sender_socket(iface, cfg.ttl)?;
         let mixer = Mixer::new(cfg.rate, channels, "AES67");
@@ -133,6 +214,10 @@ impl Aes67Sender {
         let thread = std::thread::Builder::new()
             .name("idn-aes67-send".into())
             .spawn(move || {
+                // A packet a millisecond: real-time, asked before its time is counted (the
+                // ask can take a moment).
+                idn_common::rt::audio_this_thread();
+                let mut pause = idn_common::pause::Pause::new();
                 let to = SocketAddrV4::new(d.group, d.port);
                 let per = d.frames_per_packet() as i64;
                 let ch = d.channels as usize;
@@ -140,38 +225,34 @@ impl Aes67Sender {
                     vec![0f32; per as usize * ch],
                     Vec::with_capacity(d.payload_bytes()),
                 );
-                // The next packet's first sample, in media-clock samples (site time × rate).
-                let samples_at = |t: Ns| (t * d.rate as Ns / 1_000_000_000) as i64;
-                let mut next = samples_at(tai_now().0) / per * per + per;
+                // The next packet's first sample, in media-clock samples.
+                let mut next = packet_after(tai_now().0, per, d.rate);
                 let mut seq: u16 = (session_id as u16).wrapping_mul(31);
                 // When the stats' `ptp` was last looked at (none yet: at the first packet).
                 let mut ptp_looked: Option<Instant> = None;
                 while !s.load(Ordering::Relaxed) {
-                    let due_site = next as Ns * 1_000_000_000 / d.rate as Ns;
-                    let wait = mono_at(due_site) - idn_open_protocol::ptp::mono_ns();
-                    // Due far ahead: site time stepped back (the
-                    // sender slept through it, and through its stop); on from now.
-                    if wait > 50_000_000 + 8 * per * 1_000_000_000 / d.rate as i64 {
-                        next = samples_at(tai_now().0) / per * per + per;
-                        st.lock_ok().skips += 1;
-                        continue;
-                    }
-                    if wait > 0 {
-                        if !idn_open_protocol::audio::pace::sleep_unless_stopped(
-                            Duration::from_nanos(wait as u64),
-                            &s,
-                        ) {
-                            break;
+                    // (Packets behind their time go with no sleep between.)
+                    pause.turn();
+                    let due = mono_at(site_time_of(next, d.rate));
+                    match next_step(due - idn_open_protocol::ptp::mono_ns(), per, d.rate) {
+                        Step::Send => {}
+                        Step::Wait(ns) => {
+                            if !idn_open_protocol::audio::pace::sleep_unless_stopped(
+                                Duration::from_nanos(ns),
+                                &s,
+                            ) {
+                                break;
+                            }
                         }
-                    } else if wait < -50_000_000 {
-                        // Far behind (a stall, or the clock stepped): on from now.
-                        next = samples_at(tai_now().0) / per * per + per;
-                        st.lock_ok().skips += 1;
-                        continue;
+                        Step::Skip => {
+                            next = packet_after(tai_now().0, per, d.rate);
+                            st.lock_ok().skips += 1;
+                            continue;
+                        }
                     }
                     m.fill(&mut buf);
                     encode(&buf, d.encoding, &mut bytes);
-                    let ts = (next as u32).wrapping_add(d.offset);
+                    let ts = rtp_timestamp(next, d.offset);
                     let _ = sock.send_to(&rtp_packet(d.payload, seq, ts, ssrc, &bytes), to);
                     seq = seq.wrapping_add(1);
                     next += per;
@@ -222,36 +303,15 @@ impl Aes67Sender {
     /// timed locally (`ts-refclk:local`), so receivers don't trust a grandmaster it no
     /// longer follows.
     pub fn follow_clock(&mut self) -> Option<String> {
-        let Some(gm) = idn_open_protocol::node::clock::ptp_grandmaster() else {
-            if self.sdp.ptp.is_some() {
-                let since = *self.ptp_lost.get_or_insert_with(Instant::now);
-                if since.elapsed() >= PTP_LOST_GRACE {
-                    self.sdp.ptp = None;
-                    self.sdp.version += 1;
-                    if let Some(sap) = &self._sap {
-                        sap.update(&self.sdp);
-                    }
-                    self.ptp_lost = None;
-                }
-            }
-            return None;
-        };
-        self.ptp_lost = None;
-        if self
-            .sdp
-            .ptp
-            .as_ref()
-            .is_some_and(|(g, _)| g.eq_ignore_ascii_case(&gm))
-        {
+        let gm = idn_open_protocol::node::clock::ptp_grandmaster();
+        let now = Instant::now();
+        if !clock_followed(&mut self.sdp, &mut self.ptp_lost, gm.as_deref(), now) {
             return None;
         }
-        // The site clock runs PTP's default domain (idn-clock.md).
-        self.sdp.ptp = Some((gm.clone(), 0));
-        self.sdp.version += 1;
         if let Some(sap) = &self._sap {
             sap.update(&self.sdp);
         }
-        Some(gm)
+        gm
     }
 
     /// Sound to send: an IDN block, with its site time when it has one
@@ -269,5 +329,115 @@ impl Aes67Sender {
     /// The lane's counters (its buffer, drift correction, underruns).
     pub fn lane_stats(&self) -> idn_open_protocol::audio::LaneStats {
         self.lane.stats()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: Ns = 1_000_000_000;
+
+    /// Each packet is stamped with the media clock of its first sample: the PTP time in
+    /// samples plus the stream's offset, one packet's samples on from the last
+    /// (spec/extensions/idn-aes67.md §A67.3).
+    #[test]
+    fn packets_are_stamped_with_the_media_clock() {
+        // Half a millisecond past a whole second, at 48 kHz: the packet of the next
+        // millisecond.
+        let now = 1_700_000_000 * SECOND + 500_000;
+        let next = packet_after(now, 48, 48_000);
+        assert_eq!(next, 1_700_000_000 * 48_000 + 48);
+        assert_eq!(
+            site_time_of(next, 48_000),
+            1_700_000_000 * SECOND + 1_000_000
+        );
+        // 81 600 000 000 048 in 32 bits.
+        assert_eq!(rtp_timestamp(next, 0), 0xFB03_8030);
+        assert_eq!(rtp_timestamp(next, 1000), rtp_timestamp(next, 0) + 1000);
+        // Across the 32 bits' end.
+        assert_eq!(rtp_timestamp((1 << 32) - 48, 0), 0xFFFF_FFD0);
+        assert_eq!(rtp_timestamp(1 << 32, 0), 0);
+        assert_eq!(rtp_timestamp((1 << 32) - 48, 50), 2);
+        // On a packet's own time: the one after it.
+        let on = 10 * SECOND;
+        assert_eq!(packet_after(on, 48, 48_000), 480_048);
+        // 44.1 and 96 kHz: 48 samples a packet too, at other times.
+        assert_eq!(packet_after(on, 48, 44_100), 441_024);
+        assert_eq!(site_time_of(441_024, 44_100), 10_000_544_217);
+        assert_eq!(packet_after(on, 48, 96_000), 960_048);
+        assert_eq!(site_time_of(960_048, 96_000), 10_000_500_000);
+    }
+
+    /// When a packet goes: at its time, up to 50 ms late; later than that (a stall), or due
+    /// further ahead than a sender ever waits (site time stepped back), on from now.
+    #[test]
+    fn when_a_packet_goes() {
+        let at = |wait| next_step(wait, 48, 48_000);
+        assert_eq!(at(1), Step::Wait(1));
+        assert_eq!(at(1_000_000), Step::Wait(1_000_000));
+        assert_eq!(at(0), Step::Send);
+        assert_eq!(at(-50_000_000), Step::Send);
+        assert_eq!(at(-50_000_001), Step::Skip);
+        // 50 ms and eight packets of 1 ms.
+        assert_eq!(at(58_000_000), Step::Wait(58_000_000));
+        assert_eq!(at(58_000_001), Step::Skip);
+        // Eight packets are 4 ms at 96 kHz.
+        assert_eq!(next_step(54_000_001, 48, 96_000), Step::Skip);
+        assert_eq!(next_step(54_000_000, 48, 96_000), Step::Wait(54_000_000));
+    }
+
+    /// The grandmaster announced follows the site clock's; one lost for a moment stays
+    /// announced, one lost for ten seconds is not.
+    #[test]
+    fn the_announced_clock_follows() {
+        let mut sdp = Sdp {
+            name: "clock".into(),
+            session_id: 1,
+            version: 1,
+            origin: Ipv4Addr::LOCALHOST,
+            group: Ipv4Addr::new(239, 69, 1, 1),
+            ttl: 0,
+            port: RTP_PORT,
+            payload: 98,
+            encoding: Encoding::L24,
+            rate: 48_000,
+            channels: 2,
+            ptime_us: 1000,
+            ptp: None,
+            offset: 0,
+            source: None,
+        };
+        let (a, b) = ("00-1d-c1-ff-fe-00-00-01", "00-1d-c1-ff-fe-00-00-02");
+        let start = Instant::now();
+        let mut lost = None;
+        let mut look = |sdp: &mut Sdp, gm: Option<&str>, s| {
+            clock_followed(sdp, &mut lost, gm, start + Duration::from_secs(s))
+        };
+        // On its own clock and none followed: nothing to say.
+        assert!(!look(&mut sdp, None, 0));
+        assert!(!look(&mut sdp, None, 60));
+        assert_eq!((sdp.version, &sdp.ptp), (1, &None));
+        assert!(look(&mut sdp, Some(a), 61));
+        assert_eq!((sdp.version, &sdp.ptp), (2, &Some((a.into(), 0))));
+        // The same one, however it is written.
+        assert!(!look(&mut sdp, Some(a.to_uppercase().as_str()), 62));
+        assert_eq!(sdp.version, 2);
+        // Another.
+        assert!(look(&mut sdp, Some(b), 63));
+        assert_eq!((sdp.version, &sdp.ptp), (3, &Some((b.into(), 0))));
+        // Lost for 9 s, back, and lost again: the ten seconds start over.
+        assert!(!look(&mut sdp, None, 70));
+        assert!(!look(&mut sdp, None, 79));
+        assert!(!look(&mut sdp, Some(b), 80));
+        assert!(!look(&mut sdp, None, 81));
+        assert!(!look(&mut sdp, None, 90));
+        assert_eq!((sdp.version, &sdp.ptp), (3, &Some((b.into(), 0))));
+        assert!(look(&mut sdp, None, 91));
+        assert_eq!((sdp.version, &sdp.ptp), (4, &None));
+        assert!(!look(&mut sdp, None, 200));
+        // Back: announced again.
+        assert!(look(&mut sdp, Some(b), 201));
+        assert_eq!((sdp.version, &sdp.ptp), (5, &Some((b.into(), 0))));
     }
 }

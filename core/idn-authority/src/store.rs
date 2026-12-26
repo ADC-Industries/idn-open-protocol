@@ -14,17 +14,21 @@ pub const RELAYS_PART: &str = "relays.txt";
 pub const CRL_NUMBER_PART: &str = "crl.number";
 /// The join codes' part.
 pub const CODES_PART: &str = idn_open_protocol::trust::join_code::CODES_FILE;
+/// The passphrases a revoked machine may still know ([`Authority::passphrase_joins`]), by
+/// their key ids (which are no secrets).
+pub const PASSPHRASES_SPENT_PART: &str = "passphrases-spent.txt";
 /// Every part, as an application's store moves them in.
-pub const PARTS: [&str; 5] = [
+pub const PARTS: [&str; 6] = [
     DEVICES_PART,
     DENIED_PART,
     RELAYS_PART,
     CRL_NUMBER_PART,
     CODES_PART,
+    PASSPHRASES_SPENT_PART,
 ];
 
 /// Where the authority keeps its lists: the devices, the denied, the relays, the CRL's
-/// number and the join codes, each a named part of bytes. Files in its folder by default
+/// number, the join codes and the spent passphrases, each a named part of bytes. Files in its folder by default
 /// ([`ListFiles`], what [`Authority::open`] uses), or an application's store
 /// ([`Authority::open_with_stores`]: the IDN Site Manager's one site store, where the
 /// parts of one change are written in one transaction).
@@ -72,6 +76,11 @@ impl ListStore for ListFiles {
         idn_common::fsutil::copy_aside(&self.0.join(part)).map(|p| p.display().to_string())
     }
 }
+
+/// The first wait before the lists that couldn't be written are saved again, and the
+/// longest.
+const SAVE_AGAIN_FIRST: Duration = Duration::from_secs(1);
+const SAVE_AGAIN_MOST: Duration = Duration::from_secs(60);
 
 /// A part read as text (bytes that aren't UTF-8 are an error, with the part's place).
 fn read_text(store: &dyn ListStore, part: &str) -> io::Result<Option<String>> {
@@ -156,6 +165,16 @@ impl Authority {
         let devices_text = read_text(&*lists_store, DEVICES_PART)?;
         let denied_text = read_text(&*lists_store, DENIED_PART)?;
         let relays_text = read_text(&*lists_store, RELAYS_PART)?;
+        // (Read as none, a revoked machine would join by the passphrase it knows.)
+        let spent_text = read_text(&*lists_store, PASSPHRASES_SPENT_PART)?;
+        let words = |t: Option<String>| -> BTreeSet<String> {
+            t.iter()
+                .flat_map(|t| t.lines())
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
         // The site's options likewise: read as none, a revoked API key's "not before" was
         // gone (the key worked again) and the version started over below what machines
         // hold, so they ignored every change. (The store says so: an error.)
@@ -198,15 +217,8 @@ impl Authority {
             denied: denied_text
                 .map(|t| t.lines().map(str::to_owned).collect())
                 .unwrap_or_default(),
-            relays: relays_text
-                .map(|t| {
-                    t.lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            relays: words(relays_text),
+            spent: words(spent_text),
             // (One that can't be read is said; the next CRL's number is at least the
             // time in ms anyway, so it still grows.)
             crl_number: match read_text(&*lists_store, CRL_NUMBER_PART) {
@@ -225,11 +237,12 @@ impl Authority {
             },
             crl_der: Vec::new(),
             unsaved: false,
+            saving_again: false,
         };
         let joins = Joins {
             pairing_until: None,
             pending: BTreeMap::new(),
-            next_id: 1,
+            next_id: first_request_id()?,
             proofs_seen: BTreeMap::new(),
             relays_seen: BTreeMap::new(),
             // (None when the part is missing or can't be read: codes are short-lived.)
@@ -240,6 +253,7 @@ impl Authority {
                     .unwrap_or_default(),
             ),
             refused_told: BTreeMap::new(),
+            proofs: Default::default(),
         };
         let options = Opts {
             options,
@@ -260,13 +274,14 @@ impl Authority {
         };
         let keys = Keys {
             key_requests: BTreeMap::new(),
-            next_key_request: 1,
+            next_key_request: first_request_id()?,
             key_request_life: key_requests::KEY_REQUEST_LIFE,
             pairing_codes: BTreeMap::new(),
             pairing_code_life: key_requests::PAIRING_CODE_LIFE,
             key_answered: Vec::new(),
             key_unclaimed: Vec::new(),
         };
+        let alerts = alerts::Alerts::kept_in(&dir);
         let a = Authority(Arc::new(Inner {
             dir,
             lists_store,
@@ -281,36 +296,105 @@ impl Authority {
             keys: Mutex::new(keys),
             events: Default::default(),
             traffic: Mutex::new(None),
-            alerts: Default::default(),
+            alerts,
+            joining: idn_open_protocol::access::limits::ConnSlots::new(MAX_JOINING, MAX_JOINING),
+            joining_said: Mutex::new(None),
             node_link: Mutex::new(None),
             crl: Mutex::new(()),
             saving: Mutex::new(()),
             closing: std::sync::atomic::AtomicBool::new(false),
             opened: std::time::Instant::now(),
         }));
-        a.reissue_crl()?;
+        // (The CRL has to be made. Its number that can't be written, on a full disk, does
+        // no harm: the next one is at least the time.)
+        if let Err(e) = a.next_crl()? {
+            idn_open_protocol::log::log(&format!("site authority: keeping the CRL's number: {e}"));
+        }
+        if a.passphrase_joins() == PassphraseJoins::Stopped {
+            idn_open_protocol::log::log(
+                "site authority: a machine that may know the site's passphrase was revoked: \
+                 machines need a code or approval to join until the passphrase is changed",
+            );
+        }
         Ok(a)
     }
 
-    /// Writes the device, deny and relay lists, together where the store can. Their texts are made under the lists' lock
-    /// and written after it is released (six syncs on a slow disk stalled every trust
+    /// Writes the device, deny and relay lists and the spent passphrases, together where
+    /// the store can. Their texts are made under the lists' lock and written after it is released (six syncs on a slow disk stalled every trust
     /// session, join and the UI); one save at a time (`saving`), so the texts made last
     /// are the ones written last.
     pub(super) fn save(&self) -> io::Result<()> {
         let _saving = self.0.saving.lock_ok();
         let texts = list_texts(&self.0.lists.lock_ok());
-        let [t, d, r] = &texts;
+        let [t, d, r, p] = &texts;
         let saved = self.0.lists_store.write(&[
             (DEVICES_PART, t.as_bytes()),
             (DENIED_PART, d.as_bytes()),
             (RELAYS_PART, r.as_bytes()),
+            (PASSPHRASES_SPENT_PART, p.as_bytes()),
         ]);
         self.0.lists.lock_ok().unsaved = saved.is_err();
+        if let Err(e) = &saved {
+            self.save_again(&e.to_string());
+        }
         saved
+    }
+
+    /// The lists in memory are ahead of the files because of `why`: a thread saves them
+    /// again until they are written, with a growing wait. (Left to the next change, a
+    /// restart before it undid what couldn't be written: a revoked machine was let back
+    /// in.) It holds the authority only while it saves, and ends when it is closed.
+    pub(super) fn save_again(&self, why: &str) {
+        {
+            let mut st = self.0.lists.lock_ok();
+            st.unsaved = true;
+            if self.closing() || std::mem::replace(&mut st.saving_again, true) {
+                return;
+            }
+        }
+        idn_open_protocol::log::log(&format!(
+            "site authority: its lists couldn't be written ({why}); trying again until they are"
+        ));
+        let weak = self.downgrade();
+        let run = move || {
+            let mut waits = idn_common::backoff::Backoff::new(SAVE_AGAIN_FIRST, SAVE_AGAIN_MOST);
+            loop {
+                let until = Instant::now() + waits.next();
+                while Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if weak.upgrade().is_none_or(|a| a.closing()) {
+                        return;
+                    }
+                }
+                let Some(a) = weak.upgrade() else { return };
+                if a.0.lists.lock_ok().unsaved {
+                    let _ = a.save();
+                }
+                let mut st = a.0.lists.lock_ok();
+                if !st.unsaved {
+                    st.saving_again = false;
+                    drop(st);
+                    idn_open_protocol::log::log("site authority: its lists are written again");
+                    return;
+                }
+            }
+        };
+        let started = std::thread::Builder::new()
+            .name("idn-authority-save".into())
+            .spawn(run);
+        if started.is_err() {
+            self.0.lists.lock_ok().saving_again = false;
+        }
     }
 
     /// Issues the next CRL with every revoked serial, installs it and pushes it.
     pub(super) fn reissue_crl(&self) -> io::Result<()> {
+        self.next_crl()?
+    }
+
+    /// [`reissue_crl`](Self::reissue_crl), the two errors apart: the CRL that couldn't be
+    /// made or installed, and (inside) its number that couldn't be written.
+    fn next_crl(&self) -> io::Result<io::Result<()>> {
         // Two revocations at once (the UI and a remote admin) used to finish in either
         // order, leaving the older CRL as the one sent to reconnecting devices.
         let made = self.0.crl.lock_ok();
@@ -357,13 +441,29 @@ impl Authority {
             let mut st = self.0.sessions.lock_ok();
             st.online.retain(|(_, id, _)| !failed.contains(id));
         }
-        written
+        Ok(written)
     }
 }
 
-/// The texts of the device list (`devices.tsv`), the deny list (`denied.txt`) and the
-/// relays (`relays.txt`), as `st` has them.
-fn list_texts(st: &Lists) -> [String; 3] {
+/// Where the ids of what waits for a person's answer (join requests, key requests) begin in
+/// this run: a random number with room for a run's requests under 2^53 (a JSON number is
+/// exact up to there), so an id is never given again, whatever the clock says. The site's
+/// kept events name requests by them. (They began at 1 at every start: approving a request
+/// from an event of the run before let in whoever waited under that number now.)
+pub(super) fn first_request_id() -> io::Result<u64> {
+    use ring::rand::SecureRandom as _;
+    let mut b = [0u8; 8];
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| idn_common::err::other("site authority: no random bytes"))?;
+    // (49 bits: under 2^53 with room, and never 16 digits long, which is how an enrolment
+    // token's id is told from a request's.)
+    Ok((u64::from_be_bytes(b) >> 15).max(1))
+}
+
+/// The texts of the device list (`devices.tsv`), the deny list (`denied.txt`), the relays
+/// (`relays.txt`) and the spent passphrases (`passphrases-spent.txt`), as `st` has them.
+fn list_texts(st: &Lists) -> [String; 4] {
     let mut t = String::new();
     for r in &st.devices {
         let i = &r.info;
@@ -379,9 +479,9 @@ fn list_texts(st: &Lists) -> [String; 3] {
             i.name.replace(['\t', '\n'], " ")
         );
     }
-    let d: String = st.denied.iter().map(|f| format!("{f}\n")).collect();
-    let r: String = st.relays.iter().map(|f| format!("{f}\n")).collect();
-    [t, d, r]
+    let lines =
+        |set: &BTreeSet<String>| -> String { set.iter().map(|f| format!("{f}\n")).collect() };
+    [t, lines(&st.denied), lines(&st.relays), lines(&st.spent)]
 }
 
 /// The device list (`devices.tsv`) read back: a record for each line, or the numbers

@@ -5,6 +5,7 @@ use super::*;
 
 /// What can go wrong.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// The configuration doesn't hold (a bad address, buffer bounds, …).
     Config(String),
@@ -38,6 +39,10 @@ pub enum Error {
     Timeout,
     /// The desk refused a change of the mix.
     Desk(String),
+    /// The sound output stopped, and why ([`Receiver::set_output_error`]).
+    Output(String),
+    /// The phone's microphone can't be opened (talkback with the library's own one).
+    Microphone(String),
     /// The receiver is closed.
     Closed,
 }
@@ -62,6 +67,8 @@ impl Error {
             Error::UnknownChannel(_) => "unknown_channel",
             Error::Timeout => "timeout",
             Error::Desk(_) => "desk",
+            Error::Output(_) => "output",
+            Error::Microphone(_) => "microphone",
             Error::Closed => "closed",
         }
     }
@@ -98,6 +105,8 @@ impl std::fmt::Display for Error {
             Error::UnknownChannel(c) => write!(f, "channel {c} is not in the IEM flow"),
             Error::Timeout => write!(f, "no answer in time"),
             Error::Desk(m) => write!(f, "the desk refused the change: {m}"),
+            Error::Output(m) => write!(f, "the sound output: {m}"),
+            Error::Microphone(m) => write!(f, "the microphone: {m}"),
             Error::Closed => write!(f, "closed"),
         }
     }
@@ -171,9 +180,18 @@ pub struct Config {
     /// The mix to follow: the token's own with an `iem:` token (may be left out); needed
     /// with a `control` or `read` token or none.
     pub mix: Option<String>,
-    /// HTTPS to the desk's network port, its certificate pinned; `None`: plain HTTP (the
-    /// desk's own machine).
+    /// HTTPS to the desk's network port, its certificate pinned; `None`: plain HTTP, to
+    /// the desk's own machine only (else refused, but for [`plain`](Self::plain)).
     pub trust: Option<Trust>,
+    /// Plain HTTP to another machine too. **Unsafe:** the token and the session's keys
+    /// cross the network in clear, so anyone on the way can use the desk's API with the
+    /// token and put sound in the ears. For a network of your own under test, or a tunnel
+    /// that encrypts; off by default.
+    pub plain: bool,
+    /// With the site CA pinned: the fingerprint (hex) of the desk's machine, as the site
+    /// lists it. Its certificate alone is then taken; `None`: that of any machine of the
+    /// site, which could answer in the desk's place and be sent the token.
+    pub machine: Option<String>,
     pub transport: Transport,
     /// In [`Transport::Auto`], how long to wait for multicast audio before unicast.
     pub multicast_wait: Duration,
@@ -185,7 +203,8 @@ pub struct Config {
     pub max_buffer_ms: f32,
     /// The desk's UDP port to use instead of the description's (a port forwarded).
     pub udp_port: Option<u16>,
-    /// How long [`Receiver::connect`] waits for the desk.
+    /// How long [`Receiver::connect`] may take in all: the name looked up, the flow's
+    /// description, the session and the first state of the mix.
     pub connect_timeout: Duration,
 }
 
@@ -198,6 +217,8 @@ impl std::fmt::Debug for Config {
             token: _,
             mix,
             trust,
+            plain,
+            machine,
             transport,
             multicast_wait,
             multicast_interface,
@@ -212,6 +233,8 @@ impl std::fmt::Debug for Config {
             .field("token", &format_args!("…"))
             .field("mix", mix)
             .field("trust", trust)
+            .field("plain", plain)
+            .field("machine", machine)
             .field("transport", transport)
             .field("multicast_wait", multicast_wait)
             .field("multicast_interface", multicast_interface)
@@ -231,6 +254,8 @@ impl Default for Config {
             token: String::new(),
             mix: None,
             trust: None,
+            plain: false,
+            machine: None,
             transport: Transport::Auto,
             multicast_wait: Duration::from_millis(1500),
             multicast_interface: None,
@@ -245,7 +270,7 @@ impl Default for Config {
 
 impl Config {
     /// From JSON (the C ABI's): `desk`, `token`, `mix`, `transport` (`auto`, `unicast`,
-    /// `multicast`), `ca_sha256`, `buffer_ms`, `min_buffer_ms`, `max_buffer_ms`,
+    /// `multicast`), `ca_sha256`, `machine`, `plain`, `buffer_ms`, `min_buffer_ms`, `max_buffer_ms`,
     /// `multicast_wait_ms`, `multicast_interface`, `udp_port`, `connect_timeout_ms`. A
     /// certificate to pin comes beside it ([`Trust::Certificate`]).
     pub fn from_json(v: &Value) -> Result<Config, Error> {
@@ -271,6 +296,14 @@ impl Config {
                 .filter(|m| !m.is_empty())
                 .map(str::to_owned),
             trust: v["ca_sha256"].as_str().map(|s| Trust::Sha256(s.to_owned())),
+            plain: match &v["plain"] {
+                Value::Null => false,
+                x => x.as_bool().ok_or_else(|| bad("plain"))?,
+            },
+            machine: match &v["machine"] {
+                Value::Null => None,
+                x => Some(x.as_str().ok_or_else(|| bad("machine"))?.to_owned()),
+            },
             transport: match &v["transport"] {
                 Value::Null => d.transport,
                 x => x
@@ -305,6 +338,7 @@ impl Config {
 
 /// What happened (in order; [`Receiver::next_event`], or a callback).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Event {
     /// The desk took the session (again).
     Connected {
@@ -356,6 +390,7 @@ impl Event {
 
 /// How it goes, now.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Status {
     /// The desk answers the session and audio came within the last second.
     pub connected: bool,
@@ -384,7 +419,10 @@ pub struct Status {
     pub counters: Counters,
     /// SUBSCRIBEs sent (the first, renewals, after UNKNOWN).
     pub subscribes: u64,
-    /// The last error, if any since connecting.
+    /// Errors the sound output reported since connecting: its buffer run empty (a glitch
+    /// heard), a device changed or lost ([`super::Receiver::note_output_error`]).
+    pub output_errors: u64,
+    /// The last error, if any since connecting; the sound output's while it is stopped.
     pub error: Option<String>,
     pub desk: String,
     pub mix: Option<String>,
@@ -404,8 +442,9 @@ impl Status {
             "channels": self.channels,
             "counters": {"packets": c.packets, "duplicates": c.duplicates, "late": c.late,
                          "lost": c.lost, "concealed": c.concealed, "underruns": c.underruns,
-                         "drops": c.drops, "skips": c.skips, "restarts": c.restarts},
-            "subscribes": self.subscribes,
+                         "drops": c.drops, "skips": c.skips, "restarts": c.restarts,
+                         "held": c.held},
+            "subscribes": self.subscribes, "output_errors": self.output_errors,
             "error": self.error, "desk": self.desk, "mix": self.mix,
         })
     }

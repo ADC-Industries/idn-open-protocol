@@ -73,8 +73,13 @@ pub fn main() {
             other => fail(&format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
+    // (`recv` sends what it receives as an IDN source: only with the Node's encryption.)
+    let sends = cmd.as_deref() == Some("recv");
     let node = node
-        .then(|| idn_open_protocol::node::Node::connect("idn-omt").ok())
+        .then(|| match sends {
+            true => idn_open_protocol::cli::node_to_send("idn-omt"),
+            false => idn_open_protocol::node::Node::connect("idn-omt").ok(),
+        })
         .flatten();
     let until = Instant::now() + Duration::from_secs(secs.min(10 * 365 * 86400));
     match cmd.as_deref() {
@@ -145,7 +150,7 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
                 eprintln!("idn-omt: connected to {src}");
             }
             Some(Event::Disconnected(why)) => eprintln!("idn-omt: {src}: {why}"),
-            Some(Event::Video(p)) => {
+            Some(Event::Video(p)) => 'picture: {
                 let stamp = anchor.stamp(p.timestamp, p.arrived).max(last_picture);
                 last_picture = stamp;
                 // A new rate taken after 3 pictures at it, not at every wobble (each new
@@ -188,6 +193,10 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
                 // An interlaced picture is a whole frame here and goes on as its two fields.
                 o.set_interlaced(p.interlaced);
                 let o = &*o;
+                // Nothing takes it: not converted (the tally below still goes).
+                if o.picture_rests(p.width, p.height) {
+                    break 'picture;
+                }
                 let (mut y, mut cb, mut cr, a) =
                     uyvy_to_planes(&p.uyvy, p.width, p.height, p.alpha);
                 let (w, h) = (p.width, p.height);

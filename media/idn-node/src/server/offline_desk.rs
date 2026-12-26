@@ -14,6 +14,7 @@ mod mirror;
 
 use super::NodeCore;
 use super::requests::Req;
+use crate::asker::Asker;
 use crate::refused::{Code, Refusal};
 use idn_common::sync::{LockOk as _, RwLockOk as _};
 use idn_library::{self as lib, recording};
@@ -21,7 +22,7 @@ use idn_open_protocol::channel::Reply;
 use idn_open_protocol::xml::Element;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -42,6 +43,45 @@ const END_WITHIN: Duration = Duration::from_secs(3);
 /// How long a discard waits for a send, or a desk's start or end, in the folders it is to
 /// remove before it is refused.
 const DISCARD_WAIT: Duration = Duration::from_secs(5);
+
+/// Who may do what another started: said to a machine that may not.
+const WHOSE: &str = "a machine of the site needs a site token for `node` with `control` for it";
+
+/// Who asks for the machine's offline desk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeskAsker {
+    /// A program on this machine.
+    Here(Asker),
+    /// A machine of the site.
+    Machine {
+        fingerprint: String,
+        /// Its request carried an administrator's site token.
+        control: bool,
+    },
+}
+
+impl DeskAsker {
+    /// Whether a desk `by` started (`None`: a program here) is this one's to stop and to be
+    /// given the password of: a program's here always, a machine's when it started it, or
+    /// with an administrator's token.
+    fn has(&self, by: Option<&str>) -> bool {
+        match self {
+            DeskAsker::Here(_) => true,
+            DeskAsker::Machine {
+                fingerprint,
+                control,
+            } => *control || by == Some(fingerprint.as_str()),
+        }
+    }
+
+    /// The machine of the site it is, if one.
+    fn machine(&self) -> Option<String> {
+        match self {
+            DeskAsker::Here(_) => None,
+            DeskAsker::Machine { fingerprint, .. } => Some(fingerprint.clone()),
+        }
+    }
+}
 
 /// This machine's offline desk: none, the recording on its way here, the desk starting or
 /// running, or why the last one asked for didn't start.
@@ -98,6 +138,16 @@ impl State {
         }
     }
 
+    /// The machine of the site that started it (`None`: a program here, or nobody).
+    fn by(&self) -> Option<&str> {
+        match self {
+            State::None | State::Failed { .. } => None,
+            State::Fetching(f) => f.by.as_deref(),
+            State::Starting(s) => s.by.as_deref(),
+            State::Running(r) => r.by.as_deref(),
+        }
+    }
+
     /// Whether it is still the fetch or start that `stop` gives up.
     fn is_of(&self, stop: &Arc<AtomicBool>) -> bool {
         match self {
@@ -111,6 +161,8 @@ impl State {
 /// A recording being mirrored from the site's library, before the desk can start on it.
 struct Fetch {
     recording: String,
+    /// The machine of the site that asked for it (`None`: a program here).
+    by: Option<String>,
     /// The mirror's bytes here so far.
     progress: Arc<mirror::Progress>,
     /// Set to give it up (stopped, or another asked for).
@@ -122,6 +174,8 @@ struct Start {
     recording: String,
     /// The recording as it was asked for (its item's id, or its name).
     asked: String,
+    /// The machine of the site that asked for it (`None`: a program here).
+    by: Option<String>,
     /// Set to give it up.
     stop: Arc<AtomicBool>,
 }
@@ -141,6 +195,8 @@ struct Run {
     recording: String,
     /// The recording as it was asked for (its item's id, or its name).
     asked: String,
+    /// The machine of the site that asked for it (`None`: a program here).
+    by: Option<String>,
     dir: PathBuf,
     port: u16,
     lan_port: u16,
@@ -150,8 +206,6 @@ struct Run {
     mirror: Option<Hold>,
     /// Its folder isn't discarded until the desk has ended.
     _in_use: kept::Held,
-    /// Keeps the thread that started it ([`spawn_held`]) until the desk has ended.
-    _hold: std::sync::mpsc::Sender<()>,
 }
 
 impl Drop for Run {
@@ -315,25 +369,6 @@ fn idn_program() -> Result<idn_common::paths::Helper, Refusal> {
     Ok(idn)
 }
 
-/// Starts `cmd` from a thread of its own that stays until the sender returned is
-/// dropped. (On Linux a child asked to end with its parent is signalled when the
-/// *thread* that started it ends: started from a short-lived one, a fetch's or a
-/// request's, the desk was ended the moment it was up.)
-fn spawn_held(mut cmd: Command) -> std::io::Result<(Child, std::sync::mpsc::Sender<()>)> {
-    let (started, child) = std::sync::mpsc::channel();
-    let (hold, held) = std::sync::mpsc::channel::<()>();
-    std::thread::Builder::new()
-        .name("offline-desk".into())
-        .spawn(move || {
-            let _ = started.send(cmd.spawn());
-            let _ = held.recv();
-        })?;
-    child
-        .recv()
-        .map_err(|_| std::io::Error::other("the Node is ending"))?
-        .map(|c| (c, hold))
-}
-
 /// A mirror's progress as the desk's answer tells it: `{"done", "size", "following"}`
 /// and, when a track `session.json` names isn't at the source, `"missing"` (the files'
 /// names: the desk plays without them).
@@ -371,13 +406,16 @@ impl NodeCore {
     /// it, one still starting too;
     /// `{"discard": FOLDER | "all"}` removes unsent work for good, a folder as `unsent`
     /// lists it or every one (the answer adds `"discarded"`, what was removed); none of
-    /// these: how it is. `local`: asked by a program on this machine, which may name a
-    /// recording's folder by `path` too.
+    /// these: how it is. `who` asks: a program on this machine may name a recording's folder
+    /// by `path` too (one of another account than the Node's may not: the desk reads and
+    /// writes there with the Node's rights). A machine of the site stops only a desk it
+    /// started, and discards nothing, without an administrator's site token.
     ///
     /// The answer: `{"state": "none" | "fetching" | "starting" | "running" | "failed",
     /// "recording", …}`; running: `"port"` (its API on this machine), `"lan_port"` (HTTPS, from the
     /// network), `"address"`, `"key"` (this run's password for `POST /api/v1/login`
-    /// there; the site's desk tokens are taken too), `"beside_live"` and, while it plays a
+    /// there; the site's desk tokens are taken too; not told to a machine of the site that
+    /// didn't start it and has no administrator's token), `"beside_live"` and, while it plays a
     /// mirror not yet whole (or one a track never came to), `"mirror": {"done", "size",
     /// "following", "missing"?}`; fetching: `"done"` and `"size"` bytes, `"following"` and
     /// `"missing"`?; failed: `"error"`. `missing`: the tracks the recording's manifest
@@ -387,27 +425,31 @@ impl NodeCore {
     /// In every state, `"unsent": [{"recording", "folder", "files"}]` when recordings
     /// fetched here (but the one running) have mix versions or edit lists the library
     /// doesn't have: they stay in that folder until it has, or until they are discarded.
-    pub fn offline_desk(&self, v: &Value, local: bool) -> Result<Value, Refusal> {
+    pub fn offline_desk(&self, v: &Value, who: &DeskAsker) -> Result<Value, Refusal> {
         if let Some(which) = v.get("discard") {
             if v.get("start").is_some() {
                 return Err("discard and start are two requests: ask one at a time".into());
             }
-            return self.offline_desk_discard(which);
+            // (Work that may be nowhere else: no machine's to remove only by being in the site.)
+            if matches!(who, DeskAsker::Machine { control: false, .. }) {
+                return Err(Code::NotAllowed.why(format!("discard: {WHOSE}")));
+            }
+            return self.offline_desk_discard(which, who);
         }
         match v["start"].as_bool() {
-            None => Ok(self.offline_desk_now()),
+            None => Ok(self.offline_desk_now(who)),
             Some(false) => {
-                self.offline_desk_stop();
-                Ok(self.offline_desk_now())
+                self.offline_desk_stop(who)?;
+                Ok(self.offline_desk_now(who))
             }
-            Some(true) => self.offline_desk_start(v, local),
+            Some(true) => self.offline_desk_start(v, who),
         }
     }
 
     /// How the offline desk is, and what the library doesn't have yet of what was made on
     /// it before.
-    fn offline_desk_now(&self) -> Value {
-        let mut v = self.offline_desk_state();
+    fn offline_desk_now(&self, who: &DeskAsker) -> Value {
+        let mut v = self.offline_desk_state(who);
         let running = v["folder"].as_str().map(PathBuf::from);
         let left = kept::left_in(&fetched_root(self.state_dir()), running.as_deref());
         if !left.is_empty() {
@@ -422,7 +464,7 @@ impl NodeCore {
     /// starting or ending, is waited for ([`DISCARD_WAIT`]), then refused with nothing
     /// removed. The answer: how the desk is, and `"discarded"`, what was removed as
     /// `unsent` had it.
-    fn offline_desk_discard(&self, which: &Value) -> Result<Value, Refusal> {
+    fn offline_desk_discard(&self, which: &Value, who: &DeskAsker) -> Result<Value, Refusal> {
         let folder = match which.as_str() {
             Some("all") => None,
             Some(f) if !f.is_empty() => Some(f),
@@ -431,7 +473,7 @@ impl NodeCore {
         let root = fetched_root(self.state_dir());
         let until = Instant::now() + DISCARD_WAIT;
         let done = loop {
-            let running = self.offline_desk_state()["folder"]
+            let running = self.offline_desk_state(who)["folder"]
                 .as_str()
                 .map(PathBuf::from);
             if let Some(_alone) = self.offline.moving.try_lock_ok()
@@ -468,13 +510,14 @@ impl NodeCore {
             ));
             return Err(Code::Internal.why(format!("not wholly discarded: {why}")));
         }
-        let mut v = self.offline_desk_now();
+        let mut v = self.offline_desk_now(who);
         v["discarded"] = done.gone.iter().map(kept::Left::json).collect();
         Ok(v)
     }
 
-    /// The desk's state (a desk that ended by itself: failed, with its status).
-    fn offline_desk_state(&self) -> Value {
+    /// The desk's state (a desk that ended by itself: failed, with its status), as `who` is
+    /// told it.
+    fn offline_desk_state(&self, who: &DeskAsker) -> Value {
         let mut now = self.offline.now.lock_ok();
         now.settle();
         match &*now {
@@ -497,9 +540,12 @@ impl NodeCore {
                     "port": r.port,
                     "lan_port": r.lan_port,
                     "address": self.offline_desk_address(),
-                    "key": r.key,
                     "beside_live": r.beside_live,
                 });
+                // (With it the desk is worked: it opened it to every machine of the site.)
+                if who.has(r.by.as_deref()) {
+                    v["key"] = json!(r.key);
+                }
                 // (As long as the mirror goes on, or a track named never came.)
                 if let Some(m) = r.mirror.as_ref().filter(|m| !m.away).map(|m| &m.progress) {
                     let missing = !m.missing.lock_ok().is_empty();
@@ -532,10 +578,16 @@ impl NodeCore {
     }
 
     /// Stops the desk, or gives up its start or the fetch; a failure told is forgotten.
-    /// One that was starting is gone when this returns.
-    fn offline_desk_stop(&self) {
+    /// One that was starting is gone when this returns. Refused to a machine of the site
+    /// when another started it.
+    fn offline_desk_stop(&self, who: &DeskAsker) -> Result<(), Refusal> {
         let (was, turn) = {
             let mut now = self.offline.now.lock_ok();
+            if now.busy().is_some() && !who.has(now.by()) {
+                return Err(Code::NotAllowed.why(format!(
+                    "the offline desk was started by a program there or another machine: {WHOSE}"
+                )));
+            }
             // (A start asked for right after waits for this one's end.)
             let turn = self.offline.turning.try_lock_ok();
             (std::mem::take(&mut *now), turn)
@@ -564,6 +616,7 @@ impl NodeCore {
             State::Fetching(f) => f.stop.store(true, Ordering::Relaxed),
             State::None | State::Failed { .. } => {}
         }
+        Ok(())
     }
 
     /// Takes the machine's one desk for a start on the recording called `names` (its name,
@@ -603,14 +656,28 @@ impl NodeCore {
         self.log(&format!("offline desk on {recording:?}: {error}"));
     }
 
-    fn offline_desk_start(&self, v: &Value, local: bool) -> Result<Value, Refusal> {
+    fn offline_desk_start(&self, v: &Value, who: &DeskAsker) -> Result<Value, Refusal> {
         let asked = v["recording"].as_str().unwrap_or("");
-        let path = v["path"].as_str().filter(|_| local);
+        let path = match (v["path"].as_str(), who) {
+            // (Refused before it is looked at: that alone signs in to a computer it names.)
+            (Some(_), DeskAsker::Here(Asker::Other(_))) => {
+                return Err(Code::NotAllowed.why(format!(
+                    "path: a recording's folder {}",
+                    crate::cloud::OWN_ACCOUNT
+                )));
+            }
+            (p, DeskAsker::Here(Asker::Own)) => p,
+            (None, DeskAsker::Here(Asker::Other(_))) | (_, DeskAsker::Machine { .. }) => None,
+        };
         if asked.is_empty() && path.is_none() {
             return Err("recording: a recording's name or its library item's id".into());
         }
         let wanted = Wanted::of(v);
         let here = self.offline_desk_folder(asked, path);
+        // (A folder asked for by its path is this machine's: there is nothing to fetch.)
+        if let (None, Some(p)) = (&here, path) {
+            return Err(Code::NotFound.why(format!("path: no recording in {p:?}")));
+        }
         // A copy fetched before is mirrored again while the machine is in a site (the
         // recording may have grown, and its versions stored in the library go back).
         let fetched = here
@@ -618,11 +685,11 @@ impl NodeCore {
             .is_some_and(|(_, d)| d.starts_with(fetched_root(self.state_dir())));
         match here {
             Some((name, dir)) if !(fetched && self.enrollment().is_some()) => {
-                self.offline_desk_here(asked, name, dir, wanted)?;
+                self.offline_desk_here(asked, name, dir, wanted, who.machine())?;
             }
-            before => self.offline_desk_fetch(asked, wanted, before)?,
+            before => self.offline_desk_fetch(asked, wanted, before, who.machine())?,
         }
-        Ok(self.offline_desk_now())
+        Ok(self.offline_desk_now(who))
     }
 
     /// Starts the desk on the recording `name` in `dir` on this machine, on a thread of its
@@ -633,6 +700,7 @@ impl NodeCore {
         name: String,
         dir: PathBuf,
         w: Wanted,
+        by: Option<String>,
     ) -> Result<(), Refusal> {
         let me = self.me.get().cloned().ok_or_else(ending)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -643,6 +711,7 @@ impl NodeCore {
             } else {
                 asked.to_owned()
             },
+            by,
             stop: stop.clone(),
         };
         if !self.offline_desk_claim([&name, asked], State::Starting(start))? {
@@ -764,30 +833,10 @@ impl NodeCore {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         idn_common::cmd::own_group(&mut cmd);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: between fork and exec only prctl, a plain system call (safe
-            // there), on the child itself: it ends if the Node goes without stopping it
-            // (signalled when the thread that started it ends: `spawn_held`).
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                    Ok(())
-                });
-            }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
-        }
-        let (mut child, hold) =
-            spawn_held(cmd).map_err(|e| format!("{}: {e}", idn.program.display()))?;
-        // (Windows: in the Node's job, so it ends with the Node however the Node ends. A
-        // killed Node left its offline desk running, holding its ports.)
-        #[cfg(windows)]
-        idn_common::supervisor::in_job(&child);
+        // (Its own child: it ends with the Node however the Node ends. A killed Node left its
+        // offline desk running, holding its ports.)
+        let mut child = idn_common::supervisor::spawn_owned(&mut cmd)
+            .map_err(|e| format!("{}: {e}", idn.program.display()))?;
         if !wait_up(&mut child, port, &given_up)? {
             return Ok(());
         }
@@ -795,6 +844,7 @@ impl NodeCore {
             child,
             recording: name.to_owned(),
             asked: name.to_owned(),
+            by: None,
             dir: dir.to_owned(),
             port,
             lan_port,
@@ -802,13 +852,13 @@ impl NodeCore {
             beside_live,
             mirror,
             _in_use: in_use,
-            _hold: hold,
         });
         {
             let mut now = self.offline.now.lock_ok();
             match &*now {
                 State::Starting(s) if Arc::ptr_eq(&s.stop, stop) => {
                     run.asked.clone_from(&s.asked);
+                    run.by.clone_from(&s.by);
                 }
                 // (Given up as it came up: it ends here.)
                 _ => return Ok(()),
@@ -839,6 +889,7 @@ impl NodeCore {
         asked: &str,
         w: Wanted,
         before: Option<(String, PathBuf)>,
+        by: Option<String>,
     ) -> Result<(), Refusal> {
         let missing = || format!("no recording {asked:?} on this machine");
         let e = self
@@ -851,6 +902,7 @@ impl NodeCore {
         let stop = Arc::new(AtomicBool::new(false));
         let fetch = State::Fetching(Fetch {
             recording: asked.to_owned(),
+            by,
             progress: progress.clone(),
             stop: stop.clone(),
         });
@@ -910,8 +962,8 @@ impl NodeCore {
             Err(e) => return rq.error(Code::BadRequest, &format!("json: {e}")),
         };
         let r = match rq.m.attr("to").filter(|t| !t.is_empty()) {
-            None => self.offline_desk(&v, true),
-            Some(to) => self.offline_desk_on(to, &v),
+            None => self.offline_desk(&v, &DeskAsker::Here(self.asker(rq.cid))),
+            Some(to) => self.offline_desk_on(to, &v, self.asker(rq.cid)),
         };
         match r {
             Ok(v) => rq.ok().with_attr("json", &v.to_string()),
@@ -921,13 +973,15 @@ impl NodeCore {
 
     /// Machine `to`'s offline desk (a machine of the site, by name or fingerprint), asked
     /// over the site as [`offline_desk`](Self::offline_desk) is here (this machine named:
-    /// its own, asked here). Its answer's `address` is the one to reach its `lan_port` at.
-    pub fn offline_desk_on(&self, to: &str, v: &Value) -> Result<Value, Refusal> {
+    /// its own, asked here, by `asker`). Its answer's `address` is the one to reach its
+    /// `lan_port` at. `v`'s `"token"` (a site token for `node` with `control`) goes with it:
+    /// what that machine's desk needs one for ([`DeskAsker`]).
+    pub fn offline_desk_on(&self, to: &str, v: &Value, asker: Asker) -> Result<Value, Refusal> {
         // This machine by its own name or fingerprint: its own desk (the site's list of
         // machines is of the others).
         let me = self.enrollment().map(|e| e.name().to_owned());
         if to == self.fingerprint() || me.as_deref() == Some(to) {
-            return self.offline_desk(v, true);
+            return self.offline_desk(v, &DeskAsker::Here(asker));
         }
         let ch = self
             .member
@@ -958,14 +1012,19 @@ impl NodeCore {
         }
     }
 
-    /// [`KIND`] from a machine of the site (the file channel's request). Refused: the reason
+    /// [`KIND`] from the machine `from` of the site (its fingerprint; the file channel's
+    /// request). Refused: the reason
     /// as `{"error", "code"}` ([`refused_there`] reads it).
-    pub(crate) fn offline_desk_asked(&self, payload: &[u8]) -> Reply {
+    pub(crate) fn offline_desk_asked(&self, from: &str, payload: &[u8]) -> Reply {
         let v: Value = match serde_json::from_slice(payload) {
             Ok(v) => v,
             Err(e) => return said_there(format!("json: {e}")),
         };
-        match self.offline_desk(&v, false) {
+        let who = DeskAsker::Machine {
+            fingerprint: from.to_owned(),
+            control: v["token"].as_str().is_some_and(|t| self.media.is_admin(t)),
+        };
+        match self.offline_desk(&v, &who) {
             Ok(v) => Reply::Ok(v.to_string().into_bytes()),
             Err(e) => said_there(e),
         }
@@ -990,6 +1049,20 @@ fn refused_there(said: &str) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use idn_common::supervisor::spawn_owned;
+    use std::process::Command;
+
+    /// A program here, of the Node's own account.
+    const HERE: DeskAsker = DeskAsker::Here(Asker::Own);
+
+    /// The machine `f` of the site, with no token.
+    fn machine(f: &str) -> DeskAsker {
+        DeskAsker::Machine {
+            fingerprint: f.into(),
+            control: false,
+        }
+    }
 
     #[test]
     fn the_desk_is_started_on_its_own_ports_with_its_key_out_of_sight() {
@@ -1052,19 +1125,20 @@ mod tests {
     fn none_runs_until_one_is_asked_for_and_a_stop_is_always_taken() {
         let (_dir, core) = node("idn-node-offline-desk-none");
         assert_eq!(
-            core.offline_desk(&json!({}), true).unwrap()["state"],
+            core.offline_desk(&json!({}), &HERE).unwrap()["state"],
             "none"
         );
         assert_eq!(
-            core.offline_desk(&json!({"start": false}), false).unwrap()["state"],
+            core.offline_desk(&json!({"start": false}), &machine("a"))
+                .unwrap()["state"],
             "none"
         );
         // Over the site's channel: the same answer, and bad JSON said.
         assert_eq!(
-            core.offline_desk_asked(b"{}"),
+            core.offline_desk_asked("a", b"{}"),
             Reply::Ok(json!({"state": "none"}).to_string().into_bytes())
         );
-        let Reply::Error(said) = core.offline_desk_asked(b"{") else {
+        let Reply::Error(said) = core.offline_desk_asked("a", b"{") else {
             panic!("taken");
         };
         // The machine that asked reads the refusal with its code.
@@ -1078,12 +1152,12 @@ mod tests {
     fn a_recording_that_is_nowhere_is_refused_with_why() {
         let (dir, core) = node("idn-node-offline-desk-missing");
         let e = core
-            .offline_desk(&json!({"recording": "Sunday", "start": true}), true)
+            .offline_desk(&json!({"recording": "Sunday", "start": true}), &HERE)
             .unwrap_err()
             .text;
         assert!(e.contains("Sunday") && e.contains("isn't in a site"), "{e}");
         let e = core
-            .offline_desk(&json!({"start": true}), true)
+            .offline_desk(&json!({"start": true}), &HERE)
             .unwrap_err()
             .text;
         assert!(e.contains("recording"), "{e}");
@@ -1091,14 +1165,21 @@ mod tests {
         let plain = dir.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         let ask = json!({"path": plain.to_string_lossy(), "start": true});
-        assert!(core.offline_desk(&ask, true).is_err());
-        assert!(core.offline_desk(&ask, false).is_err());
+        let e = core.offline_desk(&ask, &HERE).unwrap_err().text;
+        assert!(
+            e.starts_with("path: no recording in ") && e.contains("plain"),
+            "{e}"
+        );
+        assert!(core.offline_desk(&ask, &machine("a")).is_err());
         assert_eq!(
-            core.offline_desk(&json!({}), true).unwrap()["state"],
+            core.offline_desk(&json!({}), &HERE).unwrap()["state"],
             "none"
         );
         // Another machine's asked with no site: said.
-        let e = core.offline_desk_on("BOOTH", &json!({})).unwrap_err().text;
+        let e = core
+            .offline_desk_on("BOOTH", &json!({}), Asker::Own)
+            .unwrap_err()
+            .text;
         assert!(e.contains("isn't in a site"), "{e}");
     }
 
@@ -1138,7 +1219,7 @@ mod tests {
         std::fs::create_dir_all(&at).unwrap();
         std::fs::write(at.join(recording::SESSION), b"{}").unwrap();
         mirror::Puts::new(&at);
-        let now = || core.offline_desk(&json!({}), true).unwrap();
+        let now = || core.offline_desk(&json!({}), &HERE).unwrap();
         assert!(now().get("unsent").is_none());
         std::fs::write(at.join("mix.mine.jsonl"), b"made here").unwrap();
         let v = now();
@@ -1177,7 +1258,7 @@ mod tests {
         let (_dir, core) = node("idn-node-offline-desk-discard-one");
         let (sunday, monday) = (unsent(&core, "Sunday"), unsent(&core, "Monday"));
         let v = core
-            .offline_desk(&json!({"discard": sunday.to_string_lossy()}), true)
+            .offline_desk(&json!({"discard": sunday.to_string_lossy()}), &HERE)
             .unwrap();
         assert_eq!(v["state"], "none");
         assert_eq!(
@@ -1195,7 +1276,7 @@ mod tests {
         // Gone for good, and not there to discard again.
         assert!(!core.state_dir().join("offline-desk/discarded").exists());
         assert!(
-            core.offline_desk(&json!({"discard": sunday.to_string_lossy()}), true)
+            core.offline_desk(&json!({"discard": sunday.to_string_lossy()}), &HERE)
                 .is_err()
         );
     }
@@ -1207,17 +1288,17 @@ mod tests {
         // A copy with nothing unsent isn't in the list: it stays.
         let whole = unsent(&core, "Tuesday");
         std::fs::remove_file(whole.join("mix.mine.jsonl")).unwrap();
-        // Asked by another machine of the site as by a program here.
-        let Reply::Ok(b) = core.offline_desk_asked(br#"{"discard": "all"}"#) else {
-            panic!("refused");
-        };
-        let v: Value = serde_json::from_slice(&b).unwrap();
+        let v = core
+            .offline_desk(&json!({"discard": "all"}), &HERE)
+            .unwrap();
         assert_eq!(v["discarded"].as_array().unwrap().len(), 2);
         assert!(v.get("unsent").is_none(), "{v}");
         assert!(!sunday.exists() && !monday.exists() && whole.is_dir());
         assert_eq!(discarded_events(&core), ["Monday", "Sunday"]);
         // Nothing left: said, no error.
-        let v = core.offline_desk(&json!({"discard": "all"}), true).unwrap();
+        let v = core
+            .offline_desk(&json!({"discard": "all"}), &HERE)
+            .unwrap();
         assert_eq!(v["discarded"], json!([]));
     }
 
@@ -1242,17 +1323,17 @@ mod tests {
                 .into_owned(),
         ] {
             let e = core
-                .offline_desk(&json!({"discard": f}), true)
+                .offline_desk(&json!({"discard": f}), &HERE)
                 .unwrap_err()
                 .text;
             assert!(e.contains("unsent"), "{f}: {e}");
         }
         for bad in [json!(""), json!(true), json!(null), json!([])] {
-            assert!(core.offline_desk(&json!({"discard": bad}), true).is_err());
+            assert!(core.offline_desk(&json!({"discard": bad}), &HERE).is_err());
         }
         // With a start or stop in the same request: neither is done.
         let both = json!({"discard": "all", "start": false});
-        assert!(core.offline_desk(&both, true).is_err());
+        assert!(core.offline_desk(&both, &HERE).is_err());
         assert!(sunday.is_dir() && whole.is_dir() && outside.is_dir());
         assert!(discarded_events(&core).is_empty());
     }
@@ -1265,11 +1346,12 @@ mod tests {
         // (Any process that stays stands in for the desk.)
         let mut cmd = Command::new("sleep");
         cmd.arg("60");
-        let (child, hold) = spawn_held(cmd).unwrap();
+        let child = spawn_owned(&mut cmd).unwrap();
         *core.offline.now.lock_ok() = State::Running(Box::new(Run {
             child,
             recording: "Sunday".into(),
             asked: "Sunday".into(),
+            by: None,
             dir: sunday.clone(),
             port: 1,
             lan_port: 2,
@@ -1277,20 +1359,127 @@ mod tests {
             beside_live: false,
             mirror: None,
             _in_use: core.offline.in_use.hold(&sunday),
-            _hold: hold,
         }));
         let ask = json!({"discard": sunday.to_string_lossy()});
-        let e = core.offline_desk(&ask, true).unwrap_err().text;
+        let e = core.offline_desk(&ask, &HERE).unwrap_err().text;
         assert!(e.contains("running"), "{e}");
         // The others' are discarded beside it; its own isn't among them.
-        let v = core.offline_desk(&json!({"discard": "all"}), true).unwrap();
+        let v = core
+            .offline_desk(&json!({"discard": "all"}), &HERE)
+            .unwrap();
         assert_eq!(v["state"], "running");
         assert_eq!(v["discarded"].as_array().unwrap().len(), 1);
         assert!(!monday.exists() && sunday.join("mix.mine.jsonl").is_file());
         // Stopped: it can be.
-        core.offline_desk(&json!({"start": false}), true).unwrap();
-        core.offline_desk(&ask, true).unwrap();
+        core.offline_desk(&json!({"start": false}), &HERE).unwrap();
+        core.offline_desk(&ask, &HERE).unwrap();
         assert!(!sunday.exists());
+    }
+
+    /// A machine of the site stops, and is given the password of, only the desk it started,
+    /// and discards nothing; one with an administrator's site token, or a program here, may.
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_of_the_site_has_only_the_desk_it_started() {
+        use idn_open_protocol::trust::pki::KeyFile;
+        use idn_open_protocol::trust::token::{self, Claims, Scope};
+        let (_dir, core) = node("idn-node-offline-desk-whose");
+        let key = KeyFile::generate().unwrap();
+        let site = key.fingerprint()[..16].to_owned();
+        let (public, name) = (key.public, site.clone());
+        let engine = lib::server::ADMIN_ENGINE;
+        core.media.set_admin_check(
+            idn_web::TokenCheck::builder(engine)
+                .keys(move || {
+                    Some(idn_web::SiteKeys {
+                        ca_public: public,
+                        site: name.clone(),
+                        machine: "desk".into(),
+                        options: Default::default(),
+                    })
+                })
+                .build(),
+        );
+        let token = |scope| {
+            let now = idn_common::epoch::secs();
+            let c = Claims::new(&site, "ann", "Ann", engine, "*", scope, now, 600).unwrap();
+            token::sign(&c, &key).unwrap()
+        };
+        let (reads, control) = (token(Scope::Read), token(Scope::Control));
+        let (sunday, monday) = (unsent(&core, "Sunday"), unsent(&core, "Monday"));
+        // (Any process that stays stands in for the desk.)
+        let runs = |by: Option<&str>| {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            let child = spawn_owned(&mut cmd).unwrap();
+            *core.offline.now.lock_ok() = State::Running(Box::new(Run {
+                child,
+                recording: "Sunday".into(),
+                asked: "Sunday".into(),
+                by: by.map(str::to_owned),
+                dir: sunday.clone(),
+                port: 1,
+                lan_port: 2,
+                key: "secret".into(),
+                beside_live: false,
+                mirror: None,
+                _in_use: core.offline.in_use.hold(&sunday),
+            }));
+        };
+        let ask =
+            |from: &str, v: Value| match core.offline_desk_asked(from, v.to_string().as_bytes()) {
+                Reply::Ok(b) => Ok(serde_json::from_slice::<Value>(&b).unwrap()),
+                Reply::Error(e) => Err(refused_there(&e).code),
+                _ => panic!("no answer"),
+            };
+        runs(Some("a"));
+        assert_eq!(ask("a", json!({})).unwrap()["key"], "secret");
+        for t in [json!(null), json!("x"), json!(reads)] {
+            let v = ask("b", json!({"token": t})).unwrap();
+            assert_eq!(v["state"], "running");
+            assert!(v.get("key").is_none(), "{v}");
+            for v in [
+                json!({"start": false, "token": t}),
+                json!({"discard": "all", "token": t}),
+            ] {
+                assert_eq!(ask("b", v), Err(Code::NotAllowed));
+            }
+        }
+        // (Its starter's work is no more its own to remove than another's.)
+        assert_eq!(ask("a", json!({"discard": "all"})), Err(Code::NotAllowed));
+        assert!(sunday.is_dir() && monday.is_dir());
+        assert_eq!(
+            ask("b", json!({"token": control})).unwrap()["key"],
+            "secret"
+        );
+        assert_eq!(ask("a", json!({"start": false})).unwrap()["state"], "none");
+        // One a program here started: no machine's, but an administrator's.
+        runs(None);
+        assert!(ask("a", json!({})).unwrap().get("key").is_none());
+        assert_eq!(ask("a", json!({"start": false})), Err(Code::NotAllowed));
+        assert_eq!(
+            core.offline_desk(&json!({}), &HERE).unwrap()["key"],
+            "secret"
+        );
+        let stopped = ask("b", json!({"start": false, "token": control})).unwrap();
+        assert_eq!(stopped["state"], "none");
+        let gone = ask("b", json!({"discard": "all", "token": control})).unwrap();
+        assert_eq!(gone["discarded"].as_array().unwrap().len(), 2);
+    }
+
+    /// A program of another account than the Node's names no recording by its folder.
+    #[test]
+    fn another_account_names_no_recordings_folder() {
+        let (dir, core) = node("idn-node-offline-desk-account");
+        let at = dir.join("Sunday");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join(recording::SESSION), b"{}").unwrap();
+        let ask = json!({"path": at.to_string_lossy(), "start": true});
+        let e = core
+            .offline_desk(&ask, &DeskAsker::Here(Asker::Other(None)))
+            .unwrap_err();
+        assert_eq!(e.code, Code::NotAllowed);
+        assert!(e.text.starts_with("path: "), "{e}");
     }
 
     /// A start on `recording`, as [`State::Starting`], and what gives it up.
@@ -1299,6 +1488,7 @@ mod tests {
         let s = Start {
             recording: recording.into(),
             asked: "item-1".into(),
+            by: None,
             stop: stop.clone(),
         };
         (State::Starting(s), stop)
@@ -1311,7 +1501,7 @@ mod tests {
         let (_dir, core) = node("idn-node-offline-desk-twice");
         let (first, stop) = starting("Sunday");
         assert!(core.offline_desk_claim(["Sunday", ""], first).unwrap());
-        let now = core.offline_desk(&json!({}), true).unwrap();
+        let now = core.offline_desk(&json!({}), &HERE).unwrap();
         assert_eq!(now, json!({"state": "starting", "recording": "Sunday"}));
         // By its name or by its item's id.
         for names in [["Sunday", ""], ["item-1", "item-1"]] {
@@ -1353,7 +1543,7 @@ mod tests {
         let (_dir, core) = node("idn-node-offline-desk-stop-starting");
         let (first, stop) = starting("Sunday");
         assert!(core.offline_desk_claim(["Sunday", ""], first).unwrap());
-        let v = core.offline_desk(&json!({"start": false}), true).unwrap();
+        let v = core.offline_desk(&json!({"start": false}), &HERE).unwrap();
         assert_eq!(v["state"], "none");
         assert!(stop.load(Ordering::Relaxed));
         // Given up before its process was started: none is.
@@ -1366,7 +1556,7 @@ mod tests {
         let (next, its) = starting("Monday");
         assert!(core.offline_desk_claim(["Monday", ""], next).unwrap());
         core.offline_desk_failed(&stop, "ended".into());
-        let now = || core.offline_desk(&json!({}), true).unwrap();
+        let now = || core.offline_desk(&json!({}), &HERE).unwrap();
         assert_eq!(now()["state"], "starting");
         core.offline_desk_failed(&its, "no sound card".into());
         assert_eq!(
@@ -1386,12 +1576,12 @@ mod tests {
             .port();
         let mut cmd = Command::new("sleep");
         cmd.arg("60");
-        let (mut child, _hold) = spawn_held(cmd).unwrap();
+        let mut child = spawn_owned(&mut cmd).unwrap();
         let since = Instant::now();
         let given_up = || since.elapsed() > Duration::from_millis(250);
         assert_eq!(wait_up(&mut child, port, &given_up), Ok(false));
         assert!(matches!(child.try_wait(), Ok(Some(_))));
-        let (mut child, _hold) = spawn_held(Command::new("false")).unwrap();
+        let mut child = spawn_owned(&mut Command::new("false")).unwrap();
         let e = wait_up(&mut child, port, &|| false).unwrap_err();
         assert!(e.contains("didn't start"), "{e}");
     }
@@ -1435,17 +1625,17 @@ mod tests {
         // Started from a thread that ends at once: answered at once, up soon, and it stays.
         let run = {
             let (core, ask) = (core.clone(), ask.clone());
-            std::thread::spawn(move || core.offline_desk(&ask, false).unwrap())
+            std::thread::spawn(move || core.offline_desk(&ask, &machine("a")).unwrap())
                 .join()
                 .unwrap()
         };
         assert_eq!(run["state"], "starting", "{run}");
-        let up = || core.offline_desk(&json!({}), false).unwrap();
+        let up = || core.offline_desk(&json!({}), &machine("a")).unwrap();
         idn_common::testing::wait_for("the desk", UP_WITHIN, || up()["state"] != "starting");
         let run = up();
         assert_eq!(run["state"], "running", "{run}");
         std::thread::sleep(Duration::from_secs(1));
-        let still = core.offline_desk(&json!({}), false).unwrap();
+        let still = core.offline_desk(&json!({}), &machine("a")).unwrap();
         assert_eq!(still["state"], "running", "{still}");
         assert_eq!(run["port"], idn_common::ports::OFFLINE_DESK);
         assert_eq!(run["key"].as_str().unwrap().len(), 64);
@@ -1465,14 +1655,22 @@ mod tests {
         assert!(exports_root(core.state_dir()).is_dir());
         assert!(!core.media.dir().join("Exports").exists());
         // The same again: the same run; another: refused.
-        assert_eq!(core.offline_desk(&ask, false).unwrap()["key"], run["key"]);
+        assert_eq!(
+            core.offline_desk(&ask, &machine("a")).unwrap()["key"],
+            run["key"]
+        );
         let e = core
-            .offline_desk(&json!({"recording": "Monday", "start": true}), false)
+            .offline_desk(
+                &json!({"recording": "Monday", "start": true}),
+                &machine("a"),
+            )
             .unwrap_err()
             .text;
         assert!(e.contains("already"), "{e}");
         // Stopped: gone, its port free again.
-        let s = core.offline_desk(&json!({"start": false}), false).unwrap();
+        let s = core
+            .offline_desk(&json!({"start": false}), &machine("a"))
+            .unwrap();
         assert_eq!(s["state"], "none");
         assert!(!listening(idn_common::ports::OFFLINE_DESK));
     }

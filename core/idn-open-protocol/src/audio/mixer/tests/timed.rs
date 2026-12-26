@@ -580,6 +580,19 @@ fn two_lanes_by_time_play_the_same_sample() {
     assert!(seen[0].len() > 1000 && seen[1].len() > 1000);
     assert!(worst < 1.0, "the devices were up to {worst:.2} ms apart");
 }
+/// A lane that starts while the callback has yet to come to it plays in that callback, one
+/// it has been to in the next (the first was counted a block later, and started a block
+/// early).
+#[test]
+fn a_start_counts_the_callback_under_way() {
+    let (shared, ..) = rig(10);
+    shared.fill(&mut [0f32; 128 * 2]);
+    let cb = shared.cb_mono.load(Ordering::Relaxed);
+    assert_eq!(frames_until_taken(&shared, cb), 128.0, "been to");
+    assert_eq!(frames_until_taken(&shared, cb + 1), 0.0, "still to come");
+    shared.ready.store(true, Ordering::Relaxed);
+    assert_eq!(frames_until_taken(&shared, cb + 1), 128.0, "playing");
+}
 /// By site time, as a desk plays a lane (10 ms, 2 ms blocks both sides): a tone that
 /// starts, pauses and starts again rises each time with one fade and no step (the
 /// fade-in was cut short by what the ring held at the start, then a jump to full).

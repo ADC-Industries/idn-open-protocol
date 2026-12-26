@@ -11,6 +11,13 @@ impl Enrollment {
         self.state.lock_ok().clone()
     }
 
+    /// Why the server given by name can't be reached yet: its name can't be looked up. It is
+    /// looked up again by itself, and this is `None` once it was. (An enrolled device's
+    /// state is `Enrolled` meanwhile, not connected; another's says this as its error.)
+    pub fn lookup_error(&self) -> Option<String> {
+        self.lookup_error.lock_ok().clone()
+    }
+
     /// The next state change, waiting up to `timeout` (the last 64 are kept).
     pub fn recv(&self, timeout: Duration) -> Option<TrustState> {
         let (q, cv) = &self.events;
@@ -178,14 +185,24 @@ impl Enrollment {
         self.cfg.state_dir.join(f)
     }
 
+    /// The site certificate and the site's CA from its folder, if they are there; ones that
+    /// can't be read are said ([`Self::no_certificate`]).
     pub(super) fn load_creds(&self) {
-        let (Ok(cert), Ok(ca)) = (
-            std::fs::read(self.path("device.crt")),
-            std::fs::read(self.path("ca.crt")),
-        ) else {
-            return;
+        // `None`: not there.
+        let read = |f: &str| match std::fs::read(self.path(f)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{f}: {e}")),
         };
-        let Ok(anchor) = Anchor::new(ca) else { return };
+        let (cert, ca) = match (read("device.crt"), read("ca.crt")) {
+            (Ok(Some(cert)), Ok(Some(ca))) => (cert, ca),
+            (Err(why), _) | (_, Err(why)) => return self.set_creds_unread(Some(why)),
+            _ => return self.set_creds_unread(None),
+        };
+        let anchor = match Anchor::new(ca) {
+            Ok(a) => a,
+            Err(e) => return self.set_creds_unread(Some(format!("ca.crt: {e}"))),
+        };
         if let Ok(crl) = std::fs::read(self.path("crl.der"))
             && let Ok(Some(crl)) = anchor.accept_crl(&crl)
             && anchor
@@ -200,8 +217,9 @@ impl Enrollment {
         }
         let key = match KeyFile::load_or_create(&self.path("device.key")) {
             Ok(k) => k,
-            Err(_) => return,
+            Err(e) => return self.set_creds_unread(Some(format!("device.key: {e}"))),
         };
+        self.set_creds_unread(None);
         let creds = Arc::new(DeviceCreds {
             key,
             cert_der: cert,
@@ -209,6 +227,25 @@ impl Enrollment {
         });
         self.load_lan_cert(&creds);
         *self.creds.write_ok() = Some(creds);
+    }
+
+    /// Why the certificate can't be read (`None`: it can, or there is none); logged as it
+    /// starts, not at every look.
+    fn set_creds_unread(&self, why: Option<String>) {
+        let was = std::mem::replace(&mut *self.creds_unread.lock_ok(), why.clone());
+        if let (Some(why), None) = (why, was) {
+            crate::log::log(&format!(
+                "trust: the site certificate in its folder can't be read ({why}); tried again"
+            ));
+        }
+    }
+
+    /// Why there is no certificate after [`Self::load_creds`]: none there, or not readable.
+    pub(super) fn no_certificate(&self) -> String {
+        match &*self.creds_unread.lock_ok() {
+            Some(why) => format!("the site certificate in its folder can't be read: {why}"),
+            None => "no site certificate in its folder".into(),
+        }
     }
 
     pub(super) fn forget_creds(&self) {

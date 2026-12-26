@@ -39,7 +39,15 @@ impl LibraryServer {
                 *w = Some(
                     std::thread::Builder::new()
                         .name("idn-library-previews".into())
-                        .spawn(move || previews_loop(weak, c))
+                        .spawn(move || {
+                            let stop = match weak.upgrade() {
+                                Some(s) => s.work.stop.clone(),
+                                None => return,
+                            };
+                            kept_running("preview copies", &stop, || {
+                                previews_loop(weak.clone(), c.clone());
+                            });
+                        })
                         .map_err(|e| format!("preview copies: {e}"))?,
                 );
             }
@@ -86,6 +94,10 @@ impl LibraryServer {
     /// Item `id`'s copy made here, said ready but not there: its state cleared (not told
     /// ready in the catalog) and the copies planned again now, so it is made again.
     pub(super) fn copy_gone(&self, id: &str) {
+        // (With the library's disk away no copy is there, and none is lost.)
+        if self.away() {
+            return;
+        }
         {
             let mut facts = self.known.facts.lock_ok();
             let Some((_, _, f)) = facts.get_mut(id) else {
@@ -96,7 +108,7 @@ impl LibraryServer {
             }
             f["proxy"] = Value::Null;
         }
-        self.work.facts_dirty.store(true, Ordering::Relaxed);
+        self.work.facts_changed();
         {
             let mut ix = self.index.lock_ok();
             ix.note_changed(id);
@@ -225,6 +237,7 @@ impl LibraryServer {
         }
         self.thumbs.thumbs_served.store(true, Ordering::Relaxed);
         self.thumbs.thumbs_recheck.store(true, Ordering::Relaxed);
+        self.work.changed();
         // (The programs looked for now, so the caller hears at once what is missing.)
         self.thumbs_ready()
     }
@@ -269,8 +282,8 @@ impl LibraryServer {
     /// The next item whose thumbnail is to be made here: one whose facts are for this
     /// very file and say nothing of a thumbnail yet, that wants one
     /// ([`make::wants_thumb`]); those IDN Data has looked at left out (their thumbnails
-    /// are its own).
-    pub(super) fn next_thumb(&self) -> Option<ThumbJob> {
+    /// are its own), and those in `later`, whose wait after a try isn't over.
+    pub(super) fn next_thumb(&self, later: &make::ProbeWaits) -> Option<ThumbJob> {
         let waits = self.hash_waits();
         let meta = self.meta();
         let facts = self.known.facts.lock_ok();
@@ -285,7 +298,7 @@ impl LibraryServer {
                 return None;
             }
             let kind = crate::kind_of(e.path.rsplit('/').next().unwrap_or(&e.path))?;
-            if !make::wants_thumb(kind, f) {
+            if !make::wants_thumb(kind, f) || later.waiting(&e.id, (e.size, e.mtime)) {
                 return None;
             }
             let theirs = meta.get(&e.id).is_some_and(|m| {
@@ -320,7 +333,7 @@ impl LibraryServer {
             }
             f["thumb"] = json!(made);
         }
-        self.work.facts_dirty.store(true, Ordering::Relaxed);
+        self.work.facts_changed();
         let mut ix = self.index.lock_ok();
         ix.note_changed(id);
         self.touched(&ix);
@@ -497,7 +510,7 @@ impl CopyStore for HostFacts {
             }
             f["proxy"] = make::placed(v, place);
         }
-        s.work.facts_dirty.store(true, Ordering::Relaxed);
+        s.work.facts_changed();
         // (Told on the feed and in the catalog as the facts are; written with them.)
         let mut ix = s.index.lock_ok();
         ix.note_changed(id);
@@ -518,7 +531,8 @@ pub(super) fn previews_loop(lib: Weak<LibraryServer>, copies: Arc<Copies>) {
         if s.work.stop.load(Ordering::Relaxed) {
             return;
         }
-        if !s.previews.previews_on.load(Ordering::Relaxed) {
+        // (Nor while the library's disk is away: planned again once it is back.)
+        if !s.previews.previews_on.load(Ordering::Relaxed) || s.away() {
             drop(s);
             planned = None;
             copies.clear();

@@ -1,75 +1,33 @@
 use super::*;
 use crate::engine::{ConsoleConfig, OfflineConfig};
+use crate::testkit::{self, ended, offline, read_wav, rms, sine};
 use idn_common::pcm::Pcm;
 use idn_common::testing::TempDir;
 use idn_common::wav::WavWriter;
 use idn_plugin_host::protocol::ChainAudio;
 
-fn sine(freq: f32, amp: f32, n: usize, rate: u32) -> Vec<f32> {
-    (0..n)
-        .map(|k| amp * (std::f32::consts::TAU * freq * k as f32 / rate as f32).sin())
-        .collect()
+#[test]
+fn an_export_is_counted_at_its_least() {
+    let wav = |float| Format::Wav { float };
+    assert_eq!(least_bytes(wav(false), false, 48_000, 2), 288_000);
+    assert_eq!(least_bytes(wav(true), false, 48_000, 2), 384_000);
+    assert_eq!(least_bytes(Format::Flac, false, 48_000, 2), 0);
+    // Measured first: as raw 32-bit samples meanwhile, whatever it ends as.
+    assert_eq!(least_bytes(Format::Flac, true, 48_000, 2), 384_000);
 }
 
 /// A recording of two tracks (inputs 1 and 2) with two markers, in `root`: its folder
 /// and the tracks' samples.
 fn recording(root: &Path, name: &str, rate: u32) -> (PathBuf, [Vec<f32>; 2]) {
-    let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
     let n = 3 * rate as usize;
     let tracks = [sine(440.0, 0.25, n, rate), sine(880.0, 0.1, n, rate)];
-    for (file, t) in ["01 Pastor.wav", "02 Keys.wav"].iter().zip(&tracks) {
-        let mut w = WavWriter::create(&dir.join(file), Pcm::F32, 1, rate).unwrap();
-        w.write(t).unwrap();
-        w.sync().unwrap();
-    }
-    let session = json!({"rate": rate, "started": "2026-01-01 10:00:00", "tracks": [
-        {"channel": 1, "name": "Pastor", "input": 1, "file": "01 Pastor.wav"},
-        {"channel": 2, "name": "Keys", "input": 2, "file": "02 Keys.wav"},
-    ]});
-    std::fs::write(dir.join("session.json"), session.to_string()).unwrap();
+    let dir = testkit::recording(root, name, rate, [&tracks[0], &tracks[1]]);
     let markers = json!({"rate": rate, "next_id": 3, "markers": [
         {"id": 1, "at_samples": rate, "at_s": 1.0, "name": "Song"},
         {"id": 2, "at_samples": 2 * rate, "at_s": 2.0, "name": "Talk"},
     ]});
     std::fs::write(dir.join("markers.json"), markers.to_string()).unwrap();
     (dir, tracks)
-}
-
-fn offline(root: &TempDir, recording: &Path) -> Console {
-    Console::start_offline(OfflineConfig {
-        recording: recording.to_owned(),
-        state_dir: Some(root.path().join("state")),
-        exports: Some(root.path().join("exports")),
-        mdns: Some(false),
-        ..Default::default()
-    })
-    .unwrap()
-}
-
-/// The export `id`'s end, waited for.
-fn ended(c: &Console, id: &Value) -> Value {
-    let end = Instant::now() + Duration::from_secs(60);
-    loop {
-        let s = c.render_state();
-        if s["last"]["id"] == id["id"] {
-            return s["last"].clone();
-        }
-        assert!(Instant::now() < end, "the export did not end: {s}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn read_wav(p: &Path) -> (u32, Vec<Vec<f32>>) {
-    let mut w = crate::record::WavIn::open(p).unwrap();
-    let mut out = vec![Vec::new(); usize::from(w.channels)];
-    let n = w.frames as usize;
-    assert_eq!(w.read(n, &mut out).unwrap(), n, "{}", p.display());
-    (w.rate, out)
-}
-
-fn rms(x: &[f32]) -> f32 {
-    (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
 }
 
 /// An offline desk on a recording: at the recording's rate, the recording loaded, and
@@ -82,7 +40,7 @@ fn an_offline_desk_exports_a_range() {
     let root = TempDir::new("mixer-offline");
     let rate = 44_100;
     let (dir, tracks) = recording(root.path(), "Sunday", rate);
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     assert!(c.offline());
     assert_eq!(c.shared.rate, rate);
     assert_eq!(c.state()["soundcheck"]["name"], "Sunday");
@@ -179,7 +137,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 fn an_export_to_a_loudness_target() {
     let root = TempDir::new("mixer-offline-lufs");
     let (dir, _) = recording(root.path(), "Evening", 48_000);
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     let ask = json!({"what": "main", "name": "Podcast",
         "loudness": {"lufs": -23, "true_peak": -2}, "format": {"type": "wav", "bits": 24}});
     let first = ended(&c, &c.render(&ask).unwrap());
@@ -214,7 +172,7 @@ fn a_coded_export_to_a_loudness_target() {
     }
     let root = TempDir::new("mixer-offline-lufs-coded");
     let (dir, _) = recording(root.path(), "Evening", 48_000);
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     for format in ["flac", "mp3", "opus"] {
         let ask = json!({"what": "main", "name": format, "format": format,
             "loudness": {"lufs": -16, "true_peak": -1}});
@@ -242,7 +200,7 @@ fn a_coded_export_to_a_loudness_target() {
 fn exports_refused() {
     let root = TempDir::new("mixer-offline-refused");
     let (dir, _) = recording(root.path(), "Morning", 48_000);
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     for (ask, word) in [
         (json!({"recording": "Nowhere"}), "Nowhere"),
         (json!({"recording": "../x"}), "folder name"),
@@ -300,7 +258,7 @@ fn an_offline_desk_is_given_its_endpoints() {
         outputs: vec![1, 2],
     });
     std::fs::write(dir.join("desk.json"), serde_json::to_vec(&was).unwrap()).unwrap();
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     assert_eq!(c.settings().channels.len(), 4, "as the recording's desk");
     assert!(c.settings().endpoints.is_empty());
     let id = c
@@ -331,7 +289,7 @@ fn an_offline_desk_opens_no_port_to_the_network() {
     use std::net::{SocketAddr, TcpStream, UdpSocket};
     let root = TempDir::new("offline-port");
     let (dir, _) = recording(root.path(), "Sunday", 48_000);
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     let port = c.output().port();
     let wait = Duration::from_secs(2);
     let local = SocketAddr::from(([127, 0, 0, 1], port));
@@ -355,6 +313,8 @@ fn an_offline_desk_opens_no_port_to_the_network() {
 
 /// An offline desk with a media library, its exports going to `exports`.
 fn offline_with_library(root: &TempDir, recording: &Path, exports: &Path, lib: &Path) -> Console {
+    // (A library's folder has its hidden one: an empty mount point none.)
+    std::fs::create_dir_all(lib.join(idn_library::META_DIR)).unwrap();
     Console::start_offline(OfflineConfig {
         recording: recording.to_owned(),
         state_dir: Some(root.path().join("state")),
@@ -566,7 +526,7 @@ fn a_local_export_is_never_in_the_library() {
         drop(c);
     }
     // No library: stored locally, wherever the exports folder is.
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     let last = ended(&c, &c.render(&json!({"what": "main"})).unwrap());
     assert_eq!(last["ok"], true, "{last}");
     assert_eq!(last["store"], "local");
@@ -623,7 +583,7 @@ fn every_file_of_an_export_lines_up() {
         w.write(&t).unwrap();
         w.sync().unwrap();
     }
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     c.channel(1, &json!({"denoise": true})).unwrap();
     drop(c.shared.desk.lock_ok().set_plugins(
         Some(Arc::new(Later::default())),
@@ -698,7 +658,7 @@ fn the_desk_is_not_changed_while_an_export_runs() {
     use idn_web::engine::Engine as _;
     let root = TempDir::new("mixer-offline-busy");
     let (dir, _) = recording(root.path(), "Sunday", 48_000);
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     c.snapshot_save("Before").unwrap();
     let was = c.settings();
     let running = Running::begin(&c.shared, &dir);
@@ -734,7 +694,7 @@ fn no_export_while_the_desk_records_nor_the_other_way() {
     use idn_web::engine::Engine as _;
     let root = TempDir::new("mixer-offline-records");
     let (dir, _) = recording(root.path(), "Sunday", 48_000);
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     let ask = json!({"what": "main"});
     c.record_start(Some(vec![1]), Some("Again")).unwrap();
     assert_eq!(c.render(&ask).unwrap_err(), RECORDING);
@@ -742,13 +702,20 @@ fn no_export_while_the_desk_records_nor_the_other_way() {
     let e = c.run_for(&who, "render", &ask).unwrap_err();
     assert_eq!((e.status, e.why.as_str()), ("409 Conflict", RECORDING));
     assert!(!c.shared.render.pending());
+    // (The answer says the recording's name, and its stop how it went.)
+    let how = c.run_for(&who, "record_stop", &json!({})).unwrap();
+    assert!(how["seconds"].is_number(), "{how}");
+    let again = c.run_for(&who, "record_start", &json!({"name": "Again"}));
+    assert_eq!(again.unwrap(), json!({"recording": "Again (2)"}));
     c.record_stop().unwrap();
     // One under way, as the state has it.
     c.shared.render.inner.lock_ok().running = Some(json!({"id": 0}));
     let e = c.record_start(Some(vec![1]), Some("Again")).unwrap_err();
     assert_eq!(e, NO_RECORDING);
     c.shared.render.inner.lock_ok().running = None;
-    let last = ended(&c, &c.render(&ask).unwrap());
+    let made = c.run_for(&who, "render", &ask).unwrap();
+    assert!(made["id"].is_u64(), "{made}");
+    let last = ended(&c, &made);
     assert_eq!(last["ok"], true, "{last}");
     idn_common::testing::wait_for("the export's end", Duration::from_secs(5), || {
         !c.shared.render.pending()
@@ -764,7 +731,7 @@ fn an_export_begun_is_cancelled_and_keeps_its_recording() {
     let root = TempDir::new("mixer-offline-cancel");
     let (dir, _) = recording(root.path(), "Sunday", 48_000);
     let (second, _) = recording(root.path(), "Second", 48_000);
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     // (The export waits for the change under way, taken up but not begun.)
     let turn = c.shared.editing.lock_ok();
     let ask = json!({"recording": "Second", "what": "main", "name": "Early"});
@@ -783,7 +750,10 @@ fn an_export_begun_is_cancelled_and_keeps_its_recording() {
     assert!(e.contains("\"Late\"") && e.contains("waits"), "{e}");
     c.render_cancel(waiting["id"].as_u64()).unwrap();
     assert!(c.shared.render.not_wanted(&dir).is_ok());
+    // (Given up, and said so for as long as it hasn't ended.)
+    assert_eq!(c.render_state()["running"]["cancelling"], false);
     c.render_cancel(None).unwrap();
+    assert_eq!(c.render_state()["running"]["cancelling"], true);
     drop(turn);
     let last = ended(&c, &id);
     assert_eq!(last["cancelled"], true, "{last}");
@@ -803,7 +773,7 @@ fn an_export_cut_short_by_a_crash_is_told() {
     let kept = root.path().join("state").join(KEPT);
     let read = || serde_json::from_slice::<Value>(&std::fs::read(&kept).ok()?).ok();
     {
-        let c = offline(&root, &dir);
+        let c = offline(root.path(), &dir, None);
         assert!(!kept.exists());
         // (The export waits for the change under way.)
         let turn = c.shared.editing.lock_ok();
@@ -823,7 +793,7 @@ fn an_export_cut_short_by_a_crash_is_told() {
     running["folder"] = json!(half.to_string_lossy());
     let left = json!({"running": running, "queued": [job(5)]});
     std::fs::write(&kept, left.to_string()).unwrap();
-    let c = offline(&root, &dir);
+    let c = offline(root.path(), &dir, None);
     let last = c.render_state()["last"].clone();
     assert_eq!(
         (&last["id"], &last["ok"], &last["interrupted"]),
@@ -851,4 +821,93 @@ fn an_export_cut_short_by_a_crash_is_told() {
     assert_eq!(told, [(4, LEFT.to_owned()), (5, LEFT_WAITING.to_owned())]);
     assert!(!kept.exists(), "told once");
     assert_eq!(c.render(&json!({"what": "main"})).unwrap()["id"], 6);
+}
+
+/// A stand-in for the plugin host that leaves something out: a chain of one block, or its
+/// whole answer; or answers one block late.
+struct Fails {
+    host: Later,
+    at: u64,
+    how: Fail,
+    /// When that block was first asked for.
+    asked: Mutex<Option<Instant>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fail {
+    /// Chain 1 left out of the block.
+    Chain,
+    /// No answer to the block.
+    Block,
+    /// The answer comes this much later.
+    Late(Duration),
+}
+
+impl crate::desk::Inserts for Fails {
+    fn submit(&self, seq: u64, chains: &[ChainAudio]) {
+        self.host.submit(seq, chains);
+    }
+
+    fn take(&self, seq: u64, wait: Duration) -> Option<Vec<ChainAudio>> {
+        if self.at != seq {
+            return self.host.take(seq, wait);
+        }
+        match self.how {
+            Fail::Chain => {
+                let mut all = self.host.take(seq, wait)?;
+                all.retain(|c| c.chain != crate::desk::channel_chain(1));
+                Some(all)
+            }
+            Fail::Block => None,
+            Fail::Late(by) => {
+                let since = *self.asked.lock_ok().get_or_insert_with(Instant::now);
+                let left = by.saturating_sub(since.elapsed());
+                std::thread::sleep(left.min(wait));
+                (left <= wait).then(|| self.host.take(seq, wait)).flatten()
+            }
+        }
+    }
+}
+
+/// An export with a stretch without its plugins is never told as done: a chain or a whole
+/// block the plugin host doesn't answer ends it as failed, with the reason, its folder
+/// gone; one it is only late with is waited for.
+#[test]
+fn an_export_without_its_plugins_fails() {
+    let root = TempDir::new("mixer-offline-plugins-out");
+    let (dir, _) = recording(root.path(), "Sunday", 48_000);
+    let c = offline(root.path(), &dir, None);
+    let chains = std::collections::BTreeMap::from([(crate::desk::channel_chain(1), LATER)]);
+    let export = |how: Fail| {
+        // (Some blocks into the pass: the first is the live desk's last.)
+        let mut d = c.shared.desk.lock_ok();
+        let at = d.next_block() + 200;
+        let host = Fails {
+            host: Later::default(),
+            at,
+            how,
+            asked: Mutex::default(),
+        };
+        let old = d.set_plugins(Some(Arc::new(host)), chains.clone());
+        // (The clock doesn't run on to that block before the pass has the desk.)
+        c.shared.render.hold.store(true, Ordering::Release);
+        drop(d);
+        drop(old);
+        ended(&c, &c.render(&json!({"what": "main"})).unwrap())
+    };
+    let last = export(Fail::Chain);
+    let why = last["error"].as_str().unwrap_or_default();
+    assert_eq!(last["ok"], false, "{last}");
+    assert!(
+        why.starts_with("channel 2: a plugin didn't answer"),
+        "{why}"
+    );
+    let last = export(Fail::Block);
+    let why = last["error"].as_str().unwrap_or_default();
+    assert_eq!(last["ok"], false, "{last}");
+    assert!(why.contains("didn't answer"), "{why}");
+    let left = std::fs::read_dir(c.exports_dir()).map_or(0, |d| d.count());
+    assert_eq!(left, 0, "nothing of a failed export is left");
+    let last = export(Fail::Late(Duration::from_millis(300)));
+    assert_eq!(last["ok"], true, "{last}");
 }

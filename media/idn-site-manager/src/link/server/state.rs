@@ -87,6 +87,8 @@ pub(super) struct Shared {
     /// Machines' requests waiting for the application's answer, by item id (hex): one
     /// machine's at a time per id.
     pub(super) answers: Mutex<HashMap<String, Waiting>>,
+    /// What each machine takes of what is limited by machine.
+    pub(super) limits: machine_limits::State,
     /// Kept inbox items were delivered up to here; a new subscriber has them sent again
     /// to persistent sessions only.
     pub(super) rescan: tokio::sync::Notify,
@@ -119,6 +121,10 @@ pub(super) struct Shared {
     /// Machine links open now per remote address, and their limit
     /// ([`LinkLimits::per_address`]).
     pub(super) per_address: per_address::PerAddress,
+    /// The joins under way: their machines have shown no token yet.
+    pub(super) joins: idn_web::shares::Shares,
+    /// The WebSockets upgraded whose TLS inside isn't done yet.
+    pub(super) upgraded: idn_web::shares::Shares,
     /// The sidecar's state (idn-site-manager-sidecar.md); idle when it isn't one.
     pub(super) sidecar: sidecar::State,
     /// The store registered for the state folder (`crate::files`), when this Site Manager
@@ -126,10 +132,12 @@ pub(super) struct Shared {
     /// at once. Let go when it stops, or when a start fails (and with it, at the latest).
     pub(super) store_kept: Mutex<Option<crate::files::StoreKept>>,
     /// IDN Voice (§SM.12), when this Site Manager runs it (a sidecar's): held while it
-    /// runs.
-    pub(super) voice: Mutex<Option<crate::voice::Running>>,
+    /// runs or is tried again.
+    pub(super) voice: Mutex<Option<crate::voice::Kept>>,
     /// Where the Site Manager's Voice is (its own, or the host's), for `GET /api/voice`.
     pub(super) voice_found: Mutex<Option<crate::voice::Found>>,
+    /// Why the Voice asked for doesn't run.
+    pub(super) voice_off: Mutex<Option<crate::voice::Off>>,
     /// The tasks that run for its life (the QUIC accept loop, the hourly prune, the
     /// broker's hooks…), ended by `shutdown`.
     pub(super) tasks: Mutex<Vec<tokio::task::AbortHandle>>,
@@ -320,7 +328,8 @@ pub(super) const SETTINGS_ROW: &str = "settings.json";
 /// The saved settings, from the site's store `store`; the defaults when there are none.
 /// The file a Site Manager from before kept in the volume `dir` is moved in first. Its
 /// old rule kept: a damaged file (or row) is set aside (`settings.json.bad-…`) and
-/// logged, not read as none and then saved over. Read once, at the start: from then on
+/// logged, not read as none and then saved over; one that can't be read now is an error, and
+/// stays. Read once, at the start: from then on
 /// the Site Manager's copy ([`SiteManager::saved_settings`]).
 pub(super) fn load_settings(
     store: &Store,

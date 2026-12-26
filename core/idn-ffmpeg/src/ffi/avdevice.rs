@@ -443,13 +443,15 @@ impl Frame {
 }
 
 /// Audio of any format, rate and layout to float at a chosen rate and channel count
-/// (swresample): interleaved ([`Resampler::interleaved`], a media file's sound), or planar
-/// stereo at 48 kHz ([`Resampler::run`], the player and ingest). A mono source goes whole
-/// into each channel (FFmpeg's own rule puts it 3 dB down into left and right).
+/// (swresample): interleaved ([`Resampler::interleaved`], a media file's sound), planar
+/// stereo at 48 kHz ([`Resampler::run`], the player and ingest), or the source's own
+/// channels, planar ([`Resampler::own_channels`], ingest). A mono source goes whole into
+/// each channel (FFmpeg's own rule puts it 3 dB down into left and right).
 pub struct Resampler {
     ctx: *mut ff::SwrContext,
-    /// The input's format, rate and channel count; the output's rate and channel count.
-    key: (c_int, c_int, c_int, u32, usize),
+    /// The input's format, rate and channel count; the output's rate and channel count
+    /// (`None`: the input's own channels).
+    key: (c_int, c_int, c_int, u32, Option<usize>),
 }
 
 // SAFETY: the context is its own, used through &mut access only.
@@ -470,6 +472,21 @@ impl Resampler {
         Ok([l, r])
     }
 
+    /// `f` resampled to float at `rate`, its channels as they are: their count and order
+    /// kept, nothing mixed. (A layout of the same count that FFmpeg takes as the usual one
+    /// may differ: three channels with a centre would be mixed into two and a bass.)
+    pub fn own_channels(
+        this: &mut Option<Resampler>,
+        f: FrameRef,
+        rate: u32,
+    ) -> io::Result<Vec<Vec<f32>>> {
+        let n = f.channels();
+        let all = Resampler::convert(this, f, 0, rate, None)?;
+        Ok((0..n)
+            .map(|c| all.iter().skip(c).step_by(n).copied().collect())
+            .collect())
+    }
+
     /// `f` resampled to interleaved float at `rate` and `channels`, less its first `skip`
     /// samples; `None`: the samples the resampler still holds (at the end).
     pub fn interleaved(
@@ -481,6 +498,19 @@ impl Resampler {
         let Some((f, skip)) = f else {
             return Ok(this.as_ref().map(|r| r.flush(channels)).unwrap_or_default());
         };
+        Resampler::convert(this, f, skip, rate, Some(channels))
+    }
+
+    /// `f` less its first `skip` samples, as interleaved float at `rate`: `asked` channels
+    /// in FFmpeg's usual layout for as many, or (`None`) its own, in its own layout.
+    fn convert(
+        this: &mut Option<Resampler>,
+        f: FrameRef,
+        skip: usize,
+        rate: u32,
+        asked: Option<usize>,
+    ) -> io::Result<Vec<f32>> {
+        let channels = asked.unwrap_or_else(|| f.channels());
         // SAFETY: `f` is a live audio frame; the context is ours; swr writes at most `max`
         // frames of `channels` interleaved floats into `out`.
         unsafe {
@@ -490,7 +520,7 @@ impl Resampler {
                 fr.sample_rate,
                 fr.ch_layout.nb_channels,
                 rate,
-                channels,
+                asked,
             );
             if this.as_ref().is_none_or(|r| r.key != key) {
                 // (The old context freed first, as a new one replaces it.)
@@ -498,10 +528,16 @@ impl Resampler {
                 let mut ctx = ptr::null_mut();
                 let mut out_layout: ff::AVChannelLayout = std::mem::zeroed();
                 ff::av_channel_layout_default(&mut out_layout, channels as c_int);
+                // (Copied by swresample; `out_layout` holds nothing to free.)
+                let out: *const ff::AVChannelLayout = if asked.is_some() {
+                    &out_layout
+                } else {
+                    &fr.ch_layout
+                };
                 check(
                     ff::swr_alloc_set_opts2(
                         &mut ctx,
-                        &out_layout,
+                        out,
                         ff::AVSampleFormat::AV_SAMPLE_FMT_FLT,
                         rate as c_int,
                         &fr.ch_layout,

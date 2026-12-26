@@ -392,10 +392,204 @@ fn a_held_ring_never_holds_the_callback_up() {
     go.send(()).unwrap();
     t.join().unwrap();
     let (out, _) = block(&shared);
-    assert_eq!(&out[..20], &[0.0; 20], "the silence");
+    // (What played last, 547, ramps down over 1 ms into the silence and what follows it.)
+    let ramp = |f: usize| 547.0 * (1.0 - (f + 1) as f32 / 48.0);
+    for f in 0..10 {
+        let want = [ramp(f), -ramp(f)];
+        assert_eq!(&out[f * 2..f * 2 + 2], &want, "the silence");
+    }
     assert_eq!(
         (out[20], out[out.len() - 2]),
-        (548.0, 601.0),
+        (548.0 + ramp(10), 601.0),
         "then on, nothing twice"
     );
+}
+
+/// The ring held for longer than the copy lasts: the callback still returns at once, silent
+/// and counted, and once the ring is free the sound goes on where it was, nothing lost and
+/// nothing twice. So too for a lane's first block, and a block larger than the copy.
+#[test]
+fn a_ring_held_past_the_copy_is_silence_not_a_wait() {
+    let (shared, _inner, _cfg, _stats) = rig(10);
+    let shared = Arc::new(shared);
+    {
+        let mut r = shared.ring.lock_ok();
+        r.add_cols(&[0, 1]);
+        // Frame i: (i + 1, -(i + 1)), never silent.
+        r.extend((1..=1000).flat_map(|i| [i as f32, -(i as f32)]));
+    }
+    shared.ready.store(true, Ordering::Relaxed);
+    let block = |frames: usize| {
+        let mut out = vec![0f32; frames * 2];
+        let t = Instant::now();
+        shared.fill(&mut out);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(50), "waited: {took:?}");
+        out
+    };
+    let left = |from: usize, n: usize| -> Vec<f32> {
+        (from..from + n)
+            .flat_map(|i| [i as f32, -(i as f32)])
+            .collect()
+    };
+    let silent = || shared.held_silent.load(Ordering::Relaxed);
+    let hold = || {
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (go, let_go) = std::sync::mpsc::channel::<()>();
+        let s = shared.clone();
+        let t = std::thread::spawn(move || {
+            let _r = s.ring.lock_ok();
+            held.send(()).unwrap();
+            let _ = let_go.recv();
+        });
+        is_held.recv().unwrap();
+        move || {
+            go.send(()).unwrap();
+            t.join().unwrap();
+        }
+    };
+    // Its first block, with no copy yet.
+    let free = hold();
+    assert_eq!(block(64), vec![0.0; 128]);
+    assert_eq!(silent(), 1);
+    free();
+    assert_eq!(block(64), left(1, 64), "from its first frame, as it is");
+    // Two blocks from the copy, then silence: what played last ramped down first.
+    let free = hold();
+    assert_eq!(block(64), left(65, 64));
+    assert_eq!(block(64), left(129, 64));
+    assert_eq!(silent(), 1, "the copy covered them");
+    let out = block(64);
+    assert!((out[0] - 192.0).abs() < 5.0, "no step: {}", out[0]);
+    assert!(out[48 * 2..].iter().all(|&v| v == 0.0));
+    assert_eq!(block(64), vec![0.0; 128]);
+    assert_eq!(silent(), 3);
+    free();
+    // On from the next frame, faded in, then as it is.
+    let out = block(64);
+    assert!(out[0].abs() < 5.0, "no step: {}", out[0]);
+    assert_eq!(out[63 * 2..], left(256, 1)[..]);
+    assert_eq!(block(64), left(257, 64));
+    // A block larger than the copy (128 frames): what there is, faded out, then silence.
+    let free = hold();
+    let out = block(200);
+    assert_eq!(out[..32 * 2], left(321, 32)[..]);
+    assert!(out[128 * 2..].iter().all(|&v| v == 0.0));
+    assert_eq!(silent(), 4);
+    free();
+    let out = block(64);
+    assert_eq!(out[63 * 2..], left(512, 1)[..]);
+    assert_eq!(block(64), left(513, 64));
+    assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
+}
+
+/// A lane dropped just after a callback played its copy (the ring was held) fades out from
+/// what comes after that block, without a step (the fade began in the block already
+/// heard: the sound went on from the middle of it).
+#[test]
+fn a_lane_dropped_after_a_held_ring_fades_whole() {
+    let mixer = Mixer::new(48000, 2, "test");
+    let lane = mixer.lane(&LaneConfig {
+        latency_ms: 40,
+        ..Default::default()
+    });
+    let mut heard = Vec::new();
+    let mut fill = || {
+        let mut buf = [0f32; 128 * 2];
+        mixer.fill(&mut buf);
+        heard.extend(buf.iter().step_by(2).copied());
+        buf[127 * 2]
+    };
+    let mut last = 0.0;
+    for _ in 0..30 {
+        lane.push_all(48000, &[vec![0.5f32; 384], vec![0.5; 384]]);
+        for _ in 0..3 {
+            last = fill();
+        }
+    }
+    assert!((last - 0.5).abs() < 0.01, "it plays: {last}");
+    {
+        let _held = lane.shared.ring.lock_ok();
+        assert!((fill() - 0.5).abs() < 0.01, "from the copy");
+    }
+    drop(lane);
+    for _ in 0..8 {
+        last = fill();
+    }
+    assert_eq!(last, 0.0, "it ended");
+    let from = heard.iter().position(|&v| v > 0.49).unwrap();
+    let step = heard[from..]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0f32, f32::max);
+    assert!(step < 0.02, "a step of {step}");
+}
+
+/// A playing lane as [`a_lane_dropped_after_a_held_ring_fades_whole`] makes it: steady
+/// sound at 0.5, what the device heard so far.
+fn steady() -> (Arc<Mixer>, Lane, Vec<f32>) {
+    let mixer = Mixer::new(48000, 2, "test");
+    let lane = mixer.lane(&LaneConfig {
+        latency_ms: 40,
+        ..Default::default()
+    });
+    let mut heard = Vec::new();
+    for _ in 0..30 {
+        lane.push_all(48000, &[vec![0.5f32; 384], vec![0.5; 384]]);
+        for _ in 0..3 {
+            let mut buf = [0f32; 128 * 2];
+            mixer.fill(&mut buf);
+            heard.extend(buf.iter().step_by(2).copied());
+        }
+    }
+    assert!((heard.last().unwrap() - 0.5).abs() < 0.01, "it plays");
+    (mixer, lane, heard)
+}
+
+/// The largest step between two samples from where the sound first played.
+fn largest_step(heard: &[f32]) -> f32 {
+    let from = heard.iter().position(|&v| v > 0.49).unwrap();
+    heard[from..]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0f32, f32::max)
+}
+
+/// Silence put in front of a playing lane (its latency raised, a clock's step): what
+/// played last ramps down into it. (It stopped dead, then the silence, then a fade in.)
+#[test]
+fn sound_ramps_down_into_silence_put_in_front() {
+    let (mixer, lane, mut heard) = steady();
+    {
+        let mut ring = lane.shared.ring.lock_ok();
+        let w = ring.width();
+        for _ in 0..960 * w {
+            ring.push_front(0.0);
+        }
+        ring.padded += 960;
+    }
+    let mut buf = [0f32; 128 * 2];
+    mixer.fill(&mut buf);
+    heard.extend(buf.iter().step_by(2).copied());
+    assert_eq!(buf[127 * 2], 0.0, "the silence plays");
+    let step = largest_step(&heard);
+    assert!(step < 0.02, "a step of {step}");
+}
+
+/// A lane dropped while playing with nothing left in its ring (a busy machine) ramps
+/// down in the next block, then is let go. (Taken away at once, it stopped dead.)
+#[test]
+fn a_lane_dropped_with_nothing_left_ramps_down() {
+    let (mixer, lane, mut heard) = steady();
+    lane.shared.ring.lock_ok().clear();
+    drop(lane);
+    for _ in 0..3 {
+        let mut buf = [0f32; 128 * 2];
+        mixer.fill(&mut buf);
+        heard.extend(buf.iter().step_by(2).copied());
+    }
+    assert_eq!(*heard.last().unwrap(), 0.0, "it ended");
+    let step = largest_step(&heard);
+    assert!(step < 0.02, "a step of {step}");
+    assert!(mixer.lanes.lock_ok().is_empty(), "let go");
 }

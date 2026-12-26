@@ -1,11 +1,57 @@
 //! Uploads, offers and fetches over the link, and serving files to machines.
 
 use super::*;
+use crate::link::server::machine_limits::{Limit, OFFERS_ALL, OFFERS_EACH};
 
 impl SiteManager {
     /// The files kept (uploads and machines' files), oldest first.
     pub fn files(&self) -> Vec<FileInfo> {
         self.0.files.folder.list()
+    }
+
+    /// The files machines offered that aren't here whole yet: their room is promised.
+    pub fn files_waiting(&self) -> Vec<FileInfo> {
+        let mut all: Vec<FileInfo> = self
+            .0
+            .files
+            .pending_all()
+            .into_iter()
+            .map(|p| FileInfo {
+                id: p.offer.id,
+                name: lf::clean_name(&p.offer.name),
+                size: p.offer.size,
+                sha256: p.offer.sha256,
+                from: Some(p.fp),
+                time_ms: p.time_ms,
+            })
+            .collect();
+        all.sort_by(|a, b| (a.time_ms, &a.id).cmp(&(b.time_ms, &b.id)));
+        all
+    }
+
+    /// The offers of the machines `fps` (revoked) dropped, with what came of them: their room
+    /// is free again. (The machines aren't told: nothing goes down to them any more.)
+    pub(in crate::link::server) fn drop_offers_of(&self, fps: &[String]) {
+        let st = &self.0.files;
+        let gone: HashSet<&str> = fps.iter().map(String::as_str).collect();
+        let _ups = st.uploads.lock_ok();
+        for p in st.pending_all() {
+            if !gone.contains(p.fp.as_str()) || !lf::valid_id(&p.offer.id) {
+                continue;
+            }
+            let id = &p.offer.id;
+            // (The offer first: a fetch under way finds it gone and keeps nothing.)
+            if let Err(e) = std::fs::remove_file(st.offer_path(id))
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                self.log(&format!("files: {id}: a revoked machine's offer: {e}"));
+            }
+            let parts = [st.folder.part(id), st.folder.version_part(id)];
+            for part in parts.into_iter().flatten() {
+                let _ = std::fs::remove_file(part);
+            }
+            st.index.touched(id);
+        }
     }
 
     /// A file kept, and where it is.
@@ -96,6 +142,7 @@ impl SiteManager {
         let _ = std::fs::remove_file(st.to_path(id));
         let was = st.folder.remove(id);
         st.index.touched(id);
+        st.held_changed();
         let was = was?;
         // A machine's offer dropped before it was fetched: its copy may go too.
         if pending && let Some(p) = offer {
@@ -149,8 +196,9 @@ impl SiteManager {
     }
 
     /// A machine's offer in a batch (`OP_FILE` of type `idn.file`): kept, acknowledged,
-    /// and fetched in the background. The item's status: refused for good when it can't
-    /// be taken here (too large, the store full, an id that isn't the machine's).
+    /// and fetched in the background. The item's status: refused for good when it can never
+    /// be taken here (too large, an id that isn't the machine's); [`wire::ST_LATER`] while
+    /// there is no room for it, which the machine offers again.
     pub(in crate::link::server) async fn file_offered(&self, fp: &str, it: &Item) -> u8 {
         // Off the runtime: the checks walk the store's folder and the offer is synced.
         let (me, fp2, it2) = (self.clone(), fp.to_owned(), it.clone());
@@ -167,9 +215,11 @@ impl SiteManager {
     /// item's status, and whether the offer was kept now (its fetch to start).
     pub(super) fn keep_offer(&self, fp: &str, it: &Item) -> (u8, bool) {
         let st = &self.0.files;
-        let Ok(o) = serde_json::from_slice::<Offer>(&it.payload) else {
+        let Ok(mut o) = serde_json::from_slice::<Offer>(&it.payload) else {
             return (wire::ST_REFUSED, false);
         };
+        // (As it is kept once here: the offer's own record is no larger than its name.)
+        o.name = lf::clean_name(&o.name);
         if !lf::valid_id(&o.id) || !lf::valid_sha256(&o.sha256) {
             return (wire::ST_REFUSED, false);
         }
@@ -196,41 +246,82 @@ impl SiteManager {
             };
             return (status, false);
         }
-        // Its room reserved until the offer is kept (from then on it counts as promised).
-        let hold = (o.size <= st.max).then(|| st.budget.hold(o.size)).flatten();
-        if hold.is_none() {
+        // Never here: too large. (Said to be so, whatever room there is.)
+        if o.size > st.max {
             self.log(&format!(
-                "site manager: {m}'s file {} ({} bytes) refused: {}",
-                o.name,
-                o.size,
-                if o.size > st.max {
-                    "over IDN_FILE_MAX_GB"
-                } else {
-                    "the file store is full (IDN_FILES_MAX_GB)"
-                }
+                "site manager: {m}'s file {} ({} bytes) refused: over IDN_FILE_MAX_GB",
+                o.name, o.size
             ));
             return (wire::ST_REFUSED, false);
         }
+        // One machine's files and promises: so many, and so much of the store, so that
+        // others' still find room. (One machine promised the whole store away and sent
+        // nothing.) Past them, and with the store full, not now: the machine keeps the file.
+        let all = st.pending_all();
+        let count = all.iter().filter(|p| p.fp == fp).count();
+        let awake = all.iter().filter(|p| !p.asleep).count();
+        let why = if count >= OFFERS_EACH || awake >= OFFERS_ALL {
+            Some("too many files offered are waiting already")
+        } else if st.over_share(fp, o.size, &all) {
+            Some("over the machine's share of the file store (IDN_FILES_MACHINE_SHARE)")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            drop(ups);
+            self.limit_hit(fp, Limit::Files);
+            self.say_no_room(&m, &o, why);
+            return (wire::ST_LATER, false);
+        }
+        // Its room reserved until the offer is kept (from then on it counts as promised).
+        let Some(hold) = st.budget.hold(o.size) else {
+            self.say_no_room(&m, &o, "the file store is full (IDN_FILES_MAX_GB)");
+            return (wire::ST_LATER, false);
+        };
         let p = Pending {
             fp: fp.to_owned(),
             item: it.id_hex(),
             time_ms: it.time_ms,
             offer: o,
+            asleep: false,
         };
-        let saved = std::fs::create_dir_all(st.folder.dir()).and_then(|_| {
-            idn_common::fsutil::write_atomic(
-                &st.offer_path(&p.offer.id),
-                &serde_json::to_vec(&p).unwrap_or_default(),
-            )
-        });
         // (Counted as promised from the next ask on, before its room is let go.)
-        st.index.touched(&p.offer.id);
+        let saved = st.keep_pending(&p);
         drop(hold);
         drop(ups);
         if saved.is_err() {
             return (wire::ST_ERROR, false);
         }
         (wire::ST_OK, true)
+    }
+
+    /// A machine's file there is no room for now, in the log: at most once a minute.
+    fn say_no_room(&self, machine: &str, o: &Offer, why: &str) {
+        static SAID: Mutex<idn_open_protocol::log::Throttle> = Mutex::new(
+            idn_open_protocol::log::Throttle::new(Duration::from_secs(60)),
+        );
+        SAID.lock_ok().log(
+            &named_line(
+                self.0.cfg.log_name.as_deref(),
+                &format!(
+                    "site manager: {machine}'s file {} ({} bytes) not taken now: {why}; tried again later",
+                    o.name, o.size
+                ),
+            ),
+            "files not taken now",
+        );
+    }
+
+    /// The room kept for the files of machines long away let go ([`PROMISE_KEPT`]). Blocking.
+    pub(in crate::link::server) fn files_let_sleep(&self) {
+        let online: HashSet<String> = self.0.online.lock_ok().keys().cloned().collect();
+        let n = (self.0.files).let_sleep(SystemTime::now(), |fp| online.contains(fp));
+        if n > 0 {
+            self.log(&format!(
+                "site manager: {n} file(s) offered by machines away for {} days: no room is kept for them until their machines are back",
+                PROMISE_KEPT.as_secs() / 86_400
+            ));
+        }
     }
 
     /// Fetches machine `fp`'s offers again while `link` lasts (they also start when an
@@ -249,7 +340,7 @@ impl SiteManager {
     /// Starts fetching each of machine `fp`'s offers not being fetched now.
     pub(super) fn start_fetches(&self, fp: &str) {
         let st = &self.0.files;
-        for p in st.all_pending().into_iter().filter(|p| p.fp == fp) {
+        for p in st.pending_from(fp) {
             if !st.fetching.lock_ok().insert(p.offer.id.clone()) {
                 continue;
             }
@@ -343,6 +434,16 @@ impl SiteManager {
                 if !st.offer_path(id).exists() {
                     return Ok(None);
                 }
+                // (One asleep: once there is room for it again.)
+                if p.asleep {
+                    let (me, id2) = (self.clone(), id.clone());
+                    let woken = tokio::task::spawn_blocking(move || me.0.files.wake(&id2)).await;
+                    if !woken.map_err(io::Error::other)?? {
+                        let m = self.machine(&p.fp).map(|m| m.name).unwrap_or_default();
+                        self.say_no_room(&m, &p.offer, "its room was let go meanwhile");
+                        return Ok(None);
+                    }
+                }
                 let part = st
                     .folder
                     .part(id)
@@ -399,6 +500,7 @@ impl SiteManager {
                 // the next fetch resumes at the end.
                 let kept = tokio::task::spawn_blocking(move || lf::keep(&f, &part2, &info2)).await;
                 st.index.touched(id);
+                st.held_changed();
                 kept.map_err(io::Error::other)??;
                 ack.taken().await;
                 info

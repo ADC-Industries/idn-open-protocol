@@ -18,7 +18,7 @@ impl Session {
 
     /// Every 2 s: a send that blocked (the link can't carry the rate) or loss over 20 %
     /// brings the video down 25 %; 10 s without either, up 10 % towards the target
-    /// (X.12.4). Loss alone below that is left to QUIC's resends: with 5 % random loss
+    /// (§N.14.2). Loss alone below that is left to QUIC's resends: with 5 % random loss
     /// each way (QUIC counting 8–11 %, lost acknowledgements included) the pictures
     /// still came at 29.8 a second, and lowering the rate for it only made them worse.
     pub(super) fn adapt(&self) {
@@ -60,7 +60,10 @@ impl Session {
         let mut s = LinkStatus {
             peer: format!("{} ({})", self.conn.peer_name, self.conn.peer),
             connected: self.conn.closed().is_none(),
-            note: "connected".into(),
+            note: match &*self.no_browser.lock_ok() {
+                Some(why) => format!("connected; {why}"),
+                None => "connected".into(),
+            },
             rtt_ms: self.conn.rtt().as_secs_f64() * 1000.0,
             out_mbps: r.3,
             in_mbps: r.4,
@@ -76,11 +79,22 @@ impl Session {
             video_pct: self.scale.load(Ordering::Relaxed),
             refused: self.refusals.lock_ok().at(Instant::now()),
             video_errors: self.video_errors.load(Ordering::Relaxed),
+            messages_dropped: self.messages_dropped.load(Ordering::Relaxed),
         };
         s.sending.sort();
         s.offered.sort();
         s.receiving.sort();
         s
+    }
+
+    /// Whether nothing crosses the link and nobody here receives a far source.
+    pub(super) fn idle(&self) -> bool {
+        self.subs.lock_ok().is_empty()
+            && self
+                .offers
+                .lock_ok()
+                .values()
+                .all(|o| o.output.receivers() == 0)
     }
 
     /// Bits a second reserved by the sources being sent.

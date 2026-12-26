@@ -30,6 +30,26 @@ fn the_panels_clock_numbers_are_0_to_255() {
     }
 }
 
+/// The clocks it may follow: a list of identities, however each is written; empty or null
+/// lets it follow any again; one that can't be read is refused, not taken as any.
+#[test]
+fn the_clocks_leaders_are_identities() {
+    let ids = "00-1d-c1-ff-fe-12-34-56, 1d4e000000000001";
+    let want = Some(vec![
+        [0, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56],
+        [0x1d, 0x4e, 0, 0, 0, 0, 0, 1],
+    ]);
+    let panel = |x: Value| change_from_panel(&json!({"clock": {"leader": x}}), false);
+    assert_eq!(panel(json!(ids)).unwrap().clock_leader, want);
+    assert_eq!(panel(json!("")).unwrap().clock_leader, Some(vec![]));
+    assert_eq!(panel(json!(null)).unwrap().clock_leader, Some(vec![]));
+    assert!(panel(json!("1d4e")).is_err());
+    assert!(panel(json!(5)).is_err());
+    let m = |v: &str| Element::new("set").with_attr("clock_leader", v);
+    assert_eq!(change_from_request(&m(ids)).clock_leader, want);
+    assert_eq!(change_from_message(&m("")).clock_leader, Some(vec![]));
+}
+
 /// A setting as pinned: (attribute, command-line names, JSON, TOML, gate).
 type Row<'a> = (
     &'a str,
@@ -176,6 +196,13 @@ fn every_setting_keeps_its_names_and_gate() {
             "anyone",
         ),
         (
+            "clock_leader",
+            &["clock-leader"],
+            Some("clock/leader"),
+            Some("clock.leader"),
+            "anyone",
+        ),
+        (
             "audio_rate",
             &["audio-rate"],
             Some("audio_rate"),
@@ -272,6 +299,8 @@ fn every_setting_keeps_its_names_and_gate() {
                 "netaudio-interface",
                 "netaudio-desk",
                 "netaudio-read-only",
+                "netaudio-locked",
+                "netaudio-controllers",
                 "netaudio-desk-name",
                 "netaudio-desk-block",
                 "netaudio-desk-outputs",
@@ -427,6 +456,8 @@ fn the_command_line_names_are_the_old_ones() {
         ("netaudio-interface", "netaudio.interface"),
         ("netaudio-desk", "netaudio.desk"),
         ("netaudio-read-only", "netaudio.read_only"),
+        ("netaudio-locked", "netaudio.locked"),
+        ("netaudio-controllers", "netaudio.controllers"),
         ("netaudio-desk-name", "netaudio.desk_name"),
         ("netaudio-desk-block", "netaudio.desk_block"),
         ("netaudio-desk-outputs", "netaudio.desk_outputs"),
@@ -441,6 +472,7 @@ fn the_command_line_names_are_the_old_ones() {
         ("clock-protocol", "clock_protocol"),
         ("audio-rate", "audio_rate"),
         ("clock-priority", "clock_priority"),
+        ("clock-leader", "clock_leader"),
         ("sites-auto-switch", "sites.auto_switch"),
         ("sites-switch-after", "sites.switch_after"),
         ("sites-max", "sites.max"),
@@ -581,6 +613,7 @@ fn every_field_of_a_change_has_its_place() {
         clock_domain: _,   // clock_domain
         clock_protocol: _, // clock_protocol
         clock_priority: _, // clock_priority
+        clock_leader: _,   // clock_leader
         audio_rate: _,     // audio_rate
     } = Change::default();
 }
@@ -683,6 +716,7 @@ fn old_from_message(m: &Element) -> Change {
             .attr("clock_protocol")
             .and_then(idn_open_protocol::ptp::Protocol::parse),
         clock_priority: m.attr("clock_priority").map(|v| v.parse().ok()),
+        clock_leader: m.attr("clock_leader").and_then(|v| parse_leaders(v).ok()),
         audio_rate: m
             .attr("audio_rate")
             .map(idn_open_protocol::node::rate::parse),
@@ -738,6 +772,7 @@ fn old_from_request(m: &Element) -> Change {
             .attr("clock_protocol")
             .and_then(idn_open_protocol::ptp::Protocol::parse),
         clock_priority: m.attr("clock_priority").map(|v| v.parse().ok()),
+        clock_leader: m.attr("clock_leader").and_then(|v| parse_leaders(v).ok()),
         audio_rate: m
             .attr("audio_rate")
             .map(idn_open_protocol::node::rate::parse),
@@ -803,6 +838,11 @@ fn old_from_panel(v: &Value) -> Result<Change, String> {
         .and_then(Value::as_str)
         .and_then(idn_open_protocol::ptp::Protocol::parse);
     let clock_priority = byte("/clock/priority", "clock priority")?;
+    let clock_leader = match v.pointer("/clock/leader") {
+        None => None,
+        Some(Value::Null) => Some(Vec::new()),
+        Some(x) => Some(parse_leaders(x.as_str().ok_or("clock leader")?)?),
+    };
     let audio_rate = match v.get("audio_rate") {
         None => None,
         Some(Value::Null) => Some(None),
@@ -831,10 +871,7 @@ fn old_from_panel(v: &Value) -> Result<Change, String> {
         passphrase: opt("passphrase"),
         require: v.get("require").and_then(Value::as_bool),
         lan_password: opt("lan_password"),
-        panel_pin: v
-            .get("panel_pin")
-            .and_then(Value::as_str)
-            .map(|p| Some(p.to_owned()).filter(|p| !p.is_empty())),
+        panel_pin: opt("panel_pin"),
         auto_site: v.get("auto_site").and_then(Value::as_bool),
         video: edits("video"),
         audio: edits("audio"),
@@ -855,6 +892,7 @@ fn old_from_panel(v: &Value) -> Result<Change, String> {
         clock_domain,
         clock_protocol,
         clock_priority,
+        clock_leader,
         audio_rate,
         approve_programs: v.get("approve_programs").and_then(Value::as_bool),
         link_requests: v.get("link_requests").and_then(Value::as_bool),
@@ -898,6 +936,9 @@ fn old_document_diff(now: &Settings, want: &Settings) -> Change {
     }
     if want.clock.priority1 != now.clock.priority1 {
         c.clock_priority = Some(want.clock.priority1);
+    }
+    if want.clock.leaders != now.clock.leaders {
+        c.clock_leader = Some(want.clock.leaders.clone());
     }
     let on_off = |b: bool| if b { "on" } else { "off" }.to_owned();
     if want.sites.auto_switch != now.sites.auto_switch {
@@ -952,6 +993,7 @@ fn old_keys(p: &Prepared) -> Vec<String> {
     one(c.clock_domain.is_some(), "clock_domain");
     one(c.clock_protocol.is_some(), "clock_protocol");
     one(c.clock_priority.is_some(), "clock_priority");
+    one(c.clock_leader.is_some(), "clock_leader");
     one(c.audio_rate.is_some(), "audio_rate");
     for (prefix, edits) in [
         ("video.", &c.video),
@@ -1053,8 +1095,52 @@ fn requests_and_messages_make_the_old_changes() {
     }
 }
 
-/// The panel's bodies: each key with each kind of value, all of them at once, and the
-/// refused rate: the same change (or error) as before the table.
+/// A panel body's value of another type than its setting's is refused by its key, and so is
+/// a body or a table that isn't an object (a password given as a number cleared it, a
+/// switch given as a text was answered as changed); null clears what is optional.
+#[test]
+fn the_panels_values_have_their_settings_type() {
+    for (bad, key) in [
+        (json!([]), "settings"),
+        (json!("x"), "settings"),
+        (json!(null), "settings"),
+        (json!({"clock": 3}), "clock"),
+        (json!({"clock": {"on": "yes"}}), "clock.on"),
+        (json!({"clock": {"protocol": "v9"}}), "clock protocol"),
+        (json!({"video": 5}), "video"),
+        (json!({"sitemanager": []}), "sitemanager"),
+        (json!({"name": 5}), "name"),
+        (json!({"server": 5}), "server"),
+        (json!({"interface": false}), "interface"),
+        (json!({"passphrase": 1234}), "passphrase"),
+        (json!({"lan_password": 12_345_678}), "lan_password"),
+        (json!({"panel_pin": 2468}), "panel_pin"),
+        (json!({"require": "on"}), "require"),
+        (json!({"auto_site": 0}), "auto_site"),
+        (json!({"program": "/p"}), "program"),
+        (json!({"program": {"action": "allow"}}), "program"),
+    ] {
+        let e = change_from_panel(&bad, false).unwrap_err();
+        assert_eq!(e.code, Code::BadRequest, "{bad}");
+        assert!(e.text.contains(key), "{bad}: {}", e.text);
+        assert!(!e.text.contains("12345678"), "{}", e.text);
+    }
+    let c = change_from_panel(
+        &json!({"lan_password": null, "panel_pin": null, "passphrase": null, "server": "",
+            "interface": null, "name": null, "require": null, "video": null}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(c.lan_password, Some(None));
+    assert_eq!(c.panel_pin, Some(None));
+    assert_eq!(c.passphrase, Some(None));
+    assert_eq!(c.server, Some(None));
+    assert_eq!(c.interface, Some(None));
+    assert!(c.name.is_none() && c.require.is_none() && c.video.is_empty());
+}
+
+/// The panel's bodies: each key with each kind of value, all of them at once: those taken
+/// make the same change as before the table.
 #[test]
 fn panel_bodies_make_the_old_changes() {
     let values = [
@@ -1105,7 +1191,7 @@ fn panel_bodies_make_the_old_changes() {
         "program",
         "service",
     ];
-    let clock_keys = ["on", "domain", "protocol", "priority"];
+    let clock_keys = ["on", "domain", "protocol", "priority", "leader"];
     let mut bodies = vec![json!({}), json!([]), json!("x"), json!({"clock": 3})];
     for x in &values {
         let mut all = json!({});
@@ -1125,13 +1211,16 @@ fn panel_bodies_make_the_old_changes() {
         all["clock"] = clock;
         bodies.push(all);
     }
+    let mut taken = 0;
     for b in &bodies {
-        let new = change_from_panel(b, false)
-            .map(|c| format!("{c:?}"))
-            .map_err(|e| e.text);
+        let Ok(new) = change_from_panel(b, false) else {
+            continue;
+        };
+        taken += 1;
         let old = old_from_panel(b).map(|c| format!("{c:?}"));
-        assert_eq!(new, old, "{b}");
+        assert_eq!(Ok(format!("{new:?}")), old, "{b}");
     }
+    assert!(taken > 40, "{taken}");
 }
 
 /// A settings document's difference: every setting changed, and none.
@@ -1153,6 +1242,7 @@ fn a_documents_difference_is_the_old_one() {
     want.clock.domain = 9;
     want.clock.protocol = idn_open_protocol::ptp::Protocol::V1;
     want.clock.priority1 = Some(3);
+    want.clock.leaders = vec![[1; 8]];
     want.sites.auto_switch = !now.sites.auto_switch;
     want.sites.switch_after = 600;
     want.sites.max = 3;
@@ -1196,6 +1286,8 @@ fn the_old_values_are_refused() {
         Err("clock_protocol: auto, v2, v1 or both")
     );
     assert_eq!(refused(&m("clock_protocol", "both")), Ok(()));
+    assert!(refused(&m("clock_leader", "desk")).is_err());
+    assert_eq!(refused(&m("clock_leader", "")), Ok(()));
     assert_eq!(
         refused(&m("audio_rate", "22050")),
         Err("audio_rate: 44100, 48000 or 96000 (empty: the site's)")

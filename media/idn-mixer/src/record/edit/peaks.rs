@@ -207,6 +207,7 @@ mod tests {
         let end = b.min(LEN).div_ceil(LEVEL).max(first);
         let (min, max) = (first..end).map(|i| (-(i as i8 + 1), i as i8 + 1)).unzip();
         Ok(Range {
+            truncated: false,
             rate: 48_000,
             level: LEVEL as u32,
             from: first * LEVEL,

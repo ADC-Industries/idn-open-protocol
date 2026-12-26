@@ -11,13 +11,16 @@
 //! - `params` `{"chain", "index"}` → `{"params": [{"id", "name", "min", "max", "default",
 //!   "value", "text"}]}`.
 //! - `set` `{"chain", "index", "param", "value"}`.
-//! - `state` `{"chain", "index"}` → `{"state": base64}`.
+//! - `state` `{"chain", "index"}` → `{"state": base64}` (empty: it keeps none); one the
+//!   plugin couldn't save is `{"error"}`.
 //! - `load` `{"chain", "index", "state"}`, `bypass` `{"chain", "index", "on"}`, `latency`
 //!   `{"chain"}` → `{"latency"}`; `levels` `{"chain"}` → `{"levels"}`.
 //! - `editor` `{"chain", "index", "parent"?, "title"?}` → `{"open", "platform", "window"}`:
 //!   shows the plugin's own interface in a window of the host's, inside the application's
 //!   window `parent` (`x11:ID`, `hwnd:ID`) or as a window of its own (titled `title`).
 //! - `editor_close` `{"chain", "index"}`.
+//! - `patient` `{"wait_ms"}` (no chain): from the next block on every chain is waited for up
+//!   to that long, as an export has no clock to keep; 0: as the live desk needs it again.
 //!
 //! Events from the host (no `id`): `{"event": "editor_closed", "chain", "index"}` (the
 //! user closed the window), `{"event": "param", "chain", "index", "param", "value"}` (a
@@ -76,11 +79,13 @@ pub enum Msg {
         seq: u64,
         chains: Vec<ChainAudio>,
     },
-    /// Block `seq` is in slot `slot` of the shared memory, `len` bytes.
+    /// Block `seq` is in slot `slot` of the shared memory, `len` bytes. `within_us`: how
+    /// long the desk waits for its results from now, µs (0: not said; and in an answer).
     AudioShm {
         seq: u64,
         slot: u32,
         len: u32,
+        within_us: u32,
     },
 }
 
@@ -272,49 +277,108 @@ pub fn parse_chains_into(p: &[u8], chains: &mut Vec<ChainAudio>) -> io::Result<u
 /// below it).
 const MAX_FRAME: usize = 64 << 20;
 
-pub fn write_msg(w: &mut impl Write, m: &Msg) -> io::Result<()> {
-    let mut p = Vec::new();
-    let kind = match m {
-        Msg::Json(v) => {
-            p = serde_json::to_vec(v).map_err(io::Error::other)?;
-            1u8
-        }
-        Msg::Audio { seq, chains } => {
-            put_chains(&mut p, *seq, chains);
-            2
-        }
-        Msg::AudioShm { seq, slot, len } => {
-            p.extend_from_slice(&seq.to_le_bytes());
-            p.extend_from_slice(&slot.to_le_bytes());
-            p.extend_from_slice(&len.to_le_bytes());
-            3
-        }
-    };
-    // Over what the other side reads: a JSON answer becomes an error answer (the same
-    // request's), anything else isn't sent. It was written anyway, the reader took it for
-    // a broken pipe, and the host was restarted over and over.
+/// The kinds of frame.
+const JSON: u8 = 1;
+const AUDIO: u8 = 2;
+const AUDIO_SHM: u8 = 3;
+
+/// A JSON message's bytes, for [`write_json`]. Over what the other side reads, an error in
+/// its place (the same request's): it was written anyway, the reader took it for a broken
+/// pipe, and the host was restarted over and over.
+pub fn json_bytes(v: &Value) -> io::Result<Vec<u8>> {
+    let p = serde_json::to_vec(v).map_err(io::Error::other)?;
+    if p.len() < MAX_FRAME {
+        return Ok(p);
+    }
+    let mut e = serde_json::json!({
+        "error": format!("{} MB: too large to pass (a plugin's state over 48 MB?)", p.len() >> 20)
+    });
+    if let Some(id) = v.get("id") {
+        e["id"] = id.clone();
+    }
+    serde_json::to_vec(&e).map_err(io::Error::other)
+}
+
+/// Writes a JSON message made into bytes already ([`json_bytes`]).
+pub fn write_json(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    write_frame(w, JSON, bytes)
+}
+
+fn write_frame(w: &mut impl Write, kind: u8, p: &[u8]) -> io::Result<()> {
     if p.len() + 1 > MAX_FRAME {
-        if let Msg::Json(v) = m {
-            let mut e = serde_json::json!({
-                "error": format!("{} MB: too large to pass (a plugin's state over 48 MB?)", p.len() >> 20)
-            });
-            if let Some(id) = v.get("id") {
-                e["id"] = id.clone();
-            }
-            p = serde_json::to_vec(&e).map_err(io::Error::other)?;
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a frame too large",
-            ));
-        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a frame too large",
+        ));
     }
     w.write_all(&((p.len() + 1) as u32).to_le_bytes())?;
     w.write_all(&[kind])?;
-    w.write_all(&p)
+    w.write_all(p)
 }
 
-pub fn read_msg(r: &mut impl Read) -> io::Result<Msg> {
+pub fn write_msg(w: &mut impl Write, m: &Msg) -> io::Result<()> {
+    let mut p = Vec::new();
+    match m {
+        Msg::Json(v) => write_json(w, &json_bytes(v)?),
+        Msg::Audio { seq, chains } => {
+            put_chains(&mut p, *seq, chains);
+            write_frame(w, AUDIO, &p)
+        }
+        Msg::AudioShm {
+            seq,
+            slot,
+            len,
+            within_us,
+        } => {
+            p.extend_from_slice(&seq.to_le_bytes());
+            p.extend_from_slice(&slot.to_le_bytes());
+            p.extend_from_slice(&len.to_le_bytes());
+            p.extend_from_slice(&within_us.to_le_bytes());
+            write_frame(w, AUDIO_SHM, &p)
+        }
+    }
+}
+
+/// A frame as read, not looked into yet: its kind's byte, then what it holds.
+pub struct RawFrame(Vec<u8>);
+
+impl RawFrame {
+    /// A JSON message: it can be megabytes (a plugin's state), which takes a while to parse.
+    pub fn is_json(&self) -> bool {
+        self.0.first() == Some(&JSON)
+    }
+
+    /// The message in it.
+    pub fn parse(&self) -> io::Result<Msg> {
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "short audio frame");
+        let (&kind, p) = self.0.split_first().ok_or_else(bad)?;
+        match kind {
+            JSON => Ok(Msg::Json(
+                serde_json::from_slice(p).map_err(io::Error::other)?,
+            )),
+            AUDIO => {
+                let (seq, chains) = parse_chains(p)?;
+                Ok(Msg::Audio { seq, chains })
+            }
+            AUDIO_SHM => {
+                let p = p.get(..20).ok_or_else(bad)?;
+                Ok(Msg::AudioShm {
+                    seq: u64::from_le_bytes(p[0..8].try_into().unwrap()),
+                    slot: u32::from_le_bytes(p[8..12].try_into().unwrap()),
+                    len: u32::from_le_bytes(p[12..16].try_into().unwrap()),
+                    within_us: u32::from_le_bytes(p[16..20].try_into().unwrap()),
+                })
+            }
+            k => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("kind {k}"),
+            )),
+        }
+    }
+}
+
+/// The next frame, whole.
+pub fn read_frame(r: &mut impl Read) -> io::Result<RawFrame> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
@@ -324,30 +388,11 @@ pub fn read_msg(r: &mut impl Read) -> io::Result<Msg> {
             format!("frame of {len} bytes"),
         ));
     }
-    let mut b = vec![0u8; len];
-    r.read_exact(&mut b)?;
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "short audio frame");
-    match b[0] {
-        1 => Ok(Msg::Json(
-            serde_json::from_slice(&b[1..]).map_err(io::Error::other)?,
-        )),
-        2 => {
-            let (seq, chains) = parse_chains(&b[1..])?;
-            Ok(Msg::Audio { seq, chains })
-        }
-        3 => {
-            let p = b.get(1..17).ok_or_else(bad)?;
-            Ok(Msg::AudioShm {
-                seq: u64::from_le_bytes(p[0..8].try_into().unwrap()),
-                slot: u32::from_le_bytes(p[8..12].try_into().unwrap()),
-                len: u32::from_le_bytes(p[12..16].try_into().unwrap()),
-            })
-        }
-        k => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("kind {k}"),
-        )),
-    }
+    Ok(RawFrame(idn_common::body::read(r, len)?))
+}
+
+pub fn read_msg(r: &mut impl Read) -> io::Result<Msg> {
+    read_frame(r)?.parse()
 }
 
 #[cfg(test)]
@@ -474,6 +519,34 @@ mod tests {
         assert!(read_msg(&mut r).is_err(), "end");
     }
 
+    /// JSON written from bytes made beforehand is the same message, told apart from sound
+    /// before it is parsed; one too large to pass goes as an error of the same request.
+    #[test]
+    fn json_goes_as_bytes_made_beforehand() {
+        let v = serde_json::json!({"id": 4, "cmd": "state"});
+        let mut buf = Vec::new();
+        write_json(&mut buf, &json_bytes(&v).unwrap()).unwrap();
+        write_msg(
+            &mut buf,
+            &Msg::AudioShm {
+                seq: 4,
+                slot: 1,
+                len: 64,
+                within_us: 0,
+            },
+        )
+        .unwrap();
+        let mut r = &buf[..];
+        let first = read_frame(&mut r).unwrap();
+        assert!(first.is_json());
+        assert_eq!(first.parse().unwrap(), Msg::Json(v));
+        assert!(!read_frame(&mut r).unwrap().is_json());
+        let large = serde_json::json!({"id": 5, "state": "x".repeat(MAX_FRAME)});
+        let e: Value = serde_json::from_slice(&json_bytes(&large).unwrap()).unwrap();
+        assert_eq!(e["id"], 5);
+        assert!(e["error"].is_string());
+    }
+
     /// What comes over the pipe is never trusted: random bytes, every truncation of real
     /// messages and single bytes changed in them give an error or a message, never a
     /// panic (a frame is never taken past `MAX_FRAME`; a block's samples only as far as
@@ -503,6 +576,7 @@ mod tests {
                 seq: 4,
                 slot: 1,
                 len: 64,
+                within_us: 900,
             },
         ] {
             let mut b = Vec::new();

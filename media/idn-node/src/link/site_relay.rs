@@ -66,21 +66,56 @@ impl Drop for SiteLinkRelay {
     }
 }
 
+/// Whether hand-off `h` is taken: it knows the secret `want`, and is for one of the site
+/// link's two services (no other of the site's is reached this way).
+fn admit(h: &Handoff, want: &str) -> io::Result<()> {
+    if h.token_is(want) && matches!(h.service.as_str(), SITE_MEDIA | SITE_TRUST) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "a hand-off refused: not ours",
+    ))
+}
+
 /// One hand-off: its first line checked, then its bytes on a stream of the link.
 async fn relay(tcp: tokio::net::TcpStream, link: LinkHandle, want: &str) -> io::Result<()> {
     let _ = tcp.set_nodelay(true);
     let mut tcp = tokio::io::BufReader::new(tcp);
     let h = Handoff::read_async(&mut tcp, LINE_WAIT).await?;
-    if !h.token_is(want) || !matches!(h.service.as_str(), SITE_MEDIA | SITE_TRUST) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "a hand-off refused: not ours",
-        ));
-    }
+    admit(&h, want)?;
     let mut stream = link.open_stream(&h.service, Class::Normal).await?;
     // What came after the line, already read.
     stream.write_all(tcp.buffer()).await?;
     let mut tcp = tcp.into_inner();
     tokio::io::copy_bidirectional(&mut tcp, &mut stream).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hand-off is taken with the relay's secret, for the site link's two services only.
+    #[test]
+    fn only_our_hand_offs_for_the_site_link_are_taken() {
+        let want = handoff_token();
+        let of = |token: &str, service: &str| Handoff {
+            token: token.into(),
+            service: service.into(),
+            ..Default::default()
+        };
+        for service in [SITE_MEDIA, SITE_TRUST] {
+            assert!(admit(&of(&want, service), &want).is_ok(), "{service}");
+            let (longer, other) = (format!("{want}0"), handoff_token());
+            for token in ["", &want[1..], longer.as_str(), other.as_str()] {
+                let e = admit(&of(token, service), &want).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+                assert!(!e.to_string().contains(&want), "the secret isn't said");
+            }
+        }
+        for service in ["", "site.media2", "remote.desktop"] {
+            assert!(admit(&of(&want, service), &want).is_err(), "{service}");
+        }
+    }
 }

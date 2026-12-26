@@ -10,7 +10,8 @@ clean-room, from public documentation and black-box testing, without vendor code
 - **Components, not products.** IDN ships libraries and plain programs, with no
   installer, UI or branding of its own: an application that uses IDN carries them
   in its own installer and builds its UI on their APIs. Each tagged release carries the
-  napi tarball, the Android libraries and `SHA256SUMS`; the application links the crates
+  napi tarball, the browser Voice library's tarball, the Android libraries and `SHA256SUMS`;
+  the application links the crates
   from the tagged source and builds the few programs it carries itself (the sidecar's
   container image is built from its Dockerfile, not shipped);
   [docs/WINDOWS-COMPONENTS.md](docs/WINDOWS-COMPONENTS.md) and
@@ -29,7 +30,7 @@ clean-room, from public documentation and black-box testing, without vendor code
 
   See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the guide, and
   [CHANGELOG.md](CHANGELOG.md) for versioning and what to depend on — pin the tagged
-  release **`v0.4.54-Beta89`** (a pre-release; 0.4 is the baseline of the one IDN Node
+  release **`v0.4.55-Beta90`** (a pre-release; 0.4 is the baseline of the one IDN Node
   and Site Manager), not `main`. For the API reference, run
   `scripts/build-docs.sh` and open `docs/api/index.html` (static HTML, works offline);
   if you depend on the crate, `cargo doc -p idn-open-protocol` from your own workspace
@@ -50,6 +51,7 @@ clean-room, from public documentation and black-box testing, without vendor code
   | `idn discovery-server` | Discovery Server; with `--trust-dir` the site authority (the IDN Site Manager's LAN side; the program `idn-site-manager` runs it all) |
   | `idn dsctl` | Discovery Server client |
   | `idn ptz` | Camera control |
+  | `idn trusted-devices` | The devices each program encrypted with, and forgetting one that was replaced |
   | `idn audio` | Sound cards (`media/idn-audio/README.md`) |
   | `idn mixer` | The mixing desk (`media/idn-mixer/README.md`) |
   | `idn data` | IDN Data: data feeds as text-only sources (`media/idn-data/README.md`) |
@@ -59,6 +61,14 @@ clean-room, from public documentation and black-box testing, without vendor code
   | `idn switcher` | The video switcher (`media/idn-switcher/README.md`; the program `idn-switcher`, which needs FFmpeg) |
   | `idn display` | A source full screen on a display: projectors, confidence monitors (`media/idn-display/README.md`; the program `idn-display`) |
   | `idn codec` | H.264/HEVC through FFmpeg (the program `idn-codec`) |
+  | `idn iem` | A desk's in-ear mix on this sound card, as a phone takes it |
+  | `idn asio` | ASIO drivers: list them; IDN's own for cwASIO hosts (Linux) |
+  | `idn capture` | A screen or webcam as an IDN source |
+  | `idn view`, `idn listen` | Sources for browsers to watch, channels for phones to hear (WebRTC) |
+  | `idn ingest` | An SRT, RIST, RTSP or RTMP stream as an IDN source |
+  | `idn link` | This site linked with another location over the internet |
+  | `idn aoip` | This machine as a device on a network of Dante-compatible equipment |
+  | `idn session` | The Node's side in this desktop session (runs `idn-session`) |
 
 ## Layout
 
@@ -67,7 +77,7 @@ One Cargo workspace:
 | Folder | What |
 |---|---|
 | `core/` | What every program shares: the protocol library `idn-open-protocol` (with the basic tools, `idn send`, `idn recv`, …), `idn-ffmpeg` (hardware codecs, stream gateways), `idn-shq-gpu`, `idn-omt` (Open Media Transport), and three small shared crates by what they need: `idn-common` (below the library, the standard library only: saving files safely, the state folder, real-time threads, HTML escaping, the helper-program supervisor), `idn-dsp` (sound processing: noise suppression) and `idn-feeds` (data feeds read as rows, for IDN Data and the switcher's titles); `idn-nat` (STUN, hole punching, port mapping on the router); `idn-link` (a machine's link to its Site Manager over QUIC or a WebSocket, the token join, the outbox); `idn-store` (the one store: tables over redb or Postgres, snapshots); `idn-s3` (a client for S3-compatible object stores) and `idn-rclone` (rclone as IDN runs it: destinations and their sign-ins, a Google Drive or an SMB share served as an S3 store; a folder destination reached by its own code, with no rclone); `idn-storage` (named storage locations: the one list of the places files go, their sign-ins sealed, one way to open each, its health and its speed); `idn-mqtt` (the MQTT broker and topic names); `idn-voice` (IDN Voice for the Site Managers), `idn-voice-audio` (Voice's sound: Opus, the jitter buffer), `idn-voice-client` (the handset library, Rust and C) and `idn-pin` (the phone libraries' pinned TLS check); `idn-display-proto` (the display's screen protocol and fallback timing) and `idn-display-service` (the display service's engine), shared by the desktop and Android displays; `idn-cec` (a TV over HDMI-CEC for the display or a host program: on, its input, standby, its volume); `idn-input` (keyboard and mouse injected, for remote support and control); `idn-asio-abi` (the ASIO driver interface, from cwASIO's headers); `idn-aoip-device` (the network-audio engine); `idn-cloud` (backup to the cloud: the one runner of the copy, its restores and its checks that a Node and a Site Manager each have, by its own code or through rclone, run as its own program) |
-| `media/` | The programs and libraries, with no UI (the UI is the carrying application's, on their APIs: [docs/MEDIA-API.md](docs/MEDIA-API.md)): `idn-node` (the Node service, embeddable, its per-user helper `idn-session`, its link to the Site Manager, its modules, and the test tool `idn-fake-machine`), `idn-site-manager` (the Site Manager: on its own, embedded, as a sidecar, with tenants; and `idn-discovery-server`), `idn-site-manager-napi` (the Site Manager inside Node.js, `@adc-industries/idn-site-manager`), `idn-data` (IDN Data), `idn-captions` (live captions), `idn-switcher` (engine and service), `idn-mixer`, `idn-plugin-host`, `idn-audio`, `idn-asio`, `idn-display`, `idn-vcam`, `idn-camera-source`, `idn-plugin-kit` (the framework a host application's IDN plugin is built on, with no host's API in it: [media/idn-plugin-kit/README.md](media/idn-plugin-kit/README.md)), `idn-obs` and `idn-obs-loader` (the example OBS plugin on it, which an application builds and ships under its own name), `idn-audio-plugins` (IDN Send / Return, CLAP and VST3), `idn-cli` (the `idn` command), `idn-aoip` (an endpoint on networks of Dante-compatible equipment, on IDN's own engine `core/idn-aoip-device`), `idn-iem` (in-ear monitoring: the desk's IEM flow and the phone library, C ABI), `idn-iem-android` (that phone library for Android apps, an AAR with Kotlin classes: [docs/ANDROID-IEM.md](docs/ANDROID-IEM.md)), `idn-android` (the display on Android TV devices: [docs/ANDROID.md](docs/ANDROID.md)), `idn-test-site` (for tests only: a Site Manager, Nodes and the media library in the test's own process, on free ports, in a folder removed on drop: [media/idn-test-site/README.md](media/idn-test-site/README.md)) |
+| `media/` | The programs and libraries, with no UI (the UI is the carrying application's, on their APIs: [docs/MEDIA-API.md](docs/MEDIA-API.md)): `idn-node` (the Node service, embeddable, its per-user helper `idn-session`, its link to the Site Manager, its modules, and the test tool `idn-fake-machine`), `idn-site-manager` (the Site Manager: on its own, embedded, as a sidecar, with tenants; and `idn-discovery-server`), `idn-site-manager-napi` (the Site Manager inside Node.js, `@adc-industries/idn-site-manager`), `idn-voice-web` (IDN Voice for a browser, plain JavaScript: [media/idn-voice-web/README.md](media/idn-voice-web/README.md)), `idn-data` (IDN Data), `idn-captions` (live captions), `idn-switcher` (engine and service), `idn-mixer`, `idn-plugin-host`, `idn-audio`, `idn-asio`, `idn-display`, `idn-vcam`, `idn-camera-source`, `idn-plugin-kit` (the framework a host application's IDN plugin is built on, with no host's API in it: [media/idn-plugin-kit/README.md](media/idn-plugin-kit/README.md)), `idn-obs` and `idn-obs-loader` (the example OBS plugin on it, which an application builds and ships under its own name), `idn-audio-plugins` (IDN Send / Return, CLAP and VST3), `idn-cli` (the `idn` command), `idn-aoip` (an endpoint on networks of Dante-compatible equipment, on IDN's own engine `core/idn-aoip-device`), `idn-iem` (in-ear monitoring: the desk's IEM flow and the phone library, C ABI), `idn-iem-android` (that phone library for Android apps, an AAR with Kotlin classes: [docs/ANDROID-IEM.md](docs/ANDROID-IEM.md)), `idn-android` (the display on Android TV devices: [docs/ANDROID.md](docs/ANDROID.md)), `idn-test-site` (for tests only: a Site Manager, Nodes and the media library in the test's own process, on free ports, in a folder removed on drop: [media/idn-test-site/README.md](media/idn-test-site/README.md)) |
 | `third-party/` | Others' libraries IDN keeps its own copies of, each under its own licence with a README-IDN.md of what IDN changed: `statime` (PTP, with v1; Apache-2.0 OR MIT) |
 | `tools/` | ADC Industries' own: `idn-release` (signs a carrying application's releases for the Site Manager's updates) |
 | `installer/` | No installers: the Linux build of the programs, in a Debian 12 container (`installer/linux/build`), sample units and rules (`installer/linux`), the Site Manager's two container images (`installer/docker`) |

@@ -28,7 +28,8 @@
 //! `{"op":"stop",session}`,
 //! `{"op":"input",session,events}`, `{"op":"chat",from,text}`. The helper sends JSON back
 //! — `{"op":"answer",session,allow,why?}`, `{"op":"size",session,width,height}`,
-//! `{"op":"clipboard",session,text}`, `{"op":"chatreply",text}` — and each
+//! `{"op":"clipboard",session,text}`, `{"op":"chatreply",text}`,
+//! `{"op":"ended",session}` (its capture ended by itself, or never started) — and each
 //! picture as one binary message: `sidlen (u8) | session | keyframe (u8) | pts_ms (i64 LE)
 //! | H.264`.
 
@@ -373,6 +374,8 @@ pub async fn serve(
                                 idn_open_protocol::log::log(&format!("remote: {e}"));
                             }
                         }
+                        // Its capture there ended by itself.
+                        Some("ended") => remote.capture_ended(&conn, session),
                         _ => {}
                     }
                 }
@@ -584,6 +587,10 @@ struct Capture {
 }
 
 impl Capture {
+    fn runs(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -631,6 +638,13 @@ fn handle_command(
     match op {
         "ask" => {
             asks.retain(|_, q| q.open());
+            // (No input is taken while it is asked: what viewers hold down is let go.)
+            for (_, mut h) in held.drain() {
+                let mut inj = injector.lock_ok();
+                for e in h.release() {
+                    let _ = inj.inject(&e);
+                }
+            }
             let user = v.get("user").and_then(|u| u.as_str()).unwrap_or("someone");
             let control = v.get("control").and_then(|c| c.as_bool()).unwrap_or(false);
             let seconds = v.get("seconds").and_then(|s| s.as_u64()).unwrap_or(60);
@@ -653,7 +667,8 @@ fn handle_command(
             }
         }
         "start" => {
-            if captures.contains_key(&session) {
+            // (One that ended by itself isn't running: asked for again, it starts again.)
+            if captures.get(&session).is_some_and(Capture::runs) {
                 return;
             }
             let params = ScreenParams {
@@ -751,6 +766,8 @@ fn start_capture(
     use tokio_tungstenite::tungstenite::Message;
     let stop = Arc::new(AtomicBool::new(false));
     let cap_stop = stop.clone();
+    let ended = tungstenite_text(serde_json::json!({ "op": "ended", "session": session }));
+    let not_started = (out.clone(), ended.clone());
     let thread = std::thread::Builder::new()
         .name("idn-desktop-capture".into())
         .spawn(move || {
@@ -788,10 +805,17 @@ fn start_capture(
                     }
                     Err(e) => {
                         idn_open_protocol::log::log(&format!("helper: capture ended: {e}"));
-                        break;
+                        // (The Node is told: the viewer's picture stood still for good.)
+                        let _ = out.send(ended);
+                        return;
                     }
                 }
             }
+        })
+        .map_err(|e| {
+            idn_open_protocol::log::log(&format!("helper: no thread for a capture: {e}"));
+            let (out, ended) = not_started;
+            let _ = out.send(ended);
         })
         .ok();
     Capture { stop, thread }

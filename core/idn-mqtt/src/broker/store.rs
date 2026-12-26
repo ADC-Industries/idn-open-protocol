@@ -6,14 +6,14 @@ impl Broker {
     /// Saves `client`'s session as the broker holds it now, or forgets it (with its
     /// queue) when none is held or it ends with the connection; `forget` first drops what
     /// was kept (a clean start). The record is copied inside the write transaction:
-    /// writes go one at a time, so the copy saved last is the newest, and a sequence
-    /// number a message was stored under is never saved lower (one copied before a
-    /// message was routed and saved after it made the numbers start over at the next
-    /// start, writing over the queue). A failure is logged, once an outage.
+    /// writes go one at a time, so the copy saved last is the newest. A failure is logged,
+    /// once an outage.
     pub(super) fn save_session(&self, client: &str, forget: bool) -> io::Result<()> {
         let saved = self.db_write(|w| {
             let from = queue_key(client, 0);
             let to = queue_key(client, u64::MAX);
+            let forget =
+                forget || matches!(self.0.state.lock_ok().sessions.get(client), Some(s) if s.fresh);
             if forget {
                 w.remove(SESSIONS, client)?;
                 w.remove_range(QUEUE, from.as_slice()..=to.as_slice())?;
@@ -33,6 +33,9 @@ impl Broker {
             }
         });
         let failed = saved.is_err();
+        if !failed && let Some(s) = self.0.state.lock_ok().sessions.get_mut(client) {
+            s.fresh = false;
+        }
         let was = self
             .0
             .sessions_unsaved
@@ -54,10 +57,11 @@ impl Broker {
     /// for a device that hasn't subscribed yet (idn-site-manager.md §SM.6.4). One whose
     /// topic has messages held already is held behind them, in order. Whether it was held.
     pub fn publish_or_hold(&self, msg: &Msg) -> io::Result<bool> {
+        msg.check_length()?;
         let mut g = self.0.held.lock_ok();
         let held = self.held_state(&mut g)?;
         if msg.retain || !held.topics.contains_key(&msg.topic) {
-            let (stored, sent) = self.publish(msg)?;
+            let (stored, sent) = self.route(msg, None, Take::Whole)?;
             if stored + sent > 0 || msg.retain {
                 return Ok(false);
             }
@@ -141,7 +145,7 @@ impl Broker {
                 if waiting.contains(&m.topic) {
                     continue;
                 }
-                match self.publish(&m) {
+                match self.route(&m, None, Take::Whole) {
                     Ok((stored, sent)) if stored + sent > 0 => {
                         gone.push((k, Some(m.topic), v.len()));
                         went += 1;
@@ -221,6 +225,9 @@ impl Broker {
     }
 
     pub(super) fn expire(&self) -> io::Result<()> {
+        // (Sessions that can't be forgotten don't keep the retained ones, nor these them.)
+        let retained = self.expire_retained();
+        self.clock_put_right();
         let now = now_ms();
         let expired = |st: &State, c: &str| {
             !st.live.contains_key(c)
@@ -250,7 +257,7 @@ impl Broker {
             }
             self.save_session(&c, false)?;
         }
-        Ok(())
+        retained
     }
 
     /// Up to `n` stored messages for `client` after `after`: (sequence, message).
@@ -260,7 +267,7 @@ impl Broker {
         let mut out = Vec::new();
         self.db_read(|r| {
             r.scan(QUEUE, from.as_slice()..=to.as_slice(), false, |k, v| {
-                let seq = u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap());
+                let seq = seq_of(&k);
                 if let Some(m) = Msg::decode(&v) {
                     out.push((seq, m));
                 }
@@ -270,20 +277,55 @@ impl Broker {
         Ok(out)
     }
 
-    pub(super) fn unqueue(&self, client: &str, seq: u64) -> io::Result<()> {
-        self.db_write(|w| w.remove(QUEUE, queue_key(client, seq).as_slice()).map(drop))
+    /// Takes the messages `seqs` out of `client`'s stored queue, in one write: done with by
+    /// its connection `conn`. Nothing when that connection was taken over: a clean start's
+    /// new session counts from 1 again, and its messages aren't this one's.
+    pub(super) fn unqueue(&self, client: &str, conn: u64, seqs: &[u64]) -> io::Result<()> {
+        if seqs.is_empty() {
+            return Ok(());
+        }
+        self.db_write(|w| {
+            let mine = {
+                let st = self.0.state.lock_ok();
+                st.live.get(client).is_some_and(|l| l.conn == conn)
+            };
+            if mine {
+                for seq in seqs {
+                    w.remove(QUEUE, queue_key(client, *seq).as_slice())?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Retained messages matching `filter` (a machine's latest values for the web UI).
+    /// None when they can't be read (said in the log).
     pub fn retained_matching(&self, filter: &str) -> Vec<Msg> {
-        self.retained(filter, usize::MAX)
+        let read = self.retained(filter, usize::MAX);
+        self.say_unread(read.as_ref().err());
+        read.unwrap_or_default()
+    }
+
+    /// The retained messages that can't be read said, once an outage.
+    fn say_unread(&self, e: Option<&io::Error>) {
+        const READING: &str = "reading retained messages";
+        let troubles = &self.0.troubles;
+        match e {
+            Some(e) if troubles.is_new(READING, &e.to_string()) => idn_open_protocol::log::log(
+                &format!("mqtt: the retained messages can't be read: {e}"),
+            ),
+            None if troubles.over(READING) => {
+                idn_open_protocol::log::log("mqtt: the retained messages are read again");
+            }
+            _ => {}
+        }
     }
 
     /// Retained messages whose topics start with one of `prefixes`, each a key range of
     /// the table, all in one read (a few machines' values, not the whole site's).
     pub fn retained_under(&self, prefixes: &[String]) -> Vec<Msg> {
         let mut out = Vec::new();
-        let _ = self.db_read(|r| {
+        let read = self.db_read(|r| {
             for p in prefixes {
                 // (Every topic starting with `p` sorts before `p` + U+10FFFF.)
                 let end = format!("{p}\u{10FFFF}");
@@ -299,18 +341,23 @@ impl Broker {
             }
             Ok(())
         });
+        self.say_unread(read.as_ref().err());
         out
     }
 
     /// Retained messages matching `filter`, read no further than the one that takes them
     /// past `max` ([`Msg::cost`]): a subscriber's limit is checked on what is read, not
-    /// after the whole retained store was in memory.
-    pub(super) fn retained(&self, filter: &str, max: usize) -> Vec<Msg> {
-        let mut out = Vec::new();
-        let mut cost = 0usize;
-        let _ = self.db_read(|r| {
+    /// after the whole retained store was in memory. One the store hasn't taken yet stands
+    /// for its topic's.
+    pub(super) fn retained(&self, filter: &str, max: usize) -> io::Result<Vec<Msg>> {
+        let mut out = self.0.unstored.lock_ok().matching(filter);
+        let newer: HashSet<String> = out.iter().map(|m| m.topic.clone()).collect();
+        out.retain(|m| !m.payload.is_empty() && !m.expired());
+        let mut cost = out.iter().map(Msg::cost).sum::<usize>();
+        self.db_read(|r| {
             r.scan(RETAINED, .., false, |k, v| {
                 if mb::matches(&k, filter)
+                    && !newer.contains(&k)
                     && let Some(m) = Msg::decode(&v)
                     && !m.expired()
                 {
@@ -319,8 +366,66 @@ impl Broker {
                 }
                 Ok(cost <= max)
             })
-        });
-        out
+        })?;
+        Ok(out)
+    }
+
+    /// A clock put right since the last look (a machine without a clock battery starts in
+    /// the past) isn't time gone by: the sessions left since are gone from now on, not
+    /// for years.
+    fn clock_put_right(&self) {
+        let mut clock = self.0.clock.lock_ok();
+        let ahead = clock.ahead();
+        if ahead < CLOCK_JUMP_MS {
+            return;
+        }
+        idn_open_protocol::log::log(&format!(
+            "mqtt: the clock went {} days ahead at once: the sessions' ages count from now",
+            ahead / CLOCK_JUMP_MS
+        ));
+        for s in self.0.state.lock_ok().sessions.values_mut() {
+            if let Some(gone) = s.gone_ms.as_mut().filter(|g| **g >= clock.since) {
+                *gone = now_ms();
+            }
+        }
+        *clock = Clock::now();
+    }
+}
+
+/// How far ahead the clock must go at once to count as put right: a day.
+const CLOCK_JUMP_MS: i64 = 24 * 3600 * 1000;
+
+/// The clock as last looked at: the time that has gone by since tells a clock put right.
+pub(super) struct Clock {
+    /// What it said when this began: times from then on were taken from it.
+    since: i64,
+    last: (std::time::Instant, i64),
+}
+
+impl Clock {
+    pub(super) fn now() -> Clock {
+        let now = now_ms();
+        Clock {
+            since: now,
+            last: (std::time::Instant::now(), now),
+        }
+    }
+
+    /// How much further it went since the last look than time did (ms; below 0: it went
+    /// back).
+    fn ahead(&mut self) -> i64 {
+        let was = std::mem::replace(&mut self.last, (std::time::Instant::now(), now_ms()));
+        let went = self.last.0.duration_since(was.0).as_millis() as i64;
+        self.last.1 - was.1 - went
+    }
+
+    /// As if it had been looked at first when it said `at`.
+    #[cfg(test)]
+    pub(super) fn from(at: i64) -> Clock {
+        Clock {
+            since: at,
+            last: (std::time::Instant::now(), at),
+        }
     }
 }
 

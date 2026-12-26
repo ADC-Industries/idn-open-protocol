@@ -2,6 +2,7 @@
 //! the disk until it has, so a copy to the cloud meanwhile leaves them as they are there.
 
 use super::plan::LIBRARY_DIR;
+use idn_common::code::Code;
 use idn_common::fsutil::{Saved, copy_aside, read_saved};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -40,8 +41,8 @@ pub fn forget_owed(dir: &Path) {
 }
 
 /// `owed` kept in `file`; none: the file deleted. A damaged list there is set aside first.
-/// A failure is logged, and leaves what was there.
-pub(super) fn keep_owed(file: &Path, owed: &BTreeSet<String>) {
+/// A failure leaves what was there. (Of no kind of its own, as [`read_owed`]'s.)
+pub(super) fn keep_owed(file: &Path, owed: &BTreeSet<String>) -> io::Result<()> {
     let kept = keep_damaged(file).and_then(|()| {
         if !owed.is_empty() {
             return idn_common::fsutil::write_private(file, json!(owed).to_string().as_bytes());
@@ -51,8 +52,19 @@ pub(super) fn keep_owed(file: &Path, owed: &BTreeSet<String>) {
             _ => Ok(()),
         }
     });
-    if let Err(e) = kept {
-        idn_open_protocol::log::log(&format!("cloud restore: {}: {e}", file.display()));
+    kept.map_err(|e| {
+        io::Error::other(format!(
+            "the list of the files a restore still owes: {}: {e}",
+            file.display()
+        ))
+    })
+}
+
+/// [`keep_owed`] once the restore is under way: a failure is logged, and the list as it was
+/// stays, which holds more than is owed now, never less than was owed before.
+pub(super) fn keep_owed_now(file: &Path, owed: &BTreeSet<String>) {
+    if let Err(e) = keep_owed(file, owed) {
+        idn_open_protocol::log::log(&format!("cloud restore: {e}"));
     }
 }
 
@@ -90,21 +102,55 @@ fn read_owed(file: &Path) -> io::Result<Owed> {
         Saved::Read(None) => Ok(Owed::Files(Vec::new())),
         Saved::Read(Some(Ok(owed))) => Ok(Owed::Files(owed)),
         Saved::Read(Some(Err(e))) => Ok(Owed::Damaged(format!("{}: {e}", file.display()))),
-        Saved::Unread(why) | Saved::Damaged(why) => Err(io::Error::other(format!(
+        Saved::Unread(why) | Saved::Damaged(why) => Err(Code::Busy.io(format_args!(
             "the list of the files a restore still owes can't be read, and nothing is copied or \
              restored without it: {why}"
         ))),
     }
 }
 
-/// The files an earlier restore still owes, for one that begins now: none known where the
-/// list is damaged, as this one looks at the whole copy and makes the list anew. An error
-/// when `file` can't be read now.
-pub(crate) fn owed_before(file: &Path) -> io::Result<Vec<String>> {
+/// The files an earlier restore still owes, for one that begins now; `None` where the list is
+/// damaged: not known, and this one, which looks at the whole copy, makes the list anew. An
+/// error when `file` can't be read now.
+pub(crate) fn owed_before(file: &Path) -> io::Result<Option<Vec<String>>> {
     Ok(match read_owed(file)? {
-        Owed::Files(owed) => owed,
-        Owed::Damaged(_) => Vec::new(),
+        Owed::Files(owed) => Some(owed),
+        Owed::Damaged(_) => None,
     })
+}
+
+/// What a copy to the cloud says of the files it leaves out because a restore still owes them
+/// (`file`: [`owed_file`]); "" none, or not known ([`owed_rules`] is then an error). (Not said,
+/// a restore that was cut short kept files out of every later copy, each told as whole.)
+pub(crate) fn owed_warning(file: &Path) -> String {
+    const NAMED: usize = 5;
+    let Ok(Owed::Files(owed)) = read_owed(file) else {
+        return String::new();
+    };
+    if owed.is_empty() {
+        return String::new();
+    }
+    let tops: BTreeSet<&str> = owed.iter().filter_map(|p| p.split('/').next()).collect();
+    let named: Vec<String> = tops
+        .iter()
+        .take(NAMED)
+        .map(|t| t.replace(char::is_control, "\u{fffd}"))
+        .collect();
+    let more = match tops.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let whole = if owed.len() > OWED_EACH {
+        ", whatever else is in those folders too"
+    } else {
+        ""
+    };
+    format!(
+        "{} files a restore still owes are left as they are in the copy (in {}{more}{whole}): run \
+         the restore again",
+        owed.len(),
+        named.join(", ")
+    )
 }
 
 /// What a copy to the cloud leaves as it is in the copy (the job's rules to add,

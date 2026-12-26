@@ -155,63 +155,200 @@ impl Client {
     }
 }
 
+/// The most registers, and the most bits, one request may read (Modbus' own limits).
+const MOST_REGISTERS: u32 = 125;
+const MOST_BITS: u32 = 2000;
+
+/// Two points further apart than this many addresses that no point uses are read apart.
+const GAP_REGISTERS: u32 = 8;
+const GAP_BITS: u32 = 64;
+
+/// What one request read: a table's bits, or its registers.
+enum Data {
+    Bits(Vec<bool>),
+    Registers(Vec<u16>),
+}
+
+/// How many addresses point `p` takes: its registers, or its one bit.
+fn width(p: &Point) -> u16 {
+    match p.kind {
+        Kind::Coil | Kind::Discrete => 1,
+        Kind::Holding | Kind::Input => p.registers(),
+    }
+}
+
+/// `count` addresses of table `kind` from `address`, read in one request. An answer with
+/// fewer is an error of the device's (not a panic, which ended the device's polling).
+async fn read(c: &mut Client, kind: Kind, address: u16, count: u16) -> Answer<Data> {
+    use tokio_modbus::client::Reader;
+    let data = match kind {
+        Kind::Coil => timed(c.0.read_coils(address, count)).await?.map(Data::Bits),
+        Kind::Discrete => timed(c.0.read_discrete_inputs(address, count))
+            .await?
+            .map(Data::Bits),
+        Kind::Input => timed(c.0.read_input_registers(address, count))
+            .await?
+            .map(Data::Registers),
+        Kind::Holding => timed(c.0.read_holding_registers(address, count))
+            .await?
+            .map(Data::Registers),
+    };
+    Ok(data.and_then(|d| {
+        let got = match &d {
+            Data::Bits(b) => b.len(),
+            Data::Registers(r) => r.len(),
+        };
+        if got < count as usize {
+            return Err("short answer".to_owned());
+        }
+        Ok(d)
+    }))
+}
+
+impl Data {
+    /// Point `p`'s value, its first address `at` places into this.
+    fn value(&self, p: &Point, at: usize) -> Result<serde_json::Value, String> {
+        let short = || "short answer".to_owned();
+        let regs = match self {
+            Data::Bits(b) => return b.get(at).map(|v| serde_json::json!(v)).ok_or_else(short),
+            Data::Registers(r) => r.get(at..at + p.registers() as usize).ok_or_else(short)?,
+        };
+        let v = p.decode(regs);
+        // NaN or infinity (a float32 sensor failed): a bad reading, not a "good" null.
+        if !v.is_finite() {
+            return Err("not a number".to_owned());
+        }
+        if p.scale.is_none() && p.offset.is_none() && p.ty != Type::F32 {
+            // Unscaled integers stay integers.
+            return Ok(serde_json::json!(v as i64));
+        }
+        // Scaled (or float32) points: round to the decimals the scale and offset imply,
+        // dropping the f64 noise they leave (3 × 0.1 → 0.30000000000000004 → 0.3); a
+        // float32 register alone gets 6 places.
+        let dp = if p.scale.is_some() || p.offset.is_some() {
+            decimals(p.scale.unwrap_or(1.0)).max(decimals(p.offset.unwrap_or(0.0)))
+        } else {
+            6
+        };
+        Ok(serde_json::json!(round_dp(v, dp)))
+    }
+}
+
 /// Reads one point.
 pub async fn read_point(c: &mut Client, p: &Point) -> Answer<serde_json::Value> {
-    use tokio_modbus::client::Reader;
-    Ok(match p.kind {
-        Kind::Coil => timed(c.0.read_coils(p.address, 1))
-            .await?
-            // (An answer with no bits: an error, not a panic that ended the device's
-            // polling.)
-            .and_then(|b| {
-                b.first()
-                    .map(|v| serde_json::json!(v))
-                    .ok_or_else(|| "short answer".to_owned())
-            }),
-        Kind::Discrete => timed(c.0.read_discrete_inputs(p.address, 1))
-            .await?
-            // (An answer with no bits: an error, not a panic that ended the device's
-            // polling.)
-            .and_then(|b| {
-                b.first()
-                    .map(|v| serde_json::json!(v))
-                    .ok_or_else(|| "short answer".to_owned())
-            }),
-        Kind::Holding | Kind::Input => {
-            let regs = if p.kind == Kind::Input {
-                timed(c.0.read_input_registers(p.address, p.registers())).await?
-            } else {
-                timed(c.0.read_holding_registers(p.address, p.registers())).await?
-            };
-            regs.and_then(|r| {
-                if r.len() < p.registers() as usize {
-                    return Err("short answer".to_owned());
-                }
-                let v = p.decode(&r);
-                // NaN or infinity (a float32 sensor failed): a bad reading, not a "good"
-                // null.
-                if !v.is_finite() {
-                    return Err("not a number".to_owned());
-                }
-                Ok(
-                    if p.scale.is_none() && p.offset.is_none() && p.ty != Type::F32 {
-                        // Unscaled integers stay integers.
-                        serde_json::json!(v as i64)
-                    } else {
-                        // Scaled (or float32) points: round to the decimals the scale and
-                        // offset imply, dropping the f64 noise they leave (3 × 0.1 →
-                        // 0.30000000000000004 → 0.3); a float32 register alone gets 6 places.
-                        let dp = if p.scale.is_some() || p.offset.is_some() {
-                            decimals(p.scale.unwrap_or(1.0)).max(decimals(p.offset.unwrap_or(0.0)))
-                        } else {
-                            6
-                        };
-                        serde_json::json!(round_dp(v, dp))
-                    },
-                )
-            })
+    let data = read(c, p.kind, p.address, width(p)).await?;
+    Ok(data.and_then(|d| d.value(p, 0)))
+}
+
+/// Points read with one request.
+#[derive(Debug, PartialEq)]
+struct Block {
+    kind: Kind,
+    address: u16,
+    count: u16,
+    /// The points in it (their places in the device's list).
+    points: Vec<usize>,
+}
+
+/// The points `ready` (their places in `points`) in as few requests as they take:
+/// neighbours of one table together, within the protocol's limits and with no wide gap
+/// between them; those `alone` each by itself.
+fn blocks(points: &[Point], ready: &[usize], alone: &[bool]) -> Vec<Block> {
+    let table = |k: Kind| match k {
+        Kind::Holding => 0,
+        Kind::Input => 1,
+        Kind::Coil => 2,
+        Kind::Discrete => 3,
+    };
+    let mut order = ready.to_vec();
+    order.sort_by_key(|&i| (table(points[i].kind), points[i].address, i));
+    let mut out: Vec<Block> = Vec::new();
+    // Whether the last block takes more points.
+    let mut open = false;
+    for i in order {
+        let p = &points[i];
+        let (most, gap) = match p.kind {
+            Kind::Coil | Kind::Discrete => (MOST_BITS, GAP_BITS),
+            Kind::Holding | Kind::Input => (MOST_REGISTERS, GAP_REGISTERS),
+        };
+        let (from, to) = (p.address as u32, p.address as u32 + width(p) as u32);
+        // (One running past the table's last address is the device's to refuse, by itself.)
+        let joins = !alone[i] && to <= 1 << 16;
+        if joins
+            && open
+            && let Some(b) = out.last_mut()
+            && b.kind == p.kind
+        {
+            let start = b.address as u32;
+            let end = start + b.count as u32;
+            if from <= end + gap && to.max(end) - start <= most {
+                b.count = (to.max(end) - start) as u16;
+                b.points.push(i);
+                continue;
+            }
         }
-    })
+        out.push(Block {
+            kind: p.kind,
+            address: p.address,
+            count: width(p),
+            points: vec![i],
+        });
+        open = joins;
+    }
+    out
+}
+
+/// How a pass over a device's points ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ended {
+    /// Every point answered for, with a value or a refusal.
+    Whole,
+    /// No answer to a request for several points: those are read alone from now on, and the
+    /// rest of the pass is to be done over a new connection. (Some devices say nothing when
+    /// asked for an address they don't have.)
+    Again,
+    /// No answer to a request for one point: the device is out of reach.
+    NoAnswer,
+}
+
+/// A point's place in the device's list, and its value or why it has none.
+type Reading = (usize, Result<serde_json::Value, String>);
+
+/// Reads the points `ready` of `points`, neighbours together ([`blocks`]); a request for
+/// several that the device refuses is asked for each alone, now and from then on (`alone`).
+/// What was read, and how it ended.
+async fn read_ready(
+    c: &mut Client,
+    points: &[Point],
+    ready: &[usize],
+    alone: &mut [bool],
+) -> (Vec<Reading>, Ended) {
+    let mut got = Vec::new();
+    for b in blocks(points, ready, alone) {
+        let several = b.points.len() > 1;
+        match read(c, b.kind, b.address, b.count).await {
+            Ok(Ok(d)) => got.extend(b.points.iter().map(|&i| {
+                let p = &points[i];
+                (i, d.value(p, (p.address - b.address) as usize))
+            })),
+            Ok(Err(_)) if several => {
+                for &i in &b.points {
+                    alone[i] = true;
+                    match read_point(c, &points[i]).await {
+                        Ok(r) => got.push((i, r)),
+                        Err(_) => return (got, Ended::NoAnswer),
+                    }
+                }
+            }
+            Ok(Err(why)) => got.extend(b.points.iter().map(|&i| (i, Err(why.clone())))),
+            Err(_) if several => {
+                b.points.iter().for_each(|&i| alone[i] = true);
+                return (got, Ended::Again);
+            }
+            Err(_) => return (got, Ended::NoAnswer),
+        }
+    }
+    (got, Ended::Whole)
 }
 
 /// Polls a device's points until `stop`, sending each on change (and at least every 10
@@ -261,6 +398,9 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
     let mut client: Option<Client> = None;
     let mut last: Vec<Option<(serde_json::Value, Instant)>> = vec![None; dev.points.len()];
     let mut due: Vec<Instant> = vec![Instant::now(); dev.points.len()];
+    // Points not read together with others: the device didn't answer for them so.
+    // (Forgotten in an outage: it may have been the device itself.)
+    let mut alone = vec![false; dev.points.len()];
     let mut outage = Outage::default();
     let name = |p: &Point| format!("{}/{}", dev.name, p.name);
     while !stop.load(Ordering::Relaxed) && !node.stopped() {
@@ -268,6 +408,7 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
             match Client::connect(&dev.address, dev.unit).await {
                 Ok(c) => client = Some(c),
                 Err(e) => {
+                    alone.fill(false);
                     if outage.failed() {
                         idn_open_protocol::log::log(&format!("modbus {}: {e}", dev.name));
                         last.iter_mut().for_each(|l| *l = None);
@@ -285,16 +426,15 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
         // The points in `send`, forgotten if it isn't taken.
         let mut sent = Vec::new();
         let c = client.as_mut().expect("connected above");
-        let mut failed = false;
-        for (i, p) in dev.points.iter().enumerate() {
-            if now < due[i] {
-                continue;
-            }
+        let ready: Vec<usize> = (0..dev.points.len()).filter(|&i| now >= due[i]).collect();
+        let (got, ended) = read_ready(c, &dev.points, &ready, &mut alone).await;
+        for (i, r) in got {
+            let p = &dev.points[i];
             // (At most a day: a huge setting overflowed the time and panicked.)
             due[i] = now
                 + Duration::from_millis(p.every_ms.unwrap_or(dev.every_ms).clamp(50, 86_400_000));
-            match read_point(c, p).await {
-                Ok(Ok(v)) => {
+            match r {
+                Ok(v) => {
                     // (Up once it answers: connecting alone said nothing about the device
                     // behind a gateway.)
                     outage.answered();
@@ -314,7 +454,7 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
                     }
                 }
                 // The device said no for this point: it goes bad (once), the rest go on.
-                Ok(Err(why)) => {
+                Err(why) => {
                     if last[i].as_ref().is_none_or(|(v, _)| !v.is_null()) {
                         idn_open_protocol::log::log(&format!("modbus {}: {why}", name(p)));
                         last[i] = Some((serde_json::Value::Null, Instant::now()));
@@ -326,10 +466,6 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
                             quality: "bad".into(),
                         });
                     }
-                }
-                Err(_) => {
-                    failed = true;
-                    break;
                 }
             }
         }
@@ -344,11 +480,17 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
                 }
             }
         }
+        // (The points it wasn't read for are due still.)
+        if ended == Ended::Again {
+            client = None;
+            continue;
+        }
         // No answer (a gateway up, the device behind it silent): its points go bad once,
         // as when it can't be reached, and it is tried again after a moment (
         // connected, timed out, connected again for good, its last values still "good").
-        if failed {
+        if ended == Ended::NoAnswer {
             client = None;
+            alone.fill(false);
             if outage.failed() {
                 idn_open_protocol::log::log(&format!("modbus {}: no answer", dev.name));
                 last.iter_mut().for_each(|l| *l = None);
@@ -444,14 +586,21 @@ pub mod sim {
     //! A Modbus TCP device for tests and the lab (`examples/modbus_sim`): holding
     //! registers and coils, kept in memory.
     use idn_common::sync::LockOk as _;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
     pub struct Sim {
         pub regs: Mutex<HashMap<u16, u16>>,
         pub coils: Mutex<HashMap<u16, bool>>,
+        /// Addresses it doesn't have: a read of one is refused, or with `silent` not
+        /// answered (the connection closed).
+        pub missing: Mutex<HashSet<u16>>,
+        pub silent: AtomicBool,
+        /// The reads asked for: from which address, how many.
+        pub reads: Mutex<Vec<(u16, u16)>>,
     }
 
     /// Serves on a free port; returns its address.
@@ -494,6 +643,22 @@ pub mod sim {
             if a.checked_add(n).is_none() {
                 return;
             }
+            let mut refuse = |code: u8| {
+                let mut out = h[..7].to_vec();
+                out[4..6].copy_from_slice(&3u16.to_be_bytes());
+                out.extend_from_slice(&[fc | 0x80, code]);
+                s.write_all(&out).is_ok()
+            };
+            if (1..=4).contains(&fc) {
+                sim.reads.lock_ok().push((a, n));
+                let missing = sim.missing.lock_ok();
+                if (a..a + n).any(|x| missing.contains(&x)) {
+                    if sim.silent.load(Ordering::Relaxed) || !refuse(2) {
+                        return;
+                    }
+                    continue;
+                }
+            }
             let body: Vec<u8> = match fc {
                 3 | 4 => {
                     let r = sim.regs.lock_ok();
@@ -531,10 +696,7 @@ pub mod sim {
                     b[..4].to_vec()
                 }
                 _ => {
-                    let mut out = h[..7].to_vec();
-                    out[4..6].copy_from_slice(&3u16.to_be_bytes());
-                    out.extend_from_slice(&[fc | 0x80, 1]);
-                    let _ = s.write_all(&out);
+                    refuse(1);
                     continue;
                 }
             };
@@ -646,6 +808,132 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("isn't writable"), "{e}");
         assert_eq!(s.regs.lock_ok()[&10], 800);
+    }
+
+    fn at(name: &str, kind: Kind, address: u16, ty: Type) -> Point {
+        Point {
+            name: name.into(),
+            kind,
+            address,
+            ..point(ty, Order::Big, None)
+        }
+    }
+
+    /// Neighbours of one table are read together, whatever their order in the settings; a
+    /// wide gap, the protocol's limit, another table and a point read alone begin another.
+    #[test]
+    fn neighbouring_points_are_read_in_one_request() {
+        let points = [
+            at("c", Kind::Holding, 104, Type::U32),
+            at("a", Kind::Holding, 100, Type::U16),
+            at("b", Kind::Holding, 101, Type::F32),
+            // Eight addresses nobody uses before this one, then nine.
+            at("d", Kind::Holding, 114, Type::U16),
+            at("e", Kind::Holding, 124, Type::U16),
+            at("i", Kind::Input, 100, Type::U16),
+            at("x", Kind::Coil, 0, Type::U32),
+            at("y", Kind::Coil, 9, Type::U16),
+            // Past the last address: by itself.
+            at("z", Kind::Holding, 65535, Type::U32),
+        ];
+        let ready: Vec<usize> = (0..points.len()).collect();
+        let mut alone = vec![false; points.len()];
+        let of = |alone: &[bool]| -> Vec<(u16, u16, Vec<usize>)> {
+            blocks(&points, &ready, alone)
+                .into_iter()
+                .map(|b| (b.address, b.count, b.points))
+                .collect()
+        };
+        assert_eq!(
+            of(&alone),
+            [
+                (100, 15, vec![1, 2, 0, 3]),
+                (124, 1, vec![4]),
+                (65535, 2, vec![8]),
+                (100, 1, vec![5]),
+                (0, 10, vec![6, 7]),
+            ]
+        );
+        alone[2] = true;
+        assert_eq!(
+            of(&alone)[..3],
+            [(100, 1, vec![1]), (101, 2, vec![2]), (104, 11, vec![0, 3]),]
+        );
+        // The most registers one request may ask for.
+        let many: Vec<Point> = (0..200)
+            .map(|i| at("p", Kind::Holding, i, Type::U16))
+            .collect();
+        let all: Vec<usize> = (0..many.len()).collect();
+        let b = blocks(&many, &all, &vec![false; many.len()]);
+        assert_eq!(
+            b.iter().map(|b| (b.address, b.count)).collect::<Vec<_>>(),
+            [(0, 125), (125, 75)]
+        );
+    }
+
+    /// A request for several points the device refuses is made again for each: only the one
+    /// it doesn't have is bad, and they are read alone from then on. One it doesn't answer:
+    /// the same, over a new connection.
+    #[tokio::test]
+    async fn a_refused_block_is_read_point_by_point() {
+        let s = Arc::new(sim::Sim::default());
+        for (a, v) in [(10, 1), (12, 3), (14, 5)] {
+            s.regs.lock_ok().insert(a, v);
+        }
+        s.coils.lock_ok().insert(3, true);
+        let addr = sim::start(s.clone());
+        let points = [
+            at("a", Kind::Holding, 10, Type::U16),
+            at("b", Kind::Holding, 12, Type::U16),
+            at("c", Kind::Holding, 14, Type::U16),
+            at("on", Kind::Coil, 3, Type::U16),
+            at("off", Kind::Coil, 5, Type::U16),
+        ];
+        let ready = [0, 1, 2, 3, 4];
+        let mut alone = [false; 5];
+        let mut c = Client::connect(&addr, 1).await.unwrap();
+        let (got, ended) = read_ready(&mut c, &points, &ready, &mut alone).await;
+        assert_eq!(ended, Ended::Whole);
+        let good = |v: serde_json::Value| Ok::<_, String>(v);
+        assert_eq!(
+            got,
+            [
+                (0, good(1.into())),
+                (1, good(3.into())),
+                (2, good(5.into())),
+                (3, good(true.into())),
+                (4, good(false.into())),
+            ]
+        );
+        assert_eq!(*s.reads.lock_ok(), [(10, 5), (3, 3)]);
+        // An address in the gap missing: refused together, each good alone.
+        s.missing.lock_ok().insert(13);
+        s.reads.lock_ok().clear();
+        let (got, ended) = read_ready(&mut c, &points, &ready, &mut alone).await;
+        assert_eq!(ended, Ended::Whole);
+        assert!(
+            got.len() == 5 && got.iter().all(|(_, r)| r.is_ok()),
+            "{got:?}"
+        );
+        assert_eq!(alone, [true, true, true, false, false]);
+        s.missing.lock_ok().insert(12);
+        s.reads.lock_ok().clear();
+        let (got, _) = read_ready(&mut c, &points, &ready, &mut alone).await;
+        assert_eq!(*s.reads.lock_ok(), [(10, 1), (12, 1), (14, 1), (3, 3)]);
+        assert!(got[0].1.is_ok() && got[1].1.is_err() && got[2].1.is_ok());
+        // Not answered at all: told apart from a device that is gone.
+        s.silent.store(true, Ordering::Relaxed);
+        s.missing.lock_ok().remove(&12);
+        alone.fill(false);
+        let (got, ended) = read_ready(&mut c, &points, &ready, &mut alone).await;
+        assert_eq!((got.len(), ended), (0, Ended::Again));
+        assert_eq!(alone, [true, true, true, false, false]);
+        let mut c = Client::connect(&addr, 1).await.unwrap();
+        let (got, ended) = read_ready(&mut c, &points, &ready, &mut alone).await;
+        assert_eq!((got.len(), ended), (5, Ended::Whole));
+        s.missing.lock_ok().insert(10);
+        let (got, ended) = read_ready(&mut c, &points, &ready, &mut alone).await;
+        assert_eq!((got.len(), ended), (0, Ended::NoAnswer));
     }
 
     /// A float32 register reading NaN (a failed sensor) is a bad reading, not a "good"

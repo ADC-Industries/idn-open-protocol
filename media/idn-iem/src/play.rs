@@ -3,7 +3,8 @@
 //! [`Receiver::render`](crate::receiver::Receiver::render) instead.
 
 use crate::receiver::Receiver;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
+use idn_audio::name_of;
 use idn_voice_audio::Resampler;
 
 /// The mix playing on a sound card until dropped.
@@ -13,24 +14,6 @@ pub struct Player {
     pub rate: u32,
     pub channels: u16,
     pub device: String,
-}
-
-fn device_name(d: &cpal::Device) -> String {
-    d.description()
-        .map(|d| d.name().to_owned())
-        .unwrap_or_else(|_| "(unnamed)".into())
-}
-
-fn find(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, String> {
-    match name {
-        None => host.default_output_device().ok_or("no sound output".into()),
-        Some(n) => {
-            let all = host.output_devices().map_err(|e| e.to_string())?;
-            all.into_iter()
-                .find(|d| device_name(d).contains(n))
-                .ok_or(format!("no sound device {n:?}"))
-        }
-    }
 }
 
 /// The mix at 48 kHz made the device's rate: two converters and what they gave.
@@ -90,10 +73,19 @@ fn build_out<T: cpal::SizedSample + cpal::FromSample<f32> + Send + 'static>(
 ) -> Result<cpal::Stream, cpal::Error> {
     let ch = usize::from(config.channels.max(1));
     let rate = config.sample_rate;
-    let rx = out.rx.clone();
+    let (rx, lost) = (out.rx.clone(), out.rx.clone());
+    let mut asked = false;
     device.build_output_stream::<T, _, _>(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            // The device's own thread made real-time at its first callback, as the desk's
+            // cards' are: late by a few ms, the card's buffer runs empty.
+            if !asked {
+                asked = true;
+                if idn_common::switches::on("IDN_CARD_REALTIME") {
+                    idn_common::rt::audio_this_thread_from_callback();
+                }
+            }
             let ts = info.timestamp();
             // (Until heard, and the block itself.)
             let d = ts.playback.duration_since(ts.callback);
@@ -115,17 +107,29 @@ fn build_out<T: cpal::SizedSample + cpal::FromSample<f32> + Send + 'static>(
                 }
             });
         },
-        |e| eprintln!("idn-iem: sound output: {e}"),
+        move |e: cpal::Error| {
+            // (Each counted: a glitch left no trace.)
+            lost.note_output_error();
+            match e.kind() {
+                // (It plays on: a glitch, moved to the new default output, no real-time
+                // priority.)
+                cpal::ErrorKind::Xrun
+                | cpal::ErrorKind::DeviceChanged
+                | cpal::ErrorKind::RealtimeDenied => {}
+                _ => lost.set_output_error(Some(e.to_string())),
+            }
+        },
         None,
     )
 }
 
 impl Player {
-    /// Plays `rx`'s mix on `device` (a part of its name; `None`: the default output), at
-    /// 48 kHz where the device takes it, else converted to its rate.
+    /// Plays `rx`'s mix on `device` (its name or identifier, or a part of it, as every
+    /// IDN program takes a sound card: [`idn_audio::find_device`]; `None`: the default
+    /// output), at 48 kHz where the device takes it, else converted to its rate. An output
+    /// lost while it plays is `rx`'s to say ([`Receiver::set_output_error`]).
     pub fn start(rx: &Receiver, device: Option<&str>) -> Result<Player, String> {
-        let host = cpal::default_host();
-        let dev = find(&host, device)?;
+        let dev = idn_audio::find_device(device, false).map_err(|e| e.to_string())?;
         let def = dev.default_output_config().map_err(|e| e.to_string())?;
         let channels = def.channels().max(1);
         // About 5 ms a callback (the system may give more).
@@ -165,16 +169,17 @@ impl Player {
             match s {
                 Ok(s) => {
                     s.play().map_err(|e| e.to_string())?;
+                    rx.set_output_error(None);
                     return Ok(Player {
                         _stream: s,
                         rate,
                         channels,
-                        device: device_name(&dev),
+                        device: name_of(&dev),
                     });
                 }
                 Err(e) => last = e.to_string(),
             }
         }
-        Err(format!("sound output {}: {last}", device_name(&dev)))
+        Err(format!("sound output {}: {last}", name_of(&dev)))
     }
 }

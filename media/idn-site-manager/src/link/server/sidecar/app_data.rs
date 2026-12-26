@@ -158,9 +158,9 @@ impl SiteManager {
 
     fn data_ask(&self, r: DataRequest, reply: Reply, within: Duration) {
         let side = &self.0.sidecar;
-        // (Half the notices' room at most: requests never push an SOS out of it.)
+        // (Half the notices' room at most: requests alone never push Voice's own out of it.)
         let room = (self.0.cfg.inbox.voice_notices / 2).max(1);
-        let behind = side.voice.len() >= room;
+        let behind = side.voice.unread() >= room;
         let n = side.data.last.fetch_add(1, Ordering::Relaxed) + 1;
         let refused = {
             let mut w = side.data.waiting.lock_ok();

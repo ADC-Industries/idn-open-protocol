@@ -3,7 +3,7 @@
 //! presence, a message into a channel, a link that signs a user into the embedded
 //! console).
 
-use crate::hub::Who;
+use crate::hub::{Who, unkept};
 use crate::model::{
     Access, Allowed, Channel, Kind, Latency, Settings, SwitchesGiven, channel_name_error,
     iem_source_error, valid_name,
@@ -11,20 +11,21 @@ use crate::model::{
 use crate::{User, Voice};
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
-use idn_common::code::Code;
+use axum::{Extension, Json, Router};
+use idn_common::code::{Code, Refusal, code_of};
 use idn_common::sync::LockOk as _;
 use idn_web::{PasswordChecks, SameSite, Sessions, cookie, set_cookie};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _, IgnoredAny};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod handsets;
@@ -71,7 +72,7 @@ fn token() -> String {
 
 impl Logins {
     /// A login of `u`, whose password stamp is `stamp` now.
-    fn create(&self, u: User, stamp: Option<u64>) -> String {
+    pub(crate) fn create(&self, u: User, stamp: Option<u64>) -> String {
         let name = u.name.clone();
         self.sessions.create_with(&name, (u, stamp))
     }
@@ -81,7 +82,7 @@ impl Logins {
         self.sessions.get(Some(t)).map(|(_, p)| p)
     }
 
-    fn remove(&self, t: &str) {
+    pub(crate) fn remove(&self, t: &str) {
         self.sessions.end(Some(t));
     }
 }
@@ -162,6 +163,8 @@ fn not_here() -> Response {
 /// Why a credential that is none of this site's is refused (the WebSocket's and the
 /// link's word).
 pub(crate) const NOT_OURS: &str = "not a credential of this site";
+/// Why a handset's credential is refused: here, by the link and by the hub alike.
+pub(crate) const NOT_ENROLLED: &str = "not an enrolled handset (revoked, or enrolled again)";
 
 /// What a credential turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,7 +205,7 @@ pub(crate) fn identify(v: &Voice, credential: &str) -> Result<(Credential, Who),
             .hub
             .handset_by_credential(credential)
             .map(|h| (Credential::Handset, v.hub.handset_who(&h)))
-            .ok_or("not an enrolled handset (revoked, or enrolled again)");
+            .ok_or(NOT_ENROLLED);
     }
     // (The Site Manager's API key has a site token's form too: a Bearer, below.)
     if crate::is_site_token(credential)
@@ -249,7 +252,8 @@ async fn signed_in_off_runtime(v: &Voice, headers: &HeaderMap) -> Option<Who> {
 
 /// A person or the site program signed in, as `headers` say: the program by its
 /// credential is not followed as a site account (`api`), its key is asked about again
-/// instead; a person's password stamp now, so the session ends when the password changes.
+/// instead; a person's password stamp now, so the session ends when the password changes,
+/// and the login it came with, so it ends with that ([`login_of`]).
 pub(crate) fn signed_in(v: &Voice, u: &User, headers: &HeaderMap) -> Who {
     let api = v.hub.host.is_program(headers);
     Who {
@@ -258,8 +262,25 @@ pub(crate) fn signed_in(v: &Voice, u: &User, headers: &HeaderMap) -> Who {
             .filter(|_| api)
             .map(|k| crate::hub::SiteToken(k.to_owned())),
         password_stamp: v.hub.host.password_stamp(&u.name),
+        login: (!api).then(|| login_of(v, headers)),
         ..who_of(u)
     }
+}
+
+/// The login `headers` signed in with, to be asked about again: Voice's own while its
+/// cookie names a live one (as [`user_of`] takes it first), else the host's.
+fn login_of(v: &Voice, headers: &HeaderMap) -> crate::hub::StillIn {
+    let own = cookie(headers, COOKIE).filter(|t| v.logins.user(t).is_some());
+    crate::hub::StillIn(match own {
+        Some(t) => {
+            let (logins, t) = (v.logins.clone(), t.to_owned());
+            Arc::new(move || logins.user(&t).is_some())
+        }
+        None => {
+            let (host, headers) = (v.hub.host.clone(), headers.clone());
+            Arc::new(move || host.still_signed_in(&headers))
+        }
+    })
 }
 
 pub(crate) fn who_of(u: &User) -> Who {
@@ -310,40 +331,47 @@ fn failed() -> Response {
     err(StatusCode::INTERNAL_SERVER_ERROR, "the request failed")
 }
 
-/// The administrator (or the site's program) a request is signed in as, asked off the
-/// runtime; `Err`: the answer to anyone else. For a call that goes on by itself; one whose
-/// work is a store's or the hub's alone is [`as_admin`]'s.
-async fn admin(v: &Voice, headers: &HeaderMap) -> Result<User, Response> {
-    off_runtime(v.clone(), headers.clone(), admin_now)
+/// The answer `f` makes, off the runtime ([`off_runtime`]): for a route whose work is the
+/// store's or the hub's.
+async fn answer_of(v: Voice, f: impl FnOnce(&Voice) -> Response + Send + 'static) -> Response {
+    off_runtime(v, HeaderMap::new(), move |v, _| f(v))
         .await
-        .unwrap_or_else(|| Err(failed()))
+        .unwrap_or_else(failed)
 }
 
-/// The answer `f` makes for the administrator (or the site's program) a request is signed in
-/// as, or the refusal of anyone else: the sign-in and `f` off the runtime, in one go.
-async fn as_admin(
-    v: Voice,
-    headers: HeaderMap,
-    f: impl FnOnce(&Voice, &HeaderMap, User) -> Response + Send + 'static,
-) -> Response {
-    off_runtime(v, headers, |v, h| match admin_now(v, h) {
-        Ok(u) => f(v, h, u),
-        Err(e) => e,
-    })
-    .await
-    .unwrap_or_else(failed)
+/// The answer to what the hub refused, its status by the code: 404 for no such thing, 400
+/// for a request that can't be, 403 for what the caller may not do or a wrong code, 409 for
+/// not now; any other is a failure here (500), whose code goes with it.
+fn refusal_response(e: Refusal) -> Response {
+    let status = match e.code {
+        Code::NotFound => StatusCode::NOT_FOUND,
+        Code::BadRequest => StatusCode::BAD_REQUEST,
+        Code::NotAllowed | Code::TurnedOff | Code::CodeWrong => StatusCode::FORBIDDEN,
+        Code::Conflict => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    refused(status, e.code, e)
 }
 
-pub fn router(v: Voice) -> Router {
-    let r = Router::new();
-    let r = handsets::routes(r);
-    let r = people::routes(r);
-    r.route("/ws", get(ws))
+/// What everyone may ask, each route with a rule of its own for who they are; the only
+/// ones, with [`handsets::enrol_route`], that an administrator isn't asked for. A route is
+/// put here on purpose: any other goes into [`admin_routes`].
+fn open_routes() -> Router<Voice> {
+    Router::new()
+        .route("/ws", get(ws))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
         .route("/api/link/{token}", get(link_open))
-        .route("/api/channels", get(channels_list).post(channel_put))
+}
+
+/// The administrators' and the site's program's: behind [`admins_only`], which gives the
+/// handlers their [`Admin`].
+fn admin_routes() -> Router<Voice> {
+    let r = Router::new();
+    let r = handsets::routes(r);
+    let r = people::routes(r);
+    r.route("/api/channels", get(channels_list).post(channel_put))
         .route("/api/channels/{id}", delete(channel_remove))
         .route("/api/settings", get(settings_get).post(settings_put))
         .route("/api/switches/{key}", put(switches_put))
@@ -380,8 +408,110 @@ pub fn router(v: Voice) -> Router {
         .route("/api/messages", post(post_message))
         .route("/api/links", post(link_make))
         .route("/api/status", get(status))
-        .layer(axum::middleware::map_response(json_errors))
+}
+
+/// Every route behind its checks, in this order: a change asked for by a page of another
+/// site ([`at_the_door`]) or without the page's own header ([`asked_by_us`]; not the
+/// enrolment, whose code is the permission), then who asks ([`admins_only`]), and only then
+/// the body, read whole ([`whole_body`]). The checks are the groups', not the handlers', so
+/// a new route has them.
+pub fn router(v: Voice) -> Router {
+    use axum::middleware::{from_fn, from_fn_with_state, map_response};
+    let admin = admin_routes()
+        .route_layer(from_fn(whole_body))
+        .route_layer(from_fn_with_state(v.clone(), admins_only));
+    open_routes()
+        .route_layer(from_fn(whole_body))
+        .merge(admin)
+        .route_layer(from_fn(asked_by_us))
+        .merge(handsets::enrol_route())
+        .layer(from_fn_with_state(v.clone(), at_the_door))
+        .layer(map_response(json_errors))
         .with_state(v)
+}
+
+/// Why a page of an origin that isn't the site's own nor listed is refused.
+const OTHER_SITE: &str = "a page of another site";
+
+/// Whether a request comes from the site's own pages, one of the listed origins'
+/// ([`crate::VoiceConfig::origins`]), or no page at all (no `Origin`: an app, a program).
+fn from_here(v: &Voice, headers: &HeaderMap) -> bool {
+    idn_web::same_origin(headers)
+        || headers
+            .get(header::ORIGIN)
+            .and_then(|o| o.to_str().ok())
+            .is_some_and(|o| v.hub.origin_listed(o))
+}
+
+/// A request's body not whole by then: refused (408).
+const BODY_WITHIN: Duration = Duration::from_secs(30);
+/// The longest body taken, bytes (what the handlers' own reading takes).
+const BODY_MOST: usize = 2 << 20;
+
+/// Every request first: a change asked for by a page of another site is refused.
+async fn at_the_door(State(v): State<Voice>, req: Request, next: Next) -> Response {
+    if !req.method().is_safe() && !from_here(&v, req.headers()) {
+        return denied(OTHER_SITE);
+    }
+    next.run(req).await
+}
+
+/// A change is asked for by the page itself or a program ([`asked_here`]), or refused.
+async fn asked_by_us(req: Request, next: Next) -> Response {
+    if !req.method().is_safe() && !asked_here(req.headers()) {
+        return not_here();
+    }
+    next.run(req).await
+}
+
+/// Who an administrators' route is asked by: an administrator, or the site's program.
+/// [`admins_only`] puts it in the request; a handler that takes it on a route outside
+/// [`admin_routes`] answers 500, and does nothing.
+#[derive(Clone)]
+struct Admin(User);
+
+/// A request signed in as an administrator (or the site's program) goes on with its
+/// [`Admin`]; anyone else is refused. Asked off the runtime.
+async fn admins_only(State(v): State<Voice>, mut req: Request, next: Next) -> Response {
+    let headers = req.headers().clone();
+    let who = off_runtime(v, headers, admin_now)
+        .await
+        .unwrap_or_else(|| Err(failed()));
+    match who {
+        Ok(u) => {
+            req.extensions_mut().insert(Admin(u));
+            next.run(req).await
+        }
+        Err(refused) => refused,
+    }
+}
+
+/// The request goes on with its body read whole, within [`BODY_WITHIN`].
+async fn whole_body(req: Request, next: Next) -> Response {
+    match whole(req, BODY_WITHIN).await {
+        Ok(req) => next.run(req).await,
+        Err(refused) => *refused,
+    }
+}
+
+/// `req` with its body read, within `time`; `Err`: the answer to one that is too slow or
+/// too long. (A body sent a byte at a time held its connection for as long as it liked.)
+async fn whole(req: Request, time: Duration) -> Result<Request, Box<Response>> {
+    let (parts, body) = req.into_parts();
+    let read = axum::body::to_bytes(body, BODY_MOST);
+    let mut refused = match tokio::time::timeout(time, read).await {
+        Ok(Ok(b)) => return Ok(Request::from_parts(parts, b.into())),
+        Ok(Err(_)) => err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the body: too long, or not sent whole",
+        ),
+        Err(_) => err(StatusCode::REQUEST_TIMEOUT, "the body took too long"),
+    };
+    // (What is left of it isn't waited for.)
+    refused
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    Err(Box::new(refused))
 }
 
 #[derive(Deserialize)]
@@ -447,20 +577,22 @@ async fn ws(
         }
         who
     } else if bearer.is_some_and(|t| t.starts_with(crate::hub::CREDENTIAL_PREFIX)) {
-        return err(
-            StatusCode::UNAUTHORIZED,
-            "not an enrolled handset (revoked, or enrolled again)",
-        );
+        return err(StatusCode::UNAUTHORIZED, NOT_ENROLLED);
     } else if bearer.is_some_and(|t| t.starts_with(crate::hub::PERSON_PREFIX)) {
         return err(StatusCode::UNAUTHORIZED, people::NOT_A_PERSON);
     } else if let Some(who) = signed_in_off_runtime(&v, &headers).await {
         // A signed-in browser's socket only from this server's own page (another site's
         // page would otherwise talk and listen as the user).
-        if !idn_web::same_origin(&headers) {
-            return denied("a page of another site");
+        if !from_here(&v, &headers) {
+            return denied(OTHER_SITE);
         }
         who
     } else if let Some(g) = q.guest.as_deref().map(str::trim).filter(|g| valid_name(g)) {
+        // A guest's too: any page a visitor of the site's network opened could otherwise
+        // listen and talk in its guest channels.
+        if crate::GUESTS_FROM_OTHER_ORIGINS_REFUSED && !from_here(&v, &headers) {
+            return denied(OTHER_SITE);
+        }
         // Counted by the client's own address (behind the Site Manager's tunnel every
         // client is the tunnel's), against the site's guest limits.
         let host = v.hub.host.clone();
@@ -506,9 +638,6 @@ async fn login(
     tls: Option<axum::Extension<OverTls>>,
     Json(b): Json<LoginBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
     // The client's own address (behind the Site Manager's tunnel every client is the
     // tunnel's: one wrong password then locked everyone out).
     let host = v.hub.host.clone();
@@ -566,9 +695,6 @@ async fn login(
 }
 
 async fn logout(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
     if let Some(t) = cookie(&headers, COOKIE) {
         v.logins.remove(t);
     }
@@ -592,39 +718,45 @@ async fn me(
         if !safe_for_handsets(&v, &headers, peer.ip(), tls.is_some()) {
             return needs_https(&v);
         }
-        return match v.hub.handset_by_credential(t) {
-            Some(h) => {
-                let who = v.hub.handset_who(&h);
-                Json(json!({
-                    "name": who.name, "admin": false, "dispatch": v.hub.dispatch(&who),
-                    "handset": {"id": h.id, "name": h.name, "driver": h.driver},
-                    "cert_sha256": v.cfg.cert_sha256,
-                }))
-                .into_response()
+        // (Off the runtime: the lookup may wait for the hub's records.)
+        let t = t.to_owned();
+        let answer = off_runtime(v, headers, move |v, _| {
+            match v.hub.handset_by_credential(&t) {
+                Some(h) => {
+                    let who = v.hub.handset_who(&h);
+                    Json(json!({
+                        "name": who.name, "admin": false, "dispatch": v.hub.dispatch(&who),
+                        "handset": {"id": h.id, "name": h.name, "driver": h.driver},
+                        "cert_sha256": v.cert_sha256(),
+                    }))
+                    .into_response()
+                }
+                None => err(StatusCode::UNAUTHORIZED, NOT_ENROLLED),
             }
-            None => err(
-                StatusCode::UNAUTHORIZED,
-                "not an enrolled handset (revoked, or enrolled again)",
-            ),
-        };
+        });
+        return answer.await.unwrap_or_else(failed);
     }
     if let Some(t) = idn_web::bearer(&headers).filter(|t| t.starts_with(crate::hub::PERSON_PREFIX))
     {
         if !safe_for_handsets(&v, &headers, peer.ip(), tls.is_some()) {
             return needs_https(&v);
         }
-        return match v.hub.person_by_credential(t) {
-            Some(p) => {
-                let who = v.hub.person_who(&p);
-                Json(json!({
-                    "name": who.name, "admin": false, "dispatch": v.hub.dispatch(&who),
-                    "person": {"id": p.assigned.id, "name": p.assigned.name},
-                    "expires_ms": p.expires_ms,
-                }))
-                .into_response()
+        let t = t.to_owned();
+        let answer = off_runtime(v, headers, move |v, _| {
+            match v.hub.person_by_credential(&t) {
+                Some(p) => {
+                    let who = v.hub.person_who(&p);
+                    Json(json!({
+                        "name": who.name, "admin": false, "dispatch": v.hub.dispatch(&who),
+                        "person": {"id": p.assigned.id, "name": p.assigned.name},
+                        "expires_ms": p.expires_ms,
+                    }))
+                    .into_response()
+                }
+                None => err(StatusCode::UNAUTHORIZED, people::NOT_A_PERSON),
             }
-            None => err(StatusCode::UNAUTHORIZED, people::NOT_A_PERSON),
-        };
+        });
+        return answer.await.unwrap_or_else(failed);
     }
     off_runtime(v, headers, |v, headers| match user_of(v, headers) {
         Some(u) => {
@@ -639,8 +771,8 @@ async fn me(
 
 // ---- channels (administrators)
 
-async fn channels_list(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    as_admin(v, headers, move |v, _, _| {
+async fn channels_list(State(v): State<Voice>) -> Response {
+    answer_of(v, move |v| {
         let list: Vec<Value> = v
             .hub
             .channels()
@@ -656,35 +788,36 @@ async fn channels_list(State(v): State<Voice>, headers: HeaderMap) -> Response {
     .await
 }
 
+/// A channel as posted. A field left out of a change keeps what the channel has (those that
+/// belong to another `kind` or `access` than it had: a new channel's), so a program that
+/// knows some of them changes only those. (Most went back to their defaults, without a word:
+/// recording came on by itself.)
 #[derive(Deserialize)]
 struct ChannelBody {
     #[serde(default)]
     id: u32,
     name: String,
-    #[serde(default)]
-    description: String,
+    description: Option<String>,
     /// `iem` or `walkie`.
     kind: String,
-    #[serde(default)]
-    source: String,
-    #[serde(default)]
-    half_duplex: bool,
+    source: Option<String>,
+    half_duplex: Option<bool>,
     limit_s: Option<u32>,
     /// `guest`, `open`, `password`, `auth`.
     access: String,
     /// For `password`: a new password (empty: keep the one set).
     #[serde(default)]
     password: String,
-    /// The list as sent (read in [`channel_put`], where an entry's fields are checked).
-    #[serde(default)]
-    allow: Value,
+    /// The list as sent (read in [`channel_put`], where an entry's fields are checked);
+    /// `null`: nobody listed.
+    #[serde(default, deserialize_with = "given")]
+    allow: Option<Value>,
     record: Option<bool>,
-    /// Walkie: an IDN source that talks into it while it has sound.
-    #[serde(default)]
-    talk_source: String,
+    /// Walkie: an IDN source that talks into it while it has sound; `null` or empty: none.
+    #[serde(default, deserialize_with = "given")]
+    talk_source: Option<Value>,
     /// The channel as an IDN source.
-    #[serde(default)]
-    as_source: bool,
+    as_source: Option<bool>,
     /// Its own store-and-forward window (s) and jitter advice (ms): a number sets it,
     /// `null` takes it off (the site's then), left out keeps it (the web client's
     /// channel form doesn't send them).
@@ -712,9 +845,24 @@ struct ChannelBody {
     messaging: Option<bool>,
 }
 
+/// The fields of a body no other one took: refused, the first of them named.
+/// (`deny_unknown_fields` doesn't go with flattened ones.)
+#[derive(Default)]
+struct NoOther;
+
+impl<'de> Deserialize<'de> for NoOther {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NoOther, D::Error> {
+        let left = BTreeMap::<String, IgnoredAny>::deserialize(d)?;
+        match left.keys().next() {
+            None => Ok(NoOther),
+            Some(name) => Err(D::Error::custom(format!("unknown field `{name}`"))),
+        }
+    }
+}
+
 /// A field that was given, `null` included (`Some(Value::Null)`); left out: `None` (by
 /// `default`). Plain `Option<Value>` reads a `null` as left out.
-fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+fn given<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
 }
 
@@ -737,13 +885,10 @@ fn override_of(
 
 async fn channel_put(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Json(b): Json<ChannelBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
+    answer_of(v, move |v| {
         let name = b.name.trim().to_owned();
         if let Some(why) = channel_name_error(&name) {
             return bad(why);
@@ -781,19 +926,37 @@ async fn channel_put(
             .unwrap_or_else(|| old.is_some_and(|c| c.dispatch_line));
         let kind = match b.kind.as_str() {
             "iem" => {
+                let source = b.source.clone().or_else(|| match old.map(|c| &c.kind) {
+                    Some(Kind::Iem { source }) => Some(source.clone()),
+                    _ => None,
+                });
+                let source = source.unwrap_or_default();
                 // (`SOURCE|ch=N`: its channels N and N+1.)
-                if let Some(why) = iem_source_error(&b.source) {
+                if let Some(why) = iem_source_error(&source) {
                     return bad(why);
                 }
                 Kind::Iem {
-                    source: b.source.trim().to_owned(),
+                    source: source.trim().to_owned(),
                 }
             }
-            "walkie" => Kind::Walkie {
-                // (A dispatch line is always: in each driver's conversation.)
-                half_duplex: b.half_duplex || dispatch_line,
-                limit_s: b.limit_s.unwrap_or(60).min(3600),
-            },
+            "walkie" => {
+                let (was_half, was_limit) = match old.map(|c| (&c.kind, c.dispatch_line)) {
+                    // (Half duplex as a dispatch line only: not its own.)
+                    Some((
+                        Kind::Walkie {
+                            half_duplex,
+                            limit_s,
+                        },
+                        line,
+                    )) => (*half_duplex && !line, *limit_s),
+                    _ => (false, 60),
+                };
+                Kind::Walkie {
+                    // (A dispatch line is always: in each driver's conversation.)
+                    half_duplex: b.half_duplex.unwrap_or(was_half) || dispatch_line,
+                    limit_s: b.limit_s.unwrap_or(was_limit).min(3600),
+                }
+            }
             _ => return bad("kind: iem or walkie"),
         };
         let access = match b.access.as_str() {
@@ -810,20 +973,22 @@ async fn channel_put(
                 };
                 Access::Password { hash }
             }
-            "auth" => {
-                let given = match b.allow {
-                    Value::Null => json!([]),
-                    given => given,
-                };
-                let allow: Vec<Allowed> = match serde_json::from_value(given.clone()) {
-                    Ok(a) => a,
-                    Err(e) => return bad(format!("allow: {e}")),
-                };
-                if let Some(why) = allowed_error("allow", &given, &allow) {
-                    return bad(why);
+            "auth" => match (b.allow, old.map(|c| &c.access)) {
+                (None, Some(Access::Auth { allow })) => Access::Auth {
+                    allow: allow.clone(),
+                },
+                (given, _) => {
+                    let given = given.filter(|g| !g.is_null()).unwrap_or_else(|| json!([]));
+                    let allow: Vec<Allowed> = match serde_json::from_value(given.clone()) {
+                        Ok(a) => a,
+                        Err(e) => return bad(format!("allow: {e}")),
+                    };
+                    if let Some(why) = allowed_error("allow", &given, &allow) {
+                        return bad(why);
+                    }
+                    Access::Auth { allow }
                 }
-                Access::Auth { allow }
-            }
+            },
             _ => return bad("access: guest, open, password or auth"),
         };
         let iem = matches!(kind, Kind::Iem { .. });
@@ -841,17 +1006,34 @@ async fn channel_put(
                 None => return bad("latency: standard, low, datagram or null"),
             },
         };
+        let talk_source = match &b.talk_source {
+            None => old.and_then(|c| c.talk_source.clone()),
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.trim().to_owned()),
+            Some(_) => return bad("talk_source: a source's name or null"),
+        };
+        // What it was while it was of this kind: another kind starts as a new channel does.
+        let same =
+            old.filter(|c| matches!(c.kind, Kind::Iem { .. }) == iem && c.talkback == talkback);
+        let description = b
+            .description
+            .or_else(|| old.map(|c| c.description.clone()))
+            .unwrap_or_default();
         let mut c = Channel {
             id: b.id,
             name,
-            description: b.description.chars().take(500).collect(),
+            description: description.chars().take(500).collect(),
             kind,
             access,
             // (A talkback channel is not recorded unless asked: it is the desk's to hear.)
-            record: b.record.unwrap_or(!iem && !talkback),
-            talk_source: Some(b.talk_source.trim().to_owned()).filter(|s| !s.is_empty() && !iem),
+            record: b
+                .record
+                .unwrap_or_else(|| same.map_or(!iem && !talkback, |c| c.record)),
+            talk_source: talk_source.filter(|s| !s.is_empty() && !iem),
             // A talkback channel is heard through its IDN source: always one.
-            as_source: b.as_source || talkback,
+            as_source: talkback
+                || b.as_source
+                    .unwrap_or_else(|| same.is_some_and(|c| c.as_source)),
             store_forward_s: None,
             jitter_start_ms: None,
             jitter_max_ms: None,
@@ -895,7 +1077,7 @@ async fn channel_put(
                 v.sync_feeds();
                 Json(c.public()).into_response()
             }
-            Err(e) => bad(e),
+            Err(e) => refusal_response(unkept(e)),
         }
     })
     .await
@@ -903,24 +1085,19 @@ async fn channel_put(
 
 async fn channel_remove(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(id): Path<u32>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
-        match v.hub.remove_channel(id) {
-            Ok(true) => {
-                v.hub
-                    .host
-                    .audit(&who.name, "voice.channel.remove", json!({"id": id}));
-                v.sync_feeds();
-                Json(json!({})).into_response()
-            }
-            Ok(false) => err(StatusCode::NOT_FOUND, "no such channel"),
-            Err(e) => bad(e),
+    answer_of(v, move |v| match v.hub.remove_channel(id) {
+        Ok(true) => {
+            v.hub
+                .host
+                .audit(&who.name, "voice.channel.remove", json!({"id": id}));
+            v.sync_feeds();
+            Json(json!({})).into_response()
         }
+        Ok(false) => err(StatusCode::NOT_FOUND, "no such channel"),
+        Err(e) => refusal_response(unkept(e)),
     })
     .await
 }
@@ -948,8 +1125,8 @@ fn allowed_error(what: &str, given: &Value, read: &[Allowed]) -> Option<String> 
         .then(|| format!("{what}: each entry names a user or a role"))
 }
 
-async fn settings_get(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    as_admin(v, headers, move |v, _, _| {
+async fn settings_get(State(v): State<Voice>) -> Response {
+    answer_of(v, move |v| {
         let users: Vec<Value> = v
             .hub
             .host
@@ -972,13 +1149,10 @@ async fn settings_get(State(v): State<Voice>, headers: HeaderMap) -> Response {
 /// The site's settings changed: the fields given, the others kept (each range checked).
 async fn settings_put(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
+    answer_of(v, move |v| {
         let Some(given) = body.as_object() else {
             return bad("the settings: an object");
         };
@@ -1037,7 +1211,8 @@ async fn settings_put(
                 });
                 Json(s.public()).into_response()
             }
-            Err(e) => bad(e),
+            Err(e) if code_of(&e) == Code::Conflict => refusal_response(e.into()),
+            Err(e) => refusal_response(unkept(e)),
         }
     })
     .await
@@ -1045,15 +1220,12 @@ async fn settings_put(
 
 // ---- programs (§V.10)
 
-async fn presence(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    as_admin(v, headers, move |v, _, _| {
-        Json(v.hub.status()).into_response()
-    })
-    .await
+async fn presence(State(v): State<Voice>) -> Response {
+    answer_of(v, move |v| Json(v.hub.status()).into_response()).await
 }
 
-async fn status(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    presence(State(v), headers).await
+async fn status(State(v): State<Voice>) -> Response {
+    presence(State(v)).await
 }
 
 #[derive(Deserialize)]
@@ -1066,13 +1238,10 @@ struct PostBody {
 
 async fn post_message(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Json(b): Json<PostBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
+    answer_of(v, move |v| {
         let chans = v.hub.channels();
         let c = match &b.channel {
             Value::Number(n) => chans.iter().find(|c| Some(c.id as u64) == n.as_u64()),
@@ -1101,17 +1270,10 @@ async fn post_message(
 /// them.
 async fn switches_put(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(key): Path<String>,
     Json(given): Json<SwitchesGiven>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
     let (hub, k) = (v.hub.clone(), key.clone());
     let done = tokio::task::spawn_blocking(move || hub.set_switches(&k, given, &who.name))
         .await
@@ -1120,14 +1282,7 @@ async fn switches_put(
         Ok(s) => {
             Json(json!({"key": key, "voice": s.voice, "messaging": s.messaging})).into_response()
         }
-        Err(e) => {
-            let status = match e.code {
-                Code::NotFound => StatusCode::NOT_FOUND,
-                Code::BadRequest => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            refused(status, e.code, e)
-        }
+        Err(e) => refusal_response(e),
     }
 }
 
@@ -1139,13 +1294,10 @@ struct LinkBody {
 /// A link that signs `user` into the web client once (a dispatch system's embedded console).
 async fn link_make(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Json(b): Json<LinkBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    as_admin(v, headers, move |v, _, who| {
+    answer_of(v, move |v| {
         if !v.hub.host.users().iter().any(|u| u.name == b.user) {
             return bad("no such user");
         }
@@ -1206,6 +1358,35 @@ async fn link_open(
     )];
     (cookie, Json(json!({"ok": true, "user": name}))).into_response()
 }
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use futures_util::StreamExt as _;
+
+    /// A body sent whole goes on as it came; one that isn't in time, or is too long, is
+    /// refused and its connection closed.
+    #[tokio::test]
+    async fn a_body_has_its_time() {
+        let post = |b: axum::body::Body| Request::post("/api/login").body(b).unwrap();
+        let time = Duration::from_millis(100);
+        let r = whole(post("{}".into()), time).await.unwrap();
+        assert_eq!(r.uri().path(), "/api/login");
+        let b = axum::body::to_bytes(r.into_body(), 100).await.unwrap();
+        assert_eq!(&b[..], b"{}");
+        // A byte, then nothing.
+        let first = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from("{"))]);
+        let slow = axum::body::Body::from_stream(first.chain(futures_util::stream::pending()));
+        let r = whole(post(slow), time).await.unwrap_err();
+        assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(r.headers()[header::CONNECTION], "close");
+        let long = whole(post(vec![b' '; BODY_MOST + 1].into()), time).await;
+        assert_eq!(long.unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+}
+
+#[cfg(test)]
+mod route_tests;
 
 #[cfg(test)]
 mod error_format_tests {

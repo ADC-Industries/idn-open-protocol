@@ -28,8 +28,9 @@ pub(crate) const SITE_STATE: Table<str, [u8]> = Table::new("site_state");
 /// `{"product", "version", "until_ms"}` (were all in `update-offers.json`).
 pub(crate) const UPDATE_OFFERS: Table<str, [u8]> = Table::new("update_offers");
 
-/// What a file from before that is there but can't be read, or doesn't read as what it
-/// holds, does to its move: its old rule, kept.
+/// What a file from before that doesn't read as what it holds does to its move: its old
+/// rule, kept. (One that can't be read at all is always an error, left where it is: gone on
+/// without, the store's row made meanwhile would hide it for good.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Damaged {
     /// Set aside (`NAME.bad-…`, as `fsutil::load_json` sets a saved file aside) and said;
@@ -42,7 +43,8 @@ pub(crate) enum Damaged {
 /// Moves file `name` of the Site Manager's folder `dir` into row `name` of
 /// [`SITE_STATE`], once: written as it is when `parses` takes it, then removed. Whether it
 /// was moved. A row already there is the store's: the file is not read, left, and said.
-/// A file that can't be read or that `parses` refuses (saying why): as `damaged` says.
+/// A file that `parses` refuses (saying why): as `damaged` says. One that can't be read now:
+/// an error ([`idn_common::code::Code::Busy`]), left in place.
 /// Never inside a write transaction. Its log lines after `log_name` (the link server's
 /// `Config::log_name`) when there is one.
 pub(crate) fn move_file(
@@ -68,13 +70,14 @@ pub(crate) fn move_file(
     }
     let bytes = match damaged {
         Damaged::SetAside => {
-            match idn_common::fsutil::load_saved(&path, |b| parses(b).ok().map(|()| b.to_vec())) {
-                Ok(Some(b)) => b,
-                Ok(None) => return Ok(false),
-                Err(why) => {
-                    say(&format!("site manager: {why}"));
-                    return Ok(false);
-                }
+            let read = idn_common::fsutil::read_or_busy(
+                &path,
+                |why| say(&format!("site manager: {why}")),
+                |b| parses(b).ok().map(|()| b.to_vec()),
+            )?;
+            match read {
+                Some(b) => b,
+                None => return Ok(false),
             }
         }
         Damaged::Error => {
@@ -158,6 +161,7 @@ pub(crate) fn save<T: Serialize + ?Sized>(store: &Store, name: &str, v: &T) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use idn_common::code::Code;
 
     fn open(dir: &Path) -> Store {
         Store::open_redb(&dir.join("site.redb")).unwrap()
@@ -208,6 +212,11 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // One that can't be read at all (a folder where it is): an error, left in place.
+        std::fs::create_dir(dir.join("d.json")).unwrap();
+        let e = move_file(&store, &dir, "d.json", Damaged::SetAside, json, None).unwrap_err();
+        assert_eq!(idn_common::code::code_of(&e), Code::Busy);
+        assert!(dir.join("d.json").is_dir());
         std::fs::write(dir.join("b.json"), b"{not json").unwrap();
         let e = move_file(&store, &dir, "b.json", Damaged::Error, json, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);

@@ -30,6 +30,7 @@ pub mod gpu_filter;
 pub(crate) mod gpu_hdr;
 #[cfg(feature = "gpu")]
 pub mod gpu_scene;
+mod json_num;
 pub mod show;
 /// The GPU reconstruction of SpeedHQ pictures (in `idn-shq-gpu`, shared with the OBS
 /// plugin).
@@ -37,6 +38,8 @@ pub mod show;
 pub use idn_shq_gpu::idct;
 pub mod multiview;
 pub mod par;
+#[cfg(feature = "gpu")]
+mod prepare;
 pub mod program;
 pub mod ptz;
 pub mod scene;
@@ -46,12 +49,14 @@ pub mod title;
 
 pub use compose::{Direction, Kind};
 pub use engine::{
-    AudioSource, FileStamp, InputTap, MAX_GLOBAL_LAYERS, MAX_SLIDES, MIXES, PictureLoader,
-    STINGERS, SlideAction, Slideshow, Source, Stinger, Switcher, SwitcherConfig, TimerAction,
-    TimerMode, TitlePictureLoader, TitlePictureStamp, TracksTap, Trigger, TriggerAction,
-    TriggerEvent, View,
+    AudioSource, EngineEnd, FileStamp, InputTap, MAX_GLOBAL_LAYERS, MAX_SLIDES, MIXES,
+    PictureLoader, STINGERS, SlideAction, Slideshow, Source, Stinger, Switcher, SwitcherConfig,
+    TimerAction, TimerMode, TitlePictureLoader, TitlePictureStamp, TracksTap, Trigger,
+    TriggerAction, TriggerEvent, View,
 };
 pub use frame::{Frame, Ycc};
+#[cfg(feature = "gpu")]
+pub use prepare::{PrepareReport, prepare_gpu, prepare_gpu_on};
 
 /// GPU tests one at a time: devices made and used by several test threads at once crashed
 /// the test process now and then (SIGSEGV, RADV, 1 run in 10–30).

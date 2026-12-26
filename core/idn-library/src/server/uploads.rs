@@ -37,6 +37,31 @@ pub(super) struct Upload {
     pub(super) entry: Option<Value>,
 }
 
+impl Upload {
+    /// Whether it is still to come, or arriving.
+    pub(super) fn open(&self) -> bool {
+        matches!(self.state, "waiting" | "receiving" | "cut")
+    }
+
+    /// How long it may show no life before it ends: one whose push never began less long.
+    fn idle(&self) -> Duration {
+        if *self.latest.lock_ok() == 0 {
+            (UPLOAD_UNSENT + Duration::from_secs(self.size / UPLOAD_READ)).min(UPLOAD_IDLE)
+        } else {
+            UPLOAD_IDLE
+        }
+    }
+}
+
+/// An upload's file put beside its place, removed when it isn't taken in.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 impl LibraryServer {
     /// An upload offered by machine `from`: its token, once the name, folder and size are
     /// good and it fits.
@@ -84,10 +109,21 @@ impl LibraryServer {
                 return Ok(json!({"token": token, "file_id": format!("{UPLOAD_PREFIX}{token}")}));
             }
         }
-        self.fits(size)?;
+        let (free, _) = idn_open_protocol::diag::free_space(&self.dir).unwrap_or((u64::MAX, 0));
+        self.fits_in(free, Some(&from.fingerprint), size)?;
         let token = idn_common::hex::hex(&idn_open_protocol::random::secure_random::<12>());
         let mut ups = self.inbound.uploads.lock_ok();
-        if ups.len() >= 256 {
+        let of = |fp: Option<&str>| {
+            ups.values()
+                .filter(|u| u.open() && fp.is_none_or(|fp| u.from == fp))
+                .count()
+        };
+        if of(Some(&from.fingerprint)) >= UPLOADS_OF_ONE {
+            return Err(format!(
+                "too many uploads at once: this machine has {UPLOADS_OF_ONE} under way"
+            ));
+        }
+        if of(None) >= UPLOADS_MOST {
             return Err("too many uploads at once".into());
         }
         ups.insert(
@@ -116,18 +152,39 @@ impl LibraryServer {
     }
 
     /// Uploads ended, their partial files with them: one still to come (or arriving)
-    /// after [`UPLOAD_IDLE`] without a byte, any other a day old. One whose bytes keep
-    /// coming stays, however long it takes.
+    /// after [`UPLOAD_IDLE`] without a byte (sooner when its push never began,
+    /// [`UPLOAD_UNSENT`]), any other a day old, or the oldest of too many
+    /// ([`UPLOADS_ENDED`]). One whose bytes keep coming stays, however long it takes.
     pub(crate) fn end_old_uploads(&self, now: Instant) {
-        self.inbound.uploads.lock_ok().retain(|token, u| {
-            let keep = if matches!(u.state, "waiting" | "receiving" | "cut") {
+        let mut ups = self.inbound.uploads.lock_ok();
+        // (The newest ended are kept: a program just told of its end still asks.)
+        let mut ended: Vec<(Instant, String, String)> = ups
+            .iter()
+            .filter(|(_, u)| !u.open())
+            .map(|(t, u)| (u.active, t.clone(), u.from.clone()))
+            .collect();
+        ended.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let (mut all, mut of): (usize, BTreeMap<&str, usize>) = (0, BTreeMap::new());
+        let mut over = std::collections::BTreeSet::new();
+        for (_, token, from) in &ended {
+            let own = of.entry(from.as_str()).or_default();
+            if all >= UPLOADS_ENDED || *own >= UPLOADS_ENDED_OF_ONE {
+                over.insert(token.as_str());
+            } else {
+                *own += 1;
+                all += 1;
+            }
+        }
+        ups.retain(|token, u| {
+            let keep = if u.open() {
                 let done = u.done.load(Ordering::Relaxed);
                 if done != u.seen {
                     (u.seen, u.active) = (done, now);
                 }
-                now.saturating_duration_since(u.active) < UPLOAD_IDLE
+                now.saturating_duration_since(u.active) < u.idle()
             } else {
-                now.saturating_duration_since(u.at) < Duration::from_secs(24 * 3600)
+                !over.contains(token.as_str())
+                    && now.saturating_duration_since(u.at) < Duration::from_secs(24 * 3600)
             };
             if !keep {
                 self.remove_incoming(token);
@@ -146,6 +203,23 @@ impl LibraryServer {
             v["entry"] = e.clone();
         }
         Ok(v)
+    }
+
+    /// The incoming folder, made if missing; an error when it is a link to elsewhere (made by
+    /// whoever may write beside the media: what comes in would be written there).
+    pub(crate) fn incoming_dir(&self) -> io::Result<PathBuf> {
+        let dir = self.dir.join(META_DIR).join(INCOMING_DIR);
+        self.own_folder(&dir)?;
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Refused when `dir`, a folder in the library's own by its name, is a link out of it.
+    pub(crate) fn own_folder(&self, dir: &Path) -> io::Result<()> {
+        if idn_common::fsutil::stays_inside(&self.dir, dir) {
+            return Ok(());
+        }
+        Err(led_out(dir))
     }
 
     pub(super) fn incoming(&self, token: &str) -> PathBuf {
@@ -177,6 +251,8 @@ impl LibraryServer {
             .get(token)
             .cloned()
             .ok_or("no such upload")?;
+        // (Its disk gone since it was offered: not put into the empty folder.)
+        self.may_change()?;
         let file = self.incoming(token);
         let sha = sha.to_ascii_lowercase();
         // (An item's new bytes, or an entry's content: in as that, or dropped.)
@@ -185,6 +261,15 @@ impl LibraryServer {
                 .map(|(item, entry)| (item, false, entry));
         }
         let font = crate::filekinds::names_if_font(&index::kind_for(&u.name), &file);
+        // (For a share: copied there first, with the index let go, under a hidden name. Every
+        // request waited for a big file's whole copy.)
+        let here = self.index.lock_ok().holding_sha(&sha).is_some();
+        let staged = if here {
+            None
+        } else {
+            self.staged_for(&u.folder, &file)?
+        };
+        let file = staged.as_ref().map_or(file, |s| s.0.clone());
         // Placed under the lock: two uploads of one name at once get "NAME (2)", not one
         // file over the other. (An indexed folder's write switch turned off since the
         // offer: refused.)
@@ -194,25 +279,42 @@ impl LibraryServer {
             return Ok((e.id, true, None));
         }
         let (into, folder) = ix.folder_place(&u.folder)?;
-        std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
+        ix.make_folder(&into).map_err(|e| e.to_string())?;
         let to = index::free_place(&into, &u.name);
-        crate::merge::move_file(&file, &to).map_err(|e| e.to_string())?;
+        crate::merge::move_file_until(&file, &to, &self.work.stop).map_err(|e| e.to_string())?;
         let rel = index::in_folder(&folder, &to);
         let e = ix.add(&rel, sha, font).map_err(|e| e.to_string())?;
         self.saved(&ix);
         Ok((e.id, false, None))
     }
 
-    /// An upload's file offered by `from` (`upload:<token>`): where it is received.
+    /// `file` moved beside its place in library folder `folder` when that is an indexed
+    /// folder ([`crate::merge::beside`]); `None`: it needs no copy, being in the library's own.
+    fn staged_for(&self, folder: &str, file: &Path) -> Result<Option<Staged>, String> {
+        if !folder.trim_start_matches('/').starts_with('@') {
+            return Ok(None);
+        }
+        let (into, _) = self.index.lock_ok().folder_place(folder)?;
+        let made = self.index.lock_ok().make_folder(&into);
+        made.map_err(|e| e.to_string())?;
+        let staged = Staged(crate::merge::beside(&into.join("upload")));
+        crate::merge::move_file_until(file, &staged.0, &self.work.stop)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(staged))
+    }
+
+    /// An upload's file offered by `from` (`upload:<token>`): where it is received. None is
+    /// taken while the library's disk is away.
     pub fn on_push(&self, from: &Peer, offer: &FileInfo) -> Option<Box<dyn FileSink>> {
         let token = offer.id.strip_prefix(UPLOAD_PREFIX)?;
+        self.may_change().ok()?;
         let mut ups = self.inbound.uploads.lock_ok();
         let u = ups.get_mut(token)?;
         if u.from != from.fingerprint || u.size != offer.size || u.state == "done" {
             return None;
         }
         let path = self.incoming(token);
-        let _ = std::fs::create_dir_all(path.parent()?);
+        self.incoming_dir().ok()?;
         u.state = "receiving";
         u.active = Instant::now();
         *u.stirred.lock_ok() = Instant::now();
@@ -230,6 +332,9 @@ impl LibraryServer {
             latest: u.latest.clone(),
             stirred: u.stirred.clone(),
             push,
+            stop: self.work.stop.clone(),
+            dir: self.dir.clone(),
+            unlooked: 0,
         }))
     }
 
@@ -256,17 +361,15 @@ impl LibraryServer {
                     .map_err(|e| ("failed", e))
             });
         match self.inbound.uploads.lock_ok().get_mut(token) {
-            Some(u) => match outcome {
-                Ok((id, existing, entry)) => {
-                    (u.state, u.item, u.existing, u.entry) = ("done", Some(id), existing, entry)
-                }
-                Err((state, e)) => {
-                    (u.state, u.error) = (state, e);
-                    if state == "cut" {
-                        u.active = Instant::now();
+            Some(u) => {
+                u.active = Instant::now();
+                match outcome {
+                    Ok((id, existing, entry)) => {
+                        (u.state, u.item, u.existing, u.entry) = ("done", Some(id), existing, entry)
                     }
+                    Err((state, e)) => (u.state, u.error) = (state, e),
                 }
-            },
+            }
             // Ended meanwhile ([`UPLOAD_IDLE`]): what arrived isn't kept.
             None => self.remove_incoming(token),
         }
@@ -283,6 +386,12 @@ pub(super) struct Counting {
     pub(super) push: u64,
     /// When a byte was last written ([`Upload::stirred`]).
     pub(super) stirred: Arc<Mutex<Instant>>,
+    /// Set once the library closes: no more is taken (a cut).
+    pub(super) stop: Arc<AtomicBool>,
+    /// The library's folder, and the bytes written since the room on its disk was last
+    /// looked at.
+    pub(super) dir: PathBuf,
+    pub(super) unlooked: u64,
 }
 
 impl Counting {
@@ -312,6 +421,22 @@ impl FileSink for Counting {
         self.inner.begin(info).map_err(own_side)
     }
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(Code::NotRunning.io(LIBRARY_CLOSING));
+        }
+        // (Several uploads may have been taken that don't fit together: the disk is never
+        // filled up.)
+        self.unlooked += data.len() as u64;
+        if self.unlooked >= ROOM_EVERY {
+            self.unlooked = 0;
+            let free = idn_open_protocol::diag::free_space(&self.dir);
+            if free.is_some_and(|(free, _)| free < KEEP_FREE / 2) {
+                return Err(own_side(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "no room left on the library's disk",
+                )));
+            }
+        }
         // (Held while written: a newer push reads what the file holds after.)
         let latest = self.latest.lock_ok();
         if *latest != self.push {
@@ -384,7 +509,7 @@ impl LibraryServer {
             .uploads
             .lock_ok()
             .values()
-            .filter(|u| matches!(u.state, "waiting" | "receiving" | "cut"))
+            .filter(|u| u.open())
             .filter_map(|u| match &u.then {
                 Some(crate::replace::Then::Replace { id, .. }) => Some(id.clone()),
                 _ => None,

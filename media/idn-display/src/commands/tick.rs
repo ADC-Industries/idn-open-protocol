@@ -2,6 +2,7 @@
 //! what is shown, the renderer's still and mode, the status to the service.
 
 use super::*;
+use crate::still::Look;
 
 /// What the followed feed's receiver has seen, put in the fallback's track: its
 /// attempts, why it last failed, and whether the reconnect cap was reached.
@@ -66,15 +67,22 @@ pub(super) fn to_draw(
     let still = match showing {
         Showing::Logo => Some(PathBuf::from(&f.logo)).filter(|p| !p.as_os_str().is_empty()),
         Showing::Slideshow => {
-            // An empty folder listed again every [`EMPTY_SLIDES_EVERY`] (pictures put
-            // in it are seen then), not at every tick.
-            if ch.slides.is_empty()
-                && ch
-                    .slides_at
-                    .is_none_or(|t| now.duration_since(t) >= EMPTY_SLIDES_EVERY)
+            // Listed after new settings; an empty folder again every
+            // [`EMPTY_SLIDES_EVERY`] (pictures put in it are seen then), not at every tick.
+            let dir = std::path::Path::new(&f.slideshow);
+            if ch
+                .slides_at
+                .is_none_or(|t| ch.slides.is_empty() && now.duration_since(t) >= EMPTY_SLIDES_EVERY)
+                && ch.stills.list(dir)
             {
-                ch.slides = crate::still::slides(std::path::Path::new(&f.slideshow));
+                // (Listed for the first time: not black yet.)
+                if ch.slides_at.is_none() && ch.slides.is_empty() {
+                    ch.still_wait.get_or_insert(now);
+                }
                 ch.slides_at = Some(now);
+            }
+            if let Some(l) = ch.stills.slides(dir, now) {
+                ch.slides = l;
             }
             let at = ch
                 .fallback_since
@@ -111,39 +119,63 @@ pub(super) fn set_renderer(
 ) -> bool {
     let mut changed = false;
     if let Some(r) = renderer {
-        if still != ch.still {
-            ch.still = still.clone();
+        if ch.stills.read_again(now) {
+            ch.still_again = true;
+        }
+        if still != ch.still || ch.still_again || ch.still_wait.is_some() {
             let size = r.size();
+            let test = std::path::Path::new(TEST_PATTERN);
             let pattern;
-            let pic = match still.as_deref() {
-                None => None,
-                Some(p) => {
-                    let got = if p == std::path::Path::new(TEST_PATTERN) {
-                        pattern = crate::still::test_pattern(size.0, size.1);
-                        Ok(&pattern)
-                    } else {
-                        // Read once, then kept (a slideshow going round again, the
-                        // logo coming back).
-                        ch.stills.get(p)
-                    };
-                    match got {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            eprintln!("idn-display: {e}");
-                            None
-                        }
+            let look = match still.as_deref() {
+                None => Look::Failed,
+                Some(p) if p == test => {
+                    pattern = crate::still::test_pattern(size.0, size.1);
+                    Look::Here(&pattern)
+                }
+                // Read once, then kept (a slideshow going round again, the logo coming
+                // back).
+                Some(p) => ch.stills.get(p, now),
+            };
+            match look {
+                Look::Here(pic) => {
+                    r.set_still(Some(pic));
+                    ch.still = still;
+                    (ch.still_ok, ch.still_again) = (true, false);
+                    ch.still_wait = None;
+                    changed = true;
+                }
+                // The still before it stays until it is read (the test pattern doesn't).
+                Look::Coming => {
+                    if ch.still.as_deref() == Some(test) {
+                        ch.still = None;
+                        ch.still_ok = false;
+                    }
+                    if !ch.still_ok {
+                        ch.still_wait.get_or_insert(now);
                     }
                 }
-            };
-            ch.still_ok = pic.is_some();
-            r.set_still(pic);
-            changed = true;
+                // None, or one that can't be read (asked again at each tick: tried again
+                // after a while): black.
+                Look::Failed => {
+                    // (A slideshow whose folder is being listed.)
+                    if mode != Mode::Still || still.is_some() || !ch.stills.listing() {
+                        ch.still_wait = None;
+                    }
+                    if ch.still_ok {
+                        r.set_still(None);
+                        changed = true;
+                    }
+                    ch.still = None;
+                    ch.still_ok = false;
+                    ch.still_again = false;
+                }
+            }
         }
-        // A logo that can't be read: black.
-        let mode = if mode == Mode::Still && !ch.still_ok {
-            Mode::Black
-        } else {
-            mode
+        // A logo that can't be read: black. One being read: what was shown, for a moment.
+        let mode = match mode {
+            Mode::Still if !ch.still_ok && ch.still_coming(now) => r.mode,
+            Mode::Still if !ch.still_ok => Mode::Black,
+            m => m,
         };
         if r.mode != mode {
             r.mode = mode;
@@ -213,7 +245,9 @@ pub(super) fn status_now(
     };
     // A logo or slide that can't be read is black on the screen: said so.
     let showing = match showing {
-        Showing::Logo | Showing::Slideshow if !ch.still_ok => Showing::Black,
+        Showing::Logo | Showing::Slideshow if !ch.still_ok && !ch.still_coming(now) => {
+            Showing::Black
+        }
         s => s,
     };
     Status {

@@ -12,6 +12,7 @@ use std::time::Duration;
 fn a_switcher_service_embedded_in_this_process() {
     let dir = idn_common::testing::TempDir::new("idn-switcher-service");
     let svc = Service::start(ServiceConfig {
+        no_node: true,
         switcher: SwitcherConfig {
             name: "ServiceTest".into(),
             width: 320,
@@ -143,6 +144,7 @@ fn a_switcher_service_embedded_in_this_process() {
     drop(svc);
     // Started again in its folder: an input's sound offset kept.
     let svc = Service::start(ServiceConfig {
+        no_node: true,
         switcher: SwitcherConfig {
             name: "ServiceTest2".into(),
             width: 320,
@@ -598,7 +600,7 @@ fn undo_and_setups_after_whole_changes(svc: &std::sync::Arc<Service>, dir: &std:
     assert_eq!(svc.state()["undo"]["back"], "renaming Red");
     // A cue's switcher errors: all answered, the last five kept.
     let failing: Vec<Value> = (0..7)
-        .map(|_| json!({"do": "switcher", "command": "no_such"}))
+        .map(|_| json!({"do": "switcher", "command": "program", "body": {"id": 999_999}}))
         .collect();
     cmd(
         "cue_add",
@@ -670,8 +672,8 @@ fn inputs_by_label(svc: &std::sync::Arc<Service>) {
     assert_eq!(stinger(), Some(id));
     cmd("stinger", json!({"n": 4, "input": null}));
     assert_eq!(stinger(), None);
-    // As a cue sends it: its label already the id.
-    cmd("stinger", json!({"n": 4, "id": id, "duration": 1.0}));
+    // As a cue sends it: its label already the number.
+    cmd("stinger", json!({"n": 4, "input": id, "duration": 1.0}));
     assert_eq!(stinger(), Some(id));
     for bad in [json!("Nobody"), json!(true), json!(-1)] {
         let r = svc.command("stinger", &json!({"n": 4, "input": bad}));
@@ -982,7 +984,7 @@ fn cue_edits_undone(svc: &std::sync::Arc<Service>, names: &dyn Fn() -> Vec<Strin
     };
     let show = json!({"name": "Places", "cues": [
         {"name": "A"},
-        {"name": "B", "actions": [{"do": "switcher", "command": "no_such"}]},
+        {"name": "B", "actions": [{"do": "switcher", "command": "program", "body": {"id": 999_999}}]},
         {"name": "C"},
     ]});
     svc.command("show_set", &json!({"show": show})).unwrap();
@@ -1352,6 +1354,7 @@ fn tokens_and_the_audit(svc: &std::sync::Arc<Service>) {
 fn the_state_keys_are_declared() {
     let dir = idn_common::testing::TempDir::new("idn-switcher-keys");
     let svc = Service::start(ServiceConfig {
+        no_node: true,
         switcher: SwitcherConfig {
             name: "Keys".into(),
             width: 320,
@@ -1432,6 +1435,7 @@ fn the_state_keys_are_declared() {
 fn a_services_program_recording_gets_its_pictures() {
     let dir = idn_common::testing::TempDir::new("idn-switcher-service-rec");
     let svc = Service::start(ServiceConfig {
+        no_node: true,
         switcher: SwitcherConfig {
             name: "ServiceRec".into(),
             width: 320,
@@ -1476,6 +1480,7 @@ fn a_destination_goes_live_once() {
     use idn_web::engine::Engine as _;
     let dir = idn_common::testing::TempDir::new("idn-switcher-service-live");
     let svc = Service::start(ServiceConfig {
+        no_node: true,
         switcher: SwitcherConfig {
             name: "ServiceLive".into(),
             width: 320,
@@ -1541,6 +1546,7 @@ fn a_destination_goes_live_once() {
 fn a_stop_finishes_every_recording() {
     let dir = idn_common::testing::TempDir::new("idn-switcher-service-stop");
     let svc = Service::start(ServiceConfig {
+        no_node: true,
         switcher: SwitcherConfig {
             name: "ServiceStop".into(),
             width: 320,

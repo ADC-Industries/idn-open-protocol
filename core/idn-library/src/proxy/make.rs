@@ -12,13 +12,14 @@
 use super::{Previews, SOUND_KBPS};
 use crate::index::Index;
 use idn_common::backoff::Backoff;
+use idn_common::cmd::Ran;
 use idn_common::ffmpeg::{Missing, Program};
 use idn_common::sync::{CondvarOk as _, LockOk as _};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -106,6 +107,21 @@ pub(crate) fn probe_ran_out() {
 /// How long `ffprobe` may take over a file, and a thumbnail.
 const PROBE_LIMIT: Duration = Duration::from_secs(30);
 
+/// The most a program started here may take in one block of memory: a picture of 8K at 16
+/// bits needs half of it.
+const BLOCK_MOST: &str = "536870912";
+/// The most of its output (`ffprobe`'s) and of its errors read.
+const OUTPUT_MOST: u64 = 4 << 20;
+
+/// `ff` (`ffmpeg` or `ffprobe`) to be given a file of anyone's: it opens nothing but files,
+/// whatever the file names inside (a playlist its addresses), and takes no block of memory
+/// over [`BLOCK_MOST`]. The file's own `-i` comes next: these are for that input.
+fn reading(ff: PathBuf) -> Command {
+    let mut c = Command::new(ff);
+    c.args(["-protocol_whitelist", "file", "-max_alloc", BLOCK_MOST]);
+    c
+}
+
 /// Never set: for a program run to its end or its time limit.
 static NEVER: AtomicBool = AtomicBool::new(false);
 
@@ -115,7 +131,7 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 /// of time: [`probe_timed_out`]).
 pub fn probe(path: &Path) -> Option<Value> {
     forget_probe_timeout();
-    let mut c = Command::new(Program::Ffprobe.find().ok()?);
+    let mut c = reading(Program::Ffprobe.find().ok()?);
     c.args([
         "-v",
         "error",
@@ -215,6 +231,11 @@ impl ProbeWaits {
         self.0.remove(id);
     }
 
+    /// Whether no item waits.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Only the items `keep` says are still there kept.
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.0.retain(|id, _| keep(id.as_str()));
@@ -258,13 +279,48 @@ pub fn thumbnail(
     to: &Path,
     stop: &AtomicBool,
 ) -> bool {
+    try_thumbnail(path, kind, duration, to, stop) == Thumb::Made
+}
+
+/// What came of a thumbnail ([`try_thumbnail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thumb {
+    Made,
+    /// ffmpeg makes none of this file: not tried again until the file changes.
+    Refused,
+    /// Not the file's fault: out of time, the file away, the disk full, ffmpeg not started.
+    /// Tried again after a wait. (Kept as an item without one, it had none for good.)
+    Later,
+}
+
+/// Room below which a program's failure to write its output is put down to the disk.
+const NO_ROOM: u64 = 64 << 20;
+
+/// Whether a program that failed on `from`, writing to `to`, may do better later: its source
+/// gone (a share that dropped), or its disk full.
+fn may_do_later(from: &Path, to: &Path) -> bool {
+    let full = to
+        .parent()
+        .and_then(idn_open_protocol::diag::free_space)
+        .is_some_and(|(free, _)| free < NO_ROOM);
+    full || std::fs::File::open(from).is_err()
+}
+
+/// [`thumbnail`], and when none was made whether to try again.
+pub fn try_thumbnail(
+    path: &Path,
+    kind: &str,
+    duration: Option<f64>,
+    to: &Path,
+    stop: &AtomicBool,
+) -> Thumb {
     let Ok(ff) = Program::Ffmpeg.find() else {
-        return false;
+        return Thumb::Later;
     };
     if std::fs::create_dir_all(to.parent().unwrap_or(Path::new("."))).is_err() {
-        return false;
+        return Thumb::Later;
     }
-    let mut c = Command::new(ff);
+    let mut c = reading(ff);
     c.args(["-v", "error", "-y"]);
     if kind == "video" {
         let at = duration.map_or(1.0, |d| (d / 10.0).min(60.0));
@@ -276,7 +332,11 @@ pub fn thumbnail(
         .args(["-frames:v", "1", "-vf"])
         .args(["scale=320:-2:out_color_matrix=bt601", "-q:v", "5"])
         .arg(to);
-    run_until(&mut c, PROBE_LIMIT, stop).is_ok_and(|r| r.status.success()) && to.exists()
+    match run_until(&mut c, PROBE_LIMIT, stop) {
+        Ok(r) if r.status.success() && to.exists() => Thumb::Made,
+        Ok(_) if !may_do_later(path, to) => Thumb::Refused,
+        _ => Thumb::Later,
+    }
 }
 
 /// How a preview copy is made ([`make_copy`]): its most lines, its picture's bit rate
@@ -310,8 +370,9 @@ fn copy_limit(duration: f64) -> Duration {
 /// The wait before a copy that ran out of time or room is tried again, after `tries`
 /// tries: an hour, doubling, at most a day.
 fn copy_retry_wait(tries: u64) -> Duration {
-    let hours = 1u64 << tries.saturating_sub(1).min(5);
-    Duration::from_secs((hours * 3600).min(86_400))
+    const HOUR: Duration = Duration::from_secs(3600);
+    let tries = u32::try_from(tries).unwrap_or(u32::MAX);
+    idn_common::backoff::after(HOUR, 24 * HOUR, tries)
 }
 
 /// A preview copy of the video at `from` made at `to` (MP4, [`super`]): H.264 at most
@@ -338,7 +399,7 @@ pub fn make_copy(
         });
     };
     let k = plan.kbps;
-    let mut c = Command::new(ff);
+    let mut c = reading(ff);
     c.args([
         "-nostdin",
         "-hide_banner",
@@ -399,7 +460,7 @@ pub fn make_copy(
                     .chars()
                     .take(300)
                     .collect(),
-                again: false,
+                again: may_do_later(from, to),
             })
         }
         Err(e) => Err(CopyFailed {
@@ -412,98 +473,11 @@ pub fn make_copy(
     }
 }
 
-/// What a program run by [`run_until`] gave: its exit, its output, its errors' text.
-#[derive(Debug)]
-struct Ran {
-    status: ExitStatus,
-    out: Vec<u8>,
-    err: String,
-}
-
-/// Starts `c` so that it ends with this program, even killed or crashed: on Linux by the
-/// parent-death signal ([`idn_common::supervisor::spawn_owned`]), on Windows in the job
-/// that kills its processes as this program ends (its priority as [`idn_common::cmd::gently`]
-/// set it). A copy under way outlived a host killed mid-copy and finished as an orphan.
-fn start(c: &mut Command) -> io::Result<Child> {
-    #[cfg(windows)]
-    let child = {
-        let child = c.spawn()?;
-        idn_common::supervisor::in_job(&child);
-        child
-    };
-    #[cfg(not(windows))]
-    let child = idn_common::supervisor::spawn_owned(c)?;
-    Ok(child)
-}
-
-/// Runs `c` (no input; its output and errors taken) until it ends: past `limit`, or once
-/// `stop` is set, it and what it started are stopped (a `TimedOut` or `Interrupted`
-/// error). It ends with this program too ([`start`]).
+/// [`idn_common::cmd::run_until`] with at most [`OUTPUT_MOST`] of output: it ends with this
+/// program too, even killed or crashed. (A copy under way outlived a host killed mid-copy and
+/// finished as an orphan.)
 fn run_until(c: &mut Command, limit: Duration, stop: &AtomicBool) -> io::Result<Ran> {
-    let name = c.get_program().to_string_lossy().into_owned();
-    idn_common::cmd::own_group(c);
-    c.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = start(c)?;
-    // (Its output and errors read on threads of their own: a full pipe would stop it.)
-    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
-    fn drain(
-        pipe: Option<impl io::Read + Send + 'static>,
-        is_out: bool,
-        tx: &std::sync::mpsc::Sender<(bool, Vec<u8>)>,
-    ) {
-        if let Some(mut r) = pipe {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let mut b = Vec::new();
-                let _ = r.read_to_end(&mut b);
-                let _ = tx.send((is_out, b));
-            });
-        }
-    }
-    drain(child.stdout.take(), true, &tx);
-    drain(child.stderr.take(), false, &tx);
-    drop(tx);
-    let end = Instant::now() + limit;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            // (A program it started may hold the pipes: what came within 2 s.)
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let drained = Instant::now() + Duration::from_secs(2);
-            while let Ok((is_out, b)) =
-                rx.recv_timeout(drained.saturating_duration_since(Instant::now()))
-            {
-                if is_out {
-                    out = b;
-                } else {
-                    err = b;
-                }
-            }
-            return Ok(Ran {
-                status,
-                out,
-                err: String::from_utf8_lossy(&err).into_owned(),
-            });
-        }
-        let stopped = stop.load(Ordering::Relaxed);
-        if stopped || Instant::now() >= end {
-            idn_common::cmd::kill_all(&mut child);
-            let _ = child.wait();
-            return Err(if stopped {
-                io::Error::new(io::ErrorKind::Interrupted, format!("{name}: stopped"))
-            } else {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "{name} didn't finish within {} s: stopped",
-                        limit.as_secs_f32()
-                    ),
-                )
-            });
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    idn_common::cmd::run_until(c, limit, stop, OUTPUT_MOST)
 }
 
 /// The H.264 encoder ffmpeg at `ff` has, by its list of encoders (asked once a program):

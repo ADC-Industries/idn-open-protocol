@@ -71,7 +71,15 @@ impl Console {
     /// Refused while the recording in `dir` is in use in a way that forbids `to`
     /// ([`Console::in_use`]).
     pub(in crate::engine) fn not_in_use(&self, dir: &Path, to: To) -> Result<(), String> {
-        self.in_use(dir, to).map_or(Ok(()), Err)
+        if let Some(why) = self.in_use(dir, to) {
+            return Err(why);
+        }
+        // (About to go from where it is: its WAVs first given the markers they are owed.)
+        if to == To::Taken {
+            crate::record::markers::settle(dir);
+            super::super::moves::save_touches(&self.shared);
+        }
+        Ok(())
     }
 
     fn used(&self, dir: &Path, by: Use, to: To) -> Option<String> {

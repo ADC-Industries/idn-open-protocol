@@ -111,7 +111,7 @@ pub struct ConvertResult {
     /// Has sound.
     pub audio: bool,
     /// What it couldn't keep: an HDR picture made 8-bit without tone mapping, an alpha
-    /// channel left out.
+    /// channel left out, times of pictures that can't be right.
     pub notes: Vec<String>,
     /// How long it took.
     pub took: Duration,
@@ -192,6 +192,8 @@ struct VideoOut {
     deinterlaced: u64,
     /// The last decoded picture's time, for one without a timestamp.
     last_time: Option<Duration>,
+    /// Pictures whose timestamp couldn't be right ([`time_fits`]), taken as without one.
+    mistimed: u64,
 }
 
 /// The sound side.
@@ -215,6 +217,26 @@ struct Job<'a> {
     told: Instant,
     progress: &'a mut dyn FnMut(&ConvertProgress),
     cancel: &'a AtomicBool,
+}
+
+/// How far past the file's end a picture's time may lie: a file's length is often a little
+/// short of its last pictures.
+const PAST_END: Duration = Duration::from_secs(10);
+/// The longest gap filled in a file that doesn't say its length (a recording of a screen
+/// has a picture only when something moves).
+const LONGEST_GAP: Duration = Duration::from_secs(600);
+
+/// Whether a picture's time `t` can be right, `so_far` of the output being made: within the
+/// file's length `total` (and [`PAST_END`]), or no more than that after the pictures before
+/// it (a file longer than it says); with no length known, at most [`LONGEST_GAP`] after them.
+/// (The gap before a picture is filled with the one before it: one damaged time far ahead
+/// made hours of repeats, until the disk was full.)
+fn time_fits(t: Duration, so_far: Duration, total: Option<Duration>) -> bool {
+    let gap = t.saturating_sub(so_far);
+    match total {
+        Some(total) => gap <= PAST_END || t <= total.saturating_add(PAST_END),
+        None => gap <= LONGEST_GAP,
+    }
 }
 
 const WRITE_WAIT: Duration = Duration::from_secs(30);
@@ -314,6 +336,7 @@ impl Job<'_> {
                 dropped: 0,
                 deinterlaced: 0,
                 last_time: None,
+                mistimed: 0,
             });
         }
         // The sound.
@@ -385,6 +408,11 @@ impl Job<'_> {
         let duration = job.done();
         job.tell(true);
         let v = job.video.as_ref();
+        if let Some(n) = v.map(|v| v.mistimed).filter(|&n| n > 0) {
+            notes.push(format!(
+                "times that can't be right (pictures: {n}), each placed after the one before it"
+            ));
+        }
         let r = ConvertResult {
             encoder,
             codec: cfg.codec,
@@ -477,12 +505,17 @@ impl Job<'_> {
     fn place(&mut self, f: FrameRef, ts: Option<i64>, start_us: i64) -> io::Result<()> {
         let v = self.video.as_mut().expect("video");
         let fps = f64::from(v.rate.0) / f64::from(v.rate.1);
-        let t = match ts {
-            Some(ts) => file_time(ts, v.tb, start_us),
-            None => v
-                .last_time
-                .map_or(Duration::ZERO, |t| t + Duration::from_secs_f64(1.0 / fps)),
-        };
+        let so_far = Duration::from_secs_f64(v.n as f64 / fps);
+        let said = ts.map(|ts| file_time(ts, v.tb, start_us));
+        let fits = said.filter(|&t| time_fits(t, so_far, self.total));
+        if said.is_some() && fits.is_none() {
+            v.mistimed += 1;
+        }
+        // (A time that can't be right: as a picture without one, after the one before it.)
+        let t = fits.unwrap_or_else(|| {
+            v.last_time
+                .map_or(Duration::ZERO, |t| t + Duration::from_secs_f64(1.0 / fps))
+        });
         v.last_time = Some(t);
         let planes = v.ready(f)?;
         let slot = (t.as_secs_f64() * fps).round() as u64;
@@ -917,9 +950,9 @@ fn at_low_priority<R: Send>(
     })
 }
 
-/// The finished `part` renamed to `output`; removed when it can't be.
+/// The finished `part` on the disk and named `output`; removed when it can't be.
 fn put_in_place(part: &Path, output: &Path) -> io::Result<()> {
-    std::fs::rename(part, output).inspect_err(|_| {
+    idn_common::fsutil::put_in_place(part, output).inspect_err(|_| {
         let _ = std::fs::remove_file(part);
     })
 }
@@ -930,6 +963,25 @@ mod tests {
 
     /// The job runs on a thread of its own, its progress is told on the caller's, and the
     /// caller's priority is as it was.
+    /// A gap inside the file is filled; a time far past its end is no time at all, and one
+    /// a little past it, or in a file longer than it says, is.
+    #[test]
+    fn a_time_far_past_the_file_is_not_believed() {
+        let s = Duration::from_secs;
+        let hour = Some(s(3600));
+        assert!(time_fits(s(3000), s(1), hour), "a gap inside the file");
+        assert!(time_fits(s(3605), s(3599), hour));
+        assert!(!time_fits(s(90_000), s(1), hour));
+        assert!(!time_fits(s(3700), s(3599), hour));
+        // Longer than it says: on from the pictures before.
+        assert!(time_fits(s(5001), s(5000), hour));
+        assert!(time_fits(s(1), s(5000), hour), "earlier");
+        // No length said.
+        assert!(time_fits(s(300), s(0), None));
+        assert!(!time_fits(s(90_000), s(80_000), None));
+        assert!(time_fits(Duration::MAX, s(0), Some(Duration::MAX)));
+    }
+
     #[test]
     fn a_conversion_leaves_the_callers_priority_alone() {
         #[cfg(target_os = "linux")]

@@ -1,6 +1,6 @@
 //! Feedback detection's thread (idn-mixer.md §M.31): every half frame (43 ms at 48 kHz)
-//! each watched bus's newest frame is copied out under the desk's lock, analysed with it
-//! let go ([`crate::feedback::Watch`]), and the notches that changed handed back. A ring
+//! each watched bus's newest frame is copied out, the desk taken a bus at a time, analysed
+//! with it let go ([`crate::feedback::Watch`]), and the notches that changed handed back. A ring
 //! found is a `feedback` event (warning); a ring gone, or cleared, the same event with
 //! level `ok` and `over: true`. The state's `feedback` lists each watched bus's rings and
 //! notches.
@@ -30,9 +30,10 @@ pub(super) fn round(sh: &Shared) {
     let (s, changes, moved) = {
         let mut w = sh.feedback.lock_ok();
         let s = {
-            let d = sh.desk.lock_ok();
-            w.take(&d);
-            d.settings_arc()
+            for k in 0..crate::desk::BUS_STRIPS {
+                w.take_bus(&sh.desk.lock_ok(), k);
+            }
+            sh.desk.lock_ok().settings_arc()
         };
         // (Analysed with the desk let go: the clock thread never waits for it.)
         let changes = w.analyse(&s);

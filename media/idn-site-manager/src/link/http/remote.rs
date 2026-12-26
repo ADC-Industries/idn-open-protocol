@@ -1,7 +1,7 @@
 //! Remote support (idn-site-manager.md §SM.10): users, the audit log, screens and chat.
 
 use super::*;
-use idn_common::code::{Refusal, code_of};
+use idn_common::code::code_of;
 use idn_common::sync::LockOk as _;
 
 /// How long a screen session's ticket opens its WebSocket.
@@ -20,16 +20,16 @@ const SCREEN_WS_MAX: usize = idn_open_protocol::trust::MAX_REMOTE_PAYLOAD;
 #[derive(Default)]
 pub(super) struct ScreenTickets(std::sync::Mutex<std::collections::HashMap<String, Ticket>>);
 
-/// A ticket's screen session, whether its viewer may control, and when it was made.
+/// A ticket's screen session, its viewer, and when it was made.
 struct Ticket {
     session: String,
-    control: bool,
+    viewer: Holder,
     at: std::time::Instant,
 }
 
 impl ScreenTickets {
-    /// A new ticket for `session` (`control`: its viewer may send input).
-    fn issue(&self, session: &str, control: bool) -> String {
+    /// A new ticket for `session`, started by `viewer`.
+    fn issue(&self, session: &str, viewer: Holder) -> String {
         let t = idn_open_protocol::random::token_hex(16);
         let mut m = self.0.lock_ok();
         m.retain(|_, k| k.at.elapsed() < TICKET_LIFE);
@@ -37,21 +37,21 @@ impl ScreenTickets {
             t.clone(),
             Ticket {
                 session: session.to_owned(),
-                control,
+                viewer,
                 at: std::time::Instant::now(),
             },
         );
         t
     }
 
-    /// Takes `ticket` for `session`, once: whether its viewer may control; `None` when
+    /// Takes `ticket` for `session`, once: its viewer; `None` when
     /// there is no such ticket, it was used, it is older than [`TICKET_LIFE`], or it is
     /// another session's.
-    fn take(&self, ticket: &str, session: &str) -> Option<bool> {
+    fn take(&self, ticket: &str, session: &str) -> Option<Holder> {
         let mut m = self.0.lock_ok();
         m.retain(|_, k| k.at.elapsed() < TICKET_LIFE);
         let k = m.remove(ticket)?;
-        (k.session == session).then_some(k.control)
+        (k.session == session).then_some(k.viewer)
     }
 }
 
@@ -86,8 +86,14 @@ pub(super) async fn user_set(
     if let Err(e) = c.need(&app, link_needs("POST", "user")) {
         return e;
     }
-    let r = crate::site_api::role_of(Some(&b.role))
-        .and_then(|role| crate::site_api::user_set(&app.sm, &b.name, Some(&b.password), role));
+    let (sm, name, password) = (app.sm.clone(), b.name.clone(), b.password.clone());
+    let role = crate::site_api::role_of(Some(&b.role));
+    // (Voice's store read and written off the runtime's workers.)
+    let r = tokio::task::spawn_blocking(move || {
+        crate::site_api::user_set(&sm, &name, Some(&password), role?)
+    })
+    .await
+    .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string().into())));
     app.sm.audit_result(
         &c.name,
         "",
@@ -112,7 +118,11 @@ pub(super) async fn user_remove(
         Ok(c) => c,
         Err(e) => return e,
     };
-    let r = crate::site_api::user_remove(&app.sm, &name);
+    let (sm, who) = (app.sm.clone(), name.clone());
+    // (Voice's store read and written off the runtime's workers.)
+    let r = tokio::task::spawn_blocking(move || crate::site_api::user_remove(&sm, &who))
+        .await
+        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string().into())));
     app.sm.audit_result(
         &c.name,
         "",
@@ -182,6 +192,7 @@ pub(super) async fn screens(State(app): State<App>, h: HeaderMap) -> Response {
 /// [`refused_at_machine`].
 pub(super) async fn screen_start(
     State(app): State<App>,
+    h: HeaderMap,
     c: Caller,
     Path(fp): Path<String>,
     Json(body): Json<serde_json::Value>,
@@ -201,7 +212,7 @@ pub(super) async fn screen_start(
         Ok(s) => {
             let session = s.session;
             // The session's WebSocket with a one-time ticket.
-            let ticket = app.tickets.issue(&session, wants_control);
+            let ticket = app.tickets.issue(&session, Holder::of(&app, &h, need));
             let ws = screen_ws_path(&session, &ticket);
             Json(serde_json::json!({
                 "session": session, "width": s.width, "height": s.height, "ticket": ticket,
@@ -293,7 +304,7 @@ pub(super) async fn screen_ws(
     Query(q): Query<TicketQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(ticket_control) = app.tickets.take(&q.ticket, &session) else {
+    let Some(mut viewer) = app.tickets.take(&q.ticket, &session) else {
         return err(
             StatusCode::UNAUTHORIZED,
             "no such ticket, or used, or older than a minute",
@@ -303,12 +314,14 @@ pub(super) async fn screen_ws(
     let Some((rx, _, control, _fp)) = app.sm.screen_watch(&session) else {
         return err(StatusCode::NOT_FOUND, "no such session");
     };
-    let may_control = control && ticket_control;
+    if !control {
+        viewer.need = Role::Viewer;
+    }
     // A viewer sends input events, a clipboard at most among them (§SM.10.4): nothing
     // bigger is taken.
     ws.max_message_size(SCREEN_WS_MAX)
         .max_frame_size(SCREEN_WS_MAX)
-        .on_upgrade(move |socket| screen_socket(app, session, socket, rx, may_control))
+        .on_upgrade(move |socket| screen_socket(app, session, socket, rx, viewer))
 }
 
 /// Which of a session's pictures go to a viewer: each leans on the ones before it back to
@@ -341,12 +354,16 @@ impl FromKeyframe {
     }
 }
 
+/// Relays `session` to its viewer until either end goes, or the viewer's right to it does
+/// ([`Holder::ended`]: asked at each input message, before it is passed on, and every
+/// [`HOLDER_LOOK_EVERY`]). (It was asked at the opening only: somebody removed or made a
+/// viewer kept the machine's keyboard and mouse for as long as the socket stayed open.)
 pub(super) async fn screen_socket(
     app: App,
     session: String,
     socket: WebSocket,
     mut rx: tokio::sync::broadcast::Receiver<std::sync::Arc<Vec<u8>>>,
-    may_control: bool,
+    viewer: Holder,
 ) {
     use futures::{SinkExt, StreamExt};
     let sm = app.sm.clone();
@@ -355,24 +372,31 @@ pub(super) async fn screen_socket(
     let (mut tx, mut inbound) = socket.split();
     let send = &mut tx;
     let mut gate = FromKeyframe::joining();
-    loop {
+    let control = viewer.need >= Role::Operator;
+    let mut right = std::pin::pin!(viewer.until_ended(&sm));
+    let ended = loop {
         tokio::select! {
+            // (The first at once: the ticket may be a minute old.)
+            why = &mut right => break Some(why),
             frame = rx.recv() => match frame {
                 Ok(rec) => {
                     if !gate.pass(&rec) {
                         continue;
                     }
                     if send.send(picture(rec)).await.is_err() {
-                        break;
+                        break None;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => gate.lost(),
-                Err(_) => break,
+                Err(_) => break None,
             },
             msg = inbound.next() => match msg {
                 Some(Ok(Message::Text(t))) => {
-                    if !may_control {
+                    if !control {
                         continue;
+                    }
+                    if let Some(why) = viewer.ended(&sm) {
+                        break Some(why);
                     }
                     let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else {
                         continue;
@@ -396,14 +420,25 @@ pub(super) async fn screen_socket(
                     if let Some(r) = reply
                         && send.send(Message::Text(r.to_string().into())).await.is_err()
                     {
-                        break;
+                        break None;
                     }
                 }
-                Some(Ok(Message::Close(_))) | None => break,
-                Some(Err(_)) => break,
+                Some(Ok(Message::Close(_))) | None => break None,
+                Some(Err(_)) => break None,
                 _ => {}
             },
         }
+    };
+    if let Some(why) = ended {
+        // The machine first: what the viewer holds down there is let go.
+        sm.end_screen(&session, &why.text).await;
+        let said = serde_json::json!({ "error": why.text, "code": why.code });
+        // (One that reads nothing any more isn't waited for.)
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = send.send(Message::Text(said.to_string().into())).await;
+            let _ = send.send(Message::Close(None)).await;
+        })
+        .await;
     }
     sm.viewer_left(&session).await;
 }
@@ -463,10 +498,92 @@ mod tests {
             "/api/screen/ab12/ws?ticket=cd34"
         );
         let tickets = ScreenTickets::default();
-        let t = tickets.issue("ab12", true);
+        let viewer = Holder {
+            token: None,
+            need: Role::Operator,
+        };
+        let t = tickets.issue("ab12", viewer);
         let ws = screen_ws_path("ab12", &t);
         let given = ws.split_once("?ticket=").map(|(_, t)| t).unwrap();
-        assert_eq!(tickets.take(given, "ab12"), Some(true));
-        assert_eq!(tickets.take(given, "ab12"), None, "once only");
+        assert!(
+            tickets
+                .take(given, "ab12")
+                .is_some_and(|v| v.need == Role::Operator)
+        );
+        assert!(tickets.take(given, "ab12").is_none(), "once only");
+    }
+
+    /// A viewer's right to their session is gone once they are removed, signed out or made a
+    /// viewer (who may watch, with a new sign-in, and not control); the application's key's
+    /// stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_ends_with_its_viewers_right_to_it() {
+        use crate::link::server::{Config, OffSite};
+        use idn_open_protocol::trust::token::Scope;
+        let d = idn_common::testing::TempDir::new("idn-sm-screen-right");
+        let sm = SiteManager::start(Config {
+            data_dir: d.to_path_buf(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let set = |name: &str, role: Role| {
+            crate::site_api::user_set(&sm, name, Some("a long password"), Some(role)).unwrap()
+        };
+        let signed_in = |name: &str, need: Role| {
+            let engine = crate::tokens::SITE_API;
+            let scope = Scope::Control;
+            let (tok, _) = sm
+                .authority()
+                .issue_token(name, name, engine, "*", scope, 600)
+                .unwrap();
+            Holder {
+                token: Some(tok),
+                need,
+            }
+        };
+        let why = |v: &Holder| v.ended(&sm).map(|r| r.code);
+        for name in ["ann", "bob", "cat"] {
+            set(name, Role::Operator);
+        }
+        let (ann, bob, cat) = (
+            signed_in("ann", Role::Operator),
+            signed_in("bob", Role::Operator),
+            signed_in("cat", Role::Operator),
+        );
+        assert!([&ann, &bob, &cat].iter().all(|v| why(v).is_none()));
+        // Removed; signed out; made a viewer. Each at once, nobody else's.
+        crate::site_api::user_remove(&sm, "ann").unwrap();
+        assert_eq!(why(&ann), Some(Code::NotSignedIn));
+        assert!(why(&bob).is_none() && why(&cat).is_none());
+        crate::tokens::withdraw_on(sm.authority(), sm.data_dir(), "bob").unwrap();
+        assert_eq!(why(&bob), Some(Code::NotSignedIn));
+        set("cat", Role::Viewer);
+        assert_eq!(why(&cat), Some(Code::NotSignedIn));
+        // A role too low for control still watches.
+        set("eve", Role::Viewer);
+        assert_eq!(
+            why(&signed_in("eve", Role::Operator)),
+            Some(Code::NotAllowed)
+        );
+        assert_eq!(why(&signed_in("eve", Role::Viewer)), None);
+        let key = Holder {
+            token: None,
+            need: Role::Operator,
+        };
+        assert_eq!(why(&key), None);
+        // What waits for it hears while it waits: a stream open, nothing said by its user.
+        set("fay", Role::Operator);
+        let fay = signed_in("fay", Role::Operator);
+        let still = tokio::time::timeout(Duration::from_millis(200), fay.until_ended(&sm));
+        assert!(still.await.is_err(), "it goes on");
+        crate::site_api::user_remove(&sm, "fay").unwrap();
+        let over = tokio::time::timeout(Duration::from_secs(10), fay.until_ended(&sm));
+        assert_eq!(over.await.unwrap().code, Code::NotSignedIn);
+        sm.shutdown().await;
     }
 }

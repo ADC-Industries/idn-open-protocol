@@ -2,10 +2,12 @@
 // on Voice's connection. The pure parts: limits, the shapes of a topic and an id, sizes in
 // UTF-8 bytes, and a long message cut into `data_part` pieces and joined again.
 
+import { LINK_SETTINGS } from './protocol.js';
+
 /** A payload's most bytes where the server hasn't said. */
-export const DATA_MAX_BYTES = 16_384;
+export const DATA_MAX_BYTES = LINK_SETTINGS.data_max_bytes.default;
 /** A piece's most bytes where the server hasn't said. */
-export const DATA_PIECE_BYTES = 4_096;
+export const DATA_PIECE_BYTES = LINK_SETTINGS.data_piece_bytes.default;
 /** How long requestData() waits for the answer, ms. */
 export const DATA_TIMEOUT_MS = 15_000;
 /** The longest message joined from pieces, characters (the largest payload, every byte escaped). */

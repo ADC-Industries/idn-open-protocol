@@ -1,5 +1,5 @@
 //! What is past its time removed, on a thread of its own: handsets and people past their
-//! expiry, and each hour what is past the site's retention. (On the tick's thread, talk
+//! expiry, and every few hours what is past the site's retention. (On the tick's thread, talk
 //! limits, call time-outs and link checks waited for the store.) The recordings' disk is
 //! looked at there too.
 
@@ -9,14 +9,39 @@ use std::thread::JoinHandle;
 
 /// How often what is past its expiry is looked for.
 const EXPIRE_EVERY: Duration = Duration::from_millis(250);
-/// The retention's first run after the start, and the time between two.
+/// The retention's first run after the start, and the time between two: each reads every record
+/// (one removed too late by some hours is within what a limit in days means).
 const PRUNE_FIRST: Duration = Duration::from_secs(60);
-const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+const PRUNE_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// How soon it runs again after one that didn't remove all it should have, or once the site
+/// keeps things for another time than at the last run.
+const PRUNE_AGAIN: Duration = Duration::from_secs(3600);
 /// How often the recordings' disk is looked at, from the start on (it is asked itself once a
 /// minute at most).
 const DISK_EVERY: Duration = Duration::from_secs(15);
 /// How long a stop waits for the store write the clean-up is in.
 pub(super) const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// The waits between two tries to write what is past its expiry, while the store fails.
+const EXPIRE_FIRST: Duration = Duration::from_secs(1);
+const EXPIRE_MAX: Duration = Duration::from_secs(60);
+
+/// `f`, whose panic ends nothing but itself: said (as `what`) once, until it runs through.
+pub(super) fn guarded(
+    log_name: Option<&str>,
+    panicked: &idn_common::log::Troubles,
+    what: &str,
+    f: impl FnOnce(),
+) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok() {
+        panicked.over(what);
+    } else if panicked.is_new(what, "panicked") {
+        crate::log_as(
+            log_name,
+            &format!("voice: {what} panicked: left, the rest goes on"),
+        );
+    }
+}
 
 /// The clean-up's thread, once started.
 #[derive(Default)]
@@ -74,7 +99,28 @@ impl Stopping {
     }
 }
 
+/// The retention's last run that removed all it should have: when it began, and the days the
+/// site kept things then ([`Hub::kept_days`]).
+#[derive(Debug, Clone, Copy)]
+struct Pruned {
+    at: Instant,
+    days: (u32, u32),
+}
+
+/// Whether the retention is to run now, `last` being its last whole run and `days` what the
+/// site says now: asked every [`PRUNE_AGAIN`].
+fn prune_due(last: Option<Pruned>, days: (u32, u32), now: Instant) -> bool {
+    last.is_none_or(|l| l.days != days || now.saturating_duration_since(l.at) >= PRUNE_EVERY)
+}
+
 impl Hub {
+    /// The days messages and recordings, and the record of who listened, are kept (0: for
+    /// ever).
+    fn kept_days(&self) -> (u32, u32) {
+        let s = self.settings();
+        (s.keep_days, s.listened_keep_days)
+    }
+
     /// Starts the clean-up's thread. (A thread, not a task: a Site Manager may build its
     /// routes before its runtime runs. It holds the hub weakly between two rounds, so it
     /// ends with it.)
@@ -87,21 +133,32 @@ impl Hub {
             .spawn(move || {
                 let _end = end;
                 let mut prune_at = Instant::now() + PRUNE_FIRST;
+                let mut pruned: Option<Pruned> = None;
                 let mut disk_at = Instant::now();
                 while stopped.recv_timeout(EXPIRE_EVERY) == Err(mpsc::RecvTimeoutError::Timeout) {
                     let Some(h) = hub.upgrade() else { return };
                     if Instant::now() >= disk_at {
-                        h.recorder.look_at_disk(h.settings().voice_on);
+                        h.guarded("looking at the recordings' disk", || {
+                            h.recorder.look_at_disk(h.settings().voice_on);
+                        });
                         disk_at = Instant::now() + DISK_EVERY;
                     }
-                    h.expire();
+                    let expire = || h.guarded("the expiry of handsets and people", || h.expire());
+                    expire();
                     if Instant::now() >= prune_at {
-                        // (Between two of its writes: an expiry waits for one alone.)
-                        h.prune(&|| {
-                            h.expire();
-                            stopped.try_recv() == Err(mpsc::TryRecvError::Empty)
-                        });
-                        prune_at = Instant::now() + PRUNE_EVERY;
+                        let (at, days) = (Instant::now(), h.kept_days());
+                        if prune_due(pruned, days, at) {
+                            pruned = None;
+                            // (Between two of its writes: an expiry waits for one alone.)
+                            h.guarded("the retention", || {
+                                let whole = h.prune(&|| {
+                                    expire();
+                                    stopped.try_recv() == Err(mpsc::TryRecvError::Empty)
+                                });
+                                pruned = whole.then_some(Pruned { at, days });
+                            });
+                        }
+                        prune_at = Instant::now() + PRUNE_AGAIN;
                     }
                 }
             })?;
@@ -117,26 +174,68 @@ impl Hub {
     }
 
     /// Handsets and people past their expiry: revoked or forgotten, their sessions ended.
+    /// While the store doesn't take it their sessions end all the same (neither can sign in
+    /// any more), and it is written again after a back-off.
     pub(super) fn expire(&self) {
-        self.handset_expire();
-        self.people_expire();
+        let now = Instant::now();
+        let waits = self.expiring.lock_ok().as_ref().map(|(_, until)| *until);
+        let write = waits.is_none_or(|until| until <= now);
+        let handsets = self.handset_expire(write);
+        let people = self.people_expire(write && handsets.is_none());
+        if !write {
+            return;
+        }
+        let mut expiring = self.expiring.lock_ok();
+        let Some(e) = handsets.or(people) else {
+            if expiring.take().is_some() {
+                crate::log_as(
+                    self.log_name.as_deref(),
+                    "voice: what is past its expiry is written again",
+                );
+            }
+            return;
+        };
+        if expiring.is_none() {
+            crate::log_as(
+                self.log_name.as_deref(),
+                &format!(
+                    "voice: a handset or person past their expiry is signed out, but the store \
+                     doesn't take it: {e} (tried again until it does)"
+                ),
+            );
+        }
+        let (backoff, until) = expiring.get_or_insert_with(|| {
+            (
+                idn_common::backoff::Backoff::new(EXPIRE_FIRST, EXPIRE_MAX),
+                now,
+            )
+        });
+        *until = Instant::now() + backoff.next();
+    }
+
+    /// `f`, one piece of the hub's own work (`what`), kept from ending the thread it runs on
+    /// by a panic (the host's code runs in it).
+    pub(crate) fn guarded(&self, what: &str, f: impl FnOnce()) {
+        guarded(self.log_name.as_deref(), &self.panicked, what, f);
     }
 
     /// Forgets what is older than the site's retention (§V.7), and the record of who listened
     /// to what older than its own (`listened_keep_days`), in small writes, while `go` (asked
     /// between them) says so. Nothing while the site's settings can't be read: it may keep
-    /// them longer than the defaults, or for ever. What fails is said, and tried again at the
-    /// next run.
-    pub(super) fn prune(&self, go: &dyn Fn() -> bool) {
+    /// them longer than the defaults, or for ever. What fails is said, and tried again after
+    /// [`PRUNE_AGAIN`]. Whether all that is past them is gone.
+    pub(super) fn prune(&self, go: &dyn Fn() -> bool) -> bool {
         if self.settings_error().is_some() {
-            return;
+            return false;
         }
+        let mut whole = true;
         let s = self.settings();
         let now = now_ms();
         if s.keep_days != 0 {
             let before = now - s.keep_days as i64 * 86_400_000;
             if let Err(e) = self.prune_before(before, go) {
                 self.not_removed("messages and recordings", &e);
+                whole = false;
             }
             self.prune_set_aside(before);
         }
@@ -144,8 +243,11 @@ impl Hub {
             let before = now - s.listened_keep_days as i64 * 86_400_000;
             if let Err(e) = self.store.prune_listened_while(before, &mut || go()) {
                 self.not_removed("the record of who listened", &e);
+                whole = false;
             }
         }
+        // (Told to stop between: some may be left.)
+        whole && go()
     }
 
     fn not_removed(&self, what: &str, e: &std::io::Error) {
@@ -153,7 +255,7 @@ impl Hub {
             self.log_name.as_deref(),
             &format!(
                 "voice: {what} past the site's retention not removed: {e} (tried again in {} min)",
-                PRUNE_EVERY.as_secs() / 60
+                PRUNE_AGAIN.as_secs() / 60
             ),
         );
     }
@@ -238,6 +340,73 @@ mod tests {
         wait_for("the hub gone", Duration::from_secs(10), || {
             gone.strong_count() == 0
         });
+    }
+
+    /// The retention runs every few hours: sooner after a run that couldn't remove all, and
+    /// once the site keeps things for another time.
+    #[test]
+    fn the_retention_runs_again_when_it_is_due() {
+        let at = Instant::now();
+        let last = Some(Pruned {
+            at,
+            days: (90, 365),
+        });
+        assert!(prune_due(None, (90, 365), at));
+        assert!(!prune_due(last, (90, 365), at + PRUNE_AGAIN));
+        assert!(prune_due(last, (30, 365), at + PRUNE_AGAIN));
+        assert!(prune_due(last, (90, 30), at + PRUNE_AGAIN));
+        assert!(prune_due(last, (90, 365), at + PRUNE_EVERY));
+    }
+
+    /// A whole run removes all that is due: messages of every conversation, wherever they
+    /// stand in the store, and says so; one told to stop, or that the store refuses, says that
+    /// some may be left.
+    #[test]
+    fn a_run_of_the_retention_says_whether_all_is_gone() {
+        let d = TempDir::new("voice-clean-whole");
+        let h = hub(&d);
+        let day = 86_400_000;
+        assert!(h.settings().keep_days > 0);
+        let long_ago = now_ms() - (i64::from(h.settings().keep_days) + 1) * day;
+        // (The first conversation's are young, those after it past their time.)
+        for (conv, at) in [("c:1", now_ms()), ("c:2", long_ago), ("d:a\nb", long_ago)] {
+            h.store.add_message(conv, "Kim", "Go", at).unwrap();
+        }
+        assert!(!h.prune(&|| false), "told to stop");
+        assert!(h.prune(&|| true));
+        let left = h.store.messages_between(0, i64::MAX, None).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].conv, "c:1");
+    }
+
+    /// A store that doesn't take what is past its expiry: tried again after a back-off, not
+    /// at each round, and nobody else's work waits for it.
+    #[test]
+    fn an_expiry_the_store_doesnt_take_is_tried_again_later() {
+        let d = TempDir::new("voice-clean-later");
+        let h = hub(&d);
+        person(&h, "K1");
+        expires(&h, "K1", now_ms() - 1);
+        let backoff = idn_common::backoff::Backoff::new(EXPIRE_FIRST, EXPIRE_MAX);
+        *h.expiring.lock_ok() = Some((backoff, Instant::now() + Duration::from_secs(60)));
+        h.expire();
+        assert_eq!(h.people.lock_ok().len(), 1, "waits");
+        h.expiring.lock_ok().as_mut().unwrap().1 = Instant::now();
+        h.expire();
+        assert!(h.people.lock_ok().is_empty());
+        assert!(h.expiring.lock_ok().is_none());
+    }
+
+    /// A piece of work that panics ends neither its thread nor the next piece.
+    #[test]
+    fn a_panic_ends_its_own_piece_of_work_alone() {
+        let d = TempDir::new("voice-clean-panic");
+        let h = hub(&d);
+        h.guarded("work", || panic!("the host's"));
+        assert!(!h.panicked.is_new("work", "panicked"), "said once");
+        let mut ran = false;
+        h.guarded("work", || ran = true);
+        assert!(ran && h.panicked.is_new("work", "panicked"));
     }
 
     /// The recordings' disk is looked at from the start, with nothing recorded yet.

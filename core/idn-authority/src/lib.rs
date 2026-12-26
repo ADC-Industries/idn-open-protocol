@@ -32,7 +32,7 @@ mod site_options;
 mod store;
 pub use store::{
     CODES_PART, CRL_NUMBER_PART, DENIED_PART, DEVICES_PART, ListFiles, ListStore, PARTS,
-    RELAYS_PART,
+    PASSPHRASES_SPENT_PART, RELAYS_PART,
 };
 mod tokens;
 pub use alerts::{LogSnapshot, MachineAlert};
@@ -45,8 +45,13 @@ pub struct AuthorityConfig {
     /// Where the site CA key, the device list and the revocation list are kept. Back it
     /// up: losing the CA key means every device must join again.
     pub state_dir: PathBuf,
-    /// The site passphrase, if devices may join automatically by knowing it ("hybrid").
-    /// `None`: every device needs approval with the pairing window and code.
+    /// The site passphrase, if devices may join automatically by knowing it ("hybrid"): no
+    /// window, code or person is asked then. `None`: every device needs approval with the
+    /// pairing window and code. It encrypts nothing here: the site's keys are files only
+    /// this account can read, with or without it. At least
+    /// [`MIN_PASSPHRASE`](idn_open_protocol::secure::MIN_PASSPHRASE) characters. After a
+    /// revocation it isn't enough to join until it is changed
+    /// ([`Authority::passphrase_joins`]).
     pub passphrase: Option<String>,
 }
 
@@ -68,7 +73,8 @@ impl std::fmt::Debug for AuthorityConfig {
 /// A device waiting for approval, as shown in the UI's approve/deny dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinRequest {
-    /// Identifies the request for [`Authority::approve`] / [`Authority::deny`].
+    /// Identifies the request for [`Authority::approve`] / [`Authority::deny`]. Never given
+    /// to another request, a later start's included.
     pub id: u64,
     /// The name the device gives, e.g. `BOOTH-PC (Camera)`. Not proof of anything: compare
     /// the code.
@@ -117,8 +123,46 @@ pub enum AuthorityEvent {
     JoinRequested(JoinRequest),
     /// A pending request was withdrawn (the device went away or the window closed).
     JoinCancelled(u64),
+    /// A pending request was approved, but the device couldn't be put on the site (its
+    /// record couldn't be kept): it isn't on it, and may ask again.
+    JoinFailed {
+        /// The request's id ([`JoinRequest::id`]).
+        id: u64,
+        /// The device's name.
+        name: String,
+        /// Its fingerprint.
+        fingerprint: String,
+        /// Why, for people.
+        reason: String,
+    },
     /// A device was approved (by the UI or the passphrase).
     Approved(EnrolledDevice),
+    /// A device proved that it knows the site's passphrase, and joins by that alone: nobody
+    /// was asked. Its [`Approved`](Self::Approved) follows.
+    PassphraseUsed {
+        /// The device's name.
+        name: String,
+        /// Its fingerprint.
+        fingerprint: String,
+    },
+    /// Wrong passphrase proofs reached their limit: those from this address, or all
+    /// together, aren't looked at for up to 10 minutes (such a device goes on to a code or
+    /// approval).
+    PassphraseWrong {
+        /// The name the last one gave.
+        name: String,
+        /// Where it came from.
+        address: Option<IpAddr>,
+    },
+    /// The passphrase alone lets no device join any more: this machine, which may know it,
+    /// was revoked. Until the passphrase is changed, devices need a code or approval
+    /// ([`Authority::passphrase_joins`]).
+    PassphraseStopped {
+        /// The revoked machine's name.
+        name: String,
+        /// Its fingerprint.
+        fingerprint: String,
+    },
     /// A request was denied.
     Denied {
         /// The device's name.
@@ -231,11 +275,13 @@ impl AuthorityEvent {
             self,
             AuthorityEvent::JoinRequested(_)
                 | AuthorityEvent::JoinCancelled(_)
+                | AuthorityEvent::JoinFailed { .. }
                 | AuthorityEvent::Denied { .. }
                 | AuthorityEvent::Refused { .. }
                 | AuthorityEvent::UpdateCheck { .. }
                 | AuthorityEvent::KeyUsed { .. }
                 | AuthorityEvent::CodeWrong { .. }
+                | AuthorityEvent::PassphraseWrong { .. }
                 | AuthorityEvent::KeyRequested { .. }
                 | AuthorityEvent::KeyRequestCancelled(_)
         )
@@ -272,6 +318,42 @@ struct PendingJoin {
 /// How far a passphrase proof's time may be from the authority's, seconds (§E.10.4).
 const PROOF_WINDOW: u64 = 600;
 
+/// Join requests waiting for the operator at once, from one address (an IPv6 one's /64) and
+/// in all: one host repeating them would bury the real one. (Those that typed a code of the
+/// site's are not counted: the codes are few.)
+const MAX_WAITING_EACH: usize = 3;
+const MAX_WAITING: usize = 32;
+
+/// Trust connections not yet known as an enrolled machine's served at once, in all and from
+/// one address. (This machine's own address has no share of its own: connections relayed
+/// over a machine link come from it.)
+const MAX_JOINING: usize = 256;
+const MAX_JOINING_EACH: usize = 32;
+
+/// Whether a device may join by proving that it knows the site's passphrase
+/// ([`Authority::passphrase_joins`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassphraseJoins {
+    /// The site has no passphrase.
+    None,
+    /// It may, with nobody asked (but not in the join mode `code_and_approval`).
+    On,
+    /// Not until the passphrase is changed: a machine that may know it was revoked, and
+    /// could come back with a new key.
+    Stopped,
+}
+
+impl PassphraseJoins {
+    /// `none`, `on` or `stopped`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PassphraseJoins::None => "none",
+            PassphraseJoins::On => "on",
+            PassphraseJoins::Stopped => "stopped",
+        }
+    }
+}
+
 /// Gateways' relayed addresses remembered at once, at most (§E.10.10).
 const MAX_RELAYS_SEEN: usize = 4096;
 
@@ -281,17 +363,23 @@ const MAX_RELAYS_SEEN: usize = 4096;
 // options, sessions, keys.
 
 /// The site's devices as the [`ListStore`] keeps them (`devices.tsv`, `denied.txt`,
-/// `relays.txt`, `crl.number`) and the CRL made from them.
+/// `relays.txt`, `passphrases-spent.txt`, `crl.number`) and the CRL made from them.
 struct Lists {
     devices: Vec<Record>,
     denied: BTreeSet<String>,
     /// The machines that may relay pairings with a code (`relays.txt`).
     relays: BTreeSet<String>,
+    /// The passphrases a revoked machine may know, by key id
+    /// ([`Authority::passphrase_joins`]).
+    spent: BTreeSet<String>,
     crl_number: u64,
     crl_der: Vec<u8>,
     /// The last [`Authority::save`] failed: what is in memory is ahead of the files, so
-    /// the next change that would find nothing new to write saves anyway.
+    /// the next change that would find nothing new to write saves anyway, and a thread
+    /// tries again until it is written ([`Authority::save_again`]).
     unsaved: bool,
+    /// That thread runs.
+    saving_again: bool,
 }
 
 /// Joins under way: the pairing window, the requests waiting for the operator, the join
@@ -299,7 +387,8 @@ struct Lists {
 struct Joins {
     pairing_until: Option<Instant>,
     pending: BTreeMap<u64, PendingJoin>,
-    /// Join request ids, 1, 2, 3… as the operator types them.
+    /// The next join request's id, one up each time from a random start
+    /// ([`store::first_request_id`]).
     next_id: u64,
     /// Passphrase proofs taken in the last [`PROOF_WINDOW`]: each is good once.
     proofs_seen: BTreeMap<[u8; 32], u64>,
@@ -311,6 +400,8 @@ struct Joins {
     codes: idn_open_protocol::trust::join_code::Codes,
     /// Denied keys whose refused join was told in the last [`REFUSED_EVERY`], and when.
     refused_told: BTreeMap<String, Instant>,
+    /// Wrong passphrase proofs lately.
+    proofs: join::ProofFails,
 }
 
 /// The site's options and where they are kept.
@@ -373,7 +464,7 @@ struct Sessions {
     directory_subs: BTreeSet<u64>,
     /// The newest report of each IDN Node (spec/extensions/idn-node.md §N.11.2), by
     /// connection id: (fingerprint, report, when).
-    node_reports: BTreeMap<u64, (String, Element, Instant, Option<IpAddr>)>,
+    node_reports: BTreeMap<u64, (String, Arc<Element>, Instant, Option<IpAddr>)>,
     /// Answers to settings sent to Nodes, by request id.
     node_results: BTreeMap<u64, Element>,
     /// Node settings sent and waited for: their id and the machine they went to (only its
@@ -389,6 +480,7 @@ struct Sessions {
 struct Keys {
     /// Relayed key requests waiting for the host's answer (idn-node.md §N.42.3), by id.
     key_requests: BTreeMap<u64, key_requests::Pending>,
+    /// The next one's id, begun as [`Joins::next_id`] is.
     next_key_request: u64,
     /// How long a relayed request waits ([`key_requests::KEY_REQUEST_LIFE`]; tests shorten it).
     key_request_life: Duration,
@@ -408,8 +500,9 @@ struct Keys {
 pub struct NodeReport {
     /// The machine's key fingerprint.
     pub fingerprint: String,
-    /// The `idn_node_report` element as received.
-    pub report: Element,
+    /// The `idn_node_report` element as received: shared, so a list of reports copies none
+    /// of them.
+    pub report: Arc<Element>,
     /// How long ago it came.
     pub age: Duration,
     /// Where its trust connection comes from.
@@ -458,6 +551,10 @@ struct Inner {
     traffic: Mutex<Option<Arc<dyn NodeTraffic>>>,
     /// Where the machines' alerts go ([`Authority::set_alerts`]).
     alerts: alerts::Alerts,
+    /// Trust connections not yet known as an enrolled machine's ([`MAX_JOINING`]), and when
+    /// one was last said to be refused.
+    joining: idn_open_protocol::access::limits::ConnSlots,
+    joining_said: Mutex<Option<Instant>>,
     /// The application's way to the Nodes over the link ([`Authority::set_node_link`]).
     node_link: Mutex<Option<Arc<dyn NodeLink>>>,
     /// One CRL made at a time, from number to stored; pushing is outside it.

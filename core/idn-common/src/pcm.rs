@@ -38,6 +38,51 @@ impl Pcm {
     }
 }
 
+/// The highest level a sample taken from outside is held to (+36 dBFS).
+pub const CLEAN_MOST: f32 = 64.0;
+
+/// `samples` made safe to sum and filter, in place: one that is no number or infinite
+/// becomes silence, the rest are held to ±[`CLEAN_MOST`] (a value within keeps its bits).
+/// For sound taken from outside (another program, the network, a file) before it is
+/// mixed: one such sample in a sum is the whole sum's, and no gain takes it out again
+/// (it times zero is still no number).
+#[inline]
+pub fn clean(samples: &mut [f32]) {
+    for s in samples {
+        // (Written so that it is done several samples at a time.)
+        let v = *s;
+        *s = if v.is_finite() {
+            v.clamp(-CLEAN_MOST, CLEAN_MOST)
+        } else {
+            0.0
+        };
+    }
+}
+
+/// `x` as a left-justified 32-bit integer by the convention above: rounded to the nearest,
+/// a half away from zero, held to the integer's range; what is no number, or infinite, is
+/// silence. (24-bit and 16-bit sound comes out as it went in.)
+#[inline]
+pub fn to_i32(x: f32) -> i32 {
+    if !x.is_finite() {
+        return 0;
+    }
+    let v = f64::from(x) * 2_147_483_648.0;
+    // (Half a step on and cut, which is `round` without its call: this runs for every
+    // sample of up to 64 channels on the sound's own thread. `as` holds it to the range.)
+    (v + 0.5f64.copysign(v)) as i32
+}
+
+/// `x` as a 16-bit integer, by the same rule.
+#[inline]
+pub fn to_i16(x: f32) -> i16 {
+    if x.is_finite() {
+        to_int(x, 32_768.0) as i16
+    } else {
+        0
+    }
+}
+
 fn to_int(x: f32, full: f64) -> i64 {
     ((x as f64) * full).round().clamp(-full, full - 1.0) as i64
 }
@@ -83,7 +128,7 @@ fn f32_of(b: [u8; 4], big: bool) -> f32 {
 
 #[inline]
 fn i16_bytes(x: f32, big: bool) -> [u8; 2] {
-    let v = to_int(x, 32_768.0) as i16;
+    let v = to_i16(x);
     if big {
         v.to_be_bytes()
     } else {
@@ -103,7 +148,7 @@ fn i24_bytes(x: f32, big: bool) -> [u8; 3] {
 
 #[inline]
 fn i32_bytes(x: f32, big: bool) -> [u8; 4] {
-    let v = to_int(x, 2_147_483_648.0) as i32;
+    let v = to_i32(x);
     if big {
         v.to_be_bytes()
     } else {
@@ -174,6 +219,71 @@ pub fn write_one(fmt: Pcm, big: bool, x: f32, out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is no number becomes silence, what is too loud is held, the rest keeps its
+    /// bits (a zero its sign too).
+    #[test]
+    fn samples_from_outside_are_made_safe() {
+        let mut v = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e38,
+            -1e38,
+            60.0,
+            -64.0,
+            0.1,
+            -0.0,
+            f32::MIN_POSITIVE / 2.0,
+        ];
+        let before = v;
+        clean(&mut v);
+        assert_eq!(v[..5], [0.0, 0.0, 0.0, 64.0, -64.0]);
+        for (a, b) in v[5..].iter().zip(&before[5..]) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    /// One rule for float to 32-bit: rounded, held to the range, silence for what is no
+    /// number or infinite; every 16-bit value and a spread of 24-bit ones unchanged.
+    #[test]
+    fn floats_as_left_justified_integers() {
+        let step24 = 1.0 / 8_388_608.0f32;
+        for (x, want) in [
+            (f32::NAN, 0),
+            (f32::INFINITY, 0),
+            (f32::NEG_INFINITY, 0),
+            (1.0, i32::MAX),
+            (-1.0, i32::MIN),
+            (0.5, 1_073_741_824),
+            (step24, 256),
+            (100.0 * step24, 25_600),
+            (-step24, -256),
+            (1.5 / 2_147_483_648.0, 2),
+            (-1.5 / 2_147_483_648.0, -2),
+            (0.499_999_97 / 2_147_483_648.0, 0),
+            (0.0, 0),
+            (-0.0, 0),
+            (2.0, i32::MAX),
+            (1e38, i32::MAX),
+            (-1e38, i32::MIN),
+        ] {
+            assert_eq!(to_i32(x), want, "{x}");
+            let mut b = [0u8; 4];
+            write_one(Pcm::I32, false, x, &mut b);
+            assert_eq!(i32::from_le_bytes(b), want, "{x} written");
+        }
+        for v in i16::MIN..=i16::MAX {
+            let x = f32::from(v) / 32_768.0;
+            assert_eq!(to_i32(x), i32::from(v) << 16);
+            assert_eq!(to_i16(x), v);
+        }
+        for v in (-8_388_608i32..8_388_608).step_by(997) {
+            assert_eq!(to_i32(v as f32 / 8_388_608.0), v << 8);
+        }
+        assert_eq!((to_i16(2.0), to_i16(-2.0)), (i16::MAX, i16::MIN));
+        assert_eq!((to_i16(f32::NAN), to_i16(f32::INFINITY)), (0, 0));
+    }
 
     #[test]
     fn every_layout_round_trips() {

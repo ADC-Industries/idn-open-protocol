@@ -325,7 +325,7 @@ impl Watch {
             let report = reports
                 .iter()
                 .find(|r| r.fingerprint == fp)
-                .map(|r| &r.report);
+                .map(|r| &*r.report);
             let side = sides.get(fp);
             let Some(version) = report
                 .and_then(|r| r.attr("version"))
@@ -600,9 +600,10 @@ fn loss_share(q: &VecDeque<(Instant, u64, u64)>) -> Option<f64> {
     (rx + lost >= 30).then(|| lost as f64 / (rx + lost) as f64)
 }
 
-/// Whether a running clock isn't locked (`state` other than off or error, `locked` false).
-fn clock_unlocked(c: &idn_open_protocol::xml::Element) -> bool {
-    !matches!(c.attr("state"), Some("off" | "error") | None) && c.attr("locked") != Some("true")
+/// Whether the clock of a `<clock>` element runs without its lock.
+pub(crate) fn clock_unlocked(c: &idn_open_protocol::xml::Element) -> bool {
+    let locked = c.attr("locked") == Some("true");
+    idn_open_protocol::node::clock::runs_unlocked(c.attr("state").unwrap_or(""), locked)
 }
 
 /// A machine's clock's wrong conditions: not locked for long, or too far off.

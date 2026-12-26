@@ -14,6 +14,12 @@ struct Fake {
     /// The Audio System's; `None`: none answers.
     system: Option<u8>,
     sent: Vec<Vec<u8>>,
+    /// Unplugged.
+    gone: bool,
+    /// No message is taken: why.
+    refuses: Option<&'static str>,
+    /// Answers come without their last byte.
+    short: bool,
 }
 
 impl FakeBus {
@@ -27,7 +33,14 @@ impl FakeBus {
 
 impl Bus for FakeBus {
     fn phys(&mut self) -> Result<u16, String> {
-        Ok(self.0.lock().unwrap().phys)
+        let f = self.0.lock().unwrap();
+        match f.gone {
+            true => Err("No such device".into()),
+            false => Ok(f.phys),
+        }
+    }
+    fn gone(&self) -> bool {
+        self.0.lock().unwrap().gone
     }
     fn own(&mut self) -> Result<u8, String> {
         Ok(self.0.lock().unwrap().own)
@@ -35,6 +48,10 @@ impl Bus for FakeBus {
     fn send(&mut self, msg: &[u8], reply: Option<u8>) -> Result<Vec<u8>, String> {
         let mut f = self.0.lock().unwrap();
         f.sent.push(msg.to_vec());
+        if let Some(e) = f.refuses {
+            return Err(e.into());
+        }
+        let short = f.short;
         let back = (msg[0] & 0xf) << 4 | msg[0] >> 4;
         let to_system = msg[0] & 0xf == AUDIO_SYSTEM;
         match reply {
@@ -50,6 +67,7 @@ impl Bus for FakeBus {
                 }
                 Ok(msg.to_vec())
             }
+            Some(op) if short => Ok(vec![back, op]),
             Some(REPORT_AUDIO_STATUS) if to_system => Ok(vec![
                 back,
                 0x7a,
@@ -72,6 +90,9 @@ fn bus() -> FakeBus {
         audio: Some(30),
         system: None,
         sent: Vec::new(),
+        gone: false,
+        refuses: None,
+        short: false,
     })))
 }
 
@@ -112,6 +133,73 @@ fn the_messages_a_tv_is_sent() {
     assert!(mute(&mut b, None).is_err());
     assert!(audio(&mut b).is_err());
     assert!(b.sent().is_empty());
+}
+
+/// A TV that doesn't take the message (off at the wall) is an error of every command, and
+/// nothing more is sent to it; one that refuses the question, or cuts its answer short,
+/// doesn't say its power.
+#[test]
+fn a_tv_that_doesnt_take_it_is_an_error() {
+    const AWAY: &str = "the TV didn't answer (off at the wall)";
+    let mut b = bus();
+    b.set(|f| f.refuses = Some(AWAY));
+    // (Its input isn't asked for once it didn't turn on.)
+    assert_eq!(on(&mut b, true).unwrap_err(), AWAY);
+    assert_eq!(b.sent(), [vec![0x40, 0x04]]);
+    assert_eq!(standby(&mut b).unwrap_err(), AWAY);
+    assert_eq!(b.sent(), [vec![0x40, 0x36]]);
+    // The key's press not taken: not let go, nor pressed again.
+    assert_eq!(volume(&mut b, true, 3).unwrap_err(), AWAY);
+    assert_eq!(b.sent(), [vec![0x40, 0x44, 0x41]]);
+    assert_eq!(mute(&mut b, None).unwrap_err(), AWAY);
+    assert_eq!(mute(&mut b, Some(true)).unwrap_err(), AWAY);
+    assert_eq!(power(&mut b).unwrap_err(), AWAY);
+    assert_eq!(audio(&mut b).unwrap_err(), AWAY);
+    b.set(|f| f.refuses = Some(REFUSED));
+    let e = power(&mut b).unwrap_err();
+    assert!(e.contains("doesn't say its power"), "{e}");
+    b.set(|f| {
+        f.refuses = None;
+        f.short = true;
+    });
+    assert!(power(&mut b).unwrap_err().contains("isn't one known"));
+    assert!(audio(&mut b).unwrap_err().contains("isn't one known"));
+}
+
+/// How a message went, by the kernel's status bits.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernels_status_bits_say_how_it_went() {
+    use super::linux::*;
+    // (Each: sent, received, whether an answer was asked for, and what is said.)
+    let away = Some("off at the wall");
+    for (tx, rx, reply, want) in [
+        (TX_OK, 0, false, None),
+        (TX_OK, RX_OK, true, None),
+        // (Taken after a try that wasn't.)
+        (TX_OK | TX_NACK, RX_OK, true, None),
+        (TX_NACK, 0, false, away),
+        (TX_NACK | TX_MAX_RETRIES, 0, true, away),
+        (TX_MAX_RETRIES, 0, false, away),
+        // (The line held low: neither.)
+        (1 << 3, 0, false, Some("status 0x08")),
+        (0, 0, false, Some("status 0x00")),
+        (TX_OK, RX_OK | RX_FEATURE_ABORT, true, Some(REFUSED)),
+        (TX_OK, 0, true, Some("in time")),
+        // (Timed out.)
+        (TX_OK, 1 << 1, true, Some("in time")),
+    ] {
+        let m = Msg {
+            tx_status: tx,
+            rx_status: rx,
+            ..Default::default()
+        };
+        let got = outcome(&m, reply);
+        match want {
+            None => assert_eq!(got, Ok(()), "{tx:#x} {rx:#x}"),
+            Some(w) => assert!(got.as_ref().is_err_and(|e| e.contains(w)), "{got:?}"),
+        }
+    }
 }
 
 #[test]
@@ -250,6 +338,28 @@ fn a_tv_watched_says_each_change() {
     assert_eq!(rx.recv_timeout(wait).unwrap().audio, None);
     drop(w);
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+/// An adapter unplugged is opened again at the next ask, once it is there.
+#[test]
+fn an_adapter_plugged_in_again_is_opened_again() {
+    let there = Arc::new(Mutex::new(Some(bus())));
+    let look = there.clone();
+    let tv = Tv::reopened(Arc::new(move || match &*look.lock().unwrap() {
+        Some(b) => Ok(Box::new(b.clone()) as Box<dyn Bus + Send>),
+        None => Err(NO_CEC.into()),
+    }))
+    .unwrap();
+    tv.on(true).unwrap();
+    // Unplugged: each ask says so, none for good.
+    let old = there.lock().unwrap().take().unwrap();
+    old.set(|f| f.gone = true);
+    assert!(tv.on(true).unwrap_err().contains("No such device"));
+    assert_eq!(tv.on(true).unwrap_err(), NO_CEC);
+    let new = bus();
+    *there.lock().unwrap() = Some(new.clone());
+    tv.on(true).unwrap();
+    assert!(!new.sent().is_empty());
 }
 
 #[test]

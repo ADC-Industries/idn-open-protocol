@@ -1,6 +1,8 @@
 //! The engine's 2 ms clock, how late its blocks start, and how often it falls behind.
 
 use super::*;
+use crate::said::say;
+use std::sync::mpsc::TrySendError;
 
 /// How late the clock's blocks start, the worst over the last 10 s (µs), in atomics: the
 /// clock thread writes it and the status reads it with no lock between them.
@@ -224,13 +226,16 @@ fn soundcheck_block(sh: &Shared, planar: &mut [Vec<f32>], live: &mut Vec<bool>) 
 
 /// The desk run for one block, `planar` in and the buses into `out`, and the IEM flow's
 /// part handed to its thread (`iem_kept`: its buffer kept when that thread was too far
-/// behind to take a block). Takes the desk's lock, twice: let go while it waits for the
-/// plugin host.
+/// behind to take a block), stamped `stamp` as the outputs are; the block after is due at
+/// `next_due`. Takes the desk's lock,
+/// twice: let go while it waits for the plugin host.
 fn desk_block(
     sh: &Shared,
     planar: &[Vec<f32>],
     out: &mut [Vec<f32>],
     iem_kept: &mut Option<Vec<Vec<f32>>>,
+    stamp: i64,
+    next_due: Instant,
 ) {
     // The plugin host's results for the last block waited for with the desk let go
     //: a control thread can take the desk meanwhile, and the block waits
@@ -242,6 +247,7 @@ fn desk_block(
         d.give_back(host);
         f
     });
+    d.next_due(Some(next_due));
     d.process_fetched(planar, out, fetched);
     // The IEM flow (§M.26): the marked channels before their faders, to its thread
     // (with a buffer it handed back, made ready there for the flow's channels: nothing
@@ -253,10 +259,13 @@ fn desk_block(
         };
         let ids = d.iem_tap(&mut buf);
         drop(d);
-        if let Err(e) = sh.iem.to_flow.try_send(iem_link::Block { ids, audio: buf }) {
+        if let Err(e) = sh.iem.to_flow.try_send(iem_link::Block {
+            ids,
+            audio: buf,
+            stamp,
+        }) {
             sh.iem.dropped.fetch_add(1, Ordering::Relaxed);
             // Its buffer kept for the next block, not freed here.
-            use std::sync::mpsc::TrySendError;
             let (TrySendError::Full(b) | TrySendError::Disconnected(b)) = e;
             *iem_kept = Some(b.audio);
         }
@@ -293,7 +302,8 @@ impl Outputs {
         // (Each block with its stamp: the site time it was due, 100 ns.)
         let (to_out, from_clock) = std::sync::mpsc::sync_channel::<(Vec<Vec<f32>>, i64)>(2 * depth);
         let (to_clock, spare) = std::sync::mpsc::sync_channel::<Vec<Vec<f32>>>(2 * depth);
-        for _ in 0..depth {
+        // (As many as its queue holds: none is made once it runs.)
+        for _ in 0..2 * depth {
             let _ = to_clock.try_send(vec![vec![0f32; bs]; outputs]);
         }
         // (Room for the blocks in hand and those receivers still hold.)
@@ -305,6 +315,9 @@ impl Outputs {
             std::thread::Builder::new()
                 .name("idn-mixer-out".into())
                 .spawn(move || {
+                    // It feeds the sound card and the network: real-time as the clock is
+                    // (it asks for itself; the clock's priority isn't passed on).
+                    idn_common::rt::audio_this_thread();
                     while let Ok((block, stamp)) = from_clock.recv() {
                         if let Some(card) = sh.card_out.lock_ok().as_ref() {
                             card.push_all(hz, &block);
@@ -343,18 +356,28 @@ impl Outputs {
         }
     }
 
-    /// Buffers for the next block: spare ones, else, rarely, new ones (the output
-    /// thread behind).
-    fn next(&self, bs: usize, outputs: usize) -> Vec<Vec<f32>> {
-        self.spare
-            .try_recv()
-            .unwrap_or_else(|_| vec![vec![0f32; bs]; outputs])
-    }
-
-    /// A block to the output thread, due at site time `stamp`: `false` when it is too far
-    /// behind to take it (dropped).
-    fn send(&self, block: Vec<Vec<f32>>, stamp: i64) -> bool {
-        self.to_out.try_send((block, stamp)).is_ok()
+    /// The block in `out` to the output thread, due at site time `stamp`, a spare one in its
+    /// place. `false` when that thread is too far behind: the block isn't sent, and `out`,
+    /// silent again, is the next one's. (A new one was made for each block then, and freed,
+    /// on the clock thread.)
+    fn send(&self, out: &mut Vec<Vec<f32>>, stamp: i64) -> bool {
+        let sent = match self.spare.try_recv() {
+            Ok(next) => {
+                let block = std::mem::replace(out, next);
+                match self.to_out.try_send((block, stamp)) {
+                    Ok(()) => true,
+                    Err(TrySendError::Full((b, _)) | TrySendError::Disconnected((b, _))) => {
+                        *out = b;
+                        false
+                    }
+                }
+            }
+            Err(_) => false,
+        };
+        if !sent {
+            out.iter_mut().for_each(|c| c.fill(0.0));
+        }
+        sent
     }
 
     /// Silence in place of a block (a spare block is silent; none spare: none sent).
@@ -381,7 +404,8 @@ impl Outputs {
 /// 1. What it follows ([`follow_settings`], every 500 blocks): the desk.
 /// 2. The wait for the block's due time; blocks skipped after a stall (the recorder, to
 ///    note the samples lost).
-/// 3. The inputs, the network-audio device's rings, the track player's stems: none.
+/// 3. The inputs (each lane's own), the network-audio device's rings (none), the track
+///    player's stems (the player, and the desk for where they go).
 /// 4. The recorder (taken to queue the block; never waits for its writer).
 /// 5. The soundcheck ([`soundcheck_block`]): the soundcheck, and `live` with `try_lock`.
 /// 6. The desk ([`desk_block`]): the desk, twice, let go while the plugin host works.
@@ -433,7 +457,7 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
         .cfg
         .network_audio
         .clone()
-        .map(|c| crate::netaudio::NetAudio::new(c, bs, outputs, hz));
+        .map(|c| crate::netaudio::NetAudio::new(c, bs, outputs, hz).looked_for_apart());
     let mut net_scratch = vec![0f32; bs];
     let mut planar = vec![vec![0f32; bs]; n];
     let mut out = vec![vec![0f32; bs]; outputs];
@@ -444,6 +468,11 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
     // Blocks in a row that started a period or more late, and how many make 100 ms.
     let mut behind = 0u32;
     let behind_limit = (0.1 * hz as f32) as u32 / bs as u32;
+    // Blocks in a row done within their period, and how many make 30 s.
+    let mut calm = 0u32;
+    let calm_limit = 30 * hz / bs as u32;
+    // The clock couldn't be put back to normal priority: not tried at every block.
+    let mut stays_realtime = false;
     // Blocks started past the desk's `behind_ms` one after another (`Behind`).
     let mut behind_run = false;
     while !sh.stop.load(Ordering::Relaxed) {
@@ -474,17 +503,20 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             *g = Some(n.snapshot());
             net_due = false;
         }
-        let now = Instant::now();
-        if let Some(d) = due.checked_duration_since(now) {
+        if let Some(d) = due.checked_duration_since(Instant::now()) {
             if !idn_open_protocol::audio::pace::sleep_unless_stopped(d, &sh.stop) {
                 break;
             }
-        } else if sh.realtime.load(Ordering::Relaxed) {
+        } else {
             // Late: still blocking for a moment each block. Real-time through RealtimeKit,
             // the process may run 200 ms without blocking (RLIMIT_RTTIME), then the kernel
-            // stops it.
+            // stops it. (Whatever the flag says: it follows the thread's priority a moment
+            // late, and a clock that skipped this while still real-time was stopped so.)
             std::thread::sleep(Duration::from_micros(1));
         }
+        // (Looked at after the sleep: one that ran far too long had its block run as if on
+        // time, with a due time long gone.)
+        let now = Instant::now();
         if now
             .checked_duration_since(due)
             .is_some_and(|l| l > Duration::from_millis(50))
@@ -527,11 +559,48 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
         // can't keep up): back to normal priority, so the threads feeding it get their
         // turn. (Counted on the work, not on starting late: catching up after one stall
         // under 50 ms started every block late and dropped real-time for good.)
-        if behind >= behind_limit && sh.realtime.swap(false, Ordering::Relaxed) {
-            idn_common::rt::normal_this_thread();
-            idn_open_protocol::log::log(
-                "mixer: the desk can't keep up with its blocks; its clock back to normal priority",
+        // (Where the system won't let it go back, it stays real-time, and says so once.)
+        if behind >= behind_limit && sh.realtime.load(Ordering::Relaxed) && !stays_realtime {
+            if idn_common::rt::normal_this_thread() {
+                sh.realtime.store(false, Ordering::Relaxed);
+                say(
+                    "mixer: the desk can't keep up with its blocks; its clock back to normal \
+                     priority"
+                        .into(),
+                );
+            } else {
+                stays_realtime = true;
+                say(
+                    "mixer: the desk can't keep up with its blocks, and its clock couldn't be \
+                     put back to normal priority: it stays real-time"
+                        .into(),
+                );
+            }
+            calm = 0;
+        }
+        // The system's limit on real-time work without a pause was near: it put every
+        // real-time thread of the process back to normal priority.
+        if idn_common::rt::limit_reached() {
+            sh.realtime.store(false, Ordering::Relaxed);
+            calm = 0;
+            say(
+                "mixer: a real-time thread worked too long without a pause; the sound \
+                 threads are back to normal priority"
+                    .into(),
             );
+        }
+        // Keeping up again for 30 s: real-time asked again. (It was given up for the life
+        // of the desk after one overload.) Asked from another thread where the ask takes
+        // time; the flag follows the answer.
+        if !sh.realtime.load(Ordering::Relaxed) && calm >= calm_limit {
+            calm = 0;
+            let sh = sh.clone();
+            idn_common::rt::audio_this_thread_then(move |got| {
+                if got {
+                    sh.realtime.store(true, Ordering::Relaxed);
+                    say("mixer: the desk keeps up again; its clock is real-time again".into());
+                }
+            });
         }
         {
             let late = t0.saturating_duration_since(due).as_micros() as u64;
@@ -565,13 +634,11 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             r.push_except(&planar, player_feed.quiet(), Some(due_mono));
         }
         soundcheck_block(sh, &mut planar, &mut live);
-        desk_block(sh, &planar, &mut out, &mut iem_kept);
+        desk_block(sh, &planar, &mut out, &mut iem_kept, stamp, due + period);
         if let (Some(n), Some(t)) = (&mut net, &net_tick) {
             n.write(t, &out, idn_open_protocol::node::clock::site_now());
         }
-        let next = outputs_to.next(bs, out.len());
-        let block = std::mem::replace(&mut out, next);
-        if !outputs_to.send(block, stamp) {
+        if !outputs_to.send(&mut out, stamp) {
             sh.out_dropped.fetch_add(1, Ordering::Relaxed);
         }
         let took = t0.elapsed();
@@ -582,6 +649,11 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             sh.slow_blocks.fetch_add(1, Ordering::Relaxed);
         }
         behind = if took > period { behind + 1 } else { 0 };
+        calm = if took > period {
+            0
+        } else {
+            calm.saturating_add(1)
+        };
         sh.behind.ran(bs as u64);
         k += 1;
     }

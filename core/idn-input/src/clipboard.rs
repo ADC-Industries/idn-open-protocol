@@ -22,13 +22,12 @@ pub fn get() -> Option<String> {
         } else {
             ("xclip", &["-selection", "clipboard", "-o"])
         };
-        let mut child = Command::new(cmd)
-            .args(args)
+        let mut cmd = Command::new(cmd);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+            .stderr(Stdio::null());
+        let mut child = idn_common::supervisor::spawn_owned(&mut cmd).ok()?;
         // Read on a thread, waited for at most 2 s: a frozen clipboard owner held the
         // injector, and with it all of the session's input.
         let stdout = child.stdout.take()?;
@@ -64,26 +63,28 @@ pub fn set(text: &str) -> io::Result<()> {
             ("xclip", &["-selection", "clipboard", "-i"])
         };
         // (Both stay running to serve the selection, as clipboard owners must: not waited
-        // for.)
-        let mut child = Command::new(cmd)
+        // for. What is copied stays when this program ends: they aren't its own children,
+        // but get none of IDN's secrets.)
+        let mut owner = Command::new(cmd);
+        owner
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "{cmd}: {e} (install {})",
-                        if cmd == "wl-copy" {
-                            "wl-clipboard"
-                        } else {
-                            "xclip"
-                        }
-                    ),
-                )
-            })?;
+            .stderr(Stdio::null());
+        idn_common::supervisor::scrub_secrets(&mut owner);
+        let mut child = owner.spawn().map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "{cmd}: {e} (install {})",
+                    if cmd == "wl-copy" {
+                        "wl-clipboard"
+                    } else {
+                        "xclip"
+                    }
+                ),
+            )
+        })?;
         child
             .stdin
             .take()

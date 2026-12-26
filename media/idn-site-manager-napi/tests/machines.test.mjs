@@ -128,7 +128,9 @@ test("a proxy in trustProxy: the machine's address is the client's it forwarded"
   });
   // As if two proxies stood in front: the client, then the proxy that reached the app.
   app.on('upgrade', (req, socket, head) => {
+    // (In both places Node keeps a request's headers, as a header that had come has.)
     req.rawHeaders.push('X-Forwarded-For', '203.0.113.9, 192.0.2.1');
+    req.headers['x-forwarded-for'] = '203.0.113.9, 192.0.2.1';
     if (ep) ep.handleUpgrade(req, socket, head);
     else socket.destroy();
   });

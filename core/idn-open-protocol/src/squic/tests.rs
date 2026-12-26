@@ -1,5 +1,6 @@
 use super::*;
 use crate::frame::{Frame, kind};
+use crate::quic::server::MAX_PER_ADDRESS;
 
 #[test]
 fn offer_attrs_roundtrip() {
@@ -37,7 +38,9 @@ fn wait_for(got: &Collected, n: usize) {
 
 #[test]
 fn a_token_never_given_out_closes_the_connection_and_is_reported() {
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("squic test").unwrap());
+    let key = Creds::Passphrase(
+        crate::secure::SiteKey::from_passphrase("squic test passphrase").unwrap(),
+    );
     let alarms: Arc<Mutex<Vec<&'static str>>> = Default::default();
     let a = alarms.clone();
     let sink: Sink = Arc::new(move |_k, via, f: Result<Frame, _>| {
@@ -59,17 +62,16 @@ fn a_token_never_given_out_closes_the_connection_and_is_reported() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(tx.failed().is_some(), "the connection is closed");
-    // Reported (once per stream: video and audio).
-    let a = alarms.lock_ok();
-    assert!(
-        !a.is_empty() && a.iter().all(|v| *v == WRONG_TOKEN),
-        "{a:?}"
-    );
+    // Reported, once for both its streams; and its address is held off.
+    assert_eq!(*alarms.lock_ok(), [WRONG_TOKEN]);
+    assert!(connect(&key, Ipv4Addr::LOCALHOST.into(), &offer, CONNECT_TIMEOUT).is_err());
 }
 
 #[test]
 fn media_flows_and_is_bound_to_the_session_token() {
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("squic test").unwrap());
+    let key = Creds::Passphrase(
+        crate::secure::SiteKey::from_passphrase("squic test passphrase").unwrap(),
+    );
     let (sink, got) = collecting_sink();
     let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
     let offer = server.new_session();
@@ -122,7 +124,8 @@ fn media_flows_and_is_bound_to_the_session_token() {
 #[test]
 fn unproven_addresses_hold_no_place() {
     use std::net::UdpSocket;
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("forged").unwrap());
+    let key =
+        Creds::Passphrase(crate::secure::SiteKey::from_passphrase("forged passphrase").unwrap());
     let (sink, got) = collecting_sink();
     let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
     let offer = server.new_session();
@@ -172,12 +175,113 @@ fn unproven_addresses_hold_no_place() {
     }
 }
 
+/// One host with four addresses and no credentials answers every Retry and leaves its
+/// handshakes unfinished, more of them than there are places: the sender that has the
+/// credentials still connects. (They held every place, and it was refused.)
+#[cfg(target_os = "linux")] // All of 127.0.0.0/8 is this machine's.
+#[test]
+fn unfinished_handshakes_of_one_host_keep_no_sender_out() {
+    let creds = |p: &str| Creds::Passphrase(crate::secure::SiteKey::from_passphrase(p).unwrap());
+    let (key, other) = (
+        creds("the site's passphrase"),
+        creds("somebody's passphrase"),
+    );
+    let (sink, got) = collecting_sink();
+    let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
+    let offer = server.new_session();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let stalled: Vec<_> = (2..6u8)
+        .flat_map(|i| {
+            let from = Ipv4Addr::new(127, 0, 0, i);
+            crate::carrier::testing::stalling_relays(server.port(), from, true, 6, end)
+        })
+        .map(|port| {
+            let (other, o) = (other.clone(), Offer { port, ..offer });
+            std::thread::spawn(move || {
+                let ip = Ipv4Addr::LOCALHOST.into();
+                assert!(connect(&other, ip, &o, Duration::from_secs(3)).is_err());
+            })
+        })
+        .collect();
+    assert!(stalled.len() > PLACES.all);
+    // Their handshakes are begun.
+    std::thread::sleep(Duration::from_millis(800));
+    let tx = connect(&key, Ipv4Addr::LOCALHOST.into(), &offer, CONNECT_TIMEOUT)
+        .expect("the sender connects");
+    tx.send(true, Frame::text(kind::VIDEO, 0, "x").encode());
+    wait_for(&got, 1);
+    assert_eq!(got.lock_ok().len(), 1);
+    for t in stalled {
+        t.join().unwrap();
+    }
+}
+
+/// A sender that comes back takes the place of its address's oldest connection; the one that
+/// carries the current session's media is closed last.
+#[test]
+fn a_newer_connection_replaces_an_idle_one_not_the_sessions() {
+    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("many senders").unwrap());
+    let (sink, got) = collecting_sink();
+    let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
+    let ip = Ipv4Addr::LOCALHOST.into();
+    // An earlier session's token: its streams are closed, the connections stay.
+    let stale = server.new_session();
+    let offer = server.new_session();
+    let live = connect(&key, ip, &offer, CONNECT_TIMEOUT).unwrap();
+    live.send(true, Frame::text(kind::VIDEO, 0, "x").encode());
+    wait_for(&got, 1);
+    let others: Vec<_> = (0..MAX_PER_ADDRESS + 2)
+        .map(|_| connect(&key, ip, &stale, CONNECT_TIMEOUT).expect("the newest is taken"))
+        .collect();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while others[0].conn.close_reason().is_none() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        others[0].conn.close_reason().is_some(),
+        "the oldest idle one"
+    );
+    assert!(live.conn.close_reason().is_none(), "the session's stays");
+    live.send(true, Frame::text(kind::VIDEO, 0, "y").encode());
+    wait_for(&got, 2);
+    assert_eq!(got.lock_ok().len(), 2);
+}
+
+/// A receiver that turns a connection away before the handshake says nothing of either
+/// side's credentials: the sender may go inline.
+#[test]
+fn a_refused_connection_allows_the_fallback() {
+    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("a full house here").unwrap());
+    let endpoint = {
+        let _g = runtime().enter();
+        quinn::Endpoint::server(
+            server_config(&key).unwrap(),
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+        )
+        .unwrap()
+    };
+    let offer = Offer {
+        port: endpoint.local_addr().unwrap().port(),
+        video_id: 1,
+        audio_id: 2,
+        token: secure_random(),
+    };
+    runtime().spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            incoming.refuse();
+        }
+    });
+    let r = connect(&key, Ipv4Addr::LOCALHOST.into(), &offer, CONNECT_TIMEOUT);
+    assert!(matches!(r, Err(ConnectError::Unreachable(_))));
+}
+
 /// Credentials set again between a sender's Retry and its answer (a new session) leave
 /// the Retry token good: a new config made a new token key, and the sender was refused
 #[test]
 fn a_retry_given_before_set_creds_still_checks() {
     use std::net::UdpSocket;
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("retry").unwrap());
+    let key =
+        Creds::Passphrase(crate::secure::SiteKey::from_passphrase("retry passphrase").unwrap());
     let (sink, got) = collecting_sink();
     let server = Arc::new(SquicServer::start(&key, 0, Limits::default(), sink).unwrap());
     let offer = server.new_session();
@@ -233,8 +337,10 @@ fn a_retry_given_before_set_creds_still_checks() {
 
 #[test]
 fn other_site_is_rejected_and_silence_is_unreachable() {
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("site one").unwrap());
-    let other = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("site two").unwrap());
+    let key =
+        Creds::Passphrase(crate::secure::SiteKey::from_passphrase("site one passphrase").unwrap());
+    let other =
+        Creds::Passphrase(crate::secure::SiteKey::from_passphrase("site two passphrase").unwrap());
     let (sink, got) = collecting_sink();
     let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
     let offer = server.new_session();
@@ -293,7 +399,8 @@ fn relay_to(port: u16) -> (u16, Arc<AtomicBool>) {
 
 #[test]
 fn a_stalled_link_skips_video_instead_of_queueing_it() {
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("slow link").unwrap());
+    let key =
+        Creds::Passphrase(crate::secure::SiteKey::from_passphrase("slow link passphrase").unwrap());
     let (sink, _got) = collecting_sink();
     let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
     let offer = server.new_session();
@@ -325,7 +432,9 @@ fn a_stalled_link_skips_video_instead_of_queueing_it() {
 /// its own backlog.
 #[test]
 fn waiting_sound_does_not_skip_video() {
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("much sound").unwrap());
+    let key = Creds::Passphrase(
+        crate::secure::SiteKey::from_passphrase("much sound passphrase").unwrap(),
+    );
     let (sink, _got) = collecting_sink();
     let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
     let offer = server.new_session();
@@ -349,7 +458,9 @@ fn waiting_sound_does_not_skip_video() {
 /// On a path with a backlog, sound goes ahead of the pictures queued before it.
 #[test]
 fn waiting_sound_goes_ahead_of_video() {
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("sound first").unwrap());
+    let key = Creds::Passphrase(
+        crate::secure::SiteKey::from_passphrase("sound first passphrase").unwrap(),
+    );
     let (sink, got) = collecting_sink();
     let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
     let offer = server.new_session();
@@ -383,7 +494,8 @@ fn waiting_sound_goes_ahead_of_video() {
 /// waiting never take the room the sound needs.
 #[test]
 fn sound_stays_whole_on_a_path_too_slow_for_the_pictures() {
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("slow path").unwrap());
+    let key =
+        Creds::Passphrase(crate::secure::SiteKey::from_passphrase("slow path passphrase").unwrap());
     let (sink, got) = collecting_sink();
     let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
     let offer = server.new_session();
@@ -407,7 +519,8 @@ fn sound_stays_whole_on_a_path_too_slow_for_the_pictures() {
 /// On a path too slow for the pictures, with a deep queue, the sound is whole and in time.
 #[test]
 fn sound_is_in_time_on_a_path_too_slow_for_the_pictures() {
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("slow path").unwrap());
+    let key =
+        Creds::Passphrase(crate::secure::SiteKey::from_passphrase("slow path passphrase").unwrap());
     let (sink, got) = collecting_sink();
     let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
     let offer = server.new_session();

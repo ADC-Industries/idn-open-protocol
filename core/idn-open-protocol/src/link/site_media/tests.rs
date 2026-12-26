@@ -619,3 +619,90 @@ fn a_far_side_that_does_not_answer_is_not_asked() {
     v.want(None);
     assert_eq!(f.heard(), Control::Unsubscribe { source: CAM.into() });
 }
+
+/// §L.4.7: the media messages, byte by byte. Both ends are ours and use the same code:
+/// one of them alone, of another release, must still be read.
+#[test]
+fn the_media_messages_have_the_spec_s_bytes() {
+    #[rustfmt::skip]
+    let video = [
+        b'V', b'H', b'E', b'V', b'C',
+        1, // a keyframe
+        0x80, 0x07, 0, 0, 0x38, 0x04, 0, 0, // size
+        0x30, 0x75, 0, 0, 0xe9, 0x03, 0, 0, // frame rate
+        8, 7, 6, 5, 4, 3, 2, 1, // pts
+        2, 0, 0, 0, // the parameter sets' length
+        0xe1, 0xe2, 0xd1, 0xd2, 0xd3,
+    ];
+    let pts = 0x0102_0304_0506_0708;
+    assert_eq!(
+        video_message(
+            Codec::Hevc,
+            true,
+            (1920, 1080),
+            (30000, 1001),
+            pts,
+            &[0xe1, 0xe2],
+            &[0xd1, 0xd2, 0xd3]
+        ),
+        video
+    );
+    assert_eq!(
+        parse_video(&video).unwrap(),
+        VideoMsg {
+            codec: Codec::Hevc,
+            keyframe: true,
+            width: 1920,
+            height: 1080,
+            fps: (30000, 1001),
+            pts,
+            extra: &[0xe1, 0xe2],
+            data: &[0xd1, 0xd2, 0xd3],
+        }
+    );
+    #[rustfmt::skip]
+    let aac = [
+        b'C', 0x44, 0xac, 0, 0, // sample rate
+        2, 0, // channels
+        0, 4, 0, 0, // samples a channel
+        2, 0, 0, 0, // the config's length
+        0x12, 0x10, 0xd1, 0xd2, 0xd3,
+    ];
+    let sound = CodedAudio {
+        data: vec![0xd1, 0xd2, 0xd3],
+        config: vec![0x12, 0x10],
+        samples: 1024,
+        channels: 2,
+        sample_rate: 44100,
+    };
+    assert_eq!(aac_message(&sound), aac);
+    let back = parse_aac(&aac).unwrap();
+    assert_eq!((back.data, back.config), (sound.data, sound.config));
+    assert_eq!(
+        (back.samples, back.channels, back.sample_rate),
+        (1024, 2, 44100)
+    );
+    assert_eq!(opus_message(&[0xfc, 1, 2]), [b'O', 0xfc, 1, 2]);
+    assert_eq!(meta_message("<a/>"), *b"M<a/>");
+    // 24-bit samples, one channel after another.
+    #[rustfmt::skip]
+    let head = [
+        b'A', 0x80, 0xbb, 0, 0, // sample rate
+        2, 0, // channels
+        2, 0, 0, 0, // samples a channel
+    ];
+    let channels = vec![vec![0.5f32, 0.0], vec![0.0, -0.5]];
+    let m = audio_message(48000, &channels);
+    assert_eq!(m[..11], head);
+    assert_eq!(m.len(), 11 + 4 * 3);
+    assert_eq!(m[14..20], [0; 6], "the silent samples in the middle");
+    let body = [0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0];
+    let got = parse_audio(&[&head[..], &body].concat()).unwrap();
+    assert_eq!((got.sample_rate, got.channels.len()), (48000, 2));
+    for (g, want) in got.channels.iter().zip(&channels) {
+        assert_eq!(g.len(), 2);
+        for (g, want) in g.iter().zip(want) {
+            assert!((g - want).abs() < 1e-5, "{g} for {want}");
+        }
+    }
+}

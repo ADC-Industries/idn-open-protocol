@@ -8,6 +8,7 @@ use std::time::Duration;
 
 fn start(dir: &std::path::Path, name: &str) -> std::sync::Arc<Service> {
     Service::start(ServiceConfig {
+        no_node: true,
         switcher: SwitcherConfig {
             name: name.into(),
             width: 320,
@@ -101,8 +102,7 @@ fn layers_multiview_and_kept_inputs_are_kept_between_runs() {
         Duration::from_secs(5),
         || std::fs::read_to_string(dir.join("keep-active.json")).is_ok_and(|t| t.contains("true"))
     ));
-    svc.close(Duration::from_secs(1));
-    drop(svc);
+    assert!(svc.stop(Duration::from_secs(1)), "it ended");
 
     let svc = start(&dir, "KeptTest2");
     let st = svc.state();
@@ -129,8 +129,7 @@ fn layers_multiview_and_kept_inputs_are_kept_between_runs() {
         }),
         "kept active"
     );
-    svc.close(Duration::from_secs(1));
-    drop(svc);
+    assert!(svc.stop(Duration::from_secs(1)), "it ended");
 }
 
 /// The program's settings come back at every start; what was on air doesn't, but after a
@@ -145,8 +144,7 @@ fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restar
             .unwrap_or(Value::Null)
     };
     let stop = |svc: std::sync::Arc<Service>| {
-        svc.close(Duration::from_secs(1));
-        drop(svc);
+        assert!(svc.stop(Duration::from_secs(1)), "it ended");
     };
     let label = |st: &Value, id: &Value| -> Value {
         st["inputs"]

@@ -140,6 +140,11 @@ pub const STATE: &[Row] = &[
     row(Path("devices.tsv"), KEPT, "the machines"),
     row(Path("denied.txt"), KEPT, "machines refused"),
     row(Path("relays.txt"), KEPT, "machines that may relay"),
+    row(
+        Path("passphrases-spent.txt"),
+        KEPT,
+        "passphrases removed machines may know, by key id",
+    ),
     row(Path("carrier-keys.txt"), KEPT, "the carrier's public keys"),
     row(Path("server.key"), SECRET, "the server's key"),
     row(Path("panel-p256.key"), SECRET, "the panel's own TLS key"),
@@ -302,6 +307,12 @@ pub const STATE: &[Row] = &[
     ),
     // Large, or history.
     row(Path("audit.jsonl"), BULKY, "the audit"),
+    // (The journal itself is in the database; put back later it would tell old events anew.)
+    row(
+        Path("events-late.json"),
+        TEMPORARY.and(MACHINE_ONLY),
+        "events the database didn't take yet",
+    ),
     row(Path("reports"), BULKY.and(NOT_SNAPSHOT), "crash reports"),
     row(
         Path("node-logs"),
@@ -374,6 +385,12 @@ pub fn not_in_snapshot(rel: &str) -> bool {
 /// snapshot, and what is never kept as rows.
 pub fn not_in_rows(rel: &str) -> bool {
     has_any(rel, TEMPORARY | MACHINE_ONLY | NOT_ROWS)
+}
+
+/// Whether a copy of `rel` is for its owner only, whatever the mode of what it is made from:
+/// what holds a secret, and any key file.
+pub fn private_file(rel: &str) -> bool {
+    rel.ends_with(".key") || has_any(rel, SECRET)
 }
 
 /// Whether a file or folder named `name` is on its way or set aside, in whatever folder it
@@ -478,12 +495,23 @@ mod tests {
     }
 
     #[test]
+    fn copies_of_keys_and_secrets_are_private() {
+        for rel in ["ca.key", "authority/server.key", "x/y.key", "users.json"] {
+            assert!(private_file(rel), "{rel}");
+        }
+        for rel in ["devices.tsv", "releases/a.zip", "site.redb", "unknown.txt"] {
+            assert!(!private_file(rel), "{rel}");
+        }
+    }
+
+    #[test]
     fn a_machines_own_keys_and_work_folders_are_in_no_copy() {
         let skip = backup_skip();
         for own in [
             "cloud",
             "storage-work.tmp",
             "voice/rec-store",
+            "events-late.json",
             "this-machine.txt",
             crate::node::folders::HOST_FOLDERS,
         ] {

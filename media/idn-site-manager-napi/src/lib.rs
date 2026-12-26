@@ -50,16 +50,19 @@ pub fn set_log_mode(mode: String) -> napi::Result<()> {
             return Err(js_err("the log mode is json, plain or off"));
         }
     };
-    install_logger();
-    idn_open_protocol::log::set_format(f);
-    Ok(())
+    guarded(|| {
+        install_logger();
+        idn_open_protocol::log::set_format(f);
+        Ok(())
+    })
 }
 
 /// Puts a snapshot back into a stopped endpoint's state folder (sidecar §SC.4.2): `replace`
 /// empties the folder first, else it must be empty. The database gets a new stream id and
-/// every unused enrolment token is voided. Refused, the folder left as it is, while an
-/// endpoint on that folder runs, in this process or another (close it first), whatever
-/// its store. For an endpoint whose store is the database file in the folder: one whose
+/// every unused enrolment token is voided; the snapshot's named API keys are switched off
+/// (make new ones), and its login tokens at the next start (people sign in again). Refused,
+/// the folder left as it is, while an endpoint on that folder runs, in this process or
+/// another (close it first), whatever its store. For an endpoint whose store is the database file in the folder: one whose
 /// store is in Postgres is restored by restoring the database (then marked restored), and
 /// a folder whose database was moved there (`site.redb.moved`) is refused. Resolves to the
 /// number of files copied.
@@ -79,8 +82,8 @@ pub async fn restore_snapshot(from: String, data_dir: String, replace: bool) -> 
 
 /// Marks an endpoint's store in Postgres restored, after its database was put back from a
 /// backup and before the endpoint's next start (idn-store.md §ST.7): at that start the
-/// stream gets a new id and every unused enrolment token is voided, as after a snapshot's
-/// restore. `store` is the endpoint's own `store` option (its URL and schema; nothing is
+/// stream gets a new id, every unused enrolment token is voided, and the backup's named API
+/// keys and login tokens are switched off, as after a snapshot's restore. `store` is the endpoint's own `store` option (its URL and schema; nothing is
 /// made, whatever `migrate` says). Refused while an endpoint runs on that schema, in this
 /// process or another (close it first). Marking twice is marking once.
 #[napi]
@@ -129,6 +132,17 @@ const CODE_END: char = '\u{1f}';
 pub(crate) fn js_err(e: impl Into<Refusal>) -> napi::Error {
     let e = e.into();
     napi::Error::from_reason(format!("{}{CODE_END}{}", e.code.as_str(), e.text))
+}
+
+/// What `f` gives, called on JavaScript's own thread: a panic in it is an `internal` error
+/// for the caller, its words in the log alone. (It ended the whole process: one can't leave
+/// a function Node.js called.)
+pub(crate) fn guarded<T>(f: impl FnOnce() -> napi::Result<T>) -> napi::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(js_fault(
+            "the endpoint failed on this call (its log says where)",
+        ))
+    })
 }
 
 /// [`js_err`] of the addon's own failure (a task that panicked).

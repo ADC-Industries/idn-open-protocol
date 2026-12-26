@@ -4,7 +4,9 @@
 use super::*;
 
 impl Clock {
-    /// The preview output's frame (§S.25), when there is one: `n` samples of sound.
+    /// The preview output's frame (§S.25), when there is one: its picture handed to its
+    /// thread, `n` samples of sound sent, both stamped `stamps`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_preview(
         &mut self,
         sh: &Shared,
@@ -13,20 +15,15 @@ impl Clock {
         inputs: &BTreeMap<u32, Arc<Slot>>,
         scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
         n: usize,
+        stamps: (i64, i64),
     ) {
         if let Some(po) = &sh.outs.preview_out {
             // Its sound: the preview scene's loudest input's (§S.25).
             let sound = s
                 .preview
                 .and_then(|p| sound_of(p, scene_defs, inputs).first().map(|h| h.0));
-            let pic = picker(
-                inputs,
-                &self.black,
-                self.w,
-                self.h,
-                crate::frame::Sampling::S422,
-            );
-            self.preview.frame(po, sh, rs, inputs, &pic, n, sound);
+            self.preview
+                .frame(po, sh, rs, inputs, &self.black, n, sound, stamps);
         }
     }
 

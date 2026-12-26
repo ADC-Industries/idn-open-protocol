@@ -3,10 +3,13 @@
 
 use super::*;
 
+/// The longest side of a picture.
+const MAX_SIDE: usize = crate::shq::Limits::MAX_SIDE as usize;
+
 impl Output {
     /// The full name receivers see, `HOST (name)`.
     pub fn name(&self) -> &str {
-        &self.full_name
+        &self.identity().full_name
     }
 
     /// Its pictures' colour (primaries, transfer, matrix, bits), as configured or changed
@@ -25,7 +28,11 @@ impl Output {
         if self.shared.stop.load(Ordering::Relaxed) {
             return Err(SendError::Closed);
         }
-        if frame.width == 0 || frame.height == 0 || frame.width > 8192 || frame.height > 8192 {
+        if frame.width == 0
+            || frame.height == 0
+            || frame.width > MAX_SIDE
+            || frame.height > MAX_SIDE
+        {
             return Err(SendError::BadFrame(format!(
                 "size {}x{}",
                 frame.width, frame.height
@@ -64,6 +71,7 @@ impl Output {
             check_audio(a)?;
             self.tell_node_channels(a);
         }
+        self.say_large(w, h);
         // Counted only once accepted.
         self.shared.submitted.fetch_add(1, Ordering::Relaxed);
         *self.shared.size.lock_ok() = (frame.width, frame.height);
@@ -254,10 +262,7 @@ impl Output {
                 f.width, f.height, f.layout
             )));
         }
-        self.send_planes_by(f, true, |mut m| {
-            m.precise = Some(precise);
-            self.sender.send(m)
-        })
+        self.send_planes_with(f, true, Some(precise), |m| self.sender.send(m))
     }
 
     /// [`send_planes`](Output::send_planes), the frame (unless compressed) sent by `send`.
@@ -266,6 +271,65 @@ impl Output {
         &self,
         f: PlanarFrame,
         samples: bool,
+        send: impl FnOnce(MediaFrame),
+    ) -> Result<(), SendError> {
+        self.send_planes_with(f, samples, None, send)
+    }
+
+    /// Says once that the pictures (`w` × `h`) are larger than receivers take unless they are
+    /// told to: they are sent all the same.
+    fn say_large(&self, w: usize, h: usize) {
+        if !crate::shq::Limits::INPUT.takes(w as u32, h as u32)
+            && !self.shared.said_large.swap(true, Ordering::Relaxed)
+        {
+            crate::log::log(&format!(
+                "output {}: pictures of {w}x{h} are larger than IDN inputs take by default (4K): each needs a larger InputConfig::max_picture",
+                self.name()
+            ));
+        }
+    }
+
+    /// The content id of picture `f` (with `precise` beside it): the last one's while the
+    /// same planes are handed over again, else a new one (each was new, and a still picture
+    /// was encoded at the full rate). New always for planes with their sizes only, which say
+    /// nothing about the picture on the GPU, and for a picture that comes compressed: its
+    /// compressed form is found by this id, and would be sent twice.
+    pub(super) fn planes_id(
+        &self,
+        f: &PlanarFrame,
+        samples: bool,
+        precise: Option<&Arc<Vec<crate::shq::Plane16>>>,
+    ) -> u64 {
+        static CONTENT: AtomicU64 = AtomicU64::new(0);
+        // Ids of their own (the top bit set), apart from the RGBA path's.
+        let new = || (1 << 63) | CONTENT.fetch_add(1, Ordering::Relaxed);
+        let mut last = self.shared.sent_planes.lock_ok();
+        if !samples || f.coded.is_some() {
+            *last = None;
+            return new();
+        }
+        if let Some(l) = last.as_ref().filter(|l| l.is(f, precise)) {
+            self.shared.repeated.fetch_add(1, Ordering::Relaxed);
+            return l.id;
+        }
+        let id = new();
+        *last = Some(SentPlanes {
+            planes: Arc::downgrade(&f.planes),
+            precise: precise.map(Arc::downgrade),
+            layout: f.layout,
+            size: (f.width, f.height),
+            id,
+        });
+        id
+    }
+
+    /// [`send_planes_by`](Self::send_planes_by), with the picture's 16-bit planes beside it
+    /// when there are any.
+    fn send_planes_with(
+        &self,
+        f: PlanarFrame,
+        samples: bool,
+        precise: Option<Arc<Vec<crate::shq::Plane16>>>,
         send: impl FnOnce(MediaFrame),
     ) -> Result<(), SendError> {
         if self.shared.stop.load(Ordering::Relaxed) {
@@ -280,8 +344,8 @@ impl Output {
         let coded_only = f.planes.is_empty() && f.coded.is_some();
         let ok = w > 0
             && h > 0
-            && w <= 8192
-            && h <= 8192
+            && w <= MAX_SIDE
+            && h <= MAX_SIDE
             && (coded_only
                 || f.planes.len() == sizes.len()
                     && f.planes.iter().zip(&sizes).all(|(p, &(pw, ph))| {
@@ -298,18 +362,19 @@ impl Output {
             check_audio(a)?;
             self.tell_node_channels(a);
         }
+        self.say_large(w, h);
         if !coded_only {
             // For the monitoring properties, as `send` does.
             *self.shared.size.lock_ok() = (w, h);
             *self.shared.layout.lock_ok() = Some(f.layout);
         }
+        let content_id = self.planes_id(&f, samples, precise.as_ref());
         let format = *self.shared.format.lock_ok();
         let timecode = f.timecode.unwrap_or_else(|| self.timecode_now());
         let (audio, sample_rate) = match f.audio {
             Some(a) => (a.channels, a.sample_rate),
             None => (Vec::new(), 48_000),
         };
-        static CONTENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let m = MediaFrame {
             captions: self.shared.captions.lock_ok().take().unwrap_or_default(),
             fourcc: f.layout,
@@ -326,8 +391,8 @@ impl Output {
             // Site time, as sound sent alone says (§C.3): synced receivers on the same
             // grandmaster need no measured offset (§E.14.3). Goes with its sound too.
             metadata: clock_tag(),
-            // Ids of their own (the top bit set), apart from the RGBA path's.
-            content_id: Some((1 << 63) | CONTENT.fetch_add(1, Ordering::Relaxed)),
+            content_id: Some(content_id),
+            precise,
             ..Default::default()
         };
         // Sent by `send` either way: a compressed picture with its picture on the GPU
@@ -357,6 +422,33 @@ impl Output {
     /// receiver that then needs them gets pictures from the next one with planes.
     pub fn needs_pictures(&self) -> bool {
         self.sender.needs_pictures()
+    }
+
+    /// Whether anything takes this output's pictures now: a [`tap`](Output::tap) (one of
+    /// [`tap_while`](Output::tap_while) only while it wants pictures), a receiver that asked
+    /// for them, or multicast with a receiver on it. For a source whose pictures cost work
+    /// to make: asked for each picture, on the thread that makes it, a receiver gets the
+    /// next one after it asked. ([`needs_pictures`](Output::needs_pictures) and
+    /// [`samples_wanted`](Output::samples_wanted) are for sources that go on sending
+    /// something meanwhile: they count a receiver only once it has had a frame, and one sent
+    /// nothing would stay black.) Its sound goes on being sent.
+    pub fn pictures_taken(&self) -> bool {
+        self.sender.pictures_taken()
+    }
+
+    /// Whether a source of pictures that keep coming (a capture, a stream) may leave this
+    /// one, of `width` × `height`, unmade: nothing takes pictures
+    /// ([`pictures_taken`](Output::pictures_taken)), no connection is still negotiating, and
+    /// one of this size has been sent (the first always goes: what is made once for a size is
+    /// then ready before a receiver comes). Asked for each picture, just before the work;
+    /// counted in [`OutputStats::rested`]. [`send`](Output::send) does this by itself.
+    pub fn picture_rests(&self, width: usize, height: usize) -> bool {
+        let sent = *self.shared.size.lock_ok();
+        let rests = sent == (width, height) && !self.sender.pictures_awaited();
+        if rests {
+            self.shared.rested.fetch_add(1, Ordering::Relaxed);
+        }
+        rests
     }
 
     /// Calls `f` with each picture and audio block this output sends, from now on, until
@@ -600,6 +692,7 @@ impl Output {
             submitted: self.shared.submitted.load(Ordering::Relaxed),
             replaced: self.shared.replaced.load(Ordering::Relaxed),
             repeated: self.shared.repeated.load(Ordering::Relaxed),
+            rested: self.shared.rested.load(Ordering::Relaxed),
             mc_key_changes: self.sender.mc_keys().map_or(0, |k| k.0),
             mc_receivers: self.sender.mc_keys().map_or(0, |k| k.1),
             mc_resent: self.sender.mc_resent(),

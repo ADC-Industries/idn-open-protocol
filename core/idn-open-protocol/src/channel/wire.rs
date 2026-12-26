@@ -401,11 +401,14 @@ pub(super) async fn quic_pair() -> (Wire, Wire) {
 /// A QUIC connection to `addr`, if its handshake completes within `wait`.
 pub(super) async fn connect_quic(
     ep: &quinn::Endpoint,
+    tls: quinn::ClientConfig,
     addr: SocketAddr,
     name: &str,
     wait: Duration,
 ) -> io::Result<Wire> {
-    let connecting = ep.connect(addr, "idn-site").map_err(io::Error::other)?;
+    let connecting = ep
+        .connect_with(tls, addr, "idn-site")
+        .map_err(io::Error::other)?;
     match tokio::time::timeout(wait, connecting).await {
         Ok(Ok(c)) => Ok(Wire::Quic(c)),
         Ok(Err(e)) => Err(io::Error::other(format!("channel to {name}: {e}"))),
@@ -436,16 +439,15 @@ fn port_of_name(name: Option<&str>) -> Option<u16> {
 fn tune(tcp: &tokio::net::TcpStream) {
     let _ = tcp.set_nodelay(true);
     crate::mux::limit_unsent(tcp);
-    let ka = socket2::TcpKeepalive::new()
-        .with_time(KEEP_ALIVE)
-        .with_interval(KEEP_ALIVE);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let ka = ka.with_retries((IDLE_TIMEOUT.as_secs() / KEEP_ALIVE.as_secs()) as u32);
-    let s = socket2::SockRef::from(tcp);
-    let _ = s.set_tcp_keepalive(&ka);
+    crate::transport::keepalive_every(
+        socket2::SockRef::from(tcp),
+        KEEP_ALIVE,
+        KEEP_ALIVE,
+        (IDLE_TIMEOUT.as_secs() / KEEP_ALIVE.as_secs()) as u32,
+    );
     // (Unacknowledged data: given up after the idle timeout too.)
     #[cfg(target_os = "linux")]
-    let _ = s.set_tcp_user_timeout(Some(IDLE_TIMEOUT));
+    let _ = socket2::SockRef::from(tcp).set_tcp_user_timeout(Some(IDLE_TIMEOUT));
 }
 
 /// A TCP connection to `addr` (TLS 1.3, ALPN `idn-channel/1`, yamux), from this device's
@@ -495,11 +497,9 @@ pub(super) async fn connect_tcp(
 /// certificate against the site CA and the CRL, as over QUIC.
 pub(super) async fn tcp_accept_loop(
     listener: tokio::net::TcpListener,
-    tls: Arc<rustls::ServerConfig>,
     ch: Weak<Channel>,
     stop: Arc<tokio::sync::Notify>,
 ) {
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     loop {
         let (tcp, from) = tokio::select! {
             _ = stop.notified() => return,
@@ -512,7 +512,10 @@ pub(super) async fn tcp_accept_loop(
                 }
             },
         };
-        let (acceptor, ch) = (acceptor.clone(), ch.clone());
+        let Some(tls) = ch.upgrade().map(|c| c.tls().tcp_server) else {
+            return;
+        };
+        let (acceptor, ch) = (tokio_rustls::TlsAcceptor::from(tls), ch.clone());
         tokio::spawn(async move {
             tune(&tcp);
             let Ok(Ok(tls)) = tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(tcp)).await

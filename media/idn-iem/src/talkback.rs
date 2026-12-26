@@ -67,6 +67,10 @@ pub struct VoiceInfo {
     /// SHA-256 (QUIC is tried only with it).
     pub link_addrs: Vec<String>,
     pub link_cert_sha256: String,
+    /// The TLS server name to send on the link (`link.server_name`: the site's name, by
+    /// which a port shared with other services finds Voice); empty: the one the server's
+    /// `hello` gives.
+    pub link_server_name: String,
     /// The site's Voice latency setting (`standard`, `low`, `datagram`).
     pub latency: String,
     /// The site's talkback channels, by name.
@@ -75,7 +79,8 @@ pub struct VoiceInfo {
 
 impl VoiceInfo {
     /// From `GET /api/v1/voice`'s answer: `{"urls": [origin], "https", "cert_sha256",
-    /// "link": {"port", "addrs", "cert_sha256"}, "latency", "talkback": [name]}`.
+    /// "link": {"port", "addrs", "cert_sha256", "server_name"}, "latency",
+    /// "talkback": [name]}`.
     /// `{"enabled": false}` (or no `urls`, no `https` and no link): Voice is off on the
     /// site.
     pub fn from_json(v: &Value) -> Result<VoiceInfo, Error> {
@@ -113,6 +118,7 @@ impl VoiceInfo {
             cert_sha256: text(&v["cert_sha256"]),
             link_addrs: list(&v["link"]["addrs"], "link.addrs")?,
             link_cert_sha256: text(&v["link"]["cert_sha256"]),
+            link_server_name: text(&v["link"]["server_name"]),
             latency: v["latency"].as_str().unwrap_or("standard").to_owned(),
             talkback: list(&v["talkback"], "talkback")?,
         };
@@ -126,7 +132,8 @@ impl VoiceInfo {
 
     pub fn to_json(&self) -> Value {
         json!({"urls": self.urls, "https": self.https, "cert_sha256": self.cert_sha256,
-               "link": {"addrs": self.link_addrs, "cert_sha256": self.link_cert_sha256},
+               "link": {"addrs": self.link_addrs, "cert_sha256": self.link_cert_sha256,
+                        "server_name": self.link_server_name},
                "latency": self.latency, "talkback": self.talkback})
     }
 }
@@ -256,6 +263,7 @@ impl TalkbackConfig {
         c.cert_sha256 = pin(&self.voice.cert_sha256, "cert_sha256")?;
         c.link_cert_sha256 = pin(&self.voice.link_cert_sha256, "link.cert_sha256")?;
         c.link = self.voice.link_addrs.clone();
+        c.link_server_name = Some(self.voice.link_server_name.clone()).filter(|n| !n.is_empty());
         c.app = self.app.clone();
         c.app_version = self.app_version.clone();
         // Talk only: nothing heard is buffered for a speaker nobody plays.
@@ -269,6 +277,7 @@ impl TalkbackConfig {
 
 /// What happened, in order, on the module's own thread.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TalkbackEvent {
     /// Signed in to Voice (again) on this transport.
     Connected { transport: Transport },

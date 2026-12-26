@@ -3,7 +3,8 @@
 //! site's `idle_timeout_s`. Both carry the same JSON and the same binary sound messages.
 
 use crate::Voice;
-use crate::data::{DataQueue, Joiner, pieces};
+use crate::data::{DataQueue, join, pieces};
+use crate::hub::out::{self, OutRx};
 use crate::hub::{Out, Target, Who};
 use crate::model::UserSettings;
 use axum::extract::ws::{Message, WebSocket};
@@ -17,10 +18,6 @@ use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-
-/// JSON messages waiting for one connection past which it is closed rather than any
-/// dropped (a client that stopped reading; a handset then resumes, §V.13.6).
-const CONTROL_BEHIND: usize = 10_000;
 
 /// How long a closing connection waits for its last messages (a `bye`) to go.
 const LINGER: Duration = Duration::from_secs(2);
@@ -44,7 +41,7 @@ pub(crate) enum Writer {
 enum Stall {
     /// A write took nothing for the stall time (the session's idle timeout).
     NotReading,
-    /// More than [`CONTROL_BEHIND`] JSON messages queued behind a write that waits.
+    /// Too much queued behind a write that waits ([`OutRx::behind`]).
     Behind,
 }
 
@@ -158,12 +155,12 @@ impl Writer {
 }
 
 /// A write raced against its client: `Err` once it has waited `stall` (the client takes
-/// nothing) or the JSON queued behind it passes [`CONTROL_BEHIND`] meanwhile. A client
+/// nothing) or too much is queued behind it meanwhile ([`OutRx::behind`]). A client
 /// that stopped reading held the writer in its write for good, its queue growing, and
 /// the check for that never ran.
 async fn watched(
     write: impl std::future::Future<Output = bool>,
-    rx: &tokio::sync::mpsc::UnboundedReceiver<Out>,
+    rx: &OutRx,
     stall: Duration,
 ) -> Result<bool, Stall> {
     use futures_util::FutureExt as _;
@@ -177,7 +174,7 @@ async fn watched(
         if let Ok(ok) = tokio::time::timeout(CHECK_EVERY, write.as_mut()).await {
             return Ok(ok);
         }
-        if rx.len() > CONTROL_BEHIND {
+        if rx.behind() {
             return Err(Stall::Behind);
         }
         if since.elapsed() >= stall {
@@ -255,7 +252,7 @@ async fn until(at: Option<tokio::time::Instant>) {
 /// `bye` sent, the connection gone); `Err` for a client that stopped reading.
 async fn write_out(
     wr: &mut Writer,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Out>,
+    rx: &mut OutRx,
     sound: &crate::hub::FrameQueue,
     data: &DataQueue,
     stall: Duration,
@@ -267,7 +264,7 @@ async fn write_out(
         // A client that stopped reading: closed, nothing dropped (a handset resumes).
         // Its `bye` only if that goes within a moment (else the link is closed with the
         // reason: a `bye` behind what it hasn't read would never reach it).
-        if rx.len() > CONTROL_BEHIND {
+        if rx.behind() {
             watched(
                 wr.json(&json!({"t": "bye", "why": reason::bye::BEHIND}), log_name),
                 rx,
@@ -364,9 +361,15 @@ pub(crate) async fn run(
     resume: Option<String>,
     have: Option<String>,
 ) {
-    // JSON is never dropped (it was, past 256 queued, and a reader then waited for good);
-    // sound has its own queue (hub::FrameQueue).
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
+    // JSON isn't dropped for a client that reads (it was, past 256 queued, and a reader
+    // then waited for good); one too far behind is closed. Sound has its own queue
+    // (hub::FrameQueue).
+    let guest = who.guest_from.is_some();
+    let (tx, mut rx) = out::queue(if guest {
+        out::WAITING_MOST_GUEST
+    } else {
+        out::WAITING_MOST
+    });
     let (feed, program) = (who.feed, who.program);
     let tag = who.handset.clone();
     let handset = tag.as_ref().map(|h| h.id.clone());
@@ -388,7 +391,7 @@ pub(crate) async fn run(
     let resumed = match (tag.clone(), resume) {
         (Some(h), Some(t)) => {
             let (hub, tx) = (hub.clone(), tx.clone());
-            tokio::task::spawn_blocking(move || hub.handset_resume(&h, &t, tx, have.as_ref()))
+            tokio::task::spawn_blocking(move || hub.handset_resume_on(&h, &t, tx, have.as_ref()))
                 .await
                 .ok()
                 .flatten()
@@ -401,9 +404,11 @@ pub(crate) async fn run(
             // (Refused: a handset revoked or enrolled again since its credential was
             // checked, or a guest past the site's limits: `bye`, final. A fault here, the
             // store's: an `error`, after which clients try again.)
+            // (A handset afresh: an earlier session of it is taken over, its channels
+            // joined again, its driver's channels joined, §V.13.)
             let connected = {
                 let (hub, tx) = (hub.clone(), tx.clone());
-                tokio::task::spawn_blocking(move || hub.connect(who, tx))
+                tokio::task::spawn_blocking(move || hub.begin(who, tx))
                     .await
                     .unwrap_or_else(|_| Err(Code::Internal.why("the session couldn't be made")))
             };
@@ -430,11 +435,6 @@ pub(crate) async fn run(
             {
                 hub.host
                     .audit(&name, "voice.guest", json!({"address": from.to_string()}));
-            }
-            // A handset afresh: an earlier session of it taken over (its channels
-            // joined again), its driver's channels joined (§V.13).
-            if handset.is_some() {
-                hub.handset_connected(sid);
             }
             (sid, frames, 0)
         }
@@ -538,10 +538,14 @@ pub(crate) async fn run(
     };
     tokio::pin!(link_off);
     let mut bye = false;
-    // Sound on the stream, as datagrams: at most `MAX_STREAM_SOUND_PER_S` a second go on
-    // to the hub (each takes its lock); the rest are dropped here, counted.
-    let mut sound_rate = PerSecond::new(crate::hub::MAX_STREAM_SOUND_PER_S);
-    let mut joiner = Joiner::default();
+    // Sound on the stream: at most `MAX_STREAM_SOUND_PER_S` a second go on to the hub
+    // (each takes its lock), and `MAX_STREAM_SOUND_BURST` at once after a pause; the rest
+    // are dropped here, counted.
+    let mut sound_rate = Bucket::new(
+        crate::hub::MAX_STREAM_SOUND_PER_S,
+        crate::hub::MAX_STREAM_SOUND_BURST,
+    );
+    let mut joiner = idn_voice_audio::data::Joiner::default();
     loop {
         // (The writer ending, the server closed the session — a revoked handset, one that
         // connected again — or the connection went: this ends too.)
@@ -566,6 +570,11 @@ pub(crate) async fn run(
         match m {
             In::Json(t) => {
                 let Ok(mut v) = serde_json::from_str::<Value>(&t) else {
+                    // (It names no command: the error neither.)
+                    let e = err("", &Code::BadRequest.why("not JSON"));
+                    if tx.send(Out::Json(e)).is_err() {
+                        break;
+                    }
                     continue;
                 };
                 // Ended by the server (revoked, taken over), or resumed on another
@@ -581,7 +590,7 @@ pub(crate) async fn run(
                 // App data: a piece of it, or a message whole. Its answer comes by itself
                 // (the commands after it don't wait for the site's program).
                 if v["t"] == "data_part" {
-                    match joiner.add(&v) {
+                    match join(&mut joiner, &v) {
                         None => continue,
                         Some(Ok(whole)) => v = whole,
                         Some(Err(e)) => {
@@ -607,7 +616,7 @@ pub(crate) async fn run(
                 }
             }
             In::Sound(b) if b.first() == Some(&1) => {
-                if sound_rate.allow() {
+                if sound_rate.allow(std::time::Instant::now()) {
                     hub.media_in_on(sid, Some(generation), &b[1..]);
                 } else {
                     hub.stream_sound_dropped();
@@ -644,7 +653,40 @@ fn seen(hub: &std::sync::Arc<crate::hub::Hub>, id: &str) {
     tokio::task::spawn_blocking(move || hub.handset_seen(&id));
 }
 
-/// At most `limit` events in each second: a client's sound packets, counted before
+/// `per_s` events a second and up to `most` at once: a client's sound packets on its
+/// stream, which come in one go after a pause, counted before anything is locked.
+struct Bucket {
+    per_s: f64,
+    most: f64,
+    /// How many more are taken as of `at`.
+    left: f64,
+    at: std::time::Instant,
+}
+
+impl Bucket {
+    fn new(per_s: u32, most: u32) -> Bucket {
+        Bucket {
+            per_s: f64::from(per_s),
+            most: f64::from(most),
+            left: f64::from(most),
+            at: std::time::Instant::now(),
+        }
+    }
+
+    /// Whether one more is taken at `now`.
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        let since = now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        self.left = (self.left + since * self.per_s).min(self.most);
+        if self.left < 1.0 {
+            return false;
+        }
+        self.left -= 1.0;
+        true
+    }
+}
+
+/// At most `limit` events in each second: a client's sound datagrams, counted before
 /// anything is locked.
 struct PerSecond {
     limit: u32,
@@ -726,16 +768,69 @@ fn join_err(channel: u32, e: &Refusal) -> Value {
     v
 }
 
-/// `client`: the client's own address (what a channel password's tries count against).
+/// A command whose `field` is missing or can't be read.
+fn unread(field: &str) -> Refusal {
+    Code::BadRequest.why(format!("{field}: missing, or not what it must be"))
+}
+
+/// A command's whole number `field`.
+fn number(v: &Value, field: &str) -> Result<u64, Refusal> {
+    v[field].as_u64().ok_or_else(|| unread(field))
+}
+
+/// A command's channel. (Past 32 bits no channel: not another one cut down.)
+fn channel(v: &Value) -> Result<u32, Refusal> {
+    u32::try_from(number(v, "channel")?).map_err(|_| unread("channel"))
+}
+
+/// Whom a command is for ([`target`]).
+fn whom(v: &Value) -> Result<Target, Refusal> {
+    target(v).ok_or_else(|| {
+        Code::BadRequest.why("whom it is for: channel, user, all or call, or channel with user")
+    })
+}
+
+/// The answer to a client's command, `None` where another message is it. One that can't be
+/// read (a field missing or of another type, a command not known) is refused as any other:
+/// the client waits for an answer. `client`: the client's own address (what a channel
+/// password's tries count against).
 async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<Value> {
+    match run_one(voice, sid, v, client).await {
+        Ok(answer) => answer,
+        Err(e) => {
+            // (Cut: a client's own text is given back.)
+            let what: String = v["t"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(32)
+                .collect();
+            Some(err(&what, &e))
+        }
+    }
+}
+
+/// [`command`]'s work; an error: the command couldn't be read.
+async fn run_one(
+    voice: &Voice,
+    sid: u32,
+    v: &Value,
+    client: IpAddr,
+) -> Result<Option<Value>, Refusal> {
     let hub = &voice.hub;
     let t = v["t"].as_str().unwrap_or_default();
-    match t {
+    Ok(match t {
         "ping" => Some(json!({"t": "pong"})),
         "join" => {
-            // (Past 32 bits no channel, as for a talk: not another one cut down.)
-            let c = u32::try_from(v["channel"].as_u64()?).ok()?;
-            let password = v["password"].as_str().map(str::to_owned);
+            let c = channel(v)?;
+            if let Err(e) = hub.may_join(sid) {
+                return Ok(Some(join_err(c, &e)));
+            }
+            let password = match &v["password"] {
+                Value::Null => None,
+                Value::String(p) => Some(p.clone()),
+                _ => return Err(unread("password")),
+            };
             // A password: counted like a login, per client address and per channel
             // (§V.3), checked off the runtime, a few at once. Only a wrong
             // password stays counted: a full or missing channel isn't a guess.
@@ -766,7 +861,7 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
                         },
                     )
                     .await;
-                return match r {
+                return Ok(match r {
                     Ok(()) => None,
                     Err(LoginRefused::Wrong) => {
                         Some(join_err(c, &Code::CodeWrong.why("wrong password")))
@@ -779,17 +874,17 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
                         Some(e) => join_err(c, e),
                         None => join_err(c, &Code::Busy.why(LOGIN_BUSY)),
                     }),
-                };
+                });
             }
             hub.join(sid, c, None).err().map(|e| join_err(c, &e))
         }
         "leave" => {
-            hub.leave(sid, u32::try_from(v["channel"].as_u64()?).ok()?);
+            hub.leave(sid, channel(v)?);
             None
         }
         "talk" => {
-            if v["on"].as_bool() == Some(true) {
-                let to = target(v)?;
+            if v["on"].as_bool().ok_or_else(|| unread("on"))? {
+                let to = whom(v)?;
                 // The client's talk number (its datagrams carry it, §V.14); 0: none.
                 let n = v["n"]
                     .as_u64()
@@ -805,24 +900,28 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             }
         }
         "call" => hub
-            .call(sid, v["user"].as_str()?)
+            .call(sid, v["user"].as_str().ok_or_else(|| unread("user"))?)
             .err()
             .map(|e| err("call", &e)),
         "answer" => hub
             .answer(
                 sid,
-                v["call"].as_u64()?,
-                v["accept"].as_bool().unwrap_or(true),
+                number(v, "call")?,
+                // (Left out: accepted. Anything but true or false is no yes.)
+                match &v["accept"] {
+                    Value::Null => true,
+                    a => a.as_bool().ok_or_else(|| unread("accept"))?,
+                },
             )
             .err()
             .map(|e| err("answer", &e)),
-        "hangup" => {
-            hub.hangup(sid, v["call"].as_u64()?);
-            None
-        }
+        "hangup" => hub
+            .hangup(sid, number(v, "call")?)
+            .err()
+            .map(|e| err("hangup", &e)),
         // (The store, the site's users: off the runtime's threads.)
         "message" => {
-            let to = target(v)?;
+            let to = whom(v)?;
             let (h, text) = (
                 hub.clone(),
                 v["text"].as_str().unwrap_or_default().to_owned(),
@@ -837,7 +936,8 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
         // off the runtime's threads, so a few sockets asking again and again can't stall
         // everyone's sound. (One at a time a session: its commands are taken in turn.)
         "history" => {
-            let to = target(v)?;
+            let to = whom(v)?;
+            hub.may_look_up(sid)?;
             let h = hub.clone();
             let found = tokio::task::spawn_blocking(move || h.history(sid, &to))
                 .await
@@ -851,6 +951,7 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
         }
         "missed" => {
             let since = v["since_ms"].as_i64().unwrap_or(0);
+            hub.may_look_up(sid)?;
             let h = hub.clone();
             let found = tokio::task::spawn_blocking(move || h.missed(sid, since))
                 .await
@@ -858,7 +959,7 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             Some(json!({"t": "missed", "transmissions": found}))
         }
         "replay" => {
-            let tid = v["id"].as_u64()?;
+            let tid = number(v, "id")?;
             let h = hub.clone();
             tokio::task::spawn_blocking(move || h.replay(sid, tid))
                 .await
@@ -868,7 +969,8 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
         }
         // (A store write, the site's users: off the runtime's threads, as the store's reads.)
         "settings" => {
-            let s: UserSettings = serde_json::from_value(v["settings"].clone()).ok()?;
+            let s: UserSettings =
+                serde_json::from_value(v["settings"].clone()).map_err(|_| unread("settings"))?;
             let (h, from) = (hub.clone(), s.instant_from);
             let done = tokio::task::spawn_blocking(move || h.set_instant_from(sid, from))
                 .await
@@ -882,11 +984,9 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             // Signed-in users only: a guest got every site account's name (a bug
             // round).
             if !hub.who(sid).is_some_and(|w| w.user) {
-                return Some(err(
-                    "users",
-                    &Code::NotSignedIn.why("sign in to see the site's people"),
-                ));
+                return Err(Code::NotSignedIn.why("sign in to see the site's people"));
             }
+            hub.may_look_up(sid)?;
             let host = hub.host.clone();
             let mut names: Vec<String> = tokio::task::spawn_blocking(move || host.users())
                 .await
@@ -909,19 +1009,22 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             )
         }
         "sos_ack" => {
-            let id = v["id"].as_u64()?;
-            let by = hub.who(sid)?.name;
+            let id = number(v, "id")?;
+            // (No session any more: nobody to answer.)
+            let Some(by) = hub.who(sid).map(|w| w.name) else {
+                return Ok(None);
+            };
             hub.sos_ack(id, &by, Some(sid))
                 .err()
                 .map(|e| err("sos_ack", &e))
         }
-        _ => None,
-    }
+        _ => return Err(Code::BadRequest.why("no such command")),
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AppOut, PerSecond, command, err, reference};
+    use super::{AppOut, Bucket, PerSecond, command, err, reference};
     use crate::data::{DataQueue, Item};
     use crate::{Host, LoginRefused, User, Voice, VoiceConfig};
     use idn_common::code::Code;
@@ -980,6 +1083,42 @@ mod tests {
         assert!(v.logins.fails.allowed(ip));
         go_tx.send(()).unwrap();
         held.join().unwrap();
+    }
+
+    /// A command that can't be read, or that there isn't, is answered as a refused one is.
+    #[tokio::test]
+    async fn an_unreadable_command_is_answered() {
+        let d = idn_common::testing::TempDir::new("voice-unread");
+        let v = Voice::start(VoiceConfig::new(d.to_path_buf()), Arc::new(NoUsers)).unwrap();
+        let ip = IpAddr::from([10, 0, 0, 1]);
+        for bad in [
+            json!({"t": "join"}),
+            json!({"t": "join", "channel": "3"}),
+            json!({"t": "join", "channel": 3, "password": 7}),
+            json!({"t": "leave", "channel": (1u64 << 32) + 3}),
+            json!({"t": "talk", "on": true}),
+            json!({"t": "talk", "on": "yes", "channel": 3}),
+            json!({"t": "call"}),
+            json!({"t": "answer", "call": 1, "accept": "no"}),
+            json!({"t": "hangup", "call": "1"}),
+            json!({"t": "message", "text": "hi"}),
+            json!({"t": "history"}),
+            json!({"t": "replay"}),
+            json!({"t": "settings", "settings": {"instant_from": "nobody"}}),
+            json!({"t": "sos_ack"}),
+            json!({"t": "dance"}),
+        ] {
+            let a = command(&v, 1, &bad, ip).await.unwrap_or_default();
+            assert_eq!(a["t"], "error", "{bad}");
+            assert_eq!(a["what"], bad["t"], "{bad}");
+            assert_eq!(a["code"], "bad_request", "{bad}");
+        }
+        let gone = json!({"t": "hangup", "call": 9});
+        let a = command(&v, 1, &gone, ip).await.unwrap_or_default();
+        assert_eq!(
+            (&a["what"], &a["code"]),
+            (&json!("hangup"), &json!("not_found"))
+        );
     }
 
     /// An error has its code beside its words, and the command's `ref` where it is a number
@@ -1054,6 +1193,22 @@ mod tests {
             Some(Target::Channel(5))
         );
         assert_eq!(target(&json!({"channel": 5, "user": 7})), None);
+    }
+
+    /// A talker's backlog after a pause is taken whole; a flood is held to the rate.
+    #[test]
+    fn a_backlog_at_once_is_taken_a_flood_is_not() {
+        use crate::hub::{MAX_STREAM_SOUND_BURST, MAX_STREAM_SOUND_PER_S};
+        let ms = std::time::Duration::from_millis;
+        let mut b = Bucket::new(MAX_STREAM_SOUND_PER_S, MAX_STREAM_SOUND_BURST);
+        // 9 s of 10 ms frames at once, then live talk on.
+        let t = b.at + ms(9_000);
+        assert!((0..900).all(|_| b.allow(t)));
+        assert!((1..=500).all(|k| b.allow(t + ms(10 * k))));
+        // A flood of 10 a millisecond for 10 s.
+        let t = t + ms(10_000);
+        let taken = (0..100_000u64).filter(|k| b.allow(t + ms(k / 10))).count();
+        assert!((5_990..=6_010).contains(&taken), "{taken}");
     }
 
     #[test]

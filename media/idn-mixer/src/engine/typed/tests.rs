@@ -447,12 +447,19 @@ fn samples() -> Vec<Command> {
         },
         Command::EndpointAdd {
             name: "PA".into(),
-            outputs: vec![1, 2],
+            outputs: Some(vec![1, 2]),
+            bus: None,
+        },
+        Command::EndpointAdd {
+            name: "Lobby".into(),
+            outputs: None,
+            bus: Some(BusRef::Named(BusName::Main)),
         },
         Command::Endpoint {
             id: "e1".into(),
             name: Some("Main PA".into()),
             outputs: None,
+            bus: Some(BusRef::Aux(2)),
         },
         Command::EndpointRemove { id: "e1".into() },
         Command::SnapshotRecall {
@@ -671,6 +678,29 @@ fn typed_round_trips() {
         // name() agrees with serde's tag.
         assert_eq!(serde_json::to_value(&c).unwrap()["cmd"], c.name());
     }
+}
+
+/// A misspelled field was passed over, and the command did more than asked.
+#[test]
+fn a_field_a_command_doesnt_have_is_refused() {
+    let e = parse("record_start", &json!({"chanels": [1]})).unwrap_err();
+    assert_eq!(e, "record_start: no such field \"chanels\"");
+    let e = parse(
+        "snapshot_recall",
+        &json!({"name": "A", "scope": {"bus": true}}),
+    )
+    .unwrap_err();
+    assert!(e.contains("\"scope.bus\""), "{e}");
+    let e = parse(
+        "route",
+        &json!({"receiver": "A", "changes": [{"ch": 1}, {"ch": 2, "txch": 1}]}),
+    )
+    .unwrap_err();
+    assert!(e.contains("\"changes.2.txch\""), "{e}");
+    // Given as null it asks for nothing; a value taken in another form is no other field.
+    parse("record_start", &json!({"chanels": null, "name": null})).unwrap();
+    parse("bus", &json!({"bus": "3", "mute": true})).unwrap();
+    parse("talkback", &json!({"iem_mixes": "all"})).unwrap();
 }
 
 #[test]

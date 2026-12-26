@@ -29,6 +29,7 @@
 
 // (The statuses are a request's too, §E.12.4.)
 use crate::fetch::{self, ST_CHANGED, ST_ERROR, ST_OK, ST_REFUSED, ST_UNKNOWN};
+use crate::trust::pki::DeviceCreds;
 use crate::trust::{DirEntry, Enrollment};
 use crate::xml::Element;
 use idn_common::sync::LockOk as _;
@@ -175,9 +176,11 @@ pub trait Handler: Send + Sync + 'static {
     /// The file a peer fetches by `id`, if this device offers it (files offered with
     /// [`Channel::push`] are served without asking). `Ok(None)`: no such file (the peer
     /// hears "no such file"); `Err(why)`: one this device has but can't serve now (the
-    /// peer's fetch fails with `why`, so it can say it or try again later).
+    /// peer's fetch fails with `why`, so it can say it or try again later). `token`: the
+    /// site token of the user it is fetched for ([`Channel::fetch_for`]), as the peer sent
+    /// it, not checked.
     #[allow(unused_variables)]
-    fn file(&self, from: &Peer, id: &str) -> Result<Option<PathBuf>, String> {
+    fn file(&self, from: &Peer, id: &str, token: Option<&str>) -> Result<Option<PathBuf>, String> {
         Ok(None)
     }
 
@@ -452,8 +455,10 @@ pub struct Channel {
     status_server: Option<String>,
     /// Hashes of files served, by (path, size, modification time).
     hashes: Mutex<BTreeMap<FileKey, String>>,
-    /// TLS for connections out over TCP (§E.12.8); `None`: TCP is off.
-    tcp_client: Option<Arc<rustls::ClientConfig>>,
+    /// TLS with the certificate held ([`Channel::tls`]).
+    tls: Mutex<Tls>,
+    /// Connections out over TCP too (§E.12.8).
+    tcp: bool,
     /// The TCP port listened on, if any (the UDP port's number).
     tcp_port: Option<u16>,
     tcp_retry: Duration,
@@ -464,6 +469,42 @@ pub struct Channel {
     tcp_only: AtomicBool,
     /// Ends the TCP listener.
     tcp_stop: Arc<tokio::sync::Notify>,
+}
+
+/// The TLS of a channel's connections, made from one certificate of this device.
+#[derive(Clone)]
+struct Tls {
+    creds: Arc<DeviceCreds>,
+    quic_client: quinn::ClientConfig,
+    tcp_client: Arc<rustls::ClientConfig>,
+    tcp_server: Arc<rustls::ServerConfig>,
+}
+
+impl Tls {
+    /// With `creds`, and what the QUIC endpoint answers with.
+    fn of(creds: Arc<DeviceCreds>) -> io::Result<(Tls, quinn::ServerConfig)> {
+        let mut server = creds.server_config(ALPN)?;
+        server.max_early_data_size = 0;
+        // The same TLS over TCP, where UDP is blocked (§E.12.8).
+        let tcp_server = Arc::new(server.clone());
+        let server =
+            quinn::crypto::rustls::QuicServerConfig::try_from(server).map_err(io::Error::other)?;
+        let mut quic_server = quinn::ServerConfig::with_crypto(Arc::new(server));
+        quic_server.transport_config(transport());
+        let client = creds.client_config(ALPN)?;
+        let tcp_client = Arc::new(client.clone());
+        let client =
+            quinn::crypto::rustls::QuicClientConfig::try_from(client).map_err(io::Error::other)?;
+        let mut quic_client = quinn::ClientConfig::new(Arc::new(client));
+        quic_client.transport_config(transport());
+        let tls = Tls {
+            creds,
+            quic_client,
+            tcp_client,
+            tcp_server,
+        };
+        Ok((tls, quic_server))
+    }
 }
 
 #[cfg(test)]

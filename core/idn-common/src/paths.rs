@@ -57,31 +57,55 @@ pub fn state_dir_or_temp() -> PathBuf {
 /// used only when it is that: a real folder, this user's, closed to others. The temporary
 /// folder is shared: a program's state went straight into `/tmp/<program>`, a name anyone
 /// on the machine could make first and so read or plant keys and password hashes in.
-/// When the folder is someone else's (or a link), one more is
-/// tried, with this process's id in its name (state then lasts for this run only); if
-/// that isn't ours either, it is still returned and a line on stderr says so.
+/// When the folder is someone else's (or a link), a new one with a name of its own is made
+/// for this run of the program (state then lasts for the run only), the same one each time
+/// it is asked for. Where none can be made either, the answer is a path at which nothing
+/// can be read or made, with a line on stderr: state that isn't this user's alone is never
+/// used. (The second folder had a name anyone could foretell, the process's id in it, and
+/// was used even when it was someone else's.)
 #[cfg(unix)]
 pub fn temp_state(tmp: &std::path::Path) -> PathBuf {
+    use std::collections::BTreeMap;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    static OWN: std::sync::Mutex<BTreeMap<PathBuf, PathBuf>> =
+        std::sync::Mutex::new(BTreeMap::new());
     // SAFETY: getuid takes nothing and can't fail.
     let uid = unsafe { libc::getuid() };
     let ours = |d: &std::path::Path| {
-        let _ = std::fs::DirBuilder::new().mode(0o700).create(d);
         std::fs::symlink_metadata(d)
             .is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
     };
     let shared = tmp.join(format!("idn-open-protocol-{uid}"));
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&shared);
     if ours(&shared) {
         return shared;
     }
-    let own = tmp.join(format!("idn-open-protocol-{uid}-{}", std::process::id()));
-    if !ours(&own) {
-        eprintln!(
-            "idn: no state folder of this user's own could be made in {} (set IDN_STATE_DIR)",
-            tmp.display()
-        );
+    let mut own = OWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(d) = own.get(tmp).filter(|d| ours(d)) {
+        return d.clone();
     }
-    own
+    let template = tmp.join(format!("idn-open-protocol-{uid}-XXXXXX"));
+    let mut name = template.as_os_str().as_bytes().to_vec();
+    name.push(0);
+    // SAFETY: a NUL-ended name of ours ending in six X, which mkdtemp writes over; it makes
+    // the folder new, with mode 0700, or fails.
+    let made = unsafe { !libc::mkdtemp(name.as_mut_ptr().cast()).is_null() };
+    name.pop();
+    let dir = PathBuf::from(std::ffi::OsString::from_vec(name));
+    if made && ours(&dir) {
+        own.insert(tmp.to_owned(), dir.clone());
+        return dir;
+    }
+    eprintln!(
+        "idn: no state folder of this user's own could be made in {}: nothing is kept (set \
+         IDN_STATE_DIR)",
+        tmp.display()
+    );
+    // (Under a file that is no folder: no one can make it.)
+    PathBuf::from("/dev/null/idn-open-protocol")
 }
 
 /// The state folder of last resort, in the temporary folder `tmp`. (On Windows the
@@ -108,8 +132,15 @@ pub fn set_programs_dir(dir: PathBuf) -> bool {
 
 /// [`set_programs_dir`] for a part hosted in a program that was given the folder (a Site
 /// Manager, a Node: each may be the first to start): refused with why when the process has
-/// another already.
+/// another already, or when there is no such folder. (A mistyped one was taken, and the
+/// right one refused until the process was started again.)
 pub fn take_programs_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Err(crate::err::invalid_input(format_args!(
+            "IDN's programs folder {} isn't there",
+            dir.display()
+        )));
+    }
     if set_programs_dir(dir.to_owned()) {
         return Ok(());
     }
@@ -313,6 +344,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_programs_folder_that_isnt_there_is_refused_and_not_taken() {
+        let e = take_programs_dir(std::path::Path::new("/nowhere/idn-programs")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert_ne!(
+            PROGRAMS_DIR.get(),
+            Some(&PathBuf::from("/nowhere/idn-programs"))
+        );
+    }
+
+    #[test]
     fn a_helper_is_its_own_program_or_the_hosts_with_its_name() {
         // None set: the program of that name, nothing before, nothing handed on.
         let h = helper_from(None, "idn-plugin-host");
@@ -378,6 +419,18 @@ mod tests {
         std::fs::remove_dir(&first).unwrap();
         std::os::unix::fs::symlink(tmp, &first).unwrap();
         assert_eq!(temp_state(tmp), second);
+        // The second name can't be foretold: not made of the process's id.
+        let foretold = format!("-{}", std::process::id());
+        assert!(!second.to_string_lossy().ends_with(&foretold));
+        // It taken over as well: a new one, ours.
+        std::fs::remove_dir(&second).unwrap();
+        std::os::unix::fs::symlink(tmp, &second).unwrap();
+        let third = temp_state(tmp);
+        assert!(third != second && third != first);
+        assert_eq!(std::fs::metadata(&third).unwrap().mode() & 0o777, 0o700);
+        // Nowhere to make one: a path where nothing can be.
+        let nowhere = temp_state(&tmp.join("missing"));
+        assert!(std::fs::create_dir_all(&nowhere).is_err());
     }
 
     /// One programs folder a process: the same one again is taken, another refused, both

@@ -201,6 +201,8 @@ fn the_settings_sections_are_what_their_elements_said() {
         ("desk_block", "128"),
         ("desk_outputs", "8"),
         ("read_only", "on"),
+        ("locked", "on"),
+        ("controllers", "10.0.0.4, 10.0.0.5"),
     ] {
         s.netaudio.set(k, v).unwrap();
     }
@@ -224,7 +226,6 @@ fn the_settings_sections_are_what_their_elements_said() {
         json!("spotify=Spotify, teams.exe=Teams")
     );
     assert_eq!(set["sitelink"]["mode"], json!("remote"));
-    assert_eq!(set["sitelink"]["address"], json!(""));
     assert_eq!(set["listen"]["url"], json!("http://10.0.0.9:8080/"));
     assert_eq!(set["data"]["port"], json!("29299"));
     assert_eq!(set["netaudio"]["interface"], json!("10.0.0.9"));
@@ -359,11 +360,11 @@ fn from_xml(s: &Element, p: &StatusParts, x: Outside) -> ps::NodeStatus {
             link: x.link,
             sitelink: ps::SiteLink {
                 mode: sitelink("mode"),
-                address: sitelink("address"),
-                port: sitelink("port"),
                 limit: sitelink("limit"),
                 groups: sitelink("groups"),
                 sound: sitelink("sound"),
+                // (Not in the XML status: from the settings.)
+                direct: node_settings.sitelink.direct.clone().unwrap_or_default(),
             },
             listen: ps::Listen {
                 channels: listen("channels"),
@@ -398,11 +399,14 @@ fn from_xml(s: &Element, p: &StatusParts, x: Outside) -> ps::NodeStatus {
                 desk_block: child("netaudio", "desk_block"),
                 desk_outputs: child("netaudio", "desk_outputs"),
                 read_only: on("netaudio", "read_only"),
+                locked: on("netaudio", "locked"),
+                controllers: child("netaudio", "controllers"),
             },
             apps: ps::Apps {
                 switcher: on("apps", "switcher"),
                 mixer: on("apps", "mixer"),
                 display: on("apps", "display"),
+                display_boot: node_settings.apps.display_boot,
             },
             routers: child("routers", "list"),
             router_states: s
@@ -491,6 +495,7 @@ fn from_xml(s: &Element, p: &StatusParts, x: Outside) -> ps::NodeStatus {
                 domain: node_settings.clock.domain,
                 protocol: node_settings.clock.protocol.name().to_owned(),
                 priority: node_settings.clock.priority1,
+                leader: node_settings.clock.leaders_text(),
             },
             sites: s
                 .children_named("site")
@@ -506,6 +511,8 @@ fn from_xml(s: &Element, p: &StatusParts, x: Outside) -> ps::NodeStatus {
                 .next()
                 .and_then(|x| x.attr("auto_switch"))
                 != Some("off"),
+            sites_switch_after: node_settings.sites.switch_after,
+            sites_max: node_settings.sites.max,
             sites_holds: s
                 .children_named("sites")
                 .next()
@@ -577,7 +584,7 @@ fn from_xml(s: &Element, p: &StatusParts, x: Outside) -> ps::NodeStatus {
                             "id": x.attr("id"), "name": x.attr("name"), "width": n("width"),
                             "height": n("height"), "hz": n("hz").filter(|h| *h > 0),
                             "primary": x.attr("primary") == Some("true"), "position": n("position"),
-                            "connector": x.attr("connector"),
+                            "connector": x.attr("connector"), "adapter": n("adapter").unwrap_or(0),
                         })
                     }).collect::<Vec<_>>(),
                 })

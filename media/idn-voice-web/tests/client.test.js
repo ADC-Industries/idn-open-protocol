@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
-import { REJOIN_TRIES, VoiceClient, rejoinDelayMs } from '../src/client.js';
+import { REJOIN_TRIES, VoiceClient, VoiceError, rejoinDelayMs } from '../src/client.js';
 import { buildFrame } from '../src/protocol.js';
 import { fakeAudio, hello, makeServer, tick, until } from './fake.js';
 
@@ -78,6 +78,38 @@ test('credential: a function is asked again at each reconnect', async () => {
   await until(() => ws2.sent.length > 0);
   assert.deepEqual(ws2.sent[0], { t: 'auth', credential: 'idnp1.k.2' });
   voice.close();
+});
+
+test('credential: a failed fetch at a reconnect is tried again, at the first connect it is final', async () => {
+  const server = makeServer();
+  const answers = [() => 'idnp1.k.1', () => Promise.reject(new Error('HTTP 502')), () => '', () => 'idnp1.k.2'];
+  const voice = client(server, { signIn: { credential: () => answers.shift()() } });
+  const states = [];
+  voice.on('state', (s, d) => states.push([s, d.why]));
+  const ws1 = await online(voice, server);
+  const next = server.next();
+  ws1.drop();
+  const ws2 = await next;
+  const third = server.next();
+  ws2.open();
+  const ws3 = await third;
+  const fourth = server.next();
+  ws3.open();
+  const ws4 = await fourth;
+  ws4.open();
+  await until(() => ws4.sent.length > 0);
+  assert.deepEqual(ws4.sent[0], { t: 'auth', credential: 'idnp1.k.2' });
+  ws4.recv(hello());
+  assert.equal(voice.state, 'online');
+  assert.ok(states.some(([s, why]) => s === 'reconnecting' && /HTTP 502/.test(why)), JSON.stringify(states));
+  assert.ok(!states.some(([s]) => s === 'closed'));
+
+  const server2 = makeServer();
+  const first = client(server2, { signIn: { credential: () => Promise.reject(new Error('HTTP 502')) } });
+  const p = first.connect();
+  server2.last.open();
+  await assert.rejects(p, (e) => e.code === 'credential' && /HTTP 502/.test(e.message));
+  assert.equal(first.state, 'closed');
 });
 
 test('credential: an error answer rejects connect() with its text and nothing is tried again', async () => {
@@ -160,7 +192,7 @@ test('a first try that cannot connect rejects connect()', async () => {
 
 test('keep-alive: a ping every hello.link.ping_s, answered by pong', async () => {
   const server = makeServer();
-  const voice = client(server);
+  const voice = client(server, { linkAsSent: true });
   const h = hello();
   h.link.ping_s = 0.03;
   const ws = await online(voice, server, h);
@@ -173,7 +205,7 @@ test('keep-alive: a ping every hello.link.ping_s, answered by pong', async () =>
 
 test('a ping unanswered with nothing else from the server is a dead link', async () => {
   const server = makeServer();
-  const voice = client(server);
+  const voice = client(server, { linkAsSent: true });
   const h = hello();
   h.link.ping_s = 0.05;
   h.link.link_connect_ms = 500; // 2 s at the least
@@ -185,6 +217,42 @@ test('a ping unanswered with nothing else from the server is a dead link', async
   assert.equal(ws.closedBy, 'client');
   voice.close();
   void ws2;
+});
+
+test('a dead uplink is noticed while others are still heard', async () => {
+  const server = makeServer();
+  let now = 1_000_000;
+  const voice = client(server, { now: () => now });
+  const ws = await online(voice, server);
+  voice._ping(); // lost
+  // Something heard all along, up to the last look before 9 s.
+  now += 8_900;
+  ws.recv({ t: 'talkers', channel: 3, talkers: [] });
+  await tick(1_100);
+  assert.equal(voice.state, 'online');
+  now += 100;
+  ws.recv({ t: 'talkers', channel: 3, talkers: [] });
+  await until(() => ws.closedBy === 'client', 2_000, 'the dead link closed');
+  assert.notEqual(voice.state, 'online');
+});
+
+test('a ping behind a burst is given the time the burst takes', async () => {
+  const server = makeServer();
+  let now = 1_000_000;
+  const voice = client(server, { now: () => now });
+  const ws = await online(voice, server);
+  // 570 voice packets given to the socket (`bufferedAmount` may say 0): with their framing
+  // they take 17 s on a slow uplink.
+  for (let i = 0; i < 570; i++) voice._sendBinary(voice._conn, new Uint8Array(60));
+  voice._ping();
+  now += 19_000;
+  await tick(1_100);
+  assert.equal(voice.state, 'online');
+  // The pong confirms them: the next ping has the usual time again.
+  ws.recv({ t: 'pong' });
+  voice._ping();
+  now += 3_100;
+  await until(() => ws.closedBy === 'client', 2_000, 'the dead link closed');
 });
 
 test('reconnect after a drop: the channels are joined again before anything else', async () => {
@@ -409,30 +477,67 @@ test('the waits before a rejoin grow, and only a refusal for now has one', () =>
   assert.equal(rejoinDelayMs(1, undefined), null);
 });
 
-test('a command the rejoin pushes out is refused as not sent', async () => {
+test('joining again throws out no command that waits, an SOS least of all', async () => {
   const server = makeServer();
   const voice = client(server, { holdCmds: 2 });
-  const ws1 = await online(voice, server);
-  const j = voice.join(3);
-  ws1.recv({ t: 'joined', channel: 3, may_talk: true });
-  await j;
+  const channels = [3, 4, 5, 6].map((id) => ({ id, name: `c${id}` }));
+  const ws1 = await online(voice, server, hello({ channels }));
+  for (const { id } of channels) {
+    const j = voice.join(id);
+    ws1.recv({ t: 'joined', channel: id, may_talk: true });
+    await j;
+  }
   const errors = [];
   voice.on('error', (e) => errors.push(e.code));
   ws1.drop();
-  const oldest = voice.sendMessage({ channel: 3 }, 'one');
-  const kept = voice.sendMessage({ channel: 3 }, 'two');
-  const refused = assert.rejects(oldest, (e) => e.code === 'not-sent');
+  voice.sos({ text: 'help' }).catch(() => {});
+  voice.sendMessage({ channel: 3 }, 'one').catch(() => {});
   const ws2 = await server.next();
   ws2.open();
-  ws2.recv(hello());
-  await refused;
-  assert.deepEqual(errors, ['not-sent']);
+  ws2.recv(hello({ channels }));
+  await tick(10);
+  assert.deepEqual(errors, []);
   assert.deepEqual(ws2.texts(), [
-    { t: 'join', channel: 3 },
-    { t: 'message', channel: 3, text: 'two' },
+    ...channels.map(({ id }) => ({ t: 'join', channel: id })),
+    { t: 'sos', text: 'help' },
+    { t: 'message', channel: 3, text: 'one' },
   ]);
-  ws2.recv({ t: 'pong' });
-  await kept;
+});
+
+test('past the most waiting the oldest is refused as not sent; one sent is not', async () => {
+  const server = makeServer();
+  const voice = client(server, { holdCmds: 2 });
+  const ws = await online(voice, server);
+  const errors = [];
+  voice.on('error', (e) => errors.push([e.code, e.error]));
+  // Sent, not yet confirmed: any number.
+  for (const text of ['a', 'b', 'c']) voice.sendMessage({ channel: 3 }, text).catch(() => {});
+  assert.deepEqual(errors, []);
+  // The link gone, they wait again: the oldest goes.
+  ws.drop();
+  assert.deepEqual(errors, [['not-sent', 'not sent: more than 2 commands were waiting (message)']]);
+  assert.deepEqual(voice._outbox.entries.map((e) => e.msg.text), ['b', 'c']);
+  const oldest = assert.rejects(voice.sendMessage({ channel: 3 }, 'd').then(() => 'sent'), (e) => e.code === 'not-sent' || e.code === 'closed');
+  assert.deepEqual(voice._outbox.entries.map((e) => e.msg.text), ['c', 'd']);
+  voice.close();
+  await oldest;
+});
+
+test('a command waiting while the link is down is told at its hold, not at the next session', async () => {
+  const server = makeServer();
+  const voice = client(server, { holdCmdS: 0.05, holdSosS: 0.1, reconnectDelay: () => 60_000 });
+  const ws = await online(voice, server);
+  const errors = [];
+  voice.on('error', (e) => errors.push([e.what, e.code]));
+  ws.drop();
+  const call = assert.rejects(voice.call('user-b'), (e) => e instanceof VoiceError && e.code === 'not-sent');
+  const sos = assert.rejects(voice.sos(), (e) => e.code === 'not-sent');
+  await Promise.all([call, sos]);
+  assert.deepEqual(errors, [
+    ['call', 'not-sent'],
+    ['sos', 'not-sent'],
+  ]);
+  assert.equal(server.sockets.length, 1, 'no new session in between');
 });
 
 test('commands are kept until a pong confirms them, and sent again after a drop if not', async () => {
@@ -727,6 +832,76 @@ test('a talk held through a drop starts again on the new session after the joins
   voice.close();
 });
 
+/** A client talking in channel 3 on its first session: `{voice, audio, server, ws}`. */
+async function talking() {
+  const server = makeServer();
+  const audio = fakeAudio();
+  const voice = client(server, { audio });
+  const ws = await online(voice, server);
+  const p = voice.startTalk({ channel: 3 });
+  await until(() => ws.texts().length === 1);
+  ws.recv({ t: 'talking', on: true, n: 1, latency: 'standard', frame_ms: 20 });
+  await p;
+  return { voice, audio, server, ws };
+}
+
+/** The next session, on which the talk has started again as number 2. */
+async function talkingAgain(server) {
+  const ws = await server.next();
+  ws.open();
+  ws.recv(hello());
+  await until(() => ws.texts().some((m) => m.t === 'talk' && m.on && m.n === 2), 2_000, 'the talk again');
+  ws.recv({ t: 'talking', on: true, n: 2, latency: 'standard', frame_ms: 20 });
+  return ws;
+}
+
+test('sound written into a link that died goes again; what a pong confirmed does not', async () => {
+  const { voice, audio, server, ws } = await talking();
+  audio.packet(0xf8, 1);
+  audio.packet(0xf8, 2);
+  voice._ping();
+  audio.packet(0xf8, 3);
+  ws.recv({ t: 'pong' });
+  audio.packet(0xf8, 4);
+  assert.equal(ws.binaries().length, 4);
+  ws.drop();
+  audio.packet(0xf8, 5);
+  const ws2 = await talkingAgain(server);
+  await until(() => ws2.binaries().length === 3, 500, 'the sound again');
+  assert.deepEqual(ws2.binaries(), [[1, 0xf8, 3], [1, 0xf8, 4], [1, 0xf8, 5]]);
+  assert.equal(voice.stats.micDropped, 0);
+});
+
+test('a talk released just before the link was lost: its unconfirmed end goes again, then off', async () => {
+  const { voice, audio, server, ws } = await talking();
+  audio.packet(0xf8, 1);
+  voice.stopTalk();
+  assert.deepEqual(ws.texts().pop(), { t: 'talk', on: false });
+  ws.drop();
+  const ws2 = await talkingAgain(server);
+  await until(() => ws2.texts().some((m) => m.t === 'talk' && !m.on), 500, 'the end');
+  assert.deepEqual(ws2.binaries(), [[1, 0xf8, 1]]);
+});
+
+test('a talk the server ended for no sound, still connected: what it dropped goes again', async () => {
+  const { audio, ws } = await talking();
+  audio.packet(0xf8, 1);
+  ws.recv({ t: 'talking', on: false, why: 'no sound', n: 1 });
+  await until(() => ws.texts().some((m) => m.t === 'talk' && m.n === 2), 500, 'the talk again');
+  ws.recv({ t: 'talking', on: true, n: 2, latency: 'standard', frame_ms: 20 });
+  await until(() => ws.binaries().length === 2, 500, 'the sound again');
+  assert.deepEqual(ws.binaries()[1], [1, 0xf8, 1]);
+});
+
+test('while sound goes out a ping goes within a second, to confirm it', async () => {
+  const { audio, ws } = await talking();
+  const pings = () => ws.sent.filter((m) => m.t === 'ping').length;
+  audio.packet(0xf8, 1);
+  audio.packet(0xf8, 2);
+  assert.equal(pings(), 0);
+  await until(() => pings() === 1, 2_000, 'the ping');
+});
+
 test('startTalk with no target uses talk_default; with none it says so', async () => {
   const server = makeServer();
   const audio = fakeAudio();
@@ -869,7 +1044,7 @@ test('a refused command rejects its promise and comes as an error event', async 
   voice.on('error', (m) => errors.push(m.error));
   const c = voice.call('driver:D1');
   ws.recv({ t: 'error', what: 'call', error: 'not allowed to call them' });
-  await assert.rejects(c, (e) => e.code === 'refused' && e.what === 'call');
+  await assert.rejects(c, (e) => e instanceof VoiceError && e.code === 'refused' && e.what === 'call');
   assert.deepEqual(errors, ['not allowed to call them']);
 });
 

@@ -156,6 +156,10 @@ pub struct Item {
     /// being made (the markers themselves: [`Library::recording`]). `None` for any other
     /// item.
     pub recording: Option<Value>,
+    /// A recording in one file (a video switcher's) still being written: it can't be
+    /// played, changed, moved or deleted, and its length and picture aren't known until it
+    /// is whole. (A multitrack's is in its [`recording`](Self::recording).)
+    pub growing: bool,
     /// Its bytes are kept in the library's bucket, not in its folder ([`crate::archive`]):
     /// it plays and fetches from there (slower to start); an edit or a replace needs it
     /// restored first ([`Library::archive_restore`]).
@@ -196,7 +200,7 @@ impl Item {
             "attached_to": self.attached_to, "role": self.role,
             "attachments": self.attachments_json(), "data": self.data, "rev": self.rev,
             "aliases": self.aliases, "font": self.font_json(),
-            "recording": self.recording,
+            "recording": self.recording, "growing": self.growing,
             "archived": self.archived, "archived_at": self.archived_at,
             "coming": self.coming_json(),
             "pinned": self.pinned, "protected": self.protected_json(),
@@ -294,6 +298,7 @@ impl Item {
             thumb: v["thumb"].as_bool().unwrap_or(false),
             proxy: Proxy::from_json(&v["proxy"]),
             recording: v["recording"].is_object().then(|| v["recording"].clone()),
+            growing: v["growing"] == true,
             archived: v["archived"] == true,
             archived_at: v["archived_at"].as_u64().unwrap_or(0),
             coming: Coming::from_json(&v["coming"]),
@@ -301,6 +306,8 @@ impl Item {
             protected: v["protected"].as_object().map(|p| crate::index::Protected {
                 by: p.get("by").and_then(Value::as_str).unwrap_or("").to_owned(),
                 at: p.get("at").and_then(Value::as_u64).unwrap_or(0),
+                // (Not told: only the library itself goes by it.)
+                who: None,
             }),
             transcripts: v["transcripts"]
                 .as_array()
@@ -314,6 +321,7 @@ impl Item {
 
 /// What happened to an item or a set ([`Library::changes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Change {
     /// Its place.
     pub seq: u64,
@@ -349,6 +357,7 @@ impl Change {
 
 /// The library's contents.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub struct Catalog {
     /// Goes up when anything in it changes (the place of the index's newest change).
     pub version: u64,
@@ -420,6 +429,7 @@ impl Catalog {
             put(&mut out, "aliases", &it.aliases, false);
             put(&mut out, "font", &it.font_json(), false);
             put(&mut out, "recording", &it.recording, false);
+            put(&mut out, "growing", &it.growing, false);
             put(&mut out, "archived", &it.archived, false);
             put(&mut out, "archived_at", &it.archived_at, false);
             put(&mut out, "coming", &it.coming_json(), false);
@@ -534,13 +544,16 @@ pub fn read_meta(dir: &Path) -> BTreeMap<String, Value> {
         .unwrap_or_default()
 }
 
-/// [`META_FILE`] as it is, `Null` when there is none. One that can't be read is set aside
-/// and said (IDN Data writes it again), not read as empty and then saved over.
+/// [`META_FILE`] as it is, `Null` when there is none, or it can't be read now (said once; it
+/// is only read here, and read again the next time). A damaged one is set aside and said
+/// (IDN Data writes it again).
 pub(super) fn load_meta(dir: &Path) -> Value {
-    idn_common::fsutil::load_json(&dir.join(META_DIR).join(META_FILE))
-        .unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("library: {e}"));
-            None
-        })
-        .unwrap_or_default()
+    idn_common::fsutil::read_or_busy(
+        &dir.join(META_DIR).join(META_FILE),
+        |e| idn_open_protocol::log::log(&format!("library: {e}")),
+        |b| serde_json::from_slice(b).ok(),
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_default()
 }

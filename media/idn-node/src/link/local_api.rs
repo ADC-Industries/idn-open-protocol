@@ -630,7 +630,8 @@ fn settings_sup(api: &Api) -> Result<Arc<crate::link::modules::Supervisor>, Resp
 }
 
 /// A settings change refused or failed: bad input 400, a setting the site locked (or
-/// another refusal) 403, a file not there 404, else 500.
+/// another refusal) 403, a file not there 404, no answer in time (a storage tried) 504, else
+/// 500.
 fn bad(e: std::io::Error) -> Response {
     let code = match e.kind() {
         // (An id in use here already is the caller's too.)
@@ -639,6 +640,7 @@ fn bad(e: std::io::Error) -> Response {
         }
         std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
         std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        std::io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     err(code, e)
@@ -950,5 +952,24 @@ pub(crate) async fn carrier_get(State(api): State<Api>) -> Response {
         }))
         .into_response(),
         None => Json(serde_json::json!({})).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    /// A storage that gives no answer in time isn't a fault of this program's; an id in use
+    /// is the caller's, and an error of the system's stays a failure.
+    #[test]
+    fn a_failed_change_is_answered_by_whose_fault_it_is() {
+        let of = |k: ErrorKind| bad(Error::new(k, "why")).status().as_u16();
+        assert_eq!(of(ErrorKind::TimedOut), 504);
+        assert_eq!(of(ErrorKind::AlreadyExists), 400);
+        assert_eq!(of(ErrorKind::InvalidInput), 400);
+        assert_eq!(of(ErrorKind::Other), 500);
+        let gone = io_fail(Error::new(ErrorKind::NotFound, "why"));
+        assert_eq!(gone.status().as_u16(), 500);
     }
 }

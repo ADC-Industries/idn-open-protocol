@@ -19,6 +19,8 @@ pub mod problems;
 mod ring;
 mod server;
 mod sessions;
+pub mod shares;
+pub mod status;
 pub use auth::{SiteKeys, TokenCheck, TokenCheckBuilder, Via, Who};
 pub use headers::{
     Headers, SameSite, SetCookie, TrustedProxies, bearer, came_by_https, client_ip, cookie,

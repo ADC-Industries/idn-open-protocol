@@ -4,10 +4,10 @@
 //! flow control, idle timeouts and connection limits.
 
 use super::ndi_crypto;
-use crate::carrier::{Place, PlaceRules, Places, Taken, read_length, read_rest};
+use crate::carrier::{Place, PlaceRules, Places, admit, read_length, read_rest};
 use crate::frame::{Frame, Limits};
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -21,7 +21,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 16;
 /// Connections from one address at once: a single host holding connections open can't
 /// lock out the real sender.
-const MAX_PER_ADDRESS: usize = 4;
+pub(crate) const MAX_PER_ADDRESS: usize = 4;
 /// Handshakes from one address at once beyond its open connections. A handshake's source
 /// address isn't proven until it finishes (Initials can be forged): only a connection
 /// that opened closes its address's oldest for room (forged Initials
@@ -29,15 +29,15 @@ const MAX_PER_ADDRESS: usize = 4;
 const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
 /// Each address's oldest connection goes as a new one opens at its limit: a sender restarted
 /// a few times left connections that counted until idle (30 s), and its next one fell back
-/// from QUIC. No address is asked to prove itself by a Retry.
-const PLACES: PlaceRules = PlaceRules {
+/// from QUIC. No address is asked to prove itself by a Retry; forged first packets that take
+/// every place lose them to the next that comes.
+pub(crate) const PLACES: PlaceRules = PlaceRules {
     all: MAX_CONNECTIONS,
     per_address: MAX_PER_ADDRESS + MAX_HANDSHAKES_PER_ADDRESS,
     open_per_address: MAX_PER_ADDRESS,
     unproven: usize::MAX,
+    make_room: true,
 };
-/// A handshake not finished by then is given up, and its place freed.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Events waiting for the input; when it falls behind, flow control slows the senders.
 const EVENT_QUEUE: usize = 256;
 /// How long [`Server::poll`] waits for an event. Events are returned as soon as they
@@ -162,13 +162,7 @@ impl Server {
         audio_id: u32,
         limits: Limits,
     ) -> io::Result<Self> {
-        // Port 0: the next free port of IDN's media range (idn_common::ports).
-        let sock = if addr.port() == 0 {
-            idn_common::ports::media_udp(addr.ip())?
-        } else {
-            UdpSocket::bind(addr)?
-        };
-        let _ = socket2::SockRef::from(&sock).set_recv_buffer_size(8 << 20);
+        let sock = super::media_socket(addr)?;
         let mut ep = quinn::EndpointConfig::default();
         ep.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(CID_LEN)));
         ep.grease_quic_bit(false);
@@ -186,11 +180,8 @@ impl Server {
         let places = Places::new(PLACES);
         super::runtime().spawn(async move {
             while let Some(incoming) = ep.accept().await {
-                match places.take(incoming.remote_address().ip(), false) {
-                    Taken::Place(place) => {
-                        tokio::spawn(serve(incoming, place, served.clone(), limits, tx.clone()));
-                    }
-                    Taken::Prove | Taken::Full => incoming.refuse(),
+                if let Some((incoming, place)) = admit(incoming, &places) {
+                    tokio::spawn(serve(incoming, place, served.clone(), limits, tx.clone()));
                 }
             }
         });
@@ -262,13 +253,9 @@ async fn serve(
     limits: Limits,
     tx: tokio::sync::mpsc::Sender<Event>,
 ) {
-    let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await else {
+    let Some(conn) = crate::carrier::open(incoming, &mut place, |_| false).await else {
         return;
     };
-    // Its address at the limit: the oldest goes for it.
-    if let Some(oldest) = place.open(conn.clone()) {
-        oldest.close(0u32.into(), b"replaced by a newer connection");
-    }
     let peer = conn.remote_address();
     let _ = tx.send(Event::Connected(peer)).await;
     // Its streams' readers, so `Closed` comes after the last message they had (a reader
@@ -361,7 +348,20 @@ async fn read_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::UdpSocket;
     use std::time::Instant;
+
+    /// §2.3.1: the identifier, little-endian, XOR `ce ca cd 2b`; then the fixed bytes.
+    #[test]
+    fn a_stream_token_has_the_spec_s_bytes() {
+        assert_eq!(
+            stream_token(0x0102_0304),
+            [
+                0xca, 0xc9, 0xcf, 0x2a, 0xf8, 0x23, 0x4e, 0x82, 0xb0, 0xa0, 0x1c, 0xf8, 0x1e, 0x91,
+                0x2d, 0xfb
+            ]
+        );
+    }
 
     #[test]
     fn one_address_cannot_take_every_connection() {

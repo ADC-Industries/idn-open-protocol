@@ -12,21 +12,13 @@ fn a_site_manager_hosted_in_this_process() {
     let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let seen = lines.clone();
     let config = Config {
-        dir: dir.to_path_buf(),
-        passphrase: None,
         discovery_port: idn_common::testing::test_port(),
         api_port: Some(idn_common::testing::test_port()),
         announce: false,
         open_new_site: Some(Duration::from_secs(60)),
         password: Some("a-long-site-password".into()),
-        restored: false,
-        host: None,
-        node: None,
         voice: true,
-        messaging: None,
-        programs_dir: None,
-        log_name: None,
-        link: None,
+        ..Config::new(dir.to_path_buf())
     };
     let site = start(config.clone(), move |l| seen.lock_ok().push(l)).expect("it starts");
     assert!(!site.authority().ca_fingerprint().is_empty());
@@ -823,7 +815,7 @@ fn events_health_and_callers(site: &Handle) {
     let oauth = idn_common::testing::TempDir::new("idn-sm-host-other-auth");
     let other = idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: oauth.to_path_buf(),
-        passphrase: Some("other".into()),
+        passphrase: Some("other passphrase".into()),
     })
     .unwrap();
     let ods = other.discovery_server(0).unwrap();
@@ -834,7 +826,7 @@ fn events_health_and_callers(site: &Handle) {
             state_dir: xdir.to_path_buf(),
             name: "Media library".into(),
             role: DeviceRole::App,
-            passphrase: Some("other".into()),
+            passphrase: Some("other passphrase".into()),
         })
         .unwrap();
     idn_common::testing::wait_for("in the other site", Duration::from_secs(10), || {
@@ -1403,6 +1395,88 @@ fn metrics_not_turned_off_are_said_so() {
     assert!(e.text.contains("can't be removed"), "{e}");
 }
 
+/// A piece of an update's package is given for its token in the `Authorization` header only:
+/// one in the address opens nothing.
+#[test]
+fn a_releases_piece_takes_its_token_in_a_header() {
+    let (_dir, site) = with_link("idn-sm-piece-token");
+    let state = site.state_of_tests();
+    let token = state.updates.new_token("example-player", "1.0.0");
+    let ask = |query: String, bearer: Option<&str>| {
+        let r = crate::web::Request {
+            method: "GET".into(),
+            path: "/release/example-player/1.0.0/linux-x86_64".into(),
+            query,
+            headers: bearer
+                .map(|t| ("authorization".to_owned(), format!("Bearer {t}")))
+                .into_iter()
+                .collect(),
+            body: Vec::new(),
+            peer: std::net::IpAddr::from([192, 0, 2, 7]),
+            tls: true,
+        };
+        let a = state.serve(r);
+        assert!(!String::from_utf8_lossy(&a.body).contains(&token));
+        a.status.to_string()
+    };
+    let at = "offset=0&len=10";
+    // (The right token: then whether the release is here.)
+    assert!(ask(at.into(), Some(&token)).starts_with("404"));
+    assert!(ask(format!("{at}&token={token}"), None).starts_with("403"));
+    assert!(ask(at.into(), Some("another")).starts_with("403"));
+    assert!(ask(at.into(), None).starts_with("403"));
+}
+
+/// A named key's last use is listed at once, and written with the next change of the keys or
+/// at the stop, not at each use.
+#[test]
+fn a_keys_last_use_is_written_now_and_then() {
+    use crate::typed::{SiteCommand, TokenAud};
+    let (dir, site) = with_link("idn-sm-key-uses");
+    let made = site
+        .run(
+            "admin",
+            &SiteCommand::ApiKey {
+                name: "Stream buttons".into(),
+                aud: TokenAud {
+                    engine: "app:hostapp".into(),
+                    machine: None,
+                },
+                scope: "read".into(),
+                days: None,
+            },
+        )
+        .expect("a key");
+    let id = made["id"].as_str().unwrap().to_owned();
+    let on_disk = || {
+        let b = std::fs::read(dir.join("api_keys.json")).unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        list[0]["last_machine"].as_str().map(str::to_owned)
+    };
+    let state = site.state_of_tests();
+    let listed = || state.api_keys()[0]["last_machine"].clone();
+    state.key_used(&id, "Booth");
+    assert_eq!(listed(), "Booth");
+    assert_eq!(on_disk(), None, "not written at the use");
+    state.save_key_uses(false);
+    assert_eq!(on_disk(), None, "nor soon after");
+    site.run(
+        "admin",
+        &SiteCommand::ApiKeyRename {
+            id: id.clone(),
+            name: "Buttons".into(),
+        },
+    )
+    .expect("renamed");
+    assert_eq!(on_disk().as_deref(), Some("Booth"), "with the next change");
+    state.key_used(&id, "Stage");
+    assert_eq!(listed(), "Stage");
+    assert_eq!(on_disk().as_deref(), Some("Booth"));
+    drop(state);
+    site.stop();
+    assert_eq!(on_disk().as_deref(), Some("Stage"), "at the stop");
+}
+
 /// The link component's `GET /api/voice` (any caller of its API, or a valid token for
 /// Voice) and `POST /api/token` (a site user's access token for the API: engine tokens
 /// as their role, at most the token's, allows; not the API key, a named key or a host's
@@ -1651,25 +1725,15 @@ fn one_audit_with_the_link_component() {
     let dir = idn_common::testing::TempDir::new("idn-sm-one-audit");
     let site = start(
         Config {
-            dir: dir.to_path_buf(),
-            passphrase: None,
             discovery_port: idn_common::testing::test_port(),
             api_port: Some(0),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
             link: Some(LinkComponent {
                 http: "127.0.0.1:0".parse().unwrap(),
                 api_key: "test-key-0123456789abcdef0123456789".into(),
                 server: crate::link::server::Config::default(),
             }),
+            ..Config::new(dir.to_path_buf())
         },
         |_| {},
     )
@@ -1716,20 +1780,9 @@ fn a_link_that_fails_to_start_leaves_mqtt_and_the_audit() {
     let dir = idn_common::testing::TempDir::new("idn-sm-link-failed");
     let site = start(
         Config {
-            dir: dir.to_path_buf(),
-            passphrase: None,
             discovery_port: idn_common::testing::test_port(),
             api_port: Some(0),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
             link: Some(LinkComponent {
                 http: "127.0.0.1:0".parse().unwrap(),
                 api_key: "test-key-0123456789abcdef0123456789".into(),
@@ -1738,6 +1791,7 @@ fn a_link_that_fails_to_start_leaves_mqtt_and_the_audit() {
                     ..Default::default()
                 },
             }),
+            ..Config::new(dir.to_path_buf())
         },
         |_| {},
     )
@@ -1771,30 +1825,117 @@ fn with_link(name: &str) -> (idn_common::testing::TempDir, Handle) {
     let dir = idn_common::testing::TempDir::new(name);
     let site = start(
         Config {
-            dir: dir.to_path_buf(),
-            passphrase: None,
             discovery_port: idn_common::testing::test_port(),
             api_port: Some(0),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
             link: Some(LinkComponent {
                 http: "127.0.0.1:0".parse().unwrap(),
                 api_key: "test-key-0123456789abcdef0123456789".into(),
                 server: crate::link::server::Config::default(),
             }),
+            ..Config::new(dir.to_path_buf())
         },
         |_| {},
     )
     .expect("it starts");
     (dir, site)
+}
+
+/// A Site Manager's settings on the folder `dir`, with its link component's store named by
+/// `at`.
+fn on_folder(dir: &std::path::Path, at: Option<idn_store::Backend>) -> Config {
+    Config {
+        discovery_port: idn_common::testing::test_port(),
+        announce: false,
+        link: Some(LinkComponent {
+            http: "127.0.0.1:0".parse().unwrap(),
+            api_key: "test-key-0123456789abcdef0123456789".into(),
+            server: crate::link::server::Config {
+                store: crate::link::server::StoreAt {
+                    at,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        }),
+        ..Config::new(dir.to_path_buf())
+    }
+}
+
+/// The store the program names is the site's: one a full Site Manager can't keep its state
+/// in is refused by its name, not passed over.
+#[test]
+fn the_store_the_program_names_is_used() {
+    let d = idn_common::testing::TempDir::new("idn-sm-store-named");
+    let (dir, other) = (d.join("site"), d.join("other.redb"));
+    let at = Some(idn_store::Backend::Redb(other.clone()));
+    let e = start(on_folder(&dir, at), |_| {}).err().expect("refused");
+    assert!(e.to_string().contains("store.at"), "{e}");
+    assert!(!dir.exists() && !other.exists(), "nothing made");
+    let own = Some(idn_store::Backend::Redb(dir.join("site.redb")));
+    let site = start(on_folder(&dir, own), |_| {}).unwrap();
+    site.stop();
+    assert!(dir.join("site.redb").is_file());
+}
+
+/// A start that must find its site makes none in an empty folder; a new site is said to be
+/// one, and one that lost its store isn't started as a site nobody was ever revoked from.
+#[test]
+fn a_site_that_is_not_there_is_not_made_anew() {
+    let d = idn_common::testing::TempDir::new("idn-sm-existing");
+    let dir = d.join("site");
+    let e = start_existing(on_folder(&dir, None), |_| {})
+        .err()
+        .expect("refused");
+    assert_eq!(
+        idn_common::code::code_of(&e),
+        idn_common::code::Code::NoSite
+    );
+    assert!(!dir.exists(), "nothing made");
+    let site = start(on_folder(&dir, None), |_| {}).unwrap();
+    assert!(site.new_site());
+    site.stop();
+    let site = start_existing(on_folder(&dir, None), |_| {}).unwrap();
+    assert!(!site.new_site());
+    site.stop();
+    // Its stop doesn't make the file anew when it is gone.
+    let site = start(on_folder(&dir, None), |_| {}).unwrap();
+    let (file, aside) = (dir.join("site.redb"), d.join("aside.redb"));
+    #[cfg(unix)]
+    std::fs::rename(&file, &aside).unwrap();
+    site.stop();
+    #[cfg(unix)]
+    {
+        assert!(!file.exists());
+        let e = start(on_folder(&dir, None), |_| {}).err().expect("refused");
+        assert!(e.to_string().contains("store is missing"), "{e}");
+        assert!(!file.exists());
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        super::handle::wait_closed(&aside, until, None);
+        std::fs::rename(&aside, &file).unwrap();
+        start(on_folder(&dir, None), |_| {}).unwrap().stop();
+    }
+    #[cfg(not(unix))]
+    let _ = (file, aside);
+}
+
+/// What waited for the store before a restore isn't written into the restored site, and the
+/// folder of a restore cut off partway isn't started.
+#[test]
+fn a_restore_leaves_nothing_of_before() {
+    let d = idn_common::testing::TempDir::new("idn-sm-restore-late");
+    let dir = d.join("site");
+    start(on_folder(&dir, None), |_| {}).unwrap().stop();
+    let late = dir.join(crate::journal::LATE_FILE);
+    std::fs::write(&late, b"[]").unwrap();
+    let mut restored = on_folder(&dir, None);
+    restored.restored = true;
+    start(restored, |_| {}).unwrap().stop();
+    assert!(!late.exists());
+    assert_eq!(crate::restores::pending_renewal(&dir).unwrap(), None);
+    crate::restore_begins(&dir, "").unwrap();
+    let e = start(on_folder(&dir, None), |_| {}).err().expect("refused");
+    assert!(e.to_string().contains("run the restore again"), "{e}");
 }
 
 /// One event log (E8): an event the LAN side tells (site monitoring, the authority) and
@@ -1922,19 +2063,8 @@ fn a_new_user_withdraws_earlier_tokens_under_the_name() {
 fn its_log_name_needs_no_link_component() {
     let named = |own: Option<&str>, link: Option<&str>| {
         Config {
-            dir: Default::default(),
-            passphrase: None,
             discovery_port: 0,
-            api_port: None,
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
             log_name: own.map(str::to_owned),
             link: link.map(|n| LinkComponent {
                 http: ([127, 0, 0, 1], 0).into(),
@@ -1944,6 +2074,7 @@ fn its_log_name_needs_no_link_component() {
                     ..Default::default()
                 },
             }),
+            ..Config::new(std::path::PathBuf::new())
         }
         .log_name()
     };
@@ -1963,21 +2094,9 @@ fn host_tokens_without_the_lan_api() {
     let none = idn_common::testing::TempDir::new("idn-sm-host-no-api-users");
     let site = start(
         Config {
-            dir: dir.to_path_buf(),
-            passphrase: None,
             discovery_port: idn_common::testing::test_port(),
-            api_port: None,
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
-            link: None,
+            ..Config::new(dir.to_path_buf())
         },
         |_| {},
     )
@@ -2623,21 +2742,10 @@ fn a_changed_start_password_withdraws_the_admins_tokens() {
     })
     .unwrap();
     let cfg = |password: &str| Config {
-        dir: dir.to_path_buf(),
-        passphrase: None,
         discovery_port: 0,
-        api_port: None,
         announce: false,
-        open_new_site: None,
         password: Some(password.into()),
-        restored: false,
-        host: None,
-        node: None,
-        voice: false,
-        messaging: None,
-        programs_dir: None,
-        log_name: None,
-        link: None,
+        ..Config::new(dir.to_path_buf())
     };
     let admin_nb = || token::not_before(&a.options(), "", crate::users::ADMIN);
     let clear = || {
@@ -2691,21 +2799,9 @@ fn a_password_reset_while_stopped_withdraws_the_admins_tokens_at_the_start() {
     let dir = idn_common::testing::TempDir::new("idn-sm-host-reset-password");
     std::fs::create_dir_all(dir.path()).unwrap();
     let cfg = || Config {
-        dir: dir.to_path_buf(),
-        passphrase: None,
         discovery_port: idn_common::testing::test_port(),
-        api_port: None,
         announce: false,
-        open_new_site: None,
-        password: None,
-        restored: false,
-        host: None,
-        node: None,
-        voice: false,
-        messaging: None,
-        programs_dir: None,
-        log_name: None,
-        link: None,
+        ..Config::new(dir.to_path_buf())
     };
     let aud = TokenAud {
         engine: crate::tokens::VOICE_APP.into(),
@@ -2772,21 +2868,11 @@ fn a_restored_sites_options_reach_a_machine_that_holds_newer_ones() {
     let run = |restored: bool| {
         start(
             Config {
-                dir: dir.to_path_buf(),
-                passphrase: None,
                 discovery_port: port,
-                api_port: None,
                 announce: false,
                 open_new_site: Some(Duration::from_secs(60)),
-                password: None,
                 restored,
-                host: None,
-                node: None,
-                voice: false,
-                messaging: None,
-                programs_dir: None,
-                log_name: None,
-                link: None,
+                ..Config::new(dir.to_path_buf())
             },
             |_| {},
         )
@@ -2842,6 +2928,60 @@ fn a_restored_sites_options_reach_a_machine_that_holds_newer_ones() {
     site.stop();
 }
 
+/// A machine let in by the site's passphrase alone is told as such, not as approved by a
+/// person; the start says that the passphrase does this; once such a machine is removed, the
+/// passphrase lets nobody in, and the events and the status say so.
+#[test]
+fn a_join_by_passphrase_is_told_as_one_and_a_removal_ends_them() {
+    use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig};
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-passphrase");
+    let port = idn_common::testing::test_port();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = lines.clone();
+    let config = Config {
+        passphrase: Some("a hall passphrase".into()),
+        discovery_port: port,
+        ..Config::new(dir.path())
+    };
+    let site = start(config, move |l| seen.lock_ok().push(l)).expect("it starts");
+    assert!(
+        lines
+            .lock_ok()
+            .iter()
+            .any(|l| l.contains("joins by itself") && !l.contains("a hall passphrase"))
+    );
+    let ddir = idn_common::testing::TempDir::new("idn-sm-host-passphrase-dev");
+    let dev = Enrollment::start(EnrollmentConfig {
+        discovery_server: format!("127.0.0.1:{port}"),
+        state_dir: ddir.to_path_buf(),
+        name: "Booth".into(),
+        role: DeviceRole::App,
+        passphrase: Some("a hall passphrase".into()),
+    })
+    .unwrap();
+    let told = |pick: &dyn Fn(&SiteEvent) -> bool| {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let all = site.events(0).events;
+            if all.iter().any(|e| pick(&e.event)) {
+                return;
+            }
+            assert!(std::time::Instant::now() < end, "{all:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let fp = dev.fingerprint();
+    told(
+        &|e| matches!(e, SiteEvent::DeviceJoined { fingerprint, method, .. } if *fingerprint == fp && method == "passphrase"),
+    );
+    site.authority().revoke(&fp).unwrap();
+    told(
+        &|e| matches!(e, SiteEvent::Other { name, fields } if name == "passphrase_join_off" && fields["fingerprint"] == fp.as_str()),
+    );
+    assert_eq!(site.authority().passphrase_joins().as_str(), "stopped");
+    site.stop();
+}
+
 /// The site's options kept in memory, refused while told to (a full disk).
 #[derive(Default)]
 struct RefusingOptions {
@@ -2874,21 +3014,10 @@ fn an_unreadable_password_file_signs_nobody_out() {
     crate::set_password(&dir, "first-password").unwrap();
     let site = start(
         Config {
-            dir: dir.to_path_buf(),
-            passphrase: None,
             discovery_port: idn_common::testing::test_port(),
             api_port: Some(idn_common::testing::test_port()),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
-            link: None,
+            ..Config::new(dir.to_path_buf())
         },
         |_| {},
     )
@@ -2926,21 +3055,10 @@ fn a_failed_withdrawal_after_a_password_reset_is_tried_again() {
     crate::set_password(&dir, "first-password").unwrap();
     let site = start(
         Config {
-            dir: dir.to_path_buf(),
-            passphrase: None,
             discovery_port: idn_common::testing::test_port(),
             api_port: Some(idn_common::testing::test_port()),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
-            link: None,
+            ..Config::new(dir.to_path_buf())
         },
         |_| {},
     )
@@ -3003,20 +3121,12 @@ fn restart_with_machines(voice: bool, link: bool, mode: u8) {
     // The link's HTTP on one fixed port: the second start must get the same one back.
     let http_port = idn_common::testing::test_port();
     let cfg = || Config {
-        dir: dir.to_path_buf(),
-        passphrase: None,
         discovery_port: idn_common::testing::test_port(),
         api_port: Some(idn_common::testing::test_port()),
         announce: false,
         open_new_site: Some(Duration::from_secs(60)),
         password: Some("a-long-site-password".into()),
-        restored: false,
-        host: None,
-        node: None,
         voice,
-        messaging: None,
-        programs_dir: None,
-        log_name: None,
         link: link.then(|| LinkComponent {
             http: format!("127.0.0.1:{http_port}").parse().unwrap(),
             api_key: "test-key-0123456789abcdef0123456789".into(),
@@ -3029,6 +3139,7 @@ fn restart_with_machines(voice: bool, link: bool, mode: u8) {
                 ..Default::default()
             },
         }),
+        ..Config::new(dir.to_path_buf())
     };
     let site = start(cfg(), |_| {}).expect("it starts");
     let own_dir = idn_common::testing::TempDir::new("idn-sm-host-restart-own");
@@ -3195,21 +3306,10 @@ fn a_backup_staged_by_the_host_is_the_site_at_the_next_start() {
         "Server".to_owned(),
     );
     let cfg = |dir: &std::path::Path, host: Option<(String, String)>| Config {
-        dir: dir.to_path_buf(),
-        passphrase: None,
         discovery_port: idn_common::testing::test_port(),
-        api_port: None,
         announce: false,
-        open_new_site: None,
-        password: None,
-        restored: false,
         host,
-        node: None,
-        voice: false,
-        messaging: None,
-        programs_dir: None,
-        log_name: None,
-        link: None,
+        ..Config::new(dir.to_path_buf())
     };
     let (da, db) = (
         idn_common::testing::TempDir::new("idn-sm-host-stage-a"),
@@ -3348,21 +3448,10 @@ impl crate::machine_ops::LinkSide for CloudMachine {
 fn cloud_site(dir: &std::path::Path) -> Handle {
     start(
         Config {
-            dir: dir.join("site"),
-            passphrase: None,
             discovery_port: idn_common::testing::test_port(),
             api_port: Some(idn_common::testing::test_port()),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
-            link: None,
+            ..Config::new(dir.join("site"))
         },
         |_| {},
     )
@@ -3759,27 +3848,38 @@ fn a_new_sites_backups_and_restores_are_read_by_the_host() {
     let dir = idn_common::testing::TempDir::new("idn-sm-backups-status-no-api");
     let site = start(
         Config {
-            dir: dir.to_path_buf(),
-            passphrase: None,
             discovery_port: idn_common::testing::test_port(),
-            api_port: None,
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
-            link: None,
+            ..Config::new(dir.to_path_buf())
         },
         |_| {},
     )
     .expect("it starts");
     for r in [site.backups_status(), site.restore_status()] {
         assert_eq!(r.unwrap_err().code, crate::Code::NotRunning);
+    }
+    site.stop();
+}
+
+/// A backup schedule with a field it doesn't have, or a value of another kind, is refused and
+/// nothing of it is set: it was answered as done.
+#[test]
+fn a_backup_schedule_with_an_unknown_field_is_refused() {
+    let dir = idn_common::testing::TempDir::new("idn-sm-schedule-unknown");
+    let site = cloud_site(&dir);
+    let state = &site.api.as_ref().expect("its API serves").state;
+    let before = state.backups_state();
+    for (asked, named) in [
+        (serde_json::json!({"every_hours": 12, "evry": 1}), "evry"),
+        (serde_json::json!({"keep": 5, "on": "perhaps"}), "on"),
+        (serde_json::json!({"keep": 5, "location": 7}), "location"),
+        (serde_json::json!({"every_hours": "12"}), "every_hours"),
+        (serde_json::json!({"keep": 0}), "keep"),
+    ] {
+        let e = state.backup_schedule(&asked).unwrap_err();
+        assert_eq!(e.code, idn_common::code::Code::BadRequest, "{asked}");
+        assert!(e.text.contains(named), "{asked}: {}", e.text);
+        assert_eq!(state.backups_state(), before, "{asked}");
     }
     site.stop();
 }
@@ -3958,21 +4058,10 @@ fn a_machine_takes_the_place_of_a_lost_one() {
 fn a_new_site_manager_takes_the_place_of_a_lost_one() {
     let d = idn_common::testing::TempDir::new("idn-sm-take-place");
     let cfg = |dir: &str| Config {
-        dir: d.join(dir),
-        passphrase: None,
         discovery_port: idn_common::testing::test_port(),
         api_port: Some(idn_common::testing::test_port()),
         announce: false,
-        open_new_site: None,
-        password: None,
-        restored: false,
-        host: None,
-        node: None,
-        voice: false,
-        messaging: None,
-        programs_dir: None,
-        log_name: None,
-        link: None,
+        ..Config::new(d.join(dir))
     };
     let copies = d.join("copies");
     std::fs::create_dir_all(&copies).unwrap();
@@ -4056,7 +4145,11 @@ fn a_new_site_manager_takes_the_place_of_a_lost_one() {
     assert!(!e.is_empty() && !e.contains("another-passphrase"), "{r}");
     assert!(r["restart"].is_null());
     assert!(state.storage.here.locations().is_empty());
+    // The lost site's backup is not among this one's until it is staged.
+    let here = state.backups_folder().join(name);
+    assert!(!here.exists());
     let r = take("a-backup-passphrase", "").unwrap();
+    assert!(here.is_file() && !state.backups_folder().join("taking-over").exists());
     assert_eq!((&r["restart"], &r["file"]), (&true.into(), &name.into()));
     assert_eq!(
         (&r["error"], &r["folder_known"]),
@@ -4098,21 +4191,10 @@ fn a_new_site_manager_takes_the_place_of_a_lost_one() {
 fn a_restored_site_keeps_the_locations_entered_on_the_new_machine() {
     let d = idn_common::testing::TempDir::new("idn-sm-restore-locations");
     let cfg = |dir: &str| Config {
-        dir: d.join(dir),
-        passphrase: None,
         discovery_port: idn_common::testing::test_port(),
         api_port: Some(idn_common::testing::test_port()),
         announce: false,
-        open_new_site: None,
-        password: None,
-        restored: false,
-        host: None,
-        node: None,
-        voice: false,
-        messaging: None,
-        programs_dir: None,
-        log_name: None,
-        link: None,
+        ..Config::new(d.join(dir))
     };
     let add = |h: &Handle, id: &str, key: &str| {
         let state = &h.api.as_ref().unwrap().state;
@@ -4154,21 +4236,10 @@ fn a_send_that_never_ends_holds_up_no_backup() {
     std::fs::create_dir(&out).unwrap();
     let site = start(
         Config {
-            dir: d.join("sm"),
-            passphrase: None,
             discovery_port: idn_common::testing::test_port(),
             api_port: Some(idn_common::testing::test_port()),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
-            link: None,
+            ..Config::new(d.join("sm"))
         },
         |_| {},
     )
@@ -4293,6 +4364,7 @@ fn every_file_of_a_state_folder_is_in_the_table() {
     // Those made only later, or on another machine.
     for name in [
         crate::users::AUDIT_FILE,
+        crate::journal::LATE_FILE,
         crate::backups::THIS_MACHINE,
         crate::backups::OWN_SERVICES,
         crate::backups::PASSPHRASE_FILE,
@@ -4330,4 +4402,74 @@ fn a_part_held_up_does_not_hold_the_stop() {
     assert!(done_by(until, Box::new(|| {})));
     assert!(done_by(until, Box::new(|| panic!("a part that panics"))));
     assert!(Instant::now() < until);
+}
+
+/// A Site Manager alone, on ports of its own.
+fn alone(dir: &std::path::Path) -> Config {
+    Config {
+        discovery_port: idn_common::testing::test_port(),
+        announce: false,
+        ..Config::new(dir)
+    }
+}
+
+/// A `say` that panics ends neither the start nor the events thread.
+#[test]
+fn a_hosts_say_that_panics_ends_nothing() {
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-say");
+    let say = |_: String| panic!("standard error is gone");
+    startup::guarded(say)("a line".into());
+    let site = start(alone(&dir), say).expect("it starts");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!site.events.as_ref().unwrap().is_finished());
+    site.stop();
+}
+
+/// A thread that waits for events ends as the Site Manager stops, and doesn't keep its
+/// database open.
+#[test]
+fn an_events_reader_ends_with_the_stop() {
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-reader");
+    let site = start(alone(&dir), |_| {}).expect("it starts");
+    let reader = site.events_reader();
+    let from = site.events(u64::MAX).next;
+    assert!(reader.wait(from, Duration::from_millis(50)).is_some());
+    let waits = std::thread::spawn({
+        let reader = reader.clone();
+        move || {
+            let mut next = from;
+            while let Some(got) = reader.wait(next, Duration::from_secs(60)) {
+                next = got.next;
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let t = std::time::Instant::now();
+    site.stop();
+    waits.join().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(reader.wait(from, Duration::ZERO).is_none());
+    // The folder is free again at once.
+    start(alone(&dir), |_| {}).expect("it starts again").stop();
+}
+
+/// What `host::start` can't do is refused by name: an endpoint of its own in the link
+/// component fails the start (and leaves the folder free), a blank key the link alone.
+#[test]
+fn an_endpoint_and_a_blank_key_are_refused() {
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-refused");
+    let http = "127.0.0.1:0".parse().unwrap();
+    let mut link = LinkComponent::new(http, "test-key-0123456789abcdef0123456789");
+    link.server.endpoint = Some(Default::default());
+    let cfg = |link| Config {
+        link: Some(link),
+        ..alone(&dir)
+    };
+    let e = start(cfg(link), |_| {}).err().expect("refused");
+    assert!(e.to_string().contains("endpoint"), "{e}");
+    let site = start(cfg(LinkComponent::new(http, "  ")), |_| {}).expect("the site runs");
+    assert!(site.link().is_none());
+    let why = site.link_error().expect("the link doesn't");
+    assert!(why.contains("key"), "{why}");
+    site.stop();
 }

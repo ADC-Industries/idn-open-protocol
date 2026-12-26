@@ -42,6 +42,16 @@ pub mod mqtt {
     pub const KIND: &str = "idn.mqtt";
 }
 
+/// A machine's alerts over the link (idn-site-manager.md §SM.7.1), for a machine with no
+/// trust connection to its site.
+pub mod alert {
+    /// A machine's request (op [`OP_LINK`](crate::wire::OP_LINK)): one alert, its payload the
+    /// `<idn_node_alert …>` of the trust connection. Answered
+    /// [`ST_OK`](crate::wire::ST_OK) once it is taken (one taken before too),
+    /// [`ST_LATER`](crate::wire::ST_LATER) over the machine's rate of notices.
+    pub const KIND: &str = "idn.link.alert";
+}
+
 /// Updates over the link (idn-site-manager.md §SM.9.3).
 pub mod update {
     /// The command offering a machine a release (JSON `{"manifest", "signature",

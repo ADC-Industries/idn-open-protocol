@@ -185,7 +185,7 @@ fn publisher(
             // The site's `secure.require` is read from the membership at each connection
             // ([`SecureConfig::requires`]); the machine's own setting starts them again.
             require: machine.require,
-            sticky: StickyStore::in_memory(),
+            sticky: StickyStore::of_program(core.state_dir(), "idn-node"),
             input_scope: None,
         }),
         ..Default::default()

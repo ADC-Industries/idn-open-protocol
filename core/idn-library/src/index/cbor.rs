@@ -390,4 +390,34 @@ mod tests {
             None
         );
     }
+
+    /// A file keeps the numbers it was written with: a name put in the middle of the list, or
+    /// taken out of it, would make every index on disk read as other fields.
+    #[test]
+    fn the_numbers_of_the_field_names_stay() {
+        let first = "id path size mtime sha256 added title tags kind attached_to role data rev font \
+         used family style weight entry at by merged into sets holders attachments \
+         aliases name parent holder items children rights see edit seq trash_days roots \
+         top_sets write all_files shared_index item item_gone trash trash_gone set \
+         set_gone alias alias_gone marks marks_gone marks_add marks_remove meta gone \
+         replaced replaced_gone what of was away entries folders layout layout_at \
+         layout_by conflict_of user placed ordered changed chosen_at set_parts head lists \
+         entries_gone folders_gone lists_gone unsettled ends sha_here unneeded \
+         unneeded_gone key location folder";
+        let first: Vec<&str> = first.split(' ').collect();
+        assert_eq!(first.len(), 87);
+        assert_eq!(KEYS[..first.len()], first[..]);
+        // The bytes of a record, as files hold them.
+        let bytes = [
+            &[0xa2, 0x01, 0x48][..],
+            &[0x00, 0x11, 0x22, 0x33, 0xaa, 0xbb, 0xcc, 0xdd],
+            &[0x02, 0x65],
+            b"a.mp4",
+        ]
+        .concat();
+        let item = json!({"id": "00112233aabbccdd", "path": "a.mp4"});
+        assert_eq!(decode(&bytes), Some(item));
+        let last = [0xa1, 0x18, 87, 0x61, b'x'];
+        assert_eq!(decode(&last), Some(json!({"folder": "x"})));
+    }
 }

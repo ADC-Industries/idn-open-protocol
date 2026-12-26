@@ -35,8 +35,8 @@ without it.
 
 ## What it does
 
-- **IDN Source** (`idn_source`): a source picker filled from the finder (mDNS and the
-  Discovery Server), video and audio from an IDN input into OBS, and OBS's
+- **IDN Source** (`idn_source`): a source picker filled with the sources at the
+  Discovery Server (the field's, else the IDN Node's; without one, those mDNS finds), video and audio from an IDN input into OBS, and OBS's
   program/preview state sent back as tally.
 - **IDN Source (GPU)** (`idn_source_gpu`): the same, its pictures drawn by OBS from
   textures shared with the plugin's GPU device (§E.27).
@@ -74,7 +74,7 @@ sudo mkdir -p /usr/share/obs/obs-plugins/libidn_obs
 
 (Ubuntu's OBS 32 package loads plugins from the system directory; it did not pick the
 plugin up from `~/.config/obs-studio/plugins/…` or `~/.local/share/obs-studio/plugins/…`
-in testing.) OBS's log shows `[idn-obs] idn-obs 0.1.0 loaded (libobs API 32.1.0)`.
+in testing.) OBS's log shows `[idn-obs] idn-obs VERSION (BUILD) loaded (libobs API 32.1.0)`.
 
 Then in OBS: *Sources → + → IDN Source* (pick a source found on the network, or type an
 address).
@@ -92,23 +92,34 @@ options, and shows their receivers and frames, in one of two ways (`src/panel.rs
 - **From Rust**, inside the plugin: `panel::state()` gives the state as JSON, and
   `panel::change_settings(&json!({"enabled": true, "name": "Stage"}))` changes some
   settings, saves them, starts, stops or restarts the outputs as needed, and answers the
-  new state (an error names a wrong key or value, and then nothing changes). Both may be
+  new state (an error names a wrong key or value, or says that the settings kept can't be
+  read now, and then nothing changes). Both may be
   called from any thread, OBS's UI thread too.
 - **Over a local JSON API**, for another program on this computer: on 127.0.0.1 only,
   port 29217 (another free port if a second OBS has that one; OBS's log says the
   address). `GET /api/v1/state` gives the state; `POST /api/v1/settings` with a JSON
   object of settings changes them and answers the new state (400 `{"ok": false,
-  "error"}` when refused). A change needs the header `X-IDN-OBS: 1` (403 without),
-  which no web page elsewhere can send.
+  "error", "code"}` when refused, 503 `busy` while the settings kept can't be read). A
+  change needs the header `X-IDN-OBS: 1` (403 without), which no web page elsewhere can
+  send. What the outputs encrypt with (`use_node`, `passphrase`, `server`, `trust_dir`) is
+  not changed over it (403, `not_allowed`): every program of every user of the computer
+  reaches the port. `change_settings` changes those too.
 
 The state: `settings` (below, and `enabled`, `preview_enabled`, `preview_name`; the
 passphrase always `""`, `passphrase_set` says whether one is set; `passphrase: ""` in a
 change removes it), the program output's `running`, `full_name`, `receivers`, `frames`,
-`dropped` and `error` (why it didn't start; a script reads the same from
-`obs_output_get_last_error`), the same for the preview under `preview`, and `api` (the
+`dropped`, `error` (why it didn't start; a script reads the same from
+`obs_output_get_last_error`) and `waiting` (why nothing is sent yet, see below; else null), the same for the preview under `preview`, and `api` (the
 local API's address). The output can still be made from a script
 (`obs.obs_output_create("idn_output", "IDN", settings, nil)` then `obs_output_start`).
 OBS's log (Help → Log Files) shows `[idn-obs]` lines and the library's own.
+
+**An output never sends unencrypted unless its settings say so.** With "Use the IDN Node"
+on (the default) and no Node answering, as when OBS starts before it, the output starts
+but sends nothing: `waiting` says so, the Node is asked again every few seconds, and the
+output goes on the network as soon as it answers. On a computer without a Node, turn "Use
+the IDN Node" off (or fill in a passphrase, or start OBS with `IDN_NODE=off`). A passphrase
+or trust directory that can't be used stops the start, with the reason in `error`.
 
 The output's settings (in the `settings` object): `name`, `quality` (50–100),
 `encoding` and `video_threads`, plus the network ones (`use_node`, `passphrase`,
@@ -244,8 +255,9 @@ libraries made from OBS 33.0.1's DLLs (`avcodec-62`, `avformat-62`, `avutil-60`,
 both and the loader, and checks each build's imports against the OBS it is for
 (`scripts/dev/obs-imports-check.py`: every libobs and FFmpeg function there).
 
-Installed as (the carrying application's installer does it; the release's Windows zip has
-these under `obs\`, docs/WINDOWS-COMPONENTS.md section 9):
+Installed as (the carrying application's installer does it; `scripts/package.sh`'s Windows
+zip, which is not a release asset, has these under `obs\`, docs/WINDOWS-COMPONENTS.md
+section 9):
 
 ```
 obs-studio\obs-plugins\64bit\idn_obs.dll                   the loader (idn_obs_loader.dll)

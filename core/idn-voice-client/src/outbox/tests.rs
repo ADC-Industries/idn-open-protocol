@@ -56,11 +56,11 @@ fn what_a_pong_confirms_is_let_go_and_the_rest_is_sent_again_after_a_drop() {
     o.push_cmd(Cmd::new(r#"{"t":"join","channel":3}"#.into()));
     assert_eq!(send_all(&mut o).len(), 4);
     o.talking_on(None);
-    o.ping(Instant::now(), 0);
+    o.ping(Ping::at(Instant::now(), 0));
     o.push(snd(t, 3));
     o.push(snd(t, 4));
     send_all(&mut o);
-    o.ping(Instant::now(), 0);
+    o.ping(Ping::at(Instant::now(), 0));
     // The first ping answered: the talk, packets 1–2 and the join arrived; 3–4 not known.
     let _ = o.pong();
     assert_eq!(o.held(), 2);
@@ -73,7 +73,7 @@ fn what_a_pong_confirms_is_let_go_and_the_rest_is_sent_again_after_a_drop() {
         "the talk again first, then everything not confirmed, in order"
     );
     // An unanswered ping from the dead link doesn't confirm anything later.
-    o.ping(Instant::now(), 0);
+    o.ping(Ping::at(Instant::now(), 0));
     let _ = o.pong();
     assert_eq!((o.held(), o.dropped), (0, 0));
 }
@@ -83,7 +83,7 @@ fn a_talk_released_while_away_still_sends_its_packets_then_ends() {
     let mut o = Outbox::new(30, 20);
     let t = on(&mut o, ON);
     send_all(&mut o);
-    o.ping(Instant::now(), 0);
+    o.ping(Ping::at(Instant::now(), 0));
     let _ = o.pong();
     // Away: the driver talks, then lets go of the button.
     o.push(snd(t, 1));
@@ -92,7 +92,7 @@ fn a_talk_released_while_away_still_sends_its_packets_then_ends() {
     o.requeue(None);
     assert_eq!(send_all(&mut o), ["on 1", "1", "2", "off"]);
     // Confirmed off: a later drop starts nothing (nothing held).
-    o.ping(Instant::now(), 0);
+    o.ping(Ping::at(Instant::now(), 0));
     let _ = o.pong();
     o.requeue(None);
     assert_eq!(o.waiting(), 0);
@@ -154,7 +154,7 @@ fn a_quiet_end_while_connected_sends_the_dropped_packets_again() {
     o.push(snd(t, 1));
     o.push(snd(t, 2));
     send_all(&mut o);
-    o.ping(Instant::now(), 0);
+    o.ping(Ping::at(Instant::now(), 0));
     // A dead zone on QUIC: the server ended the talk ("no sound") and dropped 1–2.
     assert_eq!(o.server_ended(), Some(t));
     assert!(o.interrupted(t, None));
@@ -177,7 +177,7 @@ fn a_held_talk_ended_by_a_move_starts_again_with_nothing_waiting() {
     o.push(snd(t, 1));
     send_all(&mut o);
     o.talking_on(None);
-    o.ping(Instant::now(), 0);
+    o.ping(Ping::at(Instant::now(), 0));
     let _ = o.pong();
     // Everything confirmed; the session moves to QUIC between two packets and the
     // server ends the talk ("link lost").
@@ -267,7 +267,7 @@ fn each_start_sent_is_numbered_and_its_packets_counted() {
     // Packet 0 went on the stream and isn't confirmed: no datagram may overtake it.
     assert_eq!(o.datagram_slot(t), None, "packet 0 unconfirmed");
     assert!(o.sound_unconfirmed(t) && o.needs_ping());
-    o.ping(Instant::now(), 0);
+    o.ping(Ping::at(Instant::now(), 0));
     let _ = o.pong();
     assert!(!o.needs_ping());
     // Confirmed: the first datagram is 1.
@@ -279,7 +279,7 @@ fn each_start_sent_is_numbered_and_its_packets_counted() {
     assert_eq!(o.datagram_slot(t), None);
     send_all(&mut o);
     assert_eq!(o.datagram_slot(t), None, "packet 2 unconfirmed");
-    o.ping(Instant::now(), 0);
+    o.ping(Ping::at(Instant::now(), 0));
     let _ = o.pong();
     assert_eq!(o.datagram_slot(t), Some((1, 3)));
     // Another on the stream, not confirmed when the link drops: the start goes again
@@ -292,7 +292,7 @@ fn each_start_sent_is_numbered_and_its_packets_counted() {
     assert_eq!(send_all(&mut o), ["on 1", "3"]);
     o.talking_on(Some(2));
     assert_eq!(o.datagram_slot(t), None, "3 unconfirmed");
-    o.ping(Instant::now(), 0);
+    o.ping(Ping::at(Instant::now(), 0));
     let _ = o.pong();
     assert_eq!(o.datagram_slot(t), Some((2, 1)));
     // Its end waits, then went: no more datagrams.
@@ -372,11 +372,11 @@ fn a_ping_s_mark_has_its_time_and_bytes() {
     let t0 = Instant::now();
     let t1 = t0 + Duration::from_secs(1);
     assert_eq!(o.oldest_ping(), None);
-    o.ping(t0, 100);
-    o.ping(t1, 250);
-    assert_eq!(o.oldest_ping(), Some((t0, 100)));
-    assert_eq!(o.pong(), Some((t0, 100)));
-    assert_eq!(o.oldest_ping(), Some((t1, 250)));
+    o.ping(Ping::at(t0, 100));
+    o.ping(Ping::at(t1, 250));
+    assert_eq!(o.oldest_ping(), Some(Ping::at(t0, 100)));
+    assert_eq!(o.pong(), Some(Ping::at(t0, 100)));
+    assert_eq!(o.oldest_ping(), Some(Ping::at(t1, 250)));
     o.requeue(None);
     assert_eq!(o.oldest_ping(), None);
     assert_eq!(o.pong(), None, "a pong of a ping before the drop");
@@ -480,4 +480,69 @@ fn past_the_count_the_oldest_command_goes_sos_last() {
         })
         .collect();
     assert_eq!(left, ["join", "sos", "sos", "sos"]);
+}
+
+/// How long and how many commands wait, of the cases the browser library's tests read too.
+#[test]
+fn commands_of_the_shared_cases() {
+    let rules = crate::rules::part("commands");
+    let limits = CmdLimits::default();
+    let kind = |t: &str| Cmd::new(serde_json::json!({ "t": t }).to_string()).kind;
+    for (t, s) in rules["holds_s"].as_object().unwrap() {
+        let age = limits.age(kind(t)).unwrap();
+        assert_eq!(Some(age.as_secs()), s.as_u64(), "{t}");
+    }
+    assert_eq!(limits.age(kind("join")), None);
+    assert_eq!(limits.age(kind("leave")), None);
+    assert_eq!(Some(limits.count as u64), rules["most"].as_u64());
+
+    for c in crate::rules::cases("commands") {
+        let mut o = Outbox::new(30, 20).with_cmd_limits(CmdLimits {
+            count: c["most"].as_u64().unwrap() as usize,
+            ..limits
+        });
+        let cmd = |v: serde_json::Value| Cmd::new(v.to_string());
+        for (i, step) in c["steps"].as_array().unwrap().iter().enumerate() {
+            let at = format!("{}, step {i}: {step}", c["name"]);
+            let (what, v) = step.as_object().unwrap().iter().next().unwrap();
+            match what.as_str() {
+                "add" => {
+                    o.push_cmd(cmd(serde_json::json!({"t": v[0], "id": v[1]})));
+                }
+                "joins" => {
+                    for n in 0..v.as_u64().unwrap() {
+                        o.push_cmd(cmd(serde_json::json!({"t": "join", "channel": n})));
+                    }
+                }
+                "send" => {
+                    send_all(&mut o);
+                    o.ping(Ping::at(Instant::now(), 0));
+                }
+                "pong" => {
+                    let _ = o.pong();
+                }
+                "drop" => o.requeue(None),
+                "waiting" => {
+                    let ids: Vec<serde_json::Value> = o
+                        .queue
+                        .iter()
+                        .filter_map(|i| match i {
+                            Item::Cmd(c) if c.droppable() => {
+                                let v: serde_json::Value = serde_json::from_str(&c.json).unwrap();
+                                Some(v["id"].clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(serde_json::json!(ids), *v, "{at}");
+                }
+                "dropped" => {
+                    let what: Vec<String> =
+                        o.take_dropped_cmds().into_iter().map(|d| d.what).collect();
+                    assert_eq!(serde_json::json!(what), *v, "{at}");
+                }
+                _ => panic!("an unknown step: {at}"),
+            }
+        }
+    }
 }

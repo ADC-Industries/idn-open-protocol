@@ -772,3 +772,254 @@ pub fn can_unload() -> HRESULT {
         S_FALSE
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// A buffer switch as the program got it: the half, and with time info the flags, the
+    /// position, the time, the rate and the speed.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Switched {
+        half: c_long,
+        info: Option<(c_ulong, u64, u64, f64, f64)>,
+    }
+
+    // The interface's callbacks carry no context: the stand-in program's state is here
+    // (one test uses it).
+    static SWITCHED: Mutex<Vec<Switched>> = Mutex::new(Vec::new());
+    static LATENCY_NOTES: AtomicU32 = AtomicU32::new(0);
+    static TAKES_TIME_INFO: AtomicBool = AtomicBool::new(true);
+
+    unsafe extern "C" fn program_switch(half: c_long, _direct: AsioBool) {
+        SWITCHED.lock_ok().push(Switched { half, info: None });
+    }
+
+    unsafe extern "C" fn program_switch_time_info(
+        t: *mut AsioTime,
+        half: c_long,
+        _direct: AsioBool,
+    ) -> *mut AsioTime {
+        // SAFETY: the driver's structure, valid for the call.
+        let i = unsafe { (*t).time_info };
+        SWITCHED.lock_ok().push(Switched {
+            half,
+            info: Some((
+                i.flags,
+                i.sample_position.get(),
+                i.system_time.get(),
+                i.sample_rate,
+                i.speed,
+            )),
+        });
+        t
+    }
+
+    unsafe extern "C" fn program_message(
+        selector: c_long,
+        value: c_long,
+        _message: *mut c_void,
+        _opt: *mut f64,
+    ) -> c_long {
+        // (asio-interface.md §A.1: 1 asks whether a selector is taken, 6 says that the
+        // latencies changed, 7 asks whether time info is taken.)
+        match (selector, value) {
+            (1, 6) => 1,
+            (6, _) => {
+                LATENCY_NOTES.fetch_add(1, Ordering::SeqCst);
+                1
+            }
+            (7, _) => c_long::from(TAKES_TIME_INFO.load(Ordering::SeqCst)),
+            _ => 0,
+        }
+    }
+
+    static PROGRAM: Callbacks = Callbacks {
+        buffer_switch: Some(program_switch),
+        sample_rate_did_change: None,
+        asio_message: Some(program_message),
+        buffer_switch_time_info: Some(program_switch_time_info),
+    };
+
+    /// An object with two inputs and two outputs, whatever this machine's settings say.
+    fn object() -> *mut Driver {
+        let this = new_object();
+        assert!(!this.is_null());
+        let drv = Box::into_raw(Box::new(crate::Driver::new(crate::Config {
+            name: "Object".into(),
+            inputs: 2,
+            outputs: 2,
+            latency_ms: 10,
+        })));
+        // SAFETY: the object just made; its first driver is used by nobody.
+        unsafe { crate::idn_asio_free(me(this).drv.swap(drv.cast(), Ordering::AcqRel)) };
+        this
+    }
+
+    fn wanted(is_input: AsioBool, channel_num: c_long) -> BufferInfo {
+        BufferInfo {
+            is_input,
+            channel_num,
+            buffers: [std::ptr::null_mut(); 2],
+        }
+    }
+
+    fn switched() -> Vec<Switched> {
+        std::mem::take(&mut *SWITCHED.lock_ok())
+    }
+
+    /// A program's calls through the function table (asio-interface.md §A.2, §A.4): the
+    /// buffers, the switch with and without time info, a changed latency told once, no
+    /// switch after a refusal, and the clock running.
+    #[test]
+    fn a_program_drives_the_object() {
+        let this = object();
+        // SAFETY: the live object's own table and valid arguments throughout; the
+        // callbacks are static.
+        unsafe {
+            let v = &*(*this).vtbl;
+            let create = |infos: &mut [BufferInfo], size: c_long| {
+                (v.create_buffers)(
+                    this,
+                    infos.as_mut_ptr(),
+                    infos.len() as c_long,
+                    size,
+                    &PROGRAM,
+                )
+            };
+            // No buffers yet: no switch, and no start.
+            on_switch(this.cast(), 0, 0, 0);
+            assert!(switched().is_empty());
+            assert_eq!((v.start)(this), ASE_InvalidMode);
+
+            let mut infos = [wanted(ASIO_TRUE, 1), wanted(ASIO_FALSE, 0)];
+            assert_eq!(create(&mut infos, 256), ASE_OK);
+            let mut places: Vec<usize> = infos
+                .iter()
+                .flat_map(|i| i.buffers.map(|b| b as usize))
+                .collect();
+            places.sort_unstable();
+            places.dedup();
+            assert_eq!(places.len(), 4, "a buffer for each half");
+            assert!(!places.contains(&0));
+            let drv = me(this).drv();
+            assert_eq!(
+                infos[0].buffers[1].cast::<f32>(),
+                crate::idn_asio_buffer(drv, 1, 1, 1),
+                "input 2's second half"
+            );
+            assert_eq!(
+                infos[1].buffers[0].cast::<f32>(),
+                crate::idn_asio_buffer(drv, 0, 0, 0),
+                "output 1's first half"
+            );
+            // A buffer, and 10 ms at 48 kHz for the inputs.
+            let (mut input, mut output): (c_long, c_long) = (0, 0);
+            assert_eq!((v.get_latencies)(this, &mut input, &mut output), ASE_OK);
+            assert_eq!((input, output), (256 + 480, 256));
+
+            // With time info (flags: system time 1, position 2, rate 4).
+            on_switch(this.cast(), 0, 512, 7_000_000_001);
+            on_switch(this.cast(), 1, 768, 7_005_333_334);
+            assert_eq!(
+                switched(),
+                [
+                    Switched {
+                        half: 0,
+                        info: Some((7, 512, 7_000_000_001, 48_000.0, 1.0)),
+                    },
+                    Switched {
+                        half: 1,
+                        info: Some((7, 768, 7_005_333_334, 48_000.0, 1.0)),
+                    },
+                ]
+            );
+            assert_eq!(LATENCY_NOTES.load(Ordering::SeqCst), 0, "nothing changed");
+            // Another latency than the program knows: told once.
+            me(this).told_latency.store(1, Ordering::Release);
+            on_switch(this.cast(), 0, 1024, 0);
+            on_switch(this.cast(), 1, 1280, 0);
+            assert_eq!(LATENCY_NOTES.load(Ordering::SeqCst), 1);
+            assert_eq!(switched().len(), 2);
+
+            // A program without time info gets the plain switch.
+            TAKES_TIME_INFO.store(false, Ordering::SeqCst);
+            assert_eq!(create(&mut infos, 256), ASE_OK);
+            on_switch(this.cast(), 1, 0, 0);
+            assert_eq!(
+                switched(),
+                [Switched {
+                    half: 1,
+                    info: None
+                }]
+            );
+
+            // Refused, the size or a channel that isn't there: the callbacks are gone.
+            assert_eq!(create(&mut infos, 100_000), ASE_InvalidMode);
+            on_switch(this.cast(), 0, 0, 0);
+            assert!(switched().is_empty());
+            assert_eq!(create(&mut infos, 256), ASE_OK);
+            for channel in [2, -1] {
+                let mut none = [wanted(ASIO_FALSE, channel)];
+                assert_eq!(create(&mut none, 256), ASE_InvalidParameter);
+                on_switch(this.cast(), 0, 0, 0);
+                assert!(switched().is_empty(), "channel {channel}");
+            }
+
+            // The clock: the halves in turn, the position a buffer further each time (or
+            // more on a busy machine); none once stopped.
+            TAKES_TIME_INFO.store(true, Ordering::SeqCst);
+            assert_eq!(create(&mut infos, 256), ASE_OK);
+            assert_eq!((v.start)(this), ASE_OK);
+            let end = Instant::now() + Duration::from_secs(10);
+            while SWITCHED.lock_ok().len() < 10 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!((v.stop)(this), ASE_OK);
+            let seen = switched();
+            assert!(seen.len() >= 10, "{} switches in 10 s", seen.len());
+            let mut next = 0;
+            for s in &seen {
+                let position = s.info.expect("time info").1;
+                assert!(position >= next && position.is_multiple_of(256), "{s:?}");
+                assert_eq!(s.half as u64, position / 256 % 2, "{s:?}");
+                next = position + 256;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(switched().is_empty(), "a switch after the stop");
+
+            assert_eq!((v.dispose_buffers)(this), ASE_OK);
+            on_switch(this.cast(), 0, 0, 0);
+            assert!(switched().is_empty());
+            assert_eq!((v.release)(this), 0);
+        }
+    }
+
+    /// asio-interface.md §A.1, §A.4: a channel's name, and its samples 32-bit floats (type
+    /// 19); a channel that isn't there refused.
+    #[test]
+    fn channels_are_described() {
+        let this = object();
+        let ask = |is_input, channel| {
+            let mut info = ChannelInfo {
+                channel,
+                is_input,
+                is_active: ASIO_FALSE,
+                channel_group: -1,
+                sample_type: -1,
+                name: [0; 32],
+            };
+            // SAFETY: the live object's own table.
+            let r = unsafe { ((*(*this).vtbl).get_channel_info)(this, &mut info) };
+            (r, info.sample_type, text(&info.name))
+        };
+        assert_eq!(ask(ASIO_TRUE, 0), (ASE_OK, 19, "IDN In 1".to_owned()));
+        assert_eq!(ask(ASIO_FALSE, 1), (ASE_OK, 19, "IDN Out 2".to_owned()));
+        assert_eq!(ask(ASIO_TRUE, 2).0, ASE_InvalidParameter);
+        assert_eq!(ask(ASIO_FALSE, -1).0, ASE_InvalidParameter);
+        // SAFETY: the one reference, let go once.
+        unsafe { ((*(*this).vtbl).release)(this) };
+    }
+}

@@ -476,8 +476,33 @@ async fn provisioning_puts_the_url_given_first() {
     let r = ask(json!({"name": "Truck 31", "issue": "credential"})).await;
     let first = r["urls"][0].as_str().unwrap().to_owned();
     assert!(first.contains(&addr.port().to_string()), "{r}");
-    let r = ask(json!({"name": "Truck 32", "issue": "credential", "url": "not an address"})).await;
-    assert_eq!(r["urls"][0].as_str().unwrap(), first, "{r}");
+    // One that can't be an address is refused, and no handset is made.
+    for (path, body) in [
+        (
+            "handsets",
+            json!({"name": "Truck 32", "issue": "credential", "url": "not an address"}),
+        ),
+        (
+            "handsets",
+            json!({"name": "Truck 32", "url": "voice.example.org/voice"}),
+        ),
+        ("handsets/Truck%2031/code", json!({"url": "https://a b/"})),
+    ] {
+        let to = format!("/voice/api/{path}");
+        let (st, r) = call(addr, "POST", &to, &[("Cookie", &ann)], &body).await;
+        assert_eq!(st, 400, "{r}");
+        assert!(r["error"].as_str().unwrap().starts_with("url:"), "{r}");
+    }
+    let none = json!({});
+    let (_, r) = call(
+        addr,
+        "GET",
+        "/voice/api/handsets",
+        &[("Cookie", &ann)],
+        &none,
+    )
+    .await;
+    assert_eq!(r.as_array().unwrap().len(), 2, "{r}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1463,4 +1488,87 @@ async fn a_handset_past_its_expiry_is_deleted_where_it_says_so() {
         (&d["handset"], &d["action"]),
         (&json!(id), &json!("delete"))
     );
+}
+
+/// Wrong sign-ins are counted by the client's own address, given by the trusted proxy in
+/// front: five in a minute and the right password is refused there too, while another
+/// client behind the same proxy signs in.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_sign_ins_count_by_the_clients_address() {
+    let (addr, _v, told) = server().await;
+    told.trust_proxy
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let sign_in = async |from: &str, password: &str| {
+        let body = json!({"user": "bob", "password": password});
+        let headers = [("X-Forwarded-For", from)];
+        call(addr, "POST", "/voice/api/login", &headers, &body)
+            .await
+            .0
+    };
+    for _ in 0..5 {
+        assert_eq!(sign_in("203.0.113.7", "nope").await, 403);
+    }
+    assert_eq!(sign_in("203.0.113.7", "pw-bob").await, 429);
+    assert_eq!(sign_in("203.0.113.8", "pw-bob").await, 200);
+}
+
+/// A guest's connection behind the trusted proxy, from `from`.
+async fn guest_from(addr: SocketAddr, from: &str) -> Client {
+    let mut req = format!("ws://{addr}/voice/ws?guest=Visitor")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("X-Forwarded-For", from.parse().unwrap());
+    Client::open(req).await
+}
+
+/// A channel's password is guessed five times a minute from one address, twenty from all
+/// together: past that the right one is refused too.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_channel_passwords_are_limited() {
+    let (addr, _v, told) = server().await;
+    told.trust_proxy
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let ann = login(addr, "ann").await;
+    let mut locked = Vec::new();
+    for name in ["Locked A", "Locked B"] {
+        let body = json!({"name": name, "kind": "walkie",
+            "access": "password", "password": "open sesame"});
+        locked.push(make_channel(addr, &ann, body).await);
+    }
+    // The code of a refused join; none: let in.
+    let join = async |c: &mut Client, channel: u64, password: &str| {
+        c.send(json!({"t": "join", "channel": channel, "password": password}))
+            .await;
+        loop {
+            let m = c.next(20).await.expect("no answer to the join");
+            if m["t"] == "joined" {
+                return None;
+            }
+            if m["t"] == "error" {
+                assert_eq!(m["channel"], channel, "{m}");
+                return Some(m["code"].as_str().unwrap().to_owned());
+            }
+        }
+    };
+    let wrong = Some("code_wrong".to_owned());
+    let too_many = Some("too_many".to_owned());
+    // One address: its own five, whichever connection.
+    for _ in 0..5 {
+        let mut g = guest_from(addr, "203.0.113.1").await;
+        assert_eq!(join(&mut g, locked[0], "nope").await, wrong);
+    }
+    let mut g = guest_from(addr, "203.0.113.1").await;
+    assert_eq!(join(&mut g, locked[0], "open sesame").await, too_many);
+    let mut other = guest_from(addr, "203.0.113.2").await;
+    assert_eq!(join(&mut other, locked[0], "open sesame").await, None);
+    // Twenty over four addresses: a fifth is refused at its first.
+    for n in 11..15 {
+        let mut g = guest_from(addr, &format!("203.0.113.{n}")).await;
+        for _ in 0..5 {
+            assert_eq!(join(&mut g, locked[1], "nope").await, wrong);
+        }
+    }
+    let mut fifth = guest_from(addr, "203.0.113.15").await;
+    assert_eq!(join(&mut fifth, locked[1], "open sesame").await, too_many);
 }

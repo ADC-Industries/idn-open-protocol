@@ -1,19 +1,21 @@
 //! Small pieces every IDN program shares, below the protocol library (which uses them
 //! too): saving files safely ([`fsutil`]), where a program keeps its state ([`paths`]),
-//! real-time threads for sound ([`rt`]), JPEG pictures ([`jpeg`]), sizes, on/off and
+//! real-time threads for sound ([`rt`]) and their short pauses ([`pause`]), JPEG pictures ([`jpeg`]), sizes, on/off and
 //! base64 ([`text`]), secrets that never show in a debug line ([`secret`]), hex ([`hex`]),
 //! `io::Error`s by kind ([`err`]), why something was
 //! refused as a fixed word, and the error that carries it ([`code`]), retry waits
-//! ([`backoff`]), the one logger ([`log`]), whether a peer's version works with this
+//! ([`backoff`]), message bodies read as they come ([`body`]), the one logger ([`log`]), whether a peer's version works with this
 //! program's ([`compat`]), running helper programs, started again when they stop
 //! ([`supervisor`]), where IDN's programs are ([`paths`]), the speech-to-text models offered
-//! ([`speech`]), and owned tokio runtimes
+//! ([`speech`]), the log of who listened to what as the library and Voice keep and give it
+//! ([`listened`]), and owned tokio runtimes
 //! (`runtime`, feature `tokio`), and the guard that keeps a panic of ours from ending the
 //! program that called us ([`entry`]). Only the standard library, the system's own interfaces
 //! and serde_json (saved files): nothing here is worth a heavy dependency. `STYLE.md`
 //! lists the shared helpers and when to use each.
 
 pub mod backoff;
+pub mod body;
 pub mod cmd;
 pub mod code;
 pub mod compat;
@@ -28,13 +30,16 @@ pub mod gpu_load;
 pub mod heartbeat;
 pub mod hex;
 pub mod jpeg;
+pub mod listened;
 pub mod log;
 pub mod machine;
 pub mod memory;
 pub mod module;
 pub mod net;
 pub mod netrings;
+pub mod offlimits;
 pub mod paths;
+pub mod pause;
 pub mod pcm;
 pub mod ports;
 pub mod removed;

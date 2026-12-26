@@ -47,25 +47,25 @@ pub(super) fn code_audit(p: &crate::SiteManagerPanel, e: &AuthorityEvent) {
 /// here. A device revoked here (the API, the console) is marked revoked in its record and
 /// its link closed; one that left is marked left and its link closed, as is one whose join
 /// was withdrawn after its approval took its record back.
-/// `by_code`: the machines that typed a join code (`CodeUsed`), until their join is told.
+/// `methods`: the machines that typed a join code (`CodeUsed`) or proved the site's
+/// passphrase (`PassphraseUsed`), until their join is told; any other was approved.
 pub(super) fn machine_record(
     a: &Authority,
     e: &AuthorityEvent,
     link: Option<&crate::link::server::SiteManager>,
     ev: &crate::journal::Journal,
     topics: &crate::topics::Topics,
-    by_code: &mut std::collections::BTreeSet<String>,
+    methods: &mut std::collections::BTreeMap<String, &'static str>,
 ) {
     match e {
         AuthorityEvent::CodeUsed { fingerprint, .. } => {
-            by_code.insert(fingerprint.clone());
+            methods.insert(fingerprint.clone(), "code");
+        }
+        AuthorityEvent::PassphraseUsed { fingerprint, .. } => {
+            methods.insert(fingerprint.clone(), "passphrase");
         }
         AuthorityEvent::Approved(d) => {
-            let method = if by_code.remove(&d.fingerprint) {
-                "code"
-            } else {
-                "approval"
-            };
+            let method = methods.remove(&d.fingerprint).unwrap_or("approval");
             match link {
                 Some(sm) => {
                     sm.machine_joined(&d.fingerprint, &d.name, method);
@@ -83,11 +83,12 @@ pub(super) fn machine_record(
                 }
             }
         }
-        AuthorityEvent::Denied { fingerprint, .. } => {
-            by_code.remove(fingerprint);
+        AuthorityEvent::Denied { fingerprint, .. }
+        | AuthorityEvent::JoinFailed { fingerprint, .. } => {
+            methods.remove(fingerprint);
         }
         AuthorityEvent::Withdrawn { fingerprint, .. } => {
-            by_code.remove(fingerprint);
+            methods.remove(fingerprint);
             // Its approval may have taken a left record back: left again.
             if let Some(sm) = link {
                 sm.machine_withdrawn(fingerprint);
@@ -253,6 +254,18 @@ pub(super) fn typed_event(ev: &crate::journal::Journal, names: Names<'_>, e: &Au
             &format!("join request {id} withdrawn"),
             json!({"id": id}),
         )),
+        AuthorityEvent::JoinFailed {
+            id,
+            name,
+            fingerprint,
+            reason,
+        } => ev.put(event(
+            "join_failed",
+            "error",
+            &format!("{name} was approved, but couldn't be put on the site: {reason}"),
+            json!({"id": id, "machine": name, "name": name, "fingerprint": fingerprint,
+                "reason": reason}),
+        )),
         AuthorityEvent::Withdrawn { name, fingerprint } => ev.put(event(
             "join_withdrawn",
             "warning",
@@ -362,6 +375,26 @@ pub(super) fn typed_problem(
                     "address": address.map(|a| a.to_string())}),
             );
         }
+        AuthorityEvent::PassphraseWrong { name, address } => {
+            ev.emit(
+                "join_passphrase_wrong",
+                "warning",
+                &format!("too many wrong site passphrases, the last from {name}"),
+                json!({"machine": name, "name": name,
+                    "address": address.map(|a| a.to_string())}),
+            );
+        }
+        AuthorityEvent::PassphraseStopped { name, fingerprint } => {
+            ev.emit(
+                "passphrase_join_off",
+                "warning",
+                &format!(
+                    "{name} was removed and may know the site's passphrase: machines need a \
+                     code or approval to join until the passphrase is changed"
+                ),
+                json!({"machine": name, "name": name, "fingerprint": fingerprint}),
+            );
+        }
         _ => {}
     }
 }
@@ -381,6 +414,14 @@ pub(super) fn event_line(e: AuthorityEvent) -> String {
             r.id
         ),
         AuthorityEvent::JoinCancelled(id) => format!("join request {id} withdrawn"),
+        AuthorityEvent::JoinFailed {
+            id,
+            name,
+            fingerprint,
+            reason,
+        } => format!(
+            "join request {id}: {name:?} {fingerprint} was approved, but couldn't be put on the site: {reason}"
+        ),
         AuthorityEvent::KeyRequested {
             id, client, via, ..
         } => format!("PAIRING {id}: {client:?} asks for a key through {via}"),
@@ -421,6 +462,16 @@ pub(super) fn event_line(e: AuthorityEvent) -> String {
                 "used up by wrong tries"
             }
         ),
+        AuthorityEvent::PassphraseUsed { name, fingerprint } => {
+            format!("{name:?} {fingerprint} knows the site's passphrase")
+        }
+        AuthorityEvent::PassphraseWrong { name, address } => format!(
+            "too many wrong site passphrases, the last from {name:?} ({})",
+            address.map(|a| a.to_string()).unwrap_or_default()
+        ),
+        AuthorityEvent::PassphraseStopped { name, fingerprint } => format!(
+            "{name:?} {fingerprint} may know the site's passphrase: machines need a code or approval to join until the passphrase is changed"
+        ),
         AuthorityEvent::Refused { name, fingerprint } => format!(
             "refused {name:?} (denied or revoked fingerprint {fingerprint}; \"clear {fingerprint}\" to allow it again)"
         ),
@@ -433,6 +484,8 @@ pub(super) fn event_line(e: AuthorityEvent) -> String {
 pub(super) struct EventsThread {
     pub(super) a: Authority,
     pub(super) stop: Arc<AtomicBool>,
+    /// How often it was started again after a panic.
+    pub(super) beat: idn_common::heartbeat::Heartbeat,
     /// Its lines (also into the API's log).
     pub(super) say: Arc<dyn Fn(String) + Send + Sync>,
     pub(super) api: Option<Arc<crate::SiteManagerPanel>>,
@@ -454,8 +507,33 @@ pub(super) struct EventsThread {
     pub(super) log_name: Option<String>,
 }
 
+/// What the events thread remembers from one look to the next, kept over a restart of its
+/// loop.
+struct Looked {
+    /// Without the panel (`--no-panel`, or it didn't start), what the command line leaves
+    /// while it runs is followed here, every 5 s (the panel's own look does it otherwise).
+    follow: super::CommandLineFollow,
+    followed: std::time::Instant,
+    behind: crate::files::BehindTold,
+    /// Machines that typed a join code or proved the passphrase, until their join is told:
+    /// its method.
+    methods: std::collections::BTreeMap<String, &'static str>,
+    /// The site's options' version as last sent: on a change (from the API, the console or
+    /// a host) every machine is sent its settings again, each the way it is connected (one
+    /// push, §SM.5.3: they carry unattended remote support, and over the link the options,
+    /// which a machine with no trust connection checks tokens with; idn-link.md §L.4.8).
+    options_v: u64,
+    /// The Nodes reporting on their trust connection as last looked at, and the names they
+    /// gave.
+    reporting: std::collections::BTreeSet<String>,
+    names: std::collections::BTreeMap<String, String>,
+}
+
 impl EventsThread {
-    /// Started on a thread of its own (`idn-site-events`), until `stop` is set.
+    /// Started on a thread of its own (`idn-site-events`), until `stop` is set. A panic in
+    /// its loop is followed by another go at it, with what it remembered. (It ended the
+    /// thread: the site heard of no join, no machine online or offline, until a restart,
+    /// while all else went on.)
     pub(super) fn spawn(self) -> io::Result<std::thread::JoinHandle<()>> {
         std::thread::Builder::new()
             .name("idn-site-events".into())
@@ -463,9 +541,30 @@ impl EventsThread {
     }
 
     fn run(self) {
+        let mut looked = Looked {
+            follow: super::CommandLineFollow::new(self.log_name.clone()),
+            followed: std::time::Instant::now(),
+            behind: Default::default(),
+            methods: Default::default(),
+            options_v: self.a.options().version,
+            reporting: Default::default(),
+            names: Default::default(),
+        };
+        let what = "the site's events thread";
+        idn_common::heartbeat::keep_running(what, &self.stop, &self.beat, || {
+            if self.beat.restarts() > 0 {
+                (self.say)(format!("{what} stopped on an error and was started again"));
+            }
+            self.looks(&mut looked);
+        });
+    }
+
+    /// The loop: an event taken or a second passed, then a look at the rest, until `stop`.
+    fn looks(&self, looked: &mut Looked) {
         let EventsThread {
             a,
             stop,
+            beat: _,
             say,
             api,
             journal: ev,
@@ -477,23 +576,15 @@ impl EventsThread {
             topics,
             log_name,
         } = self;
-        // Without the panel (`--no-panel`, or it didn't start), what the command line
-        // leaves while it runs is followed here, every 5 s (the panel's own look does it
-        // otherwise).
-        let mut follow = super::CommandLineFollow::new(log_name.clone());
-        let mut followed = std::time::Instant::now();
-        // Machines that typed a join code, until their join is told (its method).
-        let mut by_code = std::collections::BTreeSet::new();
-        // The site's options' version as last sent: on a change (from the API, the
-        // console or a host) every machine is sent its settings again, each the way
-        // it is connected (one push, §SM.5.3: they carry unattended remote support,
-        // and over the link the options, which a machine with no trust connection
-        // checks tokens with; idn-link.md §L.4.8).
-        let mut options_v = a.options().version;
-        // The Nodes reporting on their trust connection as last looked at, and the names
-        // they gave.
-        let mut reporting = std::collections::BTreeSet::new();
-        let mut names = std::collections::BTreeMap::<String, String>::new();
+        let Looked {
+            follow,
+            followed,
+            behind,
+            methods,
+            options_v,
+            reporting,
+            names,
+        } = looked;
         while !stop.load(Ordering::Relaxed) {
             let e = a.recv(Duration::from_secs(1));
             let reports = a.node_reports();
@@ -508,16 +599,16 @@ impl EventsThread {
                 .collect();
             let now: std::collections::BTreeSet<String> =
                 reports.into_iter().map(|r| r.fingerprint).collect();
-            if let (Some(sm), Some(rt)) = (link_sm.as_ref().and_then(|w| w.upgrade()), &link_rt) {
+            if let (Some(sm), Some(rt)) = (link_sm.as_ref().and_then(|w| w.upgrade()), link_rt) {
                 let v = a.options().version;
-                if v != options_v {
-                    options_v = v;
+                if v != *options_v {
+                    *options_v = v;
                     let sm = sm.clone();
                     rt.spawn(async move { sm.push_site_settings().await });
                 }
                 // A Node that started reporting on the LAN: its settings there (one
                 // on the link gets them at its hello).
-                for fp in now.difference(&reporting) {
+                for fp in now.difference(reporting) {
                     let (sm, fp) = (sm.clone(), fp.clone());
                     rt.spawn(async move { sm.push_machine_settings(&fp).await });
                 }
@@ -530,18 +621,21 @@ impl EventsThread {
                     }
                 }
             }
-            reporting = now;
-            names = reported_names;
-            if api.is_none() && followed.elapsed() >= Duration::from_secs(5) {
-                followed = std::time::Instant::now();
-                follow.look(&a, &dir, &store);
+            *reporting = now;
+            *names = reported_names;
+            if followed.elapsed() >= Duration::from_secs(5) {
+                *followed = std::time::Instant::now();
+                if api.is_none() {
+                    follow.look(a, dir, store);
+                }
+                behind.look(store, ev);
             }
             // Relayed pairings past their life: their relays told, the host too.
             a.expire_key_requests();
             // Keys made for pairings taken back as they were sent: nobody holds
             // them, so they go.
             for key in a.take_unclaimed_keys() {
-                if let Some(p) = &api {
+                if let Some(p) = api {
                     let r = p.state.api_key_revoke(&serde_json::json!({"id": key}));
                     p.state.users.audit_store().write(
                         "site",
@@ -558,9 +652,9 @@ impl EventsThread {
             }
             let link = link_sm.as_ref().and_then(|w| w.upgrade());
             let names = Names {
-                a: &a,
+                a,
                 link: link.as_ref(),
-                topics: &topics,
+                topics,
                 p: api.as_deref(),
             };
             if let Some(e) = e {
@@ -571,24 +665,24 @@ impl EventsThread {
                     ..
                 } = &e
                 {
-                    if let Some(p) = &api {
+                    if let Some(p) = api {
                         p.state.answer_update_check(fingerprint, product);
                     }
                     continue;
                 }
                 // A named API key's use: its `last_used`, not a log line.
                 if let AuthorityEvent::KeyUsed { key, machine } = &e {
-                    if let Some(p) = &api {
+                    if let Some(p) = api {
                         p.state.key_used(key, machine);
                     }
                     continue;
                 }
-                if let Some(p) = &api {
+                if let Some(p) = api {
                     code_audit(p, &e);
                 }
                 // Every join gives the machine its record (§SM.4.5), so it may
                 // also open the link; a revoke here marks it (the CRL is shared).
-                machine_record(&a, &e, link.as_ref(), &ev, &topics, &mut by_code);
+                machine_record(a, &e, link.as_ref(), ev, topics, methods);
                 // The site CA's lists changed (a join, a revoke, a leave from any
                 // side): sent to the store's copy of the folder at once.
                 if matches!(
@@ -597,15 +691,15 @@ impl EventsThread {
                         | AuthorityEvent::Revoked(_)
                         | AuthorityEvent::Left { .. }
                 ) {
-                    crate::files::changed(&dir);
+                    crate::files::changed(dir);
                 }
-                typed_event(&ev, names, &e);
+                typed_event(ev, names, &e);
                 say(event_line(e));
             }
             // (A denial taken back, from any side: a refusal after it is told again.)
             ev.let_in(|fp| a.is_denied(fp));
             // (After the event: a machine that joined is `joined`, then `online`.)
-            trust_events(names, &ev, log_name.as_deref());
+            trust_events(names, ev, log_name.as_deref());
         }
     }
 }

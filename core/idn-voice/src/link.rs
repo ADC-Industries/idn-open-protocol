@@ -192,6 +192,7 @@ struct WeakVoice {
     feeds: Weak<crate::feeds::Feeds>,
     cfg: Arc<crate::VoiceConfig>,
     logins: Arc<crate::http::Logins>,
+    late_cert: Arc<std::sync::OnceLock<String>>,
 }
 
 impl WeakVoice {
@@ -201,6 +202,7 @@ impl WeakVoice {
             feeds: Arc::downgrade(&v.feeds),
             cfg: v.cfg.clone(),
             logins: v.logins.clone(),
+            late_cert: v.late_cert.clone(),
         }
     }
 
@@ -211,6 +213,7 @@ impl WeakVoice {
             feeds: self.feeds.upgrade()?,
             cfg: self.cfg.clone(),
             logins: self.logins.clone(),
+            late_cert: self.late_cert.clone(),
         })
     }
 }

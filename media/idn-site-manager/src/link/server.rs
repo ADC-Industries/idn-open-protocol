@@ -39,6 +39,10 @@ pub(crate) const MACHINES: Table<str, [u8]> = Table::new("machines");
 pub(crate) const LAN_TAGS: Table<str, [u8]> = Table::new("lan_tags");
 /// Item ids seen (machine fingerprint + id), with when: repeats are answered as such.
 pub(crate) const SEEN: Table<[u8], i64> = Table::new("seen");
+/// [`SEEN`] by machine and time, for its limit per machine ([`InboxLimits::seen_max`]):
+/// fingerprint (64 bytes), when (ms, u64 BE), then the id (16). Each machine's are counted
+/// in [`COUNTS`] (`seen/<fp>`), in the same writes.
+pub(crate) const SEEN_BY: Table<[u8], [u8]> = Table::new("seen_by_machine");
 /// What machines sent, by arrival: machine fingerprint (64 bytes), arrival time (8),
 /// then the item (store::encode), until the application's side has it.
 pub(crate) const INBOX: Table<u64, [u8]> = Table::new("inbox");
@@ -127,6 +131,94 @@ fn inbox_by_take(w: &idn_store::Write<'_>, seq: u64, rec: &[u8]) -> io::Result<(
     inbox_held_set(w, fp, items.saturating_sub(1), bytes.saturating_sub(size))
 }
 
+/// The row key in [`SEEN`] of item `id` from machine `fp`.
+fn seen_key(fp: &str, id: &[u8]) -> Vec<u8> {
+    let mut k = fp.as_bytes().to_vec();
+    k.extend_from_slice(id);
+    k
+}
+
+/// The row key in [`SEEN_BY`] of item `id` from machine `fp`, seen at `at` (ms).
+fn seen_by_key(fp: &str, at: i64, id: &[u8; 16]) -> Vec<u8> {
+    let mut k = fp.as_bytes().to_vec();
+    k.extend_from_slice(&at.max(0).cast_unsigned().to_be_bytes());
+    k.extend_from_slice(id);
+    k
+}
+
+/// Item `id` from machine `fp` noted as seen at `now` (in the write `w`); whether it is new.
+/// The caller counts the new ones ([`seen_added`]).
+fn seen_new(w: &idn_store::Write<'_>, fp: &str, id: &[u8; 16], now: i64) -> io::Result<bool> {
+    let key = seen_key(fp, id);
+    if w.get(SEEN, key.as_slice())?.is_some() {
+        return Ok(false);
+    }
+    w.insert(SEEN, key.as_slice(), &now)?;
+    w.insert(SEEN_BY, seen_by_key(fp, now, id).as_slice(), &[][..])?;
+    Ok(true)
+}
+
+/// Machine `fp`'s count of ids seen set to `n` (gone at none).
+fn seen_count_set(w: &idn_store::Write<'_>, fp: &str, n: u64) -> io::Result<()> {
+    let key = format!("seen/{fp}");
+    if n == 0 {
+        w.remove(COUNTS, key.as_str())?;
+        return Ok(());
+    }
+    w.insert(COUNTS, key.as_str(), &n)
+}
+
+/// `added` new ids of machine `fp` counted (in the write `w`), and its oldest let go past
+/// `most`: its own alone, so a machine that sends without end can only have its own old
+/// items taken for new ones. A limit made smaller is reached a part at a write.
+fn seen_added(w: &idn_store::Write<'_>, fp: &str, added: u64, most: u64) -> io::Result<()> {
+    if added == 0 {
+        return Ok(());
+    }
+    let mut n = w.get(COUNTS, format!("seen/{fp}").as_str())?.unwrap_or(0) + added;
+    let mut over = n.saturating_sub(most).min(added + 1000);
+    let lo = seen_by_key(fp, 0, &[0; 16]);
+    let hi = seen_by_key(fp, i64::MAX, &[0xff; 16]);
+    while over > 0 {
+        let page = usize::try_from(over.min(256)).unwrap_or(256);
+        let rows = w.range(SEEN_BY, lo.as_slice()..=hi.as_slice(), page)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (key, _) in rows {
+            w.remove(SEEN_BY, key.as_slice())?;
+            if let Some(id) = key.get(fp.len() + 8..) {
+                w.remove(SEEN, seen_key(fp, id).as_slice())?;
+            }
+            over -= 1;
+            n = n.saturating_sub(1);
+        }
+    }
+    seen_count_set(w, fp, n)
+}
+
+/// The ids seen before `cutoff` (ms) forgotten (in the write `w`), and counted off.
+fn seen_prune(w: &idn_store::Write<'_>, cutoff: i64) -> io::Result<()> {
+    let mut gone: BTreeMap<String, u64> = BTreeMap::new();
+    w.retain(SEEN_BY, |k, _| {
+        let at = k
+            .get(64..72)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map_or(0, u64::from_be_bytes);
+        let keep = at >= cutoff.max(0).cast_unsigned();
+        if !keep && let Some(fp) = rec_fp(k) {
+            *gone.entry(fp.to_owned()).or_default() += 1;
+        }
+        keep
+    })?;
+    w.retain(SEEN, |_, t| *t >= cutoff)?;
+    for (fp, n) in gone {
+        let held = w.get(COUNTS, format!("seen/{fp}").as_str())?.unwrap_or(0);
+        seen_count_set(w, &fp, held.saturating_sub(n))?;
+    }
+    Ok(())
+}
+
 /// A machine's tags as one property: `key=value` pairs, comma separated, in key order.
 pub fn tags_text(tags: &BTreeMap<String, String>) -> String {
     tags.iter()
@@ -176,8 +268,8 @@ pub(crate) use config::HostParts;
 use config::*;
 pub use config::{
     Config, DEAD_MAX_DAYS, DEAD_MAX_PER_MACHINE, Door, FileLimits, FilesSet, INBOX_MAX_ITEMS,
-    INBOX_MAX_MB, InboxLimits, InboxSet, LinkLimits, LinkSet, Listen, OffSite, StoreAt,
-    TOKENS_KEPT_DAYS,
+    INBOX_MAX_MB, InboxLimits, InboxSet, LinkLimits, LinkSet, Listen, MACHINE_SHARE, OffSite,
+    REQUESTS_MAX, SEEN_MAX, StoreAt, TOKENS_KEPT_DAYS, VALUES_MAX,
 };
 pub use records::{Asked, Event, Machine, Online, Reach, TokenRecord};
 use shared_door::shared_door_refusal;
@@ -223,6 +315,8 @@ mod enrol;
 mod files;
 mod files_watch;
 mod library;
+mod machine_limits;
+pub(crate) use machine_limits::limit_text;
 mod machine_links;
 mod machine_modules;
 mod per_address;
@@ -261,6 +355,8 @@ struct ScreenSession {
     /// Browsers watching now: the session ends (and the machine stops capturing) when the
     /// last one leaves, so a screen is captured only while someone watches (idn-site-manager.md §SM.10.3).
     viewers: std::sync::atomic::AtomicUsize,
+    /// The machine's one stream of its pictures came: another for the session is ended.
+    streamed: std::sync::atomic::AtomicBool,
 }
 
 /// Where a machine's request waits for the application's (status, payload).
@@ -432,6 +528,11 @@ impl SiteManager {
         self.0.events.subscribe()
     }
 
+    /// The site's event log.
+    pub(crate) fn journal_log(&self) -> &crate::journal::Journal {
+        &self.0.journal
+    }
+
     /// The MQTT broker (idn-site-manager.md §SM.6).
     pub fn broker(&self) -> &Broker {
         &self.0.broker
@@ -452,18 +553,46 @@ impl SiteManager {
 
     /// Voice, run by this Site Manager (a sidecar's), kept for its life (dropped, it
     /// stops).
-    pub(crate) fn hold_voice(&self, v: crate::voice::Running) {
-        if let Some(p) = v.store.clone() {
-            self.watch_database(p);
-        }
-        self.set_voice_found(v.found());
-        *self.0.voice.lock_ok() = Some(v);
+    pub(crate) fn hold_voice(&self, v: crate::voice::Kept) {
+        let before = self.0.voice.lock_ok().replace(v);
+        drop(before);
+    }
+
+    /// The routes of the Voice this Site Manager runs itself or tries to
+    /// ([`hold_voice`](Self::hold_voice)); `None`: none.
+    pub(crate) fn voice_routes(&self) -> Option<axum::Router> {
+        self.0
+            .voice
+            .lock_ok()
+            .as_ref()
+            .map(crate::voice::Kept::router)
+    }
+
+    /// How a try at starting Voice went, this Site Manager's own or its host's: where it is,
+    /// or why it doesn't run.
+    pub(crate) fn voice_is(&self, now: Result<&crate::voice::Running, &crate::voice::Off>) {
+        self.set_voice_found(now.ok().and_then(crate::voice::Running::found));
+        *self.0.voice_off.lock_ok() = now.err().cloned();
     }
 
     /// Where the Site Manager's Voice is ([`crate::voice::info`]); `None`: it isn't
     /// running.
     pub(crate) fn set_voice_found(&self, f: Option<crate::voice::Found>) {
         *self.0.voice_found.lock_ok() = f;
+    }
+
+    /// What is wrong with the Voice asked for now ([`crate::voice::trouble`]).
+    pub(crate) fn voice_trouble(&self) -> Option<&'static str> {
+        if self.0.voice_off.lock_ok().is_some() {
+            return Some(crate::voice::trouble::NOT_STARTED);
+        }
+        self.voice_found()?.trouble()
+    }
+
+    /// When the Voice that couldn't start is tried again (Unix ms); `None`: it runs, a try is
+    /// under way, or it isn't tried again.
+    pub(crate) fn voice_retry_at_ms(&self) -> Option<u64> {
+        self.0.voice_off.lock_ok().as_ref()?.next_ms()
     }
 
     /// [`set_voice_found`](Self::set_voice_found)'s.
@@ -550,6 +679,46 @@ mod tests {
         );
         assert_eq!(named_line(Some(" "), "site manager: x"), "site manager: x");
         assert_eq!(named_line(None, "site manager: x"), "site manager: x");
+    }
+
+    /// The ids seen of a machine have a limit: its oldest go, a recent one is still a
+    /// repeat, another machine's stay; those past their time go by age, counted off.
+    #[test]
+    fn the_ids_seen_have_a_limit_per_machine() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-seen");
+        let db = Store::open_redb(&dir.join("site.redb")).unwrap();
+        db.write(|w| {
+            w.create_table(SEEN)?;
+            w.create_table(SEEN_BY)?;
+            w.create_table(COUNTS)
+        })
+        .unwrap();
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let send = |fp: &str, id: u8, at: i64| {
+            db.write(|w| {
+                let new = seen_new(w, fp, &[id; 16], at)?;
+                seen_added(w, fp, u64::from(new), 8)?;
+                Ok(new)
+            })
+            .unwrap()
+        };
+        let count = |fp: &str| {
+            let key = format!("seen/{fp}");
+            db.read(|r| r.get(COUNTS, key.as_str())).unwrap()
+        };
+        assert!(send(&b, 0, 0));
+        assert!((0..20).all(|n| send(&a, n, i64::from(n))));
+        assert_eq!((count(&a), count(&b)), (Some(8), Some(1)));
+        assert_eq!(db.read(|r| r.len(SEEN)).unwrap(), 9);
+        assert_eq!(db.read(|r| r.len(SEEN_BY)).unwrap(), 9);
+        assert!(!send(&a, 19, 30) && !send(&a, 12, 30), "repeats");
+        assert!(!send(&b, 0, 30), "another machine's stay");
+        // By age: those of `a` left are 12 to 19.
+        db.write(|w| seen_prune(w, 15)).unwrap();
+        assert_eq!((count(&a), count(&b)), (Some(5), None));
+        assert!(!send(&a, 15, 30));
+        assert!(send(&a, 14, 30), "forgotten by age");
+        assert_eq!(count(&a), Some(6));
     }
 
     /// The link's settings live in the site's store: the

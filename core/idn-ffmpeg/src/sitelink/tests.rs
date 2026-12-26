@@ -157,7 +157,7 @@ fn a_source_is_received_from_where_the_catalogue_found_it() {
     assert_eq!(c["RR (slides)"].server, ds);
 }
 
-/// A remote end reaches the gateway through a hand-off (idn-node.md §N.14.2), both sides see the link,
+/// A remote end reaches the gateway through a hand-off (§N.14.2), both sides see the link,
 /// and a hand-off with another token is refused.
 #[test]
 fn a_remote_end_reaches_the_gateway_through_a_hand_off() {
@@ -303,6 +303,29 @@ fn a_missing_decoder_is_not_tried_for_every_packet() {
     assert!(!no.waits(&Codec::Hevc, again));
 }
 
+/// What waits for a source has a limit, in messages and in bytes: the oldest go, counted; of
+/// the tallies only the newest is kept, and it stays.
+#[test]
+fn what_waits_for_a_source_has_a_limit() {
+    let meta = |n: usize| Back::Meta(n.to_string());
+    let mut w = Waiting::default();
+    assert_eq!(w.push(Back::Tally(true, false)), 0);
+    assert_eq!(w.push(Back::Tally(false, true)), 0);
+    let dropped: u64 = (0..BACK_MOST + 9).map(|n| w.push(meta(n))).sum();
+    assert_eq!(dropped, 10);
+    let all = w.take();
+    assert_eq!(all.len(), BACK_MOST);
+    assert_eq!(all[0], Back::Tally(false, true));
+    assert_eq!(all[1], meta(10), "the oldest went");
+    assert_eq!(all.back(), Some(&meta(BACK_MOST + 8)));
+    assert!(w.take().is_empty());
+    // Big ones by their bytes; one alone is kept.
+    let big = || Back::Meta("x".repeat(BACK_BYTES / 2 + 1));
+    assert_eq!((w.push(big()), w.push(big()), w.push(big())), (0, 1, 1));
+    assert_eq!(w.take().len(), 1);
+    assert_eq!(w.push(Back::Meta("x".repeat(BACK_BYTES + 1))), 0);
+}
+
 /// A `refused` for a source sent across (the far end can't decode it) reaches the status
 /// and leaves the source sent; it is gone once the source is no longer asked for, or not
 /// said again.
@@ -335,20 +358,13 @@ fn a_refused_source_is_in_the_status() {
     })
     .unwrap();
     let output = Output::new(&p, OutputConfig::new("b")).unwrap();
-    s.offers.lock_ok().insert(
-        "A (b)".into(),
-        Offer {
-            output: Arc::new(output),
-            to: None,
-            direct: None,
-            direct_failed: Default::default(),
-            tally: (false, false),
-            subscribed: true,
-            unused_since: None,
-            retry_at: None,
-            receiving: Default::default(),
-        },
-    );
+    let output = FarOutput {
+        output,
+        _name: OfferedName::hold("A (b)"),
+    };
+    let mut offer = Offer::new(output, vec!["public".into()], None);
+    offer.subscribed = true;
+    s.offers.lock_ok().insert("A (b)".into(), offer);
     let asked = |s: &Session| {
         let offers = s.offers.lock_ok();
         let o = &offers["A (b)"];
@@ -580,4 +596,207 @@ fn a_far_video_nothing_decodes_is_said_once() {
     let got = far.unit(&ff, &unit(b"k", true), t + REFUSED_RETRY);
     assert_eq!(got.pictures.len(), 1);
     assert_eq!(got.said, [video::Said::Over]);
+}
+
+/// A session on a loopback connection, and the far end of it.
+fn session(settings: LinkSettings) -> (Arc<Session>, SiteConn) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap();
+    let near = std::net::TcpStream::connect(at).unwrap();
+    let (far, from) = l.accept().unwrap();
+    let conn = SiteConn::over_tcp(near, true, "FAR".into(), String::new(), at).unwrap();
+    let far = SiteConn::over_tcp(far, false, "NEAR".into(), String::new(), from).unwrap();
+    let s = Session::new(conn, Arc::new(settings), Arc::new(Ffmpeg::probe()));
+    (Arc::new(s), far)
+}
+
+/// Settings whose Discovery Server answers nothing: nothing is announced on the network.
+fn quiet() -> LinkSettings {
+    LinkSettings {
+        discovery_server: Some("127.0.0.1:1".into()),
+        ..LinkSettings::new(no_site())
+    }
+}
+
+/// A far side's endless catalogue is offered here up to the limit, those offered already
+/// first; names of any length and one name twice aren't taken; the hosts it no longer names
+/// leave no publisher.
+#[test]
+fn a_far_side_offers_only_so_many_sources() {
+    let source = |host: &str, n: usize| json!({"name": format!("{host} (cam {n})")});
+    let long = json!({"name": format!("BOX ({})", "x".repeat(300))});
+    let twice = [source("BOX", 1), long, source("box", 1)];
+    let (list, left) = super::offers::taken(&twice, |_| false, 64);
+    assert_eq!((list.len(), left), (1, 2));
+
+    let (s, _far) = session(LinkSettings {
+        sources_most: 4,
+        ..quiet()
+    });
+    s.offer((0..1000).map(|n| source("ENDLESS", n)).collect());
+    assert_eq!(s.offers.lock_ok().len(), 4);
+    assert_eq!(s.far.lock_ok().left_out, 996);
+    let mut had: Vec<String> = s.offers.lock_ok().keys().cloned().collect();
+    // In another order: the same ones stay.
+    s.offer((0..1000).rev().map(|n| source("ENDLESS", n)).collect());
+    let mut has: Vec<String> = s.offers.lock_ok().keys().cloned().collect();
+    had.sort();
+    has.sort();
+    assert_eq!(had, has);
+    // Another host each time: one publisher.
+    for n in 0..3 {
+        s.offer(vec![source(&format!("HOST{n}"), 1)]);
+    }
+    assert_eq!(s.publishers.lock_ok().len(), 1);
+}
+
+/// A name a source found here has is known, whatever its case; not one offered here for a
+/// far side.
+#[test]
+fn names_of_sources_here_are_known() {
+    let offered: HashSet<String> = ["FAR (cam)".to_owned()].into();
+    let here = super::offers::names_here(
+        [
+            found("Stage (Cam)", 5001, &["public"]),
+            found("Far (cam)", 5002, &["public"]),
+        ],
+        &offered,
+    );
+    assert_eq!(here, HashSet::from(["stage (cam)".to_owned()]));
+}
+
+/// A source that goes away while watched is unsubscribed and its streams end; its name is
+/// held until its old output is gone, and only then is the source, back again, offered anew
+/// and asked for anew.
+#[test]
+fn a_source_that_goes_away_while_watched_leaves_nothing_behind() {
+    let (s, far) = session(quiet());
+    let name = "GONEBOX (cam)";
+    let told = std::thread::spawn(move || {
+        let (_send, mut recv) = far.accept_bi().unwrap();
+        let m = recv.recv().unwrap().unwrap();
+        (serde_json::from_slice::<Value>(&m).unwrap(), far)
+    });
+    *s.ctl.lock_ok() = Some(s.conn.open_bi().unwrap().0);
+    let list = |addr: &str, group: &str| {
+        s.offer(vec![json!({"name": name, "groups": [group], "addr": addr})]);
+    };
+    list("192.0.2.1:5961", "public");
+    // Watched: a stream of it comes in.
+    let (stream, gone) = {
+        let mut offers = s.offers.lock_ok();
+        let o = offers.get_mut(name).unwrap();
+        o.subscribed = true;
+        (o.output.clone(), o.gone.clone())
+    };
+    s.offer(Vec::new());
+    let (m, _far) = told.join().unwrap();
+    assert_eq!(m, json!({"t": "unsubscribe", "source": name}));
+    assert!(gone.load(Ordering::Relaxed), "its streams end");
+    assert!(offered_names().contains(name), "its output is there still");
+    // Back before the old output is gone: waited for.
+    list("192.0.2.1:5961", "public");
+    assert!(s.offers.lock_ok().is_empty());
+    drop(stream);
+    s.take_offers(&mut s.far.lock_ok());
+    assert!(!s.offers.lock_ok()[name].subscribed);
+    // At another address: the same output, looked for there.
+    let was = Arc::downgrade(&s.offers.lock_ok()[name].output);
+    s.offers.lock_ok()[name].direct_failed.lock_ok().at = Some(Instant::now());
+    list("192.0.2.1:5962", "public");
+    {
+        let offers = s.offers.lock_ok();
+        let o = &offers[name];
+        assert!(was.ptr_eq(&Arc::downgrade(&o.output)));
+        assert_eq!(o.to, Some("192.0.2.1:5962".parse().unwrap()));
+        assert!(o.direct_failed.lock_ok().at.is_none());
+    }
+    // In other groups: made anew.
+    list("192.0.2.1:5962", "stage");
+    assert!(was.upgrade().is_none());
+    assert_eq!(s.offers.lock_ok()[name].groups, ["stage"]);
+}
+
+/// Two links may offer one name for a moment: it is held until the last output goes, and a
+/// little longer.
+#[test]
+fn an_offered_name_is_held_until_its_last_output_goes() {
+    let name = "HELDBOX (cam)";
+    let (a, b) = (OfferedName::hold(name), OfferedName::hold(name));
+    drop(a);
+    assert_eq!(offered_here().lock_ok()[name].outputs, 1);
+    drop(b);
+    assert!(offered_names().contains(name), "just gone");
+    let Some(long_ago) = Instant::now().checked_sub(NAME_KEPT) else {
+        return;
+    };
+    offered_here().lock_ok().get_mut(name).unwrap().left = long_ago;
+    assert!(!offered_names().contains(name));
+}
+
+/// A source asked for while it is still sent is sent anew.
+#[test]
+fn a_second_subscription_takes_the_firsts_place() {
+    let (s, _far) = session(quiet());
+    let name = "TWICEBOX (cam)";
+    s.catalogue.lock_ok().insert(
+        name.into(),
+        Listed {
+            groups: vec!["public".into()],
+            at: None,
+            server: quiet().discovery_server,
+        },
+    );
+    s.subscribe(name);
+    let first = s.subs.lock_ok()[name].stop.clone();
+    s.subscribe(name);
+    assert!(first.load(Ordering::Relaxed));
+    assert!(!Arc::ptr_eq(&s.subs.lock_ok()[name].stop, &first));
+    s.stop.store(true, Ordering::Relaxed);
+}
+
+/// A direct feed is tried again after a while, also beside the link's copy, but not for a
+/// source the link carries as it is; and another source at its address isn't taken for it.
+#[test]
+fn a_direct_feed_is_tried_again() {
+    let t = Instant::now();
+    let mut f = direct::Failed::default();
+    assert!(f.over(false, t) && f.over(true, t));
+    f.at = Some(t);
+    let later = t + Duration::from_secs(301);
+    assert!(!f.over(true, t + Duration::from_secs(299)));
+    assert!(f.over(true, later));
+    f.coded = true;
+    assert!(!f.over(true, later) && f.over(false, later));
+
+    let xml = r#"<ndi_identify name="A (cam 2)"/>"#;
+    assert_eq!(
+        direct::is_another(xml, "A (cam)").as_deref(),
+        Some("A (cam 2)")
+    );
+    assert_eq!(direct::is_another(xml, "a (cam 2)"), None);
+    assert_eq!(direct::is_another("<ndi_version/>", "A (cam)"), None);
+}
+
+/// A campus Discovery Server whose port is held at the start is in the status, and runs
+/// once the port is free.
+#[test]
+fn a_campus_server_waits_for_its_port() {
+    let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    // (Nothing is at `via`: the link itself stays away.)
+    let via: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let s = LinkSettings {
+        campus_server: Some(port),
+        ..LinkSettings::new(no_site())
+    };
+    let r = RemoteLink::connect_via(via, "t".into(), s, Arc::new(Ffmpeg::probe()));
+    assert!(r.status().note.contains("campus Discovery Server"));
+    drop(held);
+    let until = Instant::now() + Duration::from_secs(20);
+    while r.status().note.contains("campus Discovery Server") {
+        assert!(Instant::now() < until, "{:?}", r.status());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
 }

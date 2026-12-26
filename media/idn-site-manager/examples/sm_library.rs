@@ -54,7 +54,8 @@ fn run(folder: &std::path::Path, library: &std::path::Path) -> io::Result<()> {
             break;
         }
     }
+    // (Its long requests end first, so the site's end doesn't wait for them.)
+    served.stop();
     site.stop();
-    drop(served);
-    Ok(())
+    served.close()
 }

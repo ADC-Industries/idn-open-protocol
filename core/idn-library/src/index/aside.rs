@@ -30,6 +30,46 @@ pub(super) fn file_alone(e: &Entry, id: &str) -> Entry {
     }
 }
 
+/// A file in a trash's folder that nothing lists ([`Index::take_in_trash_left`]).
+struct LeftFile {
+    id: String,
+    name: String,
+    recording: bool,
+    /// Its size and time (a recording's folder's), when they can be read.
+    at: Option<(u64, u64)>,
+}
+
+impl LeftFile {
+    /// The one in `dir`, the trash's folder of the id `id`, when that was last changed
+    /// `settled` seconds before `now` or earlier. `None`: nothing whole in it (a copy cut part
+    /// way, its original still at its place).
+    fn of(dir: &Path, id: String, settled: u64, now: u64) -> Option<LeftFile> {
+        // (Not a link's folder.)
+        let m = std::fs::symlink_metadata(dir).ok()?;
+        if !m.is_dir() || mtime_of(&m).saturating_add(settled) > now {
+            return None;
+        }
+        let (name, file) = std::fs::read_dir(dir).ok()?.flatten().find_map(|f| {
+            let name = f.file_name().into_string().ok()?;
+            crate::filekinds::shown_name(&name).then(|| (name, f.path()))
+        })?;
+        let recording = crate::recording::is_recording(&file);
+        let at = if recording {
+            crate::recording::stat(&file).ok()
+        } else {
+            std::fs::metadata(&file)
+                .ok()
+                .map(|m| (m.len(), mtime_of(&m)))
+        };
+        Some(LeftFile {
+            id,
+            name,
+            recording,
+            at,
+        })
+    }
+}
+
 impl Index {
     fn aside_note(&self) -> PathBuf {
         self.dir.join(META_DIR).join(NOTE_FILE)
@@ -116,17 +156,18 @@ impl Index {
         for t in self.aside_noted().iter().filter_map(Trashed::from_json) {
             let e = &t.entry;
             let name = e.path.rsplit('/').next().unwrap_or(&e.path);
-            let moved = self
-                .trashed_at(&e.path, &e.id)
-                .join(name)
-                .symlink_metadata()
-                .is_ok();
-            // (At its place still: cut while it was copied to another disk.)
-            let still = self
-                .full(&e.path)
-                .and_then(|p| std::fs::metadata(p).ok())
-                .is_some_and(|m| m.is_dir() || (m.len(), mtime_of(&m)) == (e.size, e.mtime));
-            if !moved || still || self.trash.contains_key(&e.id) {
+            let in_trash = self.trashed_at(&e.path, &e.id).join(name);
+            let (at, was) = (self.full(&e.path), (e.size, e.mtime));
+            let went = self.on_disk(&e.path, move |_| {
+                // (At its place still: cut while it was copied to another disk.)
+                let still = at
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .is_some_and(|m| m.is_dir() || (m.len(), mtime_of(&m)) == was);
+                in_trash.symlink_metadata().is_ok() && !still
+            });
+            // (One of an indexed folder out of reach: found in the trash's folder at a later
+            // open, [`take_in_trash_left`](Self::take_in_trash_left).)
+            if went != Some(true) || self.trash.contains_key(&e.id) {
                 continue;
             }
             // (Deleted as an item: no longer one. One whose file alone was put aside is
@@ -144,5 +185,123 @@ impl Index {
             ));
         }
         n > 0
+    }
+
+    /// The files in the trash's folders (the library's, and each share's whose index is kept
+    /// on it) that neither the trash nor the versions list, listed in the trash: a stop, or an
+    /// index that couldn't be written, between a file's move there and that write. (They
+    /// stayed for ever, seen by no one.) As the item it was, when the index still has it and
+    /// its file is gone; else as a file not known. Whether there were any. Before the folder is
+    /// looked at. A share out of reach, or that doesn't answer, is left for the next open. (One
+    /// that hung was asked whether it is mounted, and the library never opened.)
+    pub(crate) fn take_in_trash_left(&mut self) -> bool {
+        /// One moved into a share's trash since may be another server's, not written yet.
+        const SETTLED: u64 = 600;
+        let now = idn_common::epoch::secs();
+        let mut trashes = vec![(String::new(), self.dir.join(META_DIR).join(TRASH_DIR), 0)];
+        for n in self.shared_roots() {
+            if let Some(r) = self.roots.get(&n) {
+                let dir = r.path.join(META_DIR).join(TRASH_DIR);
+                trashes.push((format!("@{n}/"), dir, SETTLED));
+            }
+        }
+        let mut n = 0;
+        for (prefix, trash, settled) in trashes {
+            let names = self.on_disk(&prefix, {
+                let trash = trash.clone();
+                move |steps: &reach::Steps| {
+                    std::fs::read_dir(trash)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .take_while(|_| steps.one())
+                        .filter_map(|d| d.file_name().into_string().ok())
+                        .collect::<Vec<_>>()
+                }
+            });
+            let unlisted: Vec<String> = names
+                .into_iter()
+                .flatten()
+                .filter(|id| {
+                    is_id(id)
+                        && !self.trash.contains_key(id)
+                        && !self.replaced.contains_key(id)
+                        && !self.aliases.contains_key(id)
+                })
+                .collect();
+            if unlisted.is_empty() {
+                continue;
+            }
+            let left = self.on_disk(&prefix, move |steps: &reach::Steps| {
+                unlisted
+                    .into_iter()
+                    .take_while(|_| steps.one())
+                    .filter_map(|id| LeftFile::of(&trash.join(&id), id, settled, now))
+                    .collect::<Vec<_>>()
+            });
+            for f in left.into_iter().flatten() {
+                if self.list_left(&prefix, f, now) {
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            idn_open_protocol::log::log(&format!(
+                "library: {n} files left in the trash by a stop listed there"
+            ));
+        }
+        n > 0
+    }
+
+    /// The file `f` in a trash's folder listed in the trash
+    /// ([`take_in_trash_left`](Self::take_in_trash_left)); `prefix`: its share's. Whether it
+    /// was: not an item's still at its place, or whose place can't be looked at now.
+    fn list_left(&mut self, prefix: &str, f: LeftFile, now: u64) -> bool {
+        let id = f.id.as_str();
+        let was = self.items.get(id).cloned();
+        let aside = self.gone.iter().find(|(g, ..)| g.id == id);
+        let entry = match was.or_else(|| aside.map(|(g, ..)| g.clone())) {
+            Some(e) => {
+                if e.archived.is_some() || !e.path.ends_with(&f.name) {
+                    return false;
+                }
+                let at = self.full(&e.path);
+                let there = self.on_disk(&e.path, move |_| at.is_some_and(|p| p.exists()));
+                if there != Some(false) {
+                    return false;
+                }
+                e
+            }
+            None => {
+                let Some((size, mtime)) = f.at else {
+                    return false;
+                };
+                // (A recording goes back where recordings are.)
+                let folder = if f.recording && prefix.is_empty() {
+                    format!("{}/", crate::recording::FOLDER)
+                } else {
+                    prefix.to_owned()
+                };
+                let path = format!("{folder}{}", f.name);
+                let mut e = Entry::new(id.to_owned(), path, size, mtime);
+                if f.recording {
+                    e.kind = crate::recording::KIND.to_owned();
+                }
+                e
+            }
+        };
+        self.take(id);
+        self.gone.retain(|(g, ..)| g.id != id);
+        self.trash.insert(
+            id.to_owned(),
+            Trashed {
+                entry,
+                at: now,
+                by: "?".to_owned(),
+                merged: None,
+            },
+        );
+        self.note("removed", id);
+        true
     }
 }

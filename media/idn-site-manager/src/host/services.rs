@@ -52,15 +52,7 @@ fn without_link(
     users
         .audit_store()
         .set_sink(Arc::new(crate::link::server::TableAudit(store.clone())));
-    let u = users.clone();
-    parts.updates.set_audit(Arc::new(
-        move |by: &str, fp: &str, action: &str, mut detail: serde_json::Value| {
-            if !fp.is_empty() {
-                detail["machine"] = fp.into();
-            }
-            u.audit(by, "", action, &detail, None);
-        },
-    ));
+    parts.updates.set_audit(crate::updates::audit_of(users));
     parts.journal.clear_broker();
 }
 
@@ -196,7 +188,8 @@ pub(super) fn voice_recordings(cfg: &Config) -> io::Result<crate::link::server::
 
 /// IDN Voice: one per Site Manager (§SM.12), its users the site's, at `/voice` on the
 /// link's HTTP port too when that runs; where it is told to both APIs. Its recordings
-/// kept as `recordings` says.
+/// kept as `recordings` says. One that can't start is tried again; `None`: none asked for.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start_voice(
     cfg: &Config,
     recordings: &crate::link::server::VoiceRecordings,
@@ -204,8 +197,9 @@ pub(super) fn start_voice(
     users: &Arc<crate::users::Users>,
     backend: &idn_store::Backend,
     (link, api): (Option<&LinkRunning>, Option<&Arc<crate::SiteManagerPanel>>),
-    say: &(dyn Fn(String) + Send + Sync),
-) -> Option<crate::voice::Running> {
+    journal: &crate::journal::Journal,
+    say: &Arc<dyn Fn(String) + Send + Sync>,
+) -> Option<crate::voice::Kept> {
     let (caller, audit): (Option<crate::voice::Caller>, crate::voice::Audit) =
         match (link, &cfg.link) {
             (Some(l), Some(lc)) => {
@@ -221,7 +215,7 @@ pub(super) fn start_voice(
                 (None, a)
             }
         };
-    let v = crate::voice::start(crate::voice::Parts {
+    let parts = crate::voice::Parts {
         dir: cfg.dir.clone(),
         users: users.clone(),
         authority: a.clone(),
@@ -237,7 +231,7 @@ pub(super) fn start_voice(
         audit,
         trust: Arc::new(idn_web::TrustedProxies::from_env()),
         api_port: api.map(|p| p.port),
-        https: None,
+        https: cfg.voice_https,
         door: link.and_then(|l| l.sm.door()),
         door_site: link.and_then(|l| l.sm.door_site_name()),
         door_addrs: link.map(|l| crate::link::http::voice::door_addrs(&l.sm)),
@@ -246,27 +240,43 @@ pub(super) fn start_voice(
         recordings: recordings.store.clone(),
         transcripts: recordings.transcripts.clone(),
         options: cfg.voice_options(),
+        journal: Some(journal.clone()),
         public_urls: link.map(|l| {
             let w = l.sm.downgrade();
             Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())
                 as crate::voice::PublicUrls
         }),
+    };
+    // (Held weakly: a Voice waiting for its next try keeps neither running.)
+    let sm = link.map(|l| l.sm.downgrade());
+    let state = api.map(|p| Arc::downgrade(&p.state));
+    let (say, mut said) = (say.clone(), None);
+    let told: crate::voice::Told = Box::new(move |now| {
+        let error = match now {
+            Ok(v) => v.error(),
+            Err(off) => Some(off.error.clone()),
+        };
+        if error != said {
+            if let Some(e) = &error {
+                say(format!("IDN Voice: {e}"));
+            }
+            said = error;
+        }
+        if let Some(port) = now.ok().and_then(crate::voice::Running::port) {
+            say(format!(
+                "IDN Voice on https://{}:{port}/voice/",
+                idn_open_protocol::discovery::hostname().to_lowercase()
+            ));
+        }
+        // Where it is, for phones asking either API (`/api/v1/voice`, `/api/voice`).
+        if let Some(s) = state.as_ref().and_then(std::sync::Weak::upgrade) {
+            *s.voice.lock_ok() = now.ok().and_then(crate::voice::Running::found);
+        }
+        if let Some(sm) = sm.as_ref().and_then(|w| w.upgrade()) {
+            sm.voice_is(now);
+        }
     });
-    if let Some(port) = v.as_ref().and_then(|v| v.port) {
-        say(format!(
-            "IDN Voice on https://{}:{port}/voice/",
-            idn_open_protocol::discovery::hostname().to_lowercase()
-        ));
-    }
-    // Where it is, for phones asking either API (`/api/v1/voice`, `/api/voice`).
-    let found = v.as_ref().and_then(crate::voice::Running::found);
-    if let Some(p) = api {
-        *p.state.voice.lock_ok() = found.clone();
-    }
-    if let Some(l) = link {
-        l.sm.set_voice_found(found);
-    }
-    v
+    crate::voice::Kept::start(parts, told)
 }
 
 /// The link component's HTTP port served, Voice's routes at `/voice` there; the error
@@ -275,7 +285,7 @@ pub(super) fn serve_link_part(
     l: &mut LinkRunning,
     lc: &LinkComponent,
     api: Option<&Arc<crate::SiteManagerPanel>>,
-    voice: Option<&crate::voice::Running>,
+    voice: Option<&crate::voice::Kept>,
     say: &(dyn Fn(String) + Send + Sync),
 ) -> Result<(), String> {
     // The broker's TCP port asked for (`IDN_MQTT`, a container's): the API keeps it,
@@ -283,11 +293,11 @@ pub(super) fn serve_link_part(
     if let (Some(at), Some(m)) = (
         lc.server.listen.mqtt,
         api.and_then(|p| p.state.mqtt.as_ref()),
-    ) && let Err(e) = m.set(true, &at.to_string())
+    ) && let Err(e) = m.turn_on(at)
     {
         say(format!("site MQTT: {e}"));
     }
-    match serve_link(l, lc, voice.and_then(|v| v.router())) {
+    match serve_link(l, lc, voice.map(crate::voice::Kept::router)) {
         Ok(at) => {
             say(format!(
                 "IDN Site Manager link: HTTP {at}, QUIC {}, site CA {}",
@@ -321,6 +331,13 @@ pub(super) fn start_link(
     parts: &crate::SiteParts,
     discovery: std::net::SocketAddr,
 ) -> io::Result<LinkRunning> {
+    // (Every request with an empty bearer token was the application's, an administrator.)
+    if l.api_key.trim().is_empty() {
+        return Err(crate::Code::BadRequest.io_as(
+            io::ErrorKind::InvalidInput,
+            "link.api_key: the application's API key is needed",
+        ));
+    }
     // (At most `DEFAULT_WORKERS_MOST` workers: it waits on the network, never computes.)
     let rt = idn_common::runtime::build("idn-site-link", None)?;
     let mut c = l.server.clone();
@@ -330,8 +347,6 @@ pub(super) fn start_link(
     if api {
         c.listen.mqtt = None;
     }
-    // (A sidecar runs on its own, never inside: `idn-site-manager` with `IDN_SIDECAR`.)
-    c.endpoint = None;
     let given = crate::link::server::HostParts {
         authority: Some(a.clone()),
         store: Some((store.clone(), backend.clone())),
@@ -369,7 +384,7 @@ pub(super) fn serve_link(
                 trust: idn_web::TrustedProxies::from_env(),
             },
         );
-        let listener = tokio::net::TcpListener::bind(lc.http).await?;
+        let listener = crate::ports::tcp_soon(lc.http).await?;
         let at = listener.local_addr()?;
         let (go, served) = crate::link::http::serve(listener, router);
         tokio::spawn(async move {

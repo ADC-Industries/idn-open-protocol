@@ -81,7 +81,7 @@ impl Sender {
 
     /// Whether everything that takes this output's pictures now takes them on the GPU:
     /// this process's inputs given a GPU, and nothing else (no session with a receiver,
-    /// no multicast, no other tap). A picture then needn't come to
+    /// no receiver on multicast, no other tap). A picture then needn't come to
     /// this memory at all.
     #[cfg(feature = "gpu")]
     pub fn gpu_only(&self) -> bool {
@@ -92,7 +92,7 @@ impl Sender {
     #[cfg(feature = "gpu")]
     pub fn gpu_only_why(&self) -> Result<(), &'static str> {
         // (A shared encoder only feeds sessions, counted below.)
-        if self.multicast.is_some() {
+        if self.multicast_taken() {
             return Err("multicast");
         }
         if !self.clients.lock_ok().is_empty() {

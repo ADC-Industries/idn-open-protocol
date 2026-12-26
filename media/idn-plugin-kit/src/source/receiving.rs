@@ -27,7 +27,21 @@ pub(super) fn receive(cfg: SourceSettings, shared: Arc<Shared>, mut sink: Box<dy
         &cfg.net,
         &full_name,
         idn_open_protocol::trust::DeviceRole::Input,
-    );
+    )
+    .unwrap_or_else(|e| {
+        // A source sends no pictures or sound: it receives without waiting (whether its
+        // sender gives an unencrypted receiver anything is the sender's to say), with the
+        // passphrase if that much can be used.
+        if let crate::NoNet::Wrong(why) = &e {
+            warn(&format!("source {:?}: {why}; not used", cfg.source));
+        }
+        let p = cfg.net.passphrase.as_deref();
+        crate::NetConfig {
+            secure: p.and_then(|p| idn_open_protocol::secure::SecureConfig::new(p).ok()),
+            link: None,
+            server: cfg.net.server.clone(),
+        }
+    });
     shared.step(2);
     let gpu = sink.gpu();
     let mut shq = ShqDecode::new(&cfg);
@@ -83,10 +97,8 @@ pub(super) fn receive(cfg: SourceSettings, shared: Arc<Shared>, mut sink: Box<dy
     drop(input);
 }
 
-/// The source's input. Tried again while it can't open (only its local ports can fail,
-/// which can pass: the source stayed empty until its settings changed before), 1 s after
-/// the first try and twice as long each time, up to `IDN_INPUT_OPEN_RETRY_S` (default
-/// 30 s; the switch read at the first failure). `coefficients`: SpeedHQ read only as far
+/// The source's input. Tried again while it can't open (the source stayed empty until its
+/// settings changed before): [`idn_open_protocol::input::Reopen`]. `coefficients`: SpeedHQ read only as far
 /// as its coefficients, for the GPU's inverse DCT. `gpu`: the host's device, for a host
 /// that draws from GPU textures. `None`: the source was stopped first.
 fn open_input(
@@ -96,58 +108,37 @@ fn open_input(
     coefficients: bool,
     shared: &Shared,
 ) -> Option<Input> {
-    let open = || {
-        Input::open(InputConfig {
-            receiver_name: cfg.receiver_name.clone(),
-            low_bandwidth: cfg.low,
-            discovery_server: net.server.clone(),
-            secure: net.secure.clone(),
-            link: net.link.clone(),
-            reconnect: true,
-            // Compressed pictures (NDI|HX, or codec/1 from IDN senders that offer it) are
-            // decoded for the host; without a decoder they would never reach it.
-            codec: Some(idn_open_protocol::codec::CodecInput::new(
-                crate::ffmpeg_decoding(cfg.decoder),
-                cfg.codec_use,
-            )),
-            parallel_decode: cfg.parallel_decode,
-            // A host drawing from GPU textures: SpeedHQ decoded to samples (uploaded),
-            // not coefficients read back.
-            coefficients: coefficients && gpu.is_none(),
-            // Its GPU: a source on this machine's pictures there (§E.27).
-            gpu: gpu.cloned(),
-            // What it is, in its health reports: the source lists the host as a program
-            // among who listens (idn-routing.md §A.16).
-            kind: Some(idn_open_protocol::node::routing::ReceiverKind::Program),
-            ..InputConfig::new(&cfg.source)
-        })
+    let make = || InputConfig {
+        receiver_name: cfg.receiver_name.clone(),
+        low_bandwidth: cfg.low,
+        discovery_server: net.server.clone(),
+        secure: net.secure.clone(),
+        link: net.link.clone(),
+        reconnect: true,
+        // Compressed pictures (NDI|HX, or codec/1 from IDN senders that offer it) are
+        // decoded for the host; without a decoder they would never reach it.
+        codec: Some(idn_open_protocol::codec::CodecInput::new(
+            crate::ffmpeg_decoding(cfg.decoder),
+            cfg.codec_use,
+        )),
+        parallel_decode: cfg.parallel_decode,
+        // A host drawing from GPU textures: SpeedHQ decoded to samples (uploaded),
+        // not coefficients read back.
+        coefficients: coefficients && gpu.is_none(),
+        // Its GPU: a source on this machine's pictures there (§E.27).
+        gpu: gpu.cloned(),
+        // What it is, in its health reports: the source lists the host as a program
+        // among who listens (idn-routing.md §A.16).
+        kind: Some(idn_open_protocol::node::routing::ReceiverKind::Program),
+        ..InputConfig::new(&cfg.source)
     };
-    let mut wait: Option<idn_common::backoff::Backoff> = None;
-    let mut said = false;
-    loop {
-        match open() {
-            Ok(i) => return Some(i),
-            Err(e) => {
-                if !said {
-                    warn(&format!("source {:?}: {e} (trying again)", cfg.source));
-                    said = true;
-                }
-                let backoff = wait.get_or_insert_with(|| {
-                    idn_common::backoff::Backoff::new(
-                        Duration::from_secs(1),
-                        crate::input_retry_max(),
-                    )
-                });
-                let until = Instant::now() + backoff.next();
-                while Instant::now() < until {
-                    if shared.stop.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
+    let stopped = || shared.stop.load(Ordering::Relaxed);
+    let (input, _) = idn_open_protocol::input::open_kept(make, stopped, |e, say| {
+        if say {
+            warn(&format!("source {:?}: {e} (trying again)", cfg.source));
         }
-    }
+    })?;
+    Some(input)
 }
 
 /// What the receiving thread works with: its settings, the source's shared state, whether

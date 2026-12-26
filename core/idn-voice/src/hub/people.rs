@@ -18,7 +18,7 @@ const MAX_PEOPLE: usize = 10_000;
 /// Why a person's sessions end.
 const REPLACED: &str = "your sign-in was replaced";
 const WITHDRAWN: &str = "your sign-in was withdrawn";
-const EXPIRED: &str = "your sign-in expired";
+pub(super) const EXPIRED: &str = "your sign-in expired";
 
 /// What finds a person's record from its credential: never the program's own id.
 fn new_cred_id() -> String {
@@ -194,7 +194,7 @@ impl Hub {
         ttl_s: Option<u64>,
         keep: bool,
         by: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Refusal> {
         let mut a = given;
         let set = self.settings();
         a.check_as("person", set.max_channels)?;
@@ -202,16 +202,18 @@ impl Hub {
         a.tidy(now);
         let ttl = ttl_s.unwrap_or(set.person_ttl_s as u64);
         if !(60..=set.person_ttl_max_s as u64).contains(&ttl) {
-            return Err(format!("ttl_s: 60 to {}", set.person_ttl_max_s));
+            return Err(format!("ttl_s: 60 to {}", set.person_ttl_max_s).into());
         }
         let switches = a.take_switches();
         let expires_ms = now + ttl as i64 * 1000;
         let (p, credential, before) = {
             let _records = self.records.lock_ok();
-            let mut people = self.people.lock_ok();
-            let before = people.get(&a.id).cloned();
-            if before.is_none() && people.len() >= MAX_PEOPLE {
-                return Err(format!("{MAX_PEOPLE} people at most"));
+            let (before, kept_now) = {
+                let people = self.people.lock_ok();
+                (people.get(&a.id).cloned(), people.len())
+            };
+            if before.is_none() && kept_now >= MAX_PEOPLE {
+                return Err(format!("{MAX_PEOPLE} people at most").into());
             }
             let kept = before.as_ref().filter(|_| keep);
             let (cred_id, secret, credential) = match kept {
@@ -231,8 +233,9 @@ impl Hub {
                 secret_sha256: secret,
                 expires_ms,
             };
-            self.store.put_person(&p).map_err(|e| e.to_string())?;
-            people.insert(p.assigned.id.clone(), p.clone());
+            self.store.put_person(&p).map_err(unkept)?;
+            let id = p.assigned.id.clone();
+            self.people.lock_ok().insert(id, p.clone());
             (p, credential, before)
         };
         let id = p.assigned.id.clone();
@@ -259,7 +262,8 @@ impl Hub {
                 "credential": if credential.is_some() { "new" } else { "kept" },
             }),
         );
-        switched.map_err(|e| format!("the person is kept, their switches aren't: {e}"))?;
+        switched
+            .map_err(|e| e.said(|e| format!("the person is kept, their switches aren't: {e}")))?;
         Ok(json!({
             "person": {"id": id, "name": p.assigned.name, "key": format!("person:{id}")},
             "credential": credential,
@@ -292,16 +296,24 @@ impl Hub {
         (found, gated, unknown)
     }
 
-    /// Person `id` forgotten: its credential stops working, its sessions end. Audited.
-    pub fn person_remove(&self, id: &str, by: &str) -> Result<(), String> {
+    /// Person `id` forgotten: its credential stops working, its sessions end. Audited. `Err`
+    /// of [`Code::Internal`]: the store didn't take it, and the person is signed in as before
+    /// (audited too: `voice.person.remove_failed`).
+    pub fn person_remove(&self, id: &str, by: &str) -> Result<(), Refusal> {
         {
             let _records = self.records.lock_ok();
-            let mut people = self.people.lock_ok();
-            if !people.contains_key(id) {
-                return Err(format!("no person {id}"));
+            if !self.people.lock_ok().contains_key(id) {
+                return Err(Code::NotFound.why(format!("no person {id}")));
             }
-            self.store.remove_person(id).map_err(|e| e.to_string())?;
-            people.remove(id);
+            if let Err(e) = self.store.remove_person(id) {
+                self.host.audit(
+                    by,
+                    "voice.person.remove_failed",
+                    json!({"person": id, "error": e.to_string()}),
+                );
+                return Err(unkept(e));
+            }
+            self.people.lock_ok().remove(id);
         }
         self.person_end(id, None, WITHDRAWN);
         self.host
@@ -329,8 +341,10 @@ impl Hub {
 
     /// People whose credential's time has passed: forgotten, their sessions ended,
     /// audited `voice.person.expired`. From the clean-up. The store is written with `people`
-    /// let go: signing in never waits for it.
-    pub(super) fn people_expire(&self) {
+    /// let go: signing in never waits for it. The sessions end whether the store takes it or
+    /// not; not `write`: they alone. `Some`: why the store didn't take it.
+    pub(super) fn people_expire(&self, mut write: bool) -> Option<std::io::Error> {
+        let mut failed = None;
         let now = now_ms();
         let due: Vec<String> = {
             let people = self.people.lock_ok();
@@ -345,23 +359,25 @@ impl Hub {
                 let Some(p) = still.filter(|p| p.expires_ms <= now) else {
                     continue;
                 };
+                self.person_end(&id, None, EXPIRED);
+                if !write {
+                    continue;
+                }
                 if let Err(e) = self.store.remove_person(&id) {
-                    crate::log_as(
-                        self.log_name.as_deref(),
-                        &format!("voice: person {id} past its time not removed: {e}"),
-                    );
+                    failed = Some(e);
+                    write = false;
                     continue;
                 }
                 self.people.lock_ok().remove(&id);
                 p
             };
-            self.person_end(&id, None, EXPIRED);
             self.host.audit(
                 "voice",
                 "voice.person.expired",
                 json!({"person": id, "name": p.assigned.name, "expires_ms": p.expires_ms}),
             );
         }
+        failed
     }
 
     /// A person's session just connected: its assignment's channels joined.
@@ -388,7 +404,7 @@ impl Hub {
         if self.follows(&who, |st| Self::person_sessions(st, id)) {
             return;
         }
-        let settings = self.store.user_settings(who.key());
+        let settings = self.settings_followed(who.key());
         let dispatch = self.dispatch(&who);
         let mut st = self.st.lock_ok();
         for sid in Self::person_sessions(&st, id) {
@@ -396,7 +412,7 @@ impl Hub {
             if st.sessions[&sid].who.person.as_ref() != who.person.as_ref() {
                 continue;
             }
-            self.follow_locked(&mut st, sid, &who, &settings, dispatch);
+            self.follow_locked(&mut st, sid, &who, settings.as_ref(), dispatch);
         }
         Self::presence_changed(&mut st);
     }
@@ -511,6 +527,34 @@ mod tests {
         assert!(h.people_list().is_empty());
     }
 
+    /// A driver moved to another handset is on the one or the other, here and in the store,
+    /// when the store fails halfway. (They were on neither after a restart.)
+    #[test]
+    fn a_driver_moves_whole_or_not_at_all() {
+        let d = idn_common::testing::TempDir::new("voice-driver-moves");
+        let h = hub(&d);
+        let a = h.handset_add("Truck 1").unwrap();
+        let b = h.handset_add("Truck 2").unwrap();
+        let on = |list: Vec<crate::model::Handset>| -> Vec<String> {
+            list.into_iter()
+                .filter(|h| h.driver.is_some())
+                .map(|h| h.id)
+                .collect()
+        };
+        let known = || on(h.hs.lock_ok().values().cloned().collect());
+        let kept = || on(h.store.handsets().unwrap());
+        h.assign_driver(&a.id, Some(given("D1")), "test").unwrap();
+        // The second of the two records fails, then the first.
+        for nth in [2, 1] {
+            h.store.fail_record(nth);
+            let e = h.assign_driver(&b.id, Some(given("D1")), "test");
+            assert_eq!(e.unwrap_err().code, idn_common::code::Code::Internal);
+            assert_eq!((known(), kept()), (vec![a.id.clone()], vec![a.id.clone()]));
+        }
+        h.assign_driver(&b.id, Some(given("D1")), "test").unwrap();
+        assert_eq!((known(), kept()), (vec![b.id.clone()], vec![b.id.clone()]));
+    }
+
     /// An assignment refused changes no switch, whichever of the two it was for.
     #[test]
     fn a_refused_assignment_changes_no_switch() {
@@ -527,7 +571,7 @@ mod tests {
             h.people.lock_ok().insert(format!("n{i}"), one.clone());
         }
         let e = h.person_put(who("K2"), false, None, false, "test");
-        assert!(e.unwrap_err().contains("people at most"));
+        assert!(e.unwrap_err().text.contains("people at most"));
         assert!(h.assign_driver("nowhere", Some(who("D1")), "test").is_err());
         let own = |key: &str| h.store.try_user_settings(key).unwrap().switches;
         assert_eq!(own("person:K2").voice, None);
@@ -540,7 +584,7 @@ mod tests {
         let mut p = who("K1");
         p.name = "Kim B".into();
         let e = h.person_put(p, false, None, true, "test").unwrap_err();
-        assert!(e.starts_with("the person is kept"), "{e}");
+        assert!(e.text.starts_with("the person is kept"), "{e}");
         assert_eq!(h.people.lock_ok()["K1"].assigned.name, "Kim B");
     }
 
@@ -568,5 +612,53 @@ mod tests {
         }];
         assert_eq!(super::listed(&who, &allow), None);
         assert!(!super::is_dispatch(&who, &h.settings()));
+    }
+
+    /// An assignment made between a sign-in and its session counts: the session is the new
+    /// driver's, or has the person's new channels, from its start.
+    #[test]
+    fn an_assignment_made_during_sign_in_counts() {
+        let d = idn_common::testing::TempDir::new("voice-people-meanwhile");
+        let h = hub(&d);
+        let crew = serde_json::from_value(serde_json::json!({
+            "id": 0, "name": "Crew", "kind": "walkie", "access": "auth", "allow": [],
+        }))
+        .unwrap();
+        let crew = h.put_channel(crew).unwrap().id;
+        let in_crew = |id: &str| {
+            let mut a = given(id);
+            a.channels = vec![crate::model::ChannelGrant {
+                name: "Crew".into(),
+                talk: true,
+            }];
+            a
+        };
+        let begin = |who| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (sid, _) = h.begin(who, crate::hub::out::OutTx::plain(tx)).unwrap();
+            let joined = h.st.lock_ok().sessions[&sid].channels.contains_key(&crew);
+            (h.who(sid).unwrap(), joined, rx)
+        };
+        h.handset_add("Truck 1").unwrap();
+        let (truck, _) = h.handset_issue("Truck 1").unwrap();
+        let signed_in = h.handset_who(&truck);
+        h.assign_driver("Truck 1", Some(in_crew("D1")), "test")
+            .unwrap();
+        let (who, joined, _rx) = begin(signed_in);
+        assert_eq!(who.key(), "driver:D1");
+        assert!(joined, "its driver's channel");
+
+        let r = h
+            .person_put(given("K1"), false, None, false, "test")
+            .unwrap();
+        let p = h
+            .person_by_credential(r["credential"].as_str().unwrap())
+            .unwrap();
+        let signed_in = h.person_who(&p);
+        h.person_put(in_crew("K1"), true, None, true, "test")
+            .unwrap();
+        let (who, joined, _rx) = begin(signed_in);
+        assert!(who.host_dispatch);
+        assert!(joined, "the assignment's channel");
     }
 }

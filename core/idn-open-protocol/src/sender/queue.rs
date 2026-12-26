@@ -105,13 +105,110 @@ impl Dropped {
     }
 }
 
+/// How long `f`'s sound plays (at least 100 µs where it has any); zero without sound.
+pub(super) fn sound_len(f: &MediaFrame) -> Duration {
+    let samples = match &f.hx_audio {
+        Some((_, samples, _)) => u64::from(*samples),
+        None => f.audio.first().map_or(0, |c| c.len() as u64),
+    };
+    if f.audio.is_empty() && f.hx_audio.is_none() {
+        return Duration::ZERO;
+    }
+    Duration::from_micros(samples * 1_000_000 / u64::from(f.sample_rate.max(1)))
+        .max(Duration::from_micros(100))
+}
+
+impl QuicQueue {
+    /// Pictures waiting for the driver, at most: more only make them late (the driver
+    /// skips those it sees too late).
+    pub(super) const PICTURES: usize = 8;
+    /// Sound waiting for the driver, at most: a driver held up for less loses none. Sound
+    /// older than this is too late for a live receiver.
+    pub(super) const SOUND: Duration = Duration::from_millis(500);
+
+    /// The queue, and the end the driver takes frames from ([`QuicWaiting::taken`] for
+    /// each).
+    pub(super) fn new() -> (QuicQueue, std::sync::mpsc::Receiver<QuicFrame>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiting = Arc::default();
+        (QuicQueue { tx, waiting }, rx)
+    }
+
+    /// Queues `f`, without its picture or its sound where there is no room for it. Gives
+    /// whether the picture and the sound were taken (true too where it has none).
+    /// Called from one thread, the receiver's session.
+    pub(super) fn send(&self, mut f: QuicFrame) -> (bool, bool) {
+        let w = &self.waiting;
+        let picture = f.msgs.iter().any(|m| m.0);
+        let sound = f.msgs.iter().any(|m| !m.0);
+        let picture_goes = !picture || w.pictures.load(Ordering::Relaxed) < Self::PICTURES;
+        let waits = Duration::from_micros(w.sound_us.load(Ordering::Relaxed));
+        // (A block longer than the bound goes when nothing waits.)
+        let sound_goes = !sound || waits.is_zero() || waits + f.sound <= Self::SOUND;
+        if !picture_goes {
+            f.msgs.retain(|m| !m.0);
+            (f.hx_key, f.regions_whole) = (None, None);
+        }
+        if !sound_goes {
+            f.msgs.retain(|m| m.0);
+        }
+        if !sound || !sound_goes {
+            f.sound = Duration::ZERO;
+        }
+        if f.msgs.is_empty() {
+            return (picture_goes, sound_goes);
+        }
+        if picture && picture_goes {
+            w.pictures.fetch_add(1, Ordering::Relaxed);
+        }
+        w.sound_us
+            .fetch_add(f.sound.as_micros() as u64, Ordering::Relaxed);
+        if self.tx.send(f).is_err() {
+            // (The driver has ended: the session ends at its next frame.)
+            return (!picture, !sound);
+        }
+        (picture_goes, sound_goes)
+    }
+}
+
+impl QuicWaiting {
+    /// The driver took `f` out of the queue.
+    pub(super) fn taken(&self, f: &QuicFrame) {
+        if f.msgs.iter().any(|m| m.0) {
+            self.pictures.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.sound_us
+            .fetch_sub(f.sound.as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
 impl FrameQueue {
     const VIDEO: usize = 2;
-    /// Frames of any kind (audio sent on its own comes in many small blocks).
+    /// HX pictures, at most; with this many frames of any kind the receiver counts as far
+    /// behind.
     pub(super) const MAX: usize = 64;
+    /// Sound on its own, at most, by the time it plays: a session held up for less loses
+    /// none (counted in frames, 64 blocks of 32 samples were 43 ms).
+    pub(super) const SOUND: Duration = QuicQueue::SOUND;
+    /// The most blocks of sound that can wait: [`SOUND`](Self::SOUND) of the shortest
+    /// [`sound_len`] gives.
+    pub(super) const SOUND_BLOCKS: usize = 5000;
 
     fn is_video(f: &MediaFrame) -> bool {
         !f.planes.is_empty() && f.hx_video.is_none()
+    }
+
+    fn has_picture(f: &MediaFrame) -> bool {
+        f.width > 0 || !f.planes.is_empty() || f.hx_video.is_some()
+    }
+
+    /// How long `f` plays, a block of sound without a picture; zero for any other frame.
+    fn sound_alone(f: &MediaFrame) -> Duration {
+        if Self::has_picture(f) {
+            Duration::ZERO
+        } else {
+            sound_len(f)
+        }
     }
 
     /// Queues `f`; returns what was dropped to make room, or `None` once the receiver's
@@ -143,31 +240,36 @@ impl FrameQueue {
                 q.insert(i, a);
             }
         }
-        if q.len() >= Self::MAX && q.iter().any(|m| m.hx_video.is_some()) {
+        if q.len() >= Self::MAX
+            && let Some(first) = q.iter().position(|m| m.hx_video.is_some())
+        {
             // Too far behind on HX: drop the pictures before the newest queued
-            // keyframe (the stream restarts there), or all of them and wait for the next.
-            // A keyframe at the very front frees nothing: the full queue would then lose
-            // it to the pop below and send its pictures without it (a broken picture
-            // until the next keyframe). Then all go, and the next keyframe restarts.
+            // keyframe (the stream restarts there). Without one after the first picture
+            // there is nothing to drop but all of them, once as many as may wait do: then
+            // the next keyframe restarts. (A keyframe at the very front frees nothing: the
+            // full queue would lose it and send its pictures without it, a broken picture
+            // until the next keyframe.)
             let key_at = q
                 .iter()
                 .rposition(|m| m.hx_video.as_ref().is_some_and(|h| h.1))
-                .filter(|&i| i > 0);
-            let cut = key_at.unwrap_or(q.len());
-            let rest = q.split_off(cut);
-            dropped.pictures += q.iter().filter(|m| m.hx_video.is_some()).count() as u64;
-            *q = q
-                .drain(..)
-                .filter_map(|m| {
-                    if m.hx_video.is_some() {
-                        audio_part(&m).inspect(|a| kept(&m, a))
-                    } else {
-                        Some(m)
-                    }
-                })
-                .chain(rest)
-                .collect();
-            *hx_need_key = key_at.is_none();
+                .filter(|&i| i > first);
+            let hx = q.iter().filter(|m| m.hx_video.is_some()).count();
+            if key_at.is_some() || hx >= Self::MAX {
+                let rest = q.split_off(key_at.unwrap_or(q.len()));
+                dropped.pictures += q.iter().filter(|m| m.hx_video.is_some()).count() as u64;
+                *q = q
+                    .drain(..)
+                    .filter_map(|m| {
+                        if m.hx_video.is_some() {
+                            audio_part(&m).inspect(|a| kept(&m, a))
+                        } else {
+                            Some(m)
+                        }
+                    })
+                    .chain(rest)
+                    .collect();
+                *hx_need_key = key_at.is_none();
+            }
         }
         if let Some((_, key, _)) = &f.hx_video {
             if *key {
@@ -183,9 +285,36 @@ impl FrameQueue {
                 }
             }
         }
-        if q.len() >= Self::MAX
-            && let Some(old) = q.pop_front()
-        {
+        if q.len() >= Self::MAX {
+            // Behind by many blocks of sound: a picture waiting among them, without sound
+            // of its own, goes before any of them does.
+            let picture =
+                |m: &MediaFrame| Self::is_video(m) && m.audio.is_empty() && m.hx_audio.is_none();
+            // Frames that are neither (a message on its own) are bounded by their number.
+            let neither = |m: &MediaFrame| !Self::has_picture(m) && sound_len(m).is_zero();
+            let i = q.iter().position(|m| picture(m)).or_else(|| {
+                (q.iter().filter(|m| neither(m)).count() >= Self::MAX)
+                    .then(|| q.iter().position(|m| neither(m)))
+                    .flatten()
+            });
+            if let Some(old) = i.and_then(|i| q.remove(i)) {
+                dropped.count(&old);
+            }
+        }
+        // Sound on its own has room by its time, whatever the length of its blocks: the
+        // oldest goes past that. (A block longer than the bound goes in when no other
+        // waits.)
+        let own = Self::sound_alone(&f);
+        let mut waits: Duration = q.iter().map(|m| Self::sound_alone(m)).sum();
+        while !waits.is_zero() && waits + own > Self::SOUND {
+            let Some(old) = q
+                .iter()
+                .position(|m| !Self::sound_alone(m).is_zero())
+                .and_then(|i| q.remove(i))
+            else {
+                break;
+            };
+            waits = waits.saturating_sub(Self::sound_alone(&old));
             dropped.count(&old);
         }
         q.push_back(f);

@@ -1,6 +1,8 @@
 //! The catalog and the items: listing, reading and changing them, the folders and the trash.
 
 use super::*;
+use crate::index::reach::Answer;
+use std::collections::BTreeSet;
 
 /// Index `ix`'s entry `e` as the catalog lists it: its title and tags, what IDN Data
 /// found of it (`meta`, by id) and the prober's facts where IDN Data hasn't them.
@@ -44,6 +46,7 @@ pub(crate) fn entry_item(
         modified: e.mtime,
         used: e.used,
         local_only: e.local_only(),
+        growing: ix.growing.contains(&e.path),
         tags: e.tags.clone(),
         archived: e.archived.is_some(),
         archived_at: e.archived.as_ref().map_or(0, |a| a.at),
@@ -115,12 +118,13 @@ pub(super) fn tags_of(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The catalog of index `ix` for the machine named `name`.
+/// The catalog of index `ix` for the machine named `name`: the items `listed` says.
 pub(super) fn catalog_of(
     ix: &Index,
     name: String,
     meta: &BTreeMap<String, Value>,
     facts: &BTreeMap<String, (u64, u64, Value)>,
+    listed: &dyn Fn(&Entry) -> bool,
 ) -> Catalog {
     Catalog {
         version: ix.seq(),
@@ -128,6 +132,7 @@ pub(super) fn catalog_of(
         folders: ix.folders().to_vec(),
         items: ix
             .items()
+            .filter(|e| listed(e))
             .filter_map(|e| entry_item(ix, e, meta, facts))
             .collect(),
     }
@@ -147,8 +152,13 @@ pub fn read_catalog(dir: &Path, name: &str) -> io::Result<Catalog> {
         name.to_owned(),
         &crate::read_meta(dir),
         &load_facts(dir),
+        &|_| true,
     );
     c.folders = folders;
+    // (Not in the index file: as it is on the disk now.)
+    for it in c.items.iter_mut().filter(|it| it.recording.is_none()) {
+        it.growing = crate::recording::path_growing(dir, &it.path);
+    }
     Ok(c)
 }
 
@@ -159,18 +169,28 @@ impl LibraryServer {
     pub fn catalog(&self) -> Catalog {
         // (Files copied in by hand since the last look: listed at once.)
         self.rescan();
-        self.catalog_as_known()
+        self.catalog_as_known(false)
     }
 
-    /// The catalog as of the last look at the folder.
-    pub(super) fn catalog_as_known(&self) -> Catalog {
+    /// [`catalog`](Self::catalog) for another machine: a look that has just ended is good
+    /// enough for it where a look takes long ([`Looks::look`]). (Every machine that follows
+    /// a library asks for it at the same times, and each had the whole folder looked at.)
+    pub(super) fn catalog_for_a_machine(&self) -> Catalog {
+        self.looks.look(true, || self.look_now());
+        self.catalog_as_known(false)
+    }
+
+    /// The catalog as of the last look at the folder; `coming`: only the items a restore is
+    /// still bringing back.
+    pub(super) fn catalog_as_known(&self, coming: bool) -> Catalog {
         let name = self.name.lock_ok().clone();
         let meta = self.meta();
         let mut c = {
             let facts = self.known.facts.lock_ok();
             let ix = self.index.lock_ok();
             // (From the index and the look it just took: the folder isn't walked again.)
-            let mut c = catalog_of(&ix, name, &meta, &facts);
+            let listed = |e: &Entry| !coming || self.coming_state(&e.id).is_some();
+            let mut c = catalog_of(&ix, name, &meta, &facts, &listed);
             self.list_coming(&ix, &mut c, &meta, &facts);
             c
         };
@@ -231,24 +251,39 @@ impl LibraryServer {
             keep
         });
         if facts.len() != before {
-            self.work.facts_dirty.store(true, Ordering::Relaxed);
+            self.work.facts_changed();
         }
     }
 
     /// Item `id`'s file, if it is in the library now. Its file is looked for on disk at
     /// each call: `None` as soon as the file is gone, before the library's next look
     /// (every [`RESCAN_EVERY`]) tells `removed` on [`changes`](Self::changes), and the
-    /// file again once it is back; the item's id stays meanwhile.
+    /// file again once it is back; the item's id stays meanwhile. `None` for a recording
+    /// still being written ([`growing`](Self::growing)).
     pub fn path_of(&self, id: &str) -> Option<PathBuf> {
-        let ix = self.index.lock_ok();
-        let p = ix.full(&ix.get(id)?.path)?;
-        p.is_file().then_some(p)
+        let (p, growing) = {
+            let ix = self.index.lock_ok();
+            let e = ix.get(id)?;
+            (ix.full(&e.path)?, ix.growing_look(e))
+        };
+        // (Looked at with the index let go: a share that hangs held up every request.)
+        (p.is_file() && !growing.now()).then_some(p)
+    }
+
+    /// Whether item `id` is a recording still being written, looked at now.
+    pub fn growing(&self, id: &str) -> bool {
+        let look = {
+            let ix = self.index.lock_ok();
+            ix.get(id).map(|e| ix.growing_look(e))
+        };
+        look.is_some_and(|l| l.now())
     }
 
     /// Where item `id`'s file is on this machine, for a program here that plays it from
     /// there: `{"id", "path", "file"}` (its own id, its library path, the full path with
     /// links followed). Refused with [`NO_SUCH_ITEM`], with [`crate::ARCHIVED`] while its
-    /// bytes are in the bucket, with [`COMING`] while a restore still owes them, and when
+    /// bytes are in the bucket, with [`COMING`] while a restore still owes them, with
+    /// [`crate::recording::GROWING`] while its recorder still writes it, and when
     /// its file is away, a recording's folder or, through a link, outside the library's
     /// folder and its indexed one.
     pub(super) fn file_answer(&self, id: &str) -> Result<Value, String> {
@@ -269,6 +304,9 @@ impl LibraryServer {
         };
         if archived {
             return Err(crate::archive::archived_refusal());
+        }
+        if crate::recording::path_growing(&self.dir, &path) {
+            return Err(crate::recording::GROWING.to_owned());
         }
         // (Looked for with the index let go: an indexed share may be slow to answer.)
         let file =
@@ -296,6 +334,25 @@ impl LibraryServer {
         self.index.lock_ok().by_path(path).map(|e| e.id.clone())
     }
 
+    /// The SHA-256 the index has of the file at `at` (a full path in the library's folder), if
+    /// it was read from that file and the file is still of the size and time it had then.
+    /// `None` for any other: one taken over with an item that moved or came from a copy says
+    /// nothing of the file.
+    pub fn sha256_read(&self, at: &Path, size: u64, modified: u64) -> Option<String> {
+        let parts: Option<Vec<&str>> = at
+            .strip_prefix(self.dir())
+            .ok()?
+            .iter()
+            .map(|p| p.to_str())
+            .collect();
+        let index = self.index.lock_ok();
+        let e = index.by_path(&parts?.join("/"))?;
+        let read = e.sha_here && !e.unsettled && e.archived.is_none();
+        (read && (e.size, e.mtime) == (size, modified))
+            .then(|| e.sha256.clone())
+            .flatten()
+    }
+
     /// As [`id_of`](Self::id_of), and for a file that is in the library's folder but not
     /// yet in its index (put there since the last look), after a look now. Nothing is
     /// looked at for a path with no file.
@@ -305,7 +362,8 @@ impl LibraryServer {
         }
         // (A path leading out of the library never has it looked at.)
         let inside = !path.split('/').any(|c| c == ".." || c.is_empty());
-        let there = inside && self.index.lock_ok().full(path).is_some_and(|p| p.is_file());
+        let file = self.index.lock_ok().full(path);
+        let there = inside && file.is_some_and(|p| p.is_file());
         if !there {
             return None;
         }
@@ -336,14 +394,16 @@ impl LibraryServer {
     /// The library's size, the disk's free and total bytes, and its settings; while it
     /// makes its thumbnails here ([`make_thumbnails`](Self::make_thumbnails)),
     /// `"thumbnails": {"made_here": true, "error"?, "code"?}` (`error`: the
-    /// program missing; `code`: [`idn_common::ffmpeg::NOT_FOUND`]).
+    /// program missing; `code`: [`idn_common::ffmpeg::NOT_FOUND`]). While its folder is out of
+    /// reach `"away"`, and while its index can't be written `"unsaved"`: why.
     pub fn space(&self) -> Value {
         let (free, total) = idn_open_protocol::diag::free_space(&self.dir).unwrap_or((0, 0));
         let ix = self.index.lock_ok();
         let mut v = json!({"library_bytes": ix.bytes(), "free_bytes": free, "total_bytes": total,
             "items": ix.items().count(), "trash": ix.trash().len(),
             "trash_days": ix.trash_days(), "keep_free": KEEP_FREE,
-            "previews": self.previews_json(&ix)});
+            "previews": self.previews_json(&ix),
+            "backup_switcher_recordings": ix.backup_switcher_recordings()});
         v["archive"] = self.archive_status_of(&ix);
         if let Some(r) = self.thumbnail_maker() {
             let mut t = json!({"made_here": true});
@@ -352,21 +412,34 @@ impl LibraryServer {
             }
             v["thumbnails"] = idn_common::ffmpeg::with_code(t);
         }
-        v
+        drop(ix);
+        self.with_trouble(v)
     }
 
     /// Whether `size` more bytes fit (leaving [`KEEP_FREE`]).
-    pub(super) fn fits(&self, size: u64) -> Result<(), String> {
+    pub(crate) fn fits(&self, size: u64) -> Result<(), String> {
         let (free, _) = idn_open_protocol::diag::free_space(&self.dir).unwrap_or((u64::MAX, 0));
+        self.fits_in(free, None, size)
+    }
+
+    /// Whether `size` more bytes, of the machine with fingerprint `from`, fit in `free`
+    /// bytes (leaving [`KEEP_FREE`]). What others announced and haven't sent keeps no
+    /// machine from its own part ([`ROOM_OF_ONE`]).
+    pub(super) fn fits_in(&self, free: u64, from: Option<&str>, size: u64) -> Result<(), String> {
         // (Uploads already taken and still to come count: each alone would fit.)
-        let coming: u64 = self
-            .inbound
-            .uploads
-            .lock_ok()
-            .values()
-            .filter(|u| matches!(u.state, "waiting" | "receiving" | "cut"))
-            .map(|u| u.size.saturating_sub(u.done.load(Ordering::Relaxed)))
-            .sum();
+        let (mut coming, mut own) = (0u64, 0u64);
+        for u in self.inbound.uploads.lock_ok().values().filter(|u| u.open()) {
+            let rest = u.size.saturating_sub(u.done.load(Ordering::Relaxed));
+            coming = coming.saturating_add(rest);
+            if from == Some(u.from.as_str()) {
+                own = own.saturating_add(rest);
+            }
+        }
+        if from.is_some()
+            && own.saturating_add(size) <= free.saturating_sub(KEEP_FREE) / ROOM_OF_ONE
+        {
+            return Ok(());
+        }
         let size = size.saturating_add(coming);
         if free < size.saturating_add(KEEP_FREE) {
             return Err(format!(
@@ -382,47 +455,66 @@ impl LibraryServer {
     /// A file on the library's machine taken into the library (a host's media moved over,
     /// imported shows): copied (or moved) into `folder` under its name ("NAME (2)" when
     /// taken), its SHA-256 kept. One already there with the same SHA-256: that item, and
-    /// nothing copied or moved.
+    /// nothing copied or moved (known by its path being another than asked). Only into the
+    /// library's own folder, not into an indexed one (`@NAME/…`: an upload goes there).
+    /// Refused while the library's disk is away; given up when the library closes meanwhile.
     pub fn import(&self, path: &Path, folder: &str, copy: bool) -> io::Result<Entry> {
         use idn_common::err::invalid_input as bad;
+        self.may_change().map_err(|e| Code::Busy.io(e))?;
         let name = safe_file_name(&path.file_name().unwrap_or_default().to_string_lossy())
             .ok_or_else(|| bad("not a file name the library takes"))?;
         let folder = safe_folder(folder).ok_or_else(|| bad(FOLDER_RULE))?;
-        let sha = index::sha256_of(path, 0)?;
+        let sha =
+            index::sha256_of_until(path, 0, &self.work.stop).map_err(|e| self.or_closing(e))?;
         if let Some(e) = self.index.lock_ok().holding_sha(&sha).cloned() {
             return Ok(e);
         }
         let size = std::fs::metadata(path)?.len();
-        self.fits(size).map_err(io::Error::other)?;
+        self.fits(size).map_err(|e| Code::NoRoom.io(e))?;
         let into = self.dir.join(&folder);
+        self.own_folder(&into)?;
         std::fs::create_dir_all(&into)?;
-        // Moved (or copied: kept, or another disk) into the incoming folder first,
-        // outside the lock; put in its place under it (two files of one name at once:
-        // "NAME (2)", not one over the other).
-        let tmp = self.dir.join(META_DIR).join(INCOMING_DIR).join(format!(
+        // Moved on the library's own disk: straight to its place, chosen under the lock (two
+        // files of one name at once: "NAME (2)", not one over the other). (It went by the
+        // incoming folder, which the next open empties: a stop between lost it.)
+        if !copy {
+            let mut ix = self.index.lock_ok();
+            if let Some(e) = ix.holding_sha(&sha).cloned() {
+                return Ok(e);
+            }
+            let to = index::free_place(&into, &name);
+            if std::fs::rename(path, &to).is_ok() {
+                let font = crate::filekinds::names_if_font(&index::kind_for(&name), &to);
+                let rel = index::rel(&self.dir, &to).ok_or_else(|| bad("outside the library"))?;
+                return match ix.add(&rel, sha, font) {
+                    Ok(e) => {
+                        self.saved(&ix);
+                        Ok(e)
+                    }
+                    Err(e) => {
+                        let _ = std::fs::rename(&to, path);
+                        Err(e)
+                    }
+                };
+            }
+        }
+        // Copied (kept, or from another disk) into the incoming folder first, outside the
+        // lock; put in its place under it.
+        let tmp = self.incoming_dir()?.join(format!(
             "import-{}",
             idn_common::hex::hex(&idn_open_protocol::random::secure_random::<8>())
         ));
-        std::fs::create_dir_all(tmp.parent().unwrap_or(&self.dir))?;
-        let moved = !copy && std::fs::rename(path, &tmp).is_ok();
-        if !moved && let Err(e) = std::fs::copy(path, &tmp) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        crate::merge::copy_until(path, &tmp, &self.work.stop)?;
         let font = crate::filekinds::names_if_font(&index::kind_for(&name), &tmp);
         let mut ix = self.index.lock_ok();
         let to = index::free_place(&into, &name);
         if let Err(e) = std::fs::rename(&tmp, &to) {
-            // (Moved: put back where it was; copied: the copy goes.)
-            if moved {
-                let _ = std::fs::rename(&tmp, path);
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-            }
+            let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
         // A move across disks: the original goes once the copy is in its place.
-        if !copy && !moved {
+        if !copy {
+            let _ = idn_common::fsutil::sync_dir(&into);
             let _ = std::fs::remove_file(path);
         }
         let rel = index::rel(&self.dir, &to).ok_or_else(|| bad("outside the library"))?;
@@ -446,6 +538,9 @@ impl LibraryServer {
         confirm: Option<&str>,
         seen: crate::merge::Rev,
     ) -> Result<Vec<String>, String> {
+        self.may_change()?;
+        self.items_there(&[id])?;
+        let copies = self.copied(|ix| ix.to_delete(id, confirm, seen));
         // (The facts before the index, as everywhere: for the refusal's item.)
         let held = seen
             .checks()
@@ -454,10 +549,10 @@ impl LibraryServer {
         if let Some((meta, facts)) = &held {
             crate::merge::check_rev(&ix, id, seen, meta, facts)?;
         }
-        let r = match confirm {
+        let r = ix.with_copies(copies, |ix| match confirm {
             Some(c) => ix.delete_in_use(id, by, c),
             None => ix.delete(id, by).map(|()| Vec::new()),
-        };
+        });
         if r.is_ok() {
             self.saved(&ix);
         }
@@ -491,6 +586,8 @@ impl LibraryServer {
         seen: crate::merge::Rev,
         by: &str,
     ) -> Result<crate::Item, String> {
+        self.may_change()?;
+        self.items_there(&[id])?;
         {
             let held = seen
                 .checks()
@@ -541,6 +638,9 @@ impl LibraryServer {
         seen: crate::merge::Rev,
         by: &str,
     ) -> Result<Entry, String> {
+        self.may_change()?;
+        self.items_there(&[id])?;
+        let copies = self.copied(|ix| ix.to_move(id, folder, confirm, seen));
         let held = seen
             .checks()
             .then(|| (self.meta(), self.known.facts.lock_ok()));
@@ -549,7 +649,7 @@ impl LibraryServer {
             crate::merge::check_rev(&ix, id, seen, meta, facts)?;
         }
         let kept = ix.keep_overwritten(id, seen, by);
-        let r = ix.move_to(id, folder, confirm);
+        let r = ix.with_copies(copies, |ix| ix.move_to(id, folder, confirm));
         ix.settle_kept(kept);
         let e = r?;
         self.saved(&ix);
@@ -561,7 +661,9 @@ impl LibraryServer {
         self.index.lock_ok().marked_by(holder)
     }
 
-    /// The marks of `holder` changed (`set` replaces all of them).
+    /// The marks of `holder` changed (`set` replaces all of them). Refused when that marks an
+    /// item of an indexed folder out of reach, or lets one go; those there already may be
+    /// named again.
     pub fn marks(&self, holder: &str, how: &str, ids: &[String]) -> Result<usize, String> {
         if holder.trim().is_empty() || holder.len() > crate::index::MAX_HOLDER_NAME {
             return Err(format!(
@@ -569,6 +671,19 @@ impl LibraryServer {
                 crate::index::MAX_HOLDER_NAME
             ));
         }
+        self.may_change()?;
+        let changed: Vec<String> = {
+            let ix = self.index.lock_ok();
+            let held: BTreeSet<String> = ix.marked_by(holder.trim()).into_iter().collect();
+            let given: BTreeSet<String> = ids.iter().map(|id| ix.resolve(id).to_owned()).collect();
+            match how {
+                "set" => held.symmetric_difference(&given).cloned().collect(),
+                "add" => given.difference(&held).cloned().collect(),
+                _ => given.intersection(&held).cloned().collect(),
+            }
+        };
+        let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
+        self.items_there(&changed)?;
         let mut ix = self.index.lock_ok();
         let n = ix.mark(holder.trim(), how, ids)?;
         self.saved(&ix);
@@ -577,7 +692,20 @@ impl LibraryServer {
 
     /// Indexes the folder `path` (a NAS share) in place as `name` (read-only; its items
     /// `@NAME/…`), looked at at once.
+    ///
+    /// For the program that has the library: any folder it may read. A request over the site
+    /// goes through [`add_root_asked`](Self::add_root_asked).
     pub fn add_root(&self, name: &str, path: &Path) -> Result<(), String> {
+        self.may_change()?;
+        // (Asked with the index let go: one that hangs is refused, not waited for with it.)
+        let root = index::Root {
+            path: path.to_owned(),
+            ..Default::default()
+        };
+        let answers = index::reach::ask(&BTreeMap::from([(name.to_owned(), root)]));
+        if answers.values().any(|a| *a == Answer::Silent) {
+            return Err(format!("{}: it doesn't answer", path.display()));
+        }
         let mut ix = self.index.lock_ok();
         ix.add_root(name, path)?;
         ix.rescan();
@@ -585,8 +713,52 @@ impl LibraryServer {
         Ok(())
     }
 
+    /// [`add_root`](Self::add_root) asked for by an administrator of the site, who is not one
+    /// of this machine: not the system's folders, those programs keep their own files in, nor
+    /// one kept out ([`set_kept_out`](Self::set_kept_out)). (Its files are served to the whole
+    /// site, and with its write switch on new ones are put there with this program's rights.)
+    pub(super) fn add_root_asked(&self, name: &str, path: &Path) -> Result<(), String> {
+        self.may_index(path)?;
+        self.add_root(name, path)
+    }
+
+    /// Whether an administrator of the site may have the folder `path` indexed, or opened for
+    /// writing.
+    pub(super) fn may_index(&self, path: &Path) -> Result<(), String> {
+        use idn_common::offlimits::{OffLimits, of_programs, off_limits};
+        let why = if idn_common::fsutil::on_network(path) {
+            // (A share is what indexed folders are for; a machine's hidden ones, `C$`, are the
+            // whole of its disks, this machine's too.)
+            let hidden = path.components().next().is_some_and(|c| {
+                let c = c.as_os_str().to_string_lossy();
+                c.trim_end_matches('\\').ends_with('$') || c.starts_with(r"\\.\")
+            });
+            hidden.then_some("a hidden share or a device")
+        } else {
+            match off_limits(path, &self.kept_out.lock_ok()) {
+                Some(OffLimits::KeptOut) => Some("this program's own folder, or one around it"),
+                Some(OffLimits::System) => Some("a folder of the system"),
+                None => of_programs(path).then_some("a folder programs keep their own files in"),
+            }
+        };
+        match why {
+            Some(w) => Err(format!(
+                "{}: {w}: it can't be indexed from the site",
+                path.display()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The folders no administrator of the site has indexed, with those in and around them:
+    /// the host's own state folder, where its keys are.
+    pub fn set_kept_out(&self, folders: Vec<PathBuf>) {
+        *self.kept_out.lock_ok() = folders;
+    }
+
     /// Stops indexing folder `name` (its files untouched).
     pub fn remove_root(&self, name: &str) -> Result<(), String> {
+        self.may_change()?;
         let mut ix = self.index.lock_ok();
         ix.remove_root(name)?;
         self.saved(&ix);
@@ -596,14 +768,29 @@ impl LibraryServer {
     /// Indexed folder `name`'s switches, those `v` gives: `"write"` (the library may move,
     /// delete, merge and upload there), `"all_files"` (every file an item, not only
     /// media), `"shared_index"` (its part of the index kept on the share itself, for every
-    /// server indexing it: [`Index::set_shared_index`]).
+    /// server indexing it: [`Index::set_shared_index`]; refused while the folder is out of
+    /// reach).
     pub fn set_share(&self, name: &str, v: &Value) -> Result<(), String> {
+        self.may_change()?;
+        if let Some(on) = v["shared_index"].as_bool() {
+            // (Its items are read from there, or written there.)
+            let root = self.index.lock_ok().roots().get(name).cloned();
+            if let Some(r) = root.filter(|r| r.shared_index != on) {
+                self.roots_there(&BTreeMap::from([(name.to_owned(), r)]))?;
+            }
+        }
         let mut ix = self.index.lock_ok();
         if !ix.roots().contains_key(name) {
             return Err("no such indexed folder".into());
         }
         if let Some(on) = v["shared_index"].as_bool() {
             ix.set_shared_index(name, on)?;
+            if on {
+                // (What the share has already is read with the index let go.)
+                drop(ix);
+                self.follow_shares(false, index::shared::Wait::No);
+                ix = self.index.lock_ok();
+            }
         }
         if ix.set_share(name, v["write"].as_bool(), v["all_files"].as_bool())? {
             ix.rescan();
@@ -613,7 +800,8 @@ impl LibraryServer {
     }
 
     /// The folders indexed in place: `{"roots": {name: path}, "shares": {name: {"path",
-    /// "write", "all_files", "shared_index"}}}`.
+    /// "write", "all_files", "shared_index", "away"?}}}` (`away`: why it is out of reach,
+    /// its items kept as they were).
     pub fn roots(&self) -> Value {
         let ix = self.index.lock_ok();
         let roots: serde_json::Map<String, Value> = ix
@@ -624,7 +812,16 @@ impl LibraryServer {
         let shares: serde_json::Map<String, Value> = ix
             .roots()
             .iter()
-            .map(|(n, r)| (n.clone(), r.to_json()))
+            .map(|(n, r)| {
+                let mut v = r.to_json();
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("mount");
+                }
+                if let Some(why) = ix.out(n) {
+                    v["away"] = json!(why);
+                }
+                (n.clone(), v)
+            })
             .collect();
         json!({ "roots": roots, "shares": shares })
     }
@@ -654,24 +851,49 @@ impl LibraryServer {
     /// kept item's) or `"unmerge"` (its old id back, with its places in sets and its
     /// holders' marks); without one it is refused, asking which.
     pub fn restore_as(&self, id: &str, how: Option<&str>) -> Result<Entry, String> {
+        self.may_change()?;
+        self.items_there(&[id])?;
+        let copies = self.copied(|ix| ix.to_restore(id, how));
         let mut ix = self.index.lock_ok();
-        let e = ix.restore_as(id, how)?;
+        let e = ix.with_copies(copies, |ix| ix.restore_as(id, how))?;
         self.saved(&ix);
         Ok(e)
     }
 
     /// How long deleted items stay in the trash (1–365 days).
     pub fn set_trash_days(&self, days: u64) -> Result<(), String> {
+        self.not_away()?;
         let mut ix = self.index.lock_ok();
         ix.set_trash_days(days)?;
         self.saved(&ix);
         Ok(())
     }
 
+    /// Whether recordings a video switcher made are in the library's cloud backup (default
+    /// on). Off: the videos under `Recordings/` are left out of the next copies; what is at
+    /// the destination already stays there.
+    pub fn set_backup_switcher_recordings(&self, on: bool) -> Result<(), String> {
+        self.may_change()?;
+        let mut ix = self.index.lock_ok();
+        ix.set_backup_switcher_recordings(on);
+        self.saved(&ix);
+        Ok(())
+    }
+
+    /// The filter rules for what the library's settings leave out of its cloud backup, and
+    /// a restore leaves alone.
+    pub fn backup_excludes(&self) -> Vec<String> {
+        match self.index.lock_ok().backup_switcher_recordings() {
+            true => Vec::new(),
+            false => crate::recording::switcher_excludes(),
+        }
+    }
+
     /// Changes the preview copies' settings (`{"on"?, "height"?, "kbps"?}`; IDN Data makes
     /// the copies, or this library itself, [`make_previews`](Self::make_previews)): the
     /// settings now, as [`space`](Self::space) tells them.
     pub fn set_previews(&self, v: &Value) -> Result<Value, String> {
+        self.may_change()?;
         let mut ix = self.index.lock_ok();
         ix.set_previews(v)?;
         self.saved(&ix);

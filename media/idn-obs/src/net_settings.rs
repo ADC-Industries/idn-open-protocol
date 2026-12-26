@@ -18,7 +18,7 @@ pub(crate) unsafe fn add_properties(props: *mut ffi::obs_properties_t, passphras
         ffi::obs_properties_add_bool(
             props,
             keys::USE_NODE.as_ptr(),
-            c"Use the IDN Node (this machine's site identity; the fields below apply when off or with no Node running)".as_ptr(),
+            c"Use the IDN Node (this machine's site identity; the fields below apply when off, or, if filled in, with no Node running)".as_ptr(),
         );
         ffi::obs_properties_add_text(
             props,

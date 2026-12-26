@@ -57,7 +57,10 @@ impl Service {
         }
         self.show_version
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if idn_common::switches::on("IDN_SUPERVISED") {
+        // (Only the switcher's own program: a program that hosts the service, with the
+        // variable from its own parent, was ended.)
+        let own = self.own_program.load(std::sync::atomic::Ordering::Relaxed);
+        if own && idn_common::switches::on("IDN_SUPERVISED") {
             idn_open_protocol::log::log(&format!(
                 "switcher: the format is now {f}: starting again"
             ));

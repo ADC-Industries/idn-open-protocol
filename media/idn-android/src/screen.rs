@@ -290,6 +290,16 @@ impl Screen {
         self.update(now);
     }
 
+    /// Why the feed being reached hasn't come yet (`reason`), while the one before it may
+    /// still show: said in the status, no picture gone by it.
+    pub fn not_yet(&mut self, reason: &str) {
+        if self.feed.is_empty() {
+            return;
+        }
+        reason.clone_into(&mut self.why);
+        self.update(Instant::now());
+    }
+
     /// Attempts to reach the feed since it was lost (the input's retries).
     pub fn attempts(&mut self, n: u64) {
         self.attempts = n;
@@ -536,6 +546,26 @@ mod tests {
         // Back: the feed again.
         s.picture((1920, 1080), 0);
         assert_eq!(shows(&mut s), [Showing::Feed]);
+    }
+
+    /// Changing feeds, the reason the new one doesn't come is in the status with the old one's
+    /// picture held; a feed that plays (received again on another path) goes on.
+    #[test]
+    fn a_new_feed_says_why_it_has_not_come() {
+        let mut s = Screen::new((1920, 1080), vec![]);
+        s.not_yet("no feed");
+        assert_eq!(s.status().reason, "");
+        s.set_feed("BOOTH (Program)");
+        s.picture((1920, 1080), 0);
+        s.not_yet("refused");
+        let now = s.status();
+        assert_eq!((now.state, now.reason.as_str()), (State::Playing, ""));
+        s.set_feed("BOOTH (Other)");
+        s.not_yet("refused");
+        let now = s.status();
+        assert_eq!(now.state, State::Connecting);
+        assert_eq!(now.reason, "refused");
+        assert_eq!(now.showing, Showing::Last);
     }
 
     #[test]

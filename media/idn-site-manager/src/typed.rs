@@ -190,7 +190,8 @@ pub enum SiteCommand {
     },
     /// Changes the machine `fingerprint`'s settings: `name`, `interface`, `require`,
     /// `site_lock`, `video_<key>`, `clock`, `clock_domain`, `clock_protocol`,
-    /// `clock_priority`, `audio_rate` (44100, 48000 or 96000; empty: the site's),
+    /// `clock_priority`, `clock_leader` (identities separated by commas; empty: any),
+    /// `audio_rate` (44100, 48000 or 96000; empty: the site's),
     /// `pin`/`pin_off`/`pin_site_only`, `lan_password`/`lan_off` (only those given change;
     /// `pin` "none": no PIN, empty: unchanged; the yes/no ones a boolean or
     /// "true"/"on"/"false"/"off"; any other key refused). Sent on its trust connection,
@@ -275,7 +276,8 @@ pub enum SiteCommand {
     Password { password: Secret },
     /// A release sent to machines: `product`'s `version`, to which (`to`: all, one, those
     /// with a tag, or a list), `when` "now" or "restart" (now when left out), `staged` (one
-    /// machine first, the others once it is well; left out: yes). Only the machines the
+    /// machine first, the others once it is well; left out: yes), `downgrade` (also to a
+    /// machine with a newer version installed, which refuses it otherwise). Only the machines the
     /// release's application carries take it (their reported `managed_by`,
     /// idn-site-manager.md §SM.9); the others are each refused in the job's `sent` with the
     /// reason.
@@ -287,6 +289,8 @@ pub enum SiteCommand {
         when: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         staged: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        downgrade: Option<bool>,
     },
     /// Stops the staged rollout under way: the machines not sent it yet aren't. 409: none
     /// is under way.
@@ -451,6 +455,10 @@ pub enum SiteCommand {
         /// Bytes left free on the disk there (2 GiB): refused when it can't be.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_free: Option<u64>,
+        /// Every file there is read whole to compare it (else a sum read earlier may
+        /// stand for a file whose size and time are unchanged).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_files: Option<bool>,
         /// Where the copy is, for this restore alone (as `RestoreSources`).
         #[serde(flatten)]
         at: CopiesAt,
@@ -483,6 +491,8 @@ pub enum SiteCommand {
         from: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_free: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_files: Option<bool>,
         #[serde(flatten)]
         at: CopiesAt,
     },
@@ -803,9 +813,10 @@ mod tests {
                     to: crate::updates::To::Tag("room".into(), "Booth".into()),
                     when: None,
                     staged: Some(false),
+                    downgrade: Some(true),
                 },
                 json!({"product": "idn-media-node", "version": "1.2.3",
-                    "to": "tag:room=Booth", "staged": false}),
+                    "to": "tag:room=Booth", "staged": false, "downgrade": true}),
             ),
             (SiteCommand::JoinCode { cancel: None }, json!({})),
             (
@@ -871,6 +882,7 @@ mod tests {
                     as_of: None,
                     from: Some("Old PC (aa11bb)".into()),
                     keep_free: None,
+                    check_files: None,
                     at: CopiesAt::default(),
                 },
                 json!({"do": "start", "job": "library", "machine": "ab", "mode": "merge",
@@ -895,6 +907,7 @@ mod tests {
                     as_of: None,
                     from: None,
                     keep_free: Some(5),
+                    check_files: None,
                     at: CopiesAt::default(),
                 },
                 json!({"job": "library", "machine": "ab", "keep_free": 5}),

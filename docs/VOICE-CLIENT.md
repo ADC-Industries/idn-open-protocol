@@ -25,7 +25,7 @@ app's other commands are kept until confirmed and sent again after a drop too, w
 limits the app can set: one that waited longer than `hold_cmd_s` (30 s; a message
 `hold_message_s`, 600 s; an SOS `hold_sos_s`, 3600 s) is dropped, not sent late, and
 past `hold_cmds` (100) waiting the oldest goes, an SOS only when no other is left. Joins
-and leaves are never dropped. The app gets an `error` event for each one dropped. What
+and leaves are never dropped, and they and what is sent already don't count. The app gets an `error` event for each one dropped. What
 `hello` says of the link is believed only over a pinned connection. The app gives it the
 enrolment answer and the credential, pushes
 microphone PCM and pulls speaker PCM (48 kHz mono), and gets events as JSON. App data
@@ -57,12 +57,16 @@ Errors over HTTP are `{"ok": false, "error": "why", "code": "bad_request"}`
 (`Content-Type: application/json`, the format of every IDN program's API). `code` is one
 word of a closed list ("Refusal codes" in MEDIA-API.md): act on it and show `error`. The
 statuses: 400 (a bad request), 401 (sign in, or a credential that isn't one), 403 (not
-allowed), 404 (no such thing), 409 (not as things are now), 413 (too large), 422 (a JSON
+allowed), 404 (no such thing), 408 (the body wasn't whole within 30 s), 409 (not as things
+are now), 413 (a body over 2 MiB, or a thing too large), 422 (a JSON
 body with a field missing or of the wrong kind; `bad_request`, as 400 is), 429 (too many
 tries, wait a minute; or, with the code `busy`, an export while another is made) or 5xx (a
-failure, or something this server doesn't have). Every request that changes something needs the header
+failure, or something this server doesn't have). A change to a channel, handset, driver,
+person or the settings that the site's store didn't take is a 500, `internal`: nothing has
+changed, unless `error` says what has, so ask again. Every administrators' route asks for
+the sign-in before it reads the body. Every request that changes something needs the header
 `X-IDN-Voice: 1` or an `Authorization` header (a browser page of another site can send
-neither).
+neither); without it the answer is 403, signed in or not.
 
 ## 2. Signing in
 
@@ -83,6 +87,11 @@ neither).
   again in a moment. So is a sign-in whose check failed to run, or whose password couldn't be
   checked because the site's users or its password couldn't be read. More right passwords at once
   from one address than its limit wait for each other within the same 10 s, 32 at most.
+  A session lasts as long as the login it was opened with: once that is logged out or past
+  its time (checked every 5 s) the server ends it with `bye` (`your sign-in expired`). Sign
+  in again, then connect.
+  `POST BASE/api/logout` (with `X-IDN-Voice: 1`) ends Voice's own login and clears its
+  cookie; the answer is `{}`. It doesn't end a Site Manager session.
 - **A program**: the Site Manager's API key (`IDN_API_KEY`, or a named key, §SM.13.1)
   as `Authorization: Bearer KEY`: an administrator. Its key and name are `key:link`, a named
   key's `key:ID` (its id). Its session is one of a signed-in person for app data (§4.5): it
@@ -126,14 +135,26 @@ neither).
   a credential never goes in a URL): `GET BASE/ws?auth=first`, then within 10 s the
   first text message `{"t": "auth", "credential": "…"}` (a handset's also with `resume`
   and `have`, §6), taken as the link's `auth` is: a person's credential, a handset's, a
-  site token, the API key. Anything else first, nothing in time or a credential that
-  isn't one: `{"t": "error", "what": "auth", "error": "why", "code": "not_signed_in"}`
-  (`code`: §4.2), then the socket is closed.
+  site token, the API key. Refused, you get
+  `{"t": "error", "what": "auth", "error": "why", "code": "…"}` (`code`: §4.2), then the
+  socket is closed. Go by `code`, not by the text: `not_signed_in`: the credential isn't
+  one, or is no longer good: don't try again with it. `bad_request`: the first message was
+  something else, or none came in time. `not_allowed`: a credential that crosses HTTPS only,
+  on a socket that didn't come by HTTPS.
   A credential that crosses HTTPS only is refused on a socket that didn't come by HTTPS
   (Voice's own port, the site's tunnel). At most `auth_waiting` (64) sockets wait to sign
   in at once, `auth_waiting_per_address` (8) from one address (IPv6 by /64; behind the
   site's tunnel, the client's own): one more is refused with 429 at the upgrade.
-- **A guest**: `GET BASE/ws?guest=NAME` (Guest and password channels only).
+- **A guest**: `GET BASE/ws?guest=NAME` (Guest and password channels only). A name (a guest's,
+  a channel's, a handset's, a person's) has no control characters, and none that turn the
+  text's direction or show nothing.
+- **From a web page**: a request with an `Origin` header that changes something, a guest's
+  WebSocket and one signed in by its cookie are taken only from the site's own pages and from
+  the origins the site lists: `IDN_VOICE_ORIGINS` (`https://app.example.com`, comma-separated),
+  `VoiceConfig::origins`, or `Voice::set_origins` (a Site Manager's
+  `Handle::set_voice_origins`, the Node.js binding's `setVoiceOrigins`) while Voice runs. Any other is refused with
+  403 `a page of another site`. Without the header (an app, a handset, a program) nothing
+  changes. A page whose `Origin` is `null` (opened from a file) can't be listed.
 
 `GET BASE/api/me` → a handset: `{"name", "admin": false, "dispatch", "handset": {"id",
 "name", "driver"}, "cert_sha256"}`; a person (its Bearer): `{"name", "admin": false,
@@ -153,7 +174,8 @@ POST BASE/api/handsets            {"name": "Truck 12", "url": "https://192.168.1
 ```
 
 `url` (optional) is the address to put in the link; else the first of the server's
-configured addresses (`IDN_VOICE_URLS`), else the one the request came by. `fp` is left
+configured addresses (`IDN_VOICE_URLS`), else the one the request came by. One that can't be
+an address (not `http(s)://…`, or with spaces, `?` or `#`) is refused with 400. `fp` is left
 out where the server has no certificate of its own (§3.2). `link` (`HOST:PORT`,
 comma-separated) and `link_fp` (64 hex digits) are where IDN's link is and its
 certificate's SHA-256 (§12), left out where it isn't offered. The code: 10 characters by
@@ -174,9 +196,9 @@ POST BASE/api/enrol   {"code": "k7mpq-2xhwd", "device": "Inrico B01 / Android 9"
        "link": ["192.168.1.5:29206", "voice.example.com:29206"],
        "link_cert_sha256": "9C:04:…",
        "link_server_name": "3f1a…(32 hex).site.idn" }
-→ 403 {"ok": false, "error": "wrong or expired code"}
-→ 429 {"ok": false, "error": "too many tries; wait a minute"}   (5 wrong a minute per address, IPv6 by /64; 60 for the whole site)
-→ 403 {"ok": false, "error": "handsets only over HTTPS …"}       (plain HTTP)
+→ 403 {"ok": false, "code": "code_wrong", "error": "wrong or expired code"}
+→ 429 {"ok": false, "code": "too_many", "error": "too many tries; wait a minute"}   (5 wrong a minute per address, IPv6 by /64; 60 for the whole site)
+→ 403 {"ok": false, "code": "not_allowed", "error": "handsets only over HTTPS …"}       (plain HTTP)
 ```
 
 The code is typed in any case, with or without the dash. Keep the credential in the
@@ -209,7 +231,7 @@ handset a new one (the old one stops working at once).
   same as `cert_sha256`; check it the same way on every QUIC connection. `hello`'s
   `link.quic.cert_sha256` repeats it (over the pinned connection), so an app enrolled
   before QUIC was offered learns it there. Without Voice's HTTPS port
-  (`IDN_VOICE_HTTPS=off`, or a Site Manager embedded in a program, which has none) QUIC
+  (`IDN_VOICE_HTTPS=off`, or an application's own endpoint, the Node.js binding's, which has none) QUIC
   is still served with that certificate: `cert_sha256` is then absent and
   `link_cert_sha256` (or `link.cert_sha256` in the Site Manager's answer about Voice)
   is the only pin, for QUIC alone.
@@ -230,8 +252,8 @@ message (§2); `?resume=TOKEN&have=…` for a handset coming back (§6). JSON te
 messages (§7). A message to the server is 64 KiB at most; one from it, 4 MiB at most
 (`history`, `missed`, a large site's `presence` or `hello` pass 64 KiB: allow for
 them). The server never drops a JSON message; it sends waiting ones between sound
-frames. A client 10,000 messages behind (not reading) is closed with `bye` "too far
-behind"; one that takes nothing for `link.idle_timeout_s` (30 s) is closed with no
+frames. A client 10,000 messages or 8 MB behind (a guest's: 2 MB; not reading) is closed with
+`bye` "too far behind"; one that takes nothing for `link.idle_timeout_s` (30 s) is closed with no
 `bye` (it couldn't read one). A handset resumes after either (§6).
 
 ### 4.1 Keep-alive
@@ -240,6 +262,14 @@ Send `{"t": "ping"}` every `link.ping_s` (10 s) from `hello`; the server answers
 `{"t": "pong"}`. A session that sends nothing (text or sound) for `link.idle_timeout_s`
 (30 s) is ended (a handset's waits for its resume, §6). Signing off on purpose: send
 `{"t": "bye"}`, then close.
+
+A `ping` with no `pong` is how a client sees that nothing it sends arrives, also while it
+still hears the others. IDN's clients give up the connection, and resume, once a ping has
+waited `link_connect_ms` (at least 2 s) with nothing heard from the server either, or three
+times that whatever is heard; both counted from when what was sent ahead of the ping and
+isn't yet confirmed is out at 32 kbit/s, each message with 60 bytes of framing besides its
+own, and counted again from each `pong`. They ping every second while sound they sent is
+unconfirmed.
 
 ### 4.2 Server → client
 
@@ -376,7 +406,9 @@ act on it, and show `error`. Here: `turned_off` (voice or messaging is switched 
 site, the channel, you, or the person you call), `not_signed_in` (no session, or a sign-in
 that isn't good), `not_allowed`, `not_found` (no such channel, person, call, recording or
 SOS), `code_wrong` (a wrong channel password), `too_many` (the channel is full, too many
-tries, texts, talk starts or calls in a minute), `conflict` (someone who isn't on, a call
+tries, texts, talk starts or calls in a minute, over 120 joins or twice the site's channels,
+over 120 of `history`, `missed` and `users` together, a guest's 60, or over 30 replays),
+`conflict` (someone who isn't on, a call
 you aren't in), `busy` (a recording is playing already; a channel password that got no turn to be
 checked: join again in a moment), `bad_request`, `not_running`,
 `internal`.
@@ -384,11 +416,13 @@ checked: join again in a moment), `bad_request`, `not_running`,
 **MESSAGE**: `{"seq", "conv": "c:3" (a channel) or "d:A\nB" (two people's keys,
 sorted), "from", "text", "time_ms", "handset", "from_id"}` (`handset` only when a
 handset sent it, `from_id` when a handset or a person did: `from` is then the name shown,
-`from_id` its key).
+`from_id` its key). A guest gets names alone: no `from_id`, `handset_id` or `conversation`, in
+a MESSAGE or a TRANSMISSION.
 **TRANSMISSION**: `{"id", "channel" (or none: a call or instant talk), "to" [keys],
 "from", "from_id", "start_ms", "end_ms", "frames", "handset"}`, and `cut_short: true` where
 the recording's sound ends before the talk did (a full disk, the server killed during the
-talk; left out otherwise; `end_ms` is where the sound ends). `missed` leaves out what is for administrators: its waveform,
+talk, a recording at its largest, 16 MB) or lacks a piece of it (a disk too slow); left out
+otherwise; `end_ms` is where the sound ends. `missed` leaves out what is for administrators: its waveform,
 where its sound lies in the site's bucket, and who protected it (`GET /api/recordings`,
 §10, has them).
 
@@ -402,15 +436,15 @@ exactly one of: `channel` a number, `user` a text, `all` true, `call` a number; 
 |---|---|---|
 | `ping` | | `pong` |
 | `join` | `channel`, `password` (password channels; five wrong a minute per address) | `members`, `joined`, `talkers`; or `error` (`wrong password`, `not allowed in this channel`, `the channel is full`, `no such channel`, `busy: try again in a moment`; `turned_off` only where voice and messaging are both off for you there) |
-| `leave` | `channel` | `left` |
+| `leave` | `channel` | `left` (also when you aren't in it) |
 | `talk` | `on`: true with one target: `channel` (id), `user` (a key: instant talk), `all`: true (dispatch: every channel you may talk in), `call` (id), or `channel` with `user` (one driver of a dispatch line, §4.4); `n`: your number for this start (u32, nonzero, a new one each time you send a start, again after a reconnect too; wrapping past 0 to 1) | `talking`, or `busy`, or `error` (`you can't talk in this channel`: a listen-only channel too; `KEY takes calls only`; `not allowed to talk to them directly`: your assignment's `talk_to`, §5; `turned_off`) |
 | `talk` | `on`: false | `talking` (`released`) |
 | `call` | `user` (a key) | `call` (`ringing`); the callee gets `ring`; or `error` (`not allowed to call them`: your assignment's `call_to`, §5; `turned_off`) |
 | `answer` | `call`, `accept` (default true) | `call` (`answered` / `ended`) |
-| `hangup` | `call` | `call` (`ended`) |
+| `hangup` | `call` | `call` (`ended`); or `error` (`not_found`: no such call of yours, or it ended meanwhile: nothing to show) |
 | `message` | `channel` or `user` (a key), or both (§4.4), `text` (1–2,000 characters; 30 a minute) | `message` to everyone it is for; or `error` (`turned_off`) |
 | `history` | `channel` or `user` (a key), or both (§4.4) | `history`; or `error` (`turned_off`) |
-| `missed` | `since_ms` | `missed` (transmissions you may hear, not your own; none where voice is off) |
+| `missed` | `since_ms` | `missed` (transmissions you may hear, not your own, among the site's newest 20,000; none where voice is off) |
 | `replay` | `id` | binary frames kind 2 in real time, then `replay_end`; one at a time |
 | `settings` | `settings` {`instant_from`: `anyone`, `dispatch`, `never`} | `settings`; `error` `set by your organisation` where the assignment sets it |
 | `users` | | `users` |
@@ -419,6 +453,10 @@ exactly one of: `channel` a number, `user` a text, `all` true, `call` a number; 
 | `data` | `id` (a number or a text of at most 64 bytes), `topic`, `payload` (a text) | `data_answer`, or `error` (§4.5) |
 | `data_part` | `n`, `i`, `of`, `s` | on the WebSocket: a piece of a long `data` (§4.5) |
 | `bye` | | the session ends now (a handset's doesn't wait for a resume) |
+
+A command that can't be read (a field missing or of another type) or that the server doesn't
+know is answered with `error`, `code` `bad_request`, `what` its `t` and its `ref`; a message
+that is not JSON with an empty `what`.
 
 Each `talk` start is answered once, in the order sent: `talking` on (with its `n`), `busy`
 or `error`. `busy` and `error` carry no `n`: they are about the oldest start not yet
@@ -488,6 +526,10 @@ announcement or an all-call waits for nobody and ends nobody's talk: a driver wh
 talking then talks on, and hears it at the same time (half duplex decides who may talk; what
 comes in is played during one's own talk, in every channel). An app that mutes its speaker
 while the button is held misses it until the button is let go. `limit_s` holds for each talk.
+A talk ends after 10 minutes in any channel, with or without a `limit_s` (`too long`). A
+call nobody answers ends after 30 s (`no answer`). A session may start 120 talks and 30
+calls a minute; one more is refused `too_many`. A channel holds 200 members (`too_many`,
+"the channel is full"), a site 1000 handsets.
 
 **Refused** (`error`): `channel` with `user` from a driver, in any other channel, or for a
 key that is no driver in the line now. An all-call is dispatch's alone, so a driver has
@@ -637,7 +679,8 @@ POST BASE/api/driver   {"handset": "Truck 12", "driver": null}      (off shift)
 
 This is the only way in: nothing is commanded over MQTT, where Voice only publishes.
 Driver: `id` 1–128 characters, `name` 1–64, at most 32 `roles` and as many `channels` as
-the site may have (§11's `max_channels`). A
+the site may have (§11's `max_channels`). Any other field is refused (422, by its name; so
+for a person, below). A
 driver assigned to a second handset leaves the first.
 
 **An assignment** (a driver's, a person's below) says:
@@ -710,7 +753,8 @@ person: its sessions end (`bye` "your sign-in was withdrawn") and it is forgotte
 its time it is forgotten too, its sessions ending with `bye` "your sign-in expired".
 `connected`: its sessions on now. At most 10,000 people at once. Every change is
 audited (`voice.person.assign`, `voice.person.remove`, `voice.person.expired`), never the
-credential.
+credential. A `DELETE` the store didn't take is answered 500 and audited
+(`voice.person.remove_failed`): the person is still signed in.
 
 A person's sessions join its channels at once, past their passwords and Auth lists,
 as a driver's do; their messages and talk carry `person:<id>` as `from_id`/`key`.
@@ -814,6 +858,10 @@ may be lost: §12.)
 - **A slow link**: the server keeps each frame for the site's `ws_queue_s` (10 s) and
   drops the oldest beyond; replies and events are never held up by sound.
 
+A talker's sound is taken up to 64 kB a second (a channel's program: 256 kB), two seconds' worth
+at once; packets past it are dropped, counted in the status (`stream_sound_dropped`,
+`datagrams_dropped`). A handset's backlog may go at four times real time and 128 kbit/s.
+
 ## 8. WebRTC: none
 
 Voice has no WebRTC: sound travels in the connection's own messages, on the WebSocket
@@ -839,7 +887,9 @@ or `person` {`id`, `name`, `key`} (`handset` and `driver` null then); the other 
 Presses within `sos_merge_s` (5 s) are the same alert (`sos_sent` with the same id; not
 sent to dispatch again). Later presses while unacknowledged send it again (`count` up);
 unacknowledged, dispatch gets it again every `sos_realert_s` (30 s) with `realert: true`,
-and every dispatcher who connects gets it. Acknowledged (`{"t": "sos_ack", "id"}` from a
+and every dispatcher who connects gets it. Dispatch is told of one handset's or person's
+presses `sos_per_min` (10) times a minute at most. No press is refused: one past it counts in
+the open alert, or raises one that dispatch gets as soon as the minute has room. Acknowledged (`{"t": "sos_ack", "id"}` from a
 dispatcher; `POST BASE/api/sos/{id}/ack`, with an optional body `{"by"}` where a program
 acknowledges for a person; any other field is refused, 400, and nothing is acknowledged): dispatch and the handset or person get `{"t": "sos_ack", "id",
 "by", "time_ms"}`. A person may clear their own alert with `sos_ack` too, with no dispatch
@@ -874,16 +924,16 @@ Administrators (a site user's session) or the API key:
 | `GET /api/people` | | [{`id`, `name`, `key`, `roles`, `channels`, `dispatch`, `talk_default`, `direct`, `since_ms`, `expires_ms`, `connected`}] |
 | `GET /api/sos`, `POST /api/sos/{id}/ack` | | §9 |
 | `GET /api/settings`, `POST /api/settings` | the fields to change | §11 |
-| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `data_dropped` (app data, §4.5), `sos`, `recordings` (`{store, waiting, waiting_bytes, last_error, uploaded, delete_failed, delete_waiting}`: see "Recordings and backups" below), `store` (`{waiting, failing_since_ms, last_error, lost}`), `set_aside` (`{files, bytes, moved}`), `recordings_cut_short`, `settings_error` (text or null): see "When the store fails" below |
+| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `data_dropped` (app data, §4.5), `sos`, `recordings` (`{store, waiting, waiting_bytes, last_error, uploaded, delete_failed, delete_waiting}`: see "Recordings and backups" below), `store` (`{waiting, failing_since_ms, last_error, lost}`), `set_aside` (`{files, bytes, moved}`), `recordings_cut_short`, `guests_unrecorded` ([{`limit`, `since_ms`}]: the limits on guests' recorded talk reached today, §11), `settings_error` (text or null): see "When the store fails" below |
 | `GET /api/presence` | | the same |
 | `GET /api/recordings` | query, all optional: `since_ms`, `until_ms` (started from, and before), `channel` (id or name), `from_id` (who talked: `driver:…`, `handset:…`, `person:…` or a user's name), `handset` (id or name), `conversation` (a dispatch line's, by its driver's key, §4.4), `protected` (`1`: the protected ones only), `peaks` (`1`: each with its waveform), `limit` (200; at most 1000), `before_id` (only ids below it, for the next page back), `order` (`asc`, `desc`) | [TRANSMISSION + `duration_ms`, `loudness_db` (always there; `null` for silence or before it is worked out), and `bytes` (its file's size while its file is there, else its object's in the bucket); `object` (its key in the bucket) once it was sent there; `place` (always there: `{location, folder}`, the storage location's id and the folder its object was put in; `null` while its sound is on the Site Manager's machine, and with an `object`: the place was never noted, see below); `transcripts` (the languages of the transcripts kept of it, `[]` for none); `conversation` and `conversation_name` (always there; `null` outside a dispatch line and for an announcement); `peaks` only with `peaks=1`]: the newest `limit` that match, oldest first; newest first with `order=desc` or `before_id` (page back with the last id you got). 400 for a channel name that isn't one |
-| `GET /api/recordings/{id}/sound` | `?format=raw` (optional) | the recording as an Ogg Opus file (`audio/ogg; codecs=opus`, `inline; filename="voice-ID.opus"`): a browser's `<audio>` or any player plays it. Sent as it is read, the whole file each time (no `Range`). `format=raw`: its Opus packets as stored, each a u16 LE length then the packet (`application/octet-stream`). Read from its file while there is one, else from the `place` it was put in, whatever the setting says now. 404 for an unknown id, a recording whose file and object are gone, one whose location isn't in the list now, or one whose place was never noted and that isn't in the store in use (`error` says which); 502 when its place can't be read now |
-| `DELETE /api/recordings/{id}` | | `{}` (its index entry and file gone at once; its object removed from the `place` it was put in, tried until that can be reached; one refused there is tried a few times (default 3) and then left: see below); 409 while it is protected |
+| `GET /api/recordings/{id}/sound` | `?format=raw` (optional) | the recording as an Ogg Opus file (`audio/ogg; codecs=opus`, `inline; filename="voice-ID.opus"`): a browser's `<audio>` or any player plays it. Sent as it is read, the whole file each time (no `Range`). `format=raw`: its Opus packets as stored, each a u16 LE length then the packet (`application/octet-stream`). Read from its file while there is one, else from the `place` it was put in, whatever the setting says now. Audited (`voice.recording.sound`, with the id and `ogg` or `raw`). 404 for an unknown id, a recording whose file and object are gone, one whose location isn't in the list now, or one whose place was never noted and that isn't in the store in use (`error` says which); 502 when its place can't be read now, or gives nothing or less than the recording's size |
+| `DELETE /api/recordings/{id}` | | `{}` (its index entry and file gone at once; its object removed from the `place` it was put in, tried until that can be reached; one refused there is tried a few times (default 3) and then left: see below); 409 while it is protected, 404 for no such recording |
 | `POST /api/recordings/{id}/analyse` | | the recording with `peaks` and `loudness_db`, made now from its sound and kept (one from before they were made); 404 as for `/sound`, 502 when the bucket can't be read, 501 on a server built without Opus |
 | `POST /api/recordings/{id}/protect`, `DELETE …/protect` | | the recording, `protected` true with `protected_by` and `protected_ms`, or unprotected; 404 for an unknown id |
-| `POST /api/recordings/{id}/listened` | `who`, `ms` (optional: how much was played) | the record kept: `{seq, id, who, at_ms, ms}`; 404 for an unknown recording, 422 without `who`, 400 for an empty one or one over 200 characters |
-| `GET /api/recordings/listened` | query, all optional: `id`, `who`, `since_ms`, `until_ms`, `limit` (200; at most 1000), `before` (only `seq` below it, paging back) | [`{seq, id, who, at_ms, ms}`], newest first |
-| `POST /api/recordings/export` | `ids` (1 to 1000 recordings), or a range: `since_ms`, `until_ms`, and optional `channel` (id or name), `from_id`, `handset`, `conversation`; with either, optional `format` (`wav` default, `opus`), `mode` (`real` default, `packed`), `level_match` (true), `packed_gap_ms` (250; 0–60000) | the file (`audio/wav` or `audio/ogg; codecs=opus`, `attachment; filename="voice-YYYYMMDD-HHMMSS-to-YYYYMMDD-HHMMSS.wav"`), with `X-Voice-Export-Clips`, `X-Voice-Export-Missing`, `X-Voice-Export-Duration-Ms`; 400, 404 (no talk in the range, or an unknown id), 413, 429, 501: see "Exporting a time range" below |
+| `POST /api/recordings/{id}/listened` | `user`, `ms` (optional: how much was played) | the entry kept: `{seq, at, id, user, machine, how, ms}`; 404 for an unknown recording, 422 without `user`, 400 for an empty one or one over 200 characters |
+| `GET /api/recordings/listened` | query, all optional: `id`, `user`, `from`, `to` (Unix seconds, both in it), `after` (only `seq` above it: the last page's `next`), `limit` (100; at most 1000) | `{on, entries: [{seq, at, id, user, machine, how, ms}], next}`, oldest first: see "Who listened" below |
+| `POST /api/recordings/export` | `ids` (1 to 1000 recordings), or a range: `since_ms`, `until_ms`, and optional `channel` (id or name), `from_id`, `handset`, `conversation`; with either, optional `format` (`wav` default, `opus`), `mode` (`real` default, `packed`), `level_match` (true), `packed_gap_ms` (250; 0–60000) | the file (`audio/wav` or `audio/ogg; codecs=opus`, `attachment; filename="voice-YYYYMMDD-HHMMSS-to-YYYYMMDD-HHMMSS.wav"`), with `X-Voice-Export-Clips`, `X-Voice-Export-Missing`, `X-Voice-Export-Duration-Ms`; 400, 422 (a field it doesn't know, by its name: a misspelt filter is never passed over), 404 (no talk in the range, or an unknown id), 413, 429, 501: see "Exporting a time range" below |
 | `POST /api/recordings/{id}/transcript` | all optional: `language` (`en`, `es`, … or `auto`; the site's `transcript_language`), `model` (one the host installed; the site's `transcript_model`, else the host's choice), `again` (true: made again though one is kept) | 200 `{"id", "transcript": TRANSCRIPT}` when one is kept in that language (`auto`: any kept); 202 `{"id", "job": JOB}` once queued, or the job under way already; 400 for a language or model the host's transcriber hasn't (the reason lists the models installed), 404 for an unknown recording, 429 with the queue full, 501 without a transcriber: see "Transcripts" below |
 | `GET /api/recordings/{id}/transcript` | `?language=` (optional: the site's `transcript_language` when kept, else the first kept) | 200 `{"id", "transcript"}`; 202 `{"id", "job"}` while one is made (its `progress` and `text` so far); 404 for neither (saying why the last try failed, if it did) |
 | `DELETE /api/recordings/{id}/transcript` | `?language=` (optional: all of them) | `{"id", "removed": [languages], "cancelled": N}` (the jobs of it stopped too); 404 for an unknown recording |
@@ -896,10 +946,13 @@ Administrators (a site user's session) or the API key:
 | `DELETE /api/markers/{id}` | | `{}`; `note:N` (or `N`) only, 400 for another kind, 404 for no such note |
 | `POST /api/messages` | `channel` (name or id), `text`, `from` | the message; 403 `turned_off` while messaging is off for the site or the channel |
 | `PUT /api/switches/{key}` | any of `voice`, `messaging`: `true`, `false`, or `null` (their roles') | one person's own switches as they are now: `key`, `voice`, `messaging` (`{}` changes nothing: it reads them); followed at once (§11, "Switches"). `key` (URL-encoded): a site user's name, `driver:ID`, `handset:ID` or `person:ID`; 404 for a name that is no site user |
-| `POST /api/links` | `user` | a one-time console sign-in link |
-| `GET/POST /api/channels`, `DELETE /api/channels/{id}` | a channel | channels (with `store_forward_s`, `jitter_start_ms`, `jitter_max_ms`: a number sets, `null` unsets, left out keeps; `latency`: `standard`, `low` or `datagram` sets the channel's own mode, `null` unsets (the site's), left out keeps; `dispatch_line`: true or false, left out keeps, §4.4; `voice` and `messaging`: true or false, left out keeps, on for a new channel, §11 "Switches"; an IEM `source` may be `SOURCE|ch=N`, N 1–63) |
+| `POST /api/links` | `user` | `{"path", "expires_s"}`: a console sign-in link, the server's address put in front of `path` (`https://HOST:29203` + `/voice/api/link/…`); it works once, within `expires_s` (300) seconds |
+| `GET/POST /api/channels`, `DELETE /api/channels/{id}` | a channel | channels. To change one, its `id` with `name`, `kind` and `access`; every other field left out keeps what the channel has (one that belongs to another `kind` or `access` than it had starts as in a new channel). A new channel: `description` empty, `half_duplex` false, `limit_s` 60, `allow` empty (administrators and people put in it only), `record` true (false for an `iem` or a `talkback` channel), `as_source` false, no `talk_source` (`null` takes it off), `talkback` false (`store_forward_s`, `jitter_start_ms`, `jitter_max_ms`: a number sets, `null` unsets, left out keeps; `latency`: `standard`, `low` or `datagram` sets the channel's own mode, `null` unsets (the site's), left out keeps; `dispatch_line`: true or false, left out keeps, §4.4; `voice` and `messaging`: true or false, left out keeps, on for a new channel, §11 "Switches"; an IEM `source` may be `SOURCE|ch=N`, N 1–63). A `talkback` channel must be a full-duplex `walkie` and takes no `talk_source` (400 otherwise), and is always an IDN source, whatever `as_source` says. `limit_s` is 3600 at most (more is taken as 3600), `description` 500 characters (the rest is cut) |
 
-`{handset}` is its id or its name (URL-encoded). Every change is audited.
+`{handset}` is its id or its name (URL-encoded). Every change is audited. A revoke or a
+removal the store didn't take is answered 500 (`internal`) and audited too
+(`voice.handset.revoke_failed`, `voice.handset.remove_failed`): the handset **still signs
+in**, so ask again. 404 is only for a handset that isn't there.
 
 A handset's expiry: once `expires_ms` has passed it is revoked (`at_expiry` `revoke`; it
 may be reinstated once its expiry is cleared or moved) or removed (`delete`), its
@@ -918,6 +971,8 @@ These are Voice's own topics, to read: `idn/site/…` is the Site Manager's subt
 client publishes there. Any login of the broker reads all of them (there are no limits by
 topic): each channel's message texts, a dispatch line's conversations, who talks to whom,
 and an SOS with its position; not direct messages, nor any sound.
+While the broker is slow, 256 messages and events wait for it at most: past that the oldest
+goes, one of an SOS only when no other is left.
 Voice takes no commands over MQTT — a program posts a message,
 assigns a driver, signs a person in or acknowledges an SOS over the HTTP API above.
 
@@ -933,7 +988,8 @@ later gets none of those before it, so at its start read the state with `GET
 BASE/api/presence` and `GET BASE/api/sos`. A reader that falls behind by more than the
 room (`IDN_STREAM_VOICE_NOTICES`, the binding's `inbox.voice_notices`: 1024) loses the
 oldest, never holding Voice up: the endpoint's `GET /api/health` counts them in
-`voice_notices_dropped`. A full Site Manager publishes on its broker as before.
+`voice_notices_dropped`. `voice.sos`, `voice.sos_realert` and `voice.sos_ack` have as much
+room of their own, so talk never pushes an SOS out. A full Site Manager publishes on its broker as before.
 
 **Recordings and backups.** Each recording is two things: its entry in Voice's store (the
 `transmissions` table of `voice/voice.redb` in the Site Manager's folder, or with a
@@ -1020,8 +1076,13 @@ audited (`voice.recording.protect`, `voice.recording.unprotect`); `?protected=1`
 protected ones.
 
 **Who listened.** The site's program says who listened to a recording (`POST
-…/{id}/listened`, now; `ms` how much of it was played) and reads it back newest first.
-These records are kept for the site's `listened_keep_days` (365; 0: until deleted), also
+…/{id}/listened` with `user`, now; `ms` how much of it was played) and reads it back oldest
+first, a page at a time: give an answer's `next` as `after` for the next page (`null` once
+there is no more). Entries, filters and pages are the media library's listened-to log's
+(MEDIA-API.md, "Archive tier"), so one piece of code reads both. In an entry `at` is in
+Unix seconds, `id` the recording's number as text, `how` is `play`, `machine` is empty
+(Voice isn't told it) and `ms` is left out when it wasn't given; `on` is always true. For
+the newest, ask from a time (`from`). These entries are kept for the site's `listened_keep_days` (365; 0: until deleted), also
 after the recording itself is gone.
 
 **The timeline's markers.** `GET /api/markers` gives what happened beside the recordings,
@@ -1094,8 +1155,8 @@ system's own settings).
 
 `recordings_cut_short` in the status counts the recordings whose sound ends before their talk
 did, since the start: those the disk didn't take whole (kept with `cut_short: true`, or not
-kept at all when nothing could be written) and those listed with `cut_short: true` at this
-start.
+kept at all when nothing could be written), those with packets left out (the log says how
+many) and those listed with `cut_short: true` at this start.
 
 A recording's file with neither an entry nor a note that can be read (an older database put
 back), or with no sound in it that can be read, is moved to
@@ -1205,7 +1266,7 @@ new one.
 | `store_forward` | true | | keep sound for a handset whose link is down |
 | `store_forward_s` | 30 | 0–300 | ... this long (a channel's own wins) |
 | `ws_queue_s` | 10 | 1–60 | sound kept for a slow WebSocket link (a handset's: the longer of this and `store_forward_s`, and kept after sending) |
-| `frame_budget_mb` | 64 | 8–4096 | sound queued for all sessions together; past it the oldest go |
+| `frame_budget_mb` | 64 | 8–4096 | sound queued for all sessions together; one session holds an eighth at most, a guest's a 64th (64 kB at least); past any of them its own oldest go. A quarter more is kept for sessions that hold little, so those that don't read take nobody else's sound |
 | `code_hours` | 24 | 1–720 | an enrolment code's life |
 | `code_length` | 10 | 10–16 | an enrolment code's characters |
 | `enrol_per_minute` | 5 | 1–100 | wrong codes a minute per address (IPv6: per /64) |
@@ -1214,10 +1275,14 @@ new one.
 | `person_ttl_s` | 43200 | 60 – `person_ttl_max_s` | a person's credential works this long when the program gives no `ttl_s` (§5) |
 | `person_ttl_max_s` | 86400 | 60–2592000 | ... and at most |
 | `guests_per_address` | 10 | 1–1000 | guests connected at once from one address (behind a trusted proxy, the client's) |
-| `guests_all` | 200 | 1–10000 | guests connected at once on the whole site |
+| `guests_all` | 200 | 1–10000 | guests connected at once on the whole site; from one IPv6 /64 a quarter of them (50), or `guests_per_address` where that is more |
+| `guest_record_session_min` | 60 | 0–1440 | minutes of one guest's session's talk recorded. Past this or one of the next two guests talk on unrecorded (`guests_unrecorded` in the status, and the audit's `voice.guests_unrecorded`, once a day each); 0 in any: guests are never recorded. More than 64 kbit/s counts as more time |
+| `guest_record_channel_min` | 480 | 0–100000 | ... of all guests' in one channel, a day (24 hours from the first) |
+| `guest_record_all_min` | 1440 | 0–100000 | ... of all guests' in all channels, a day (at most 700 MB) |
 | `auth_waiting` | 64 | 1–10000 | WebSockets (`?auth=first`) waiting for their sign-in at once |
 | `auth_waiting_per_address` | 8 | 1–1000 | ... from one address (IPv6: per /64) |
 | `sos_merge_s` | 5 | 0–60 | SOS presses this close are one |
+| `sos_per_min` | 10 | 1–600 | times a minute dispatch is told of one handset's or person's presses (§9) |
 | `sos_realert_s` | 30 | 0–3600 | an open SOS sent to dispatch again (0: never) |
 | `sos_restore_h` | 24 | 0–720 | after a restart, unacknowledged alerts last pressed within this many hours are open again (0: none) |
 | `talk_silence_s` | 3 | 1–60 | a talk without sound ends |
@@ -1392,9 +1457,11 @@ the limit all get in without anyone's help.
    and `have`, QUIC first, then the WebSocket (§6's back-off). A path can die without a
    word (UDP blocked mid-talk) while QUIC's idle timeout still runs: the library treats
    a `ping` unanswered for `link_connect_ms` (at least 2 s), with nothing else from the
-   server meanwhile, as a dead link, and a client of its own should do the same. Give
+   server meanwhile, or for three times that whatever comes (only the way up may be
+   dead: the others are heard, and nobody hears you), as a dead link, and a client of its
+   own should do the same. Give
    a ping also the time the data sent ahead of it takes on a slow uplink (the library:
-   at 32 kbit/s, for what isn't yet confirmed), or a held talk's burst on a slow
+   at 32 kbit/s, for what isn't yet confirmed, with 60 bytes of framing a message), or a held talk's burst on a slow
    uplink looks like a dead link, and the burst is sent again and again.
    A session ended with `bye` "resumed on another connection" or "this handset
    connected again" just after it connected was taken by one of the client's own

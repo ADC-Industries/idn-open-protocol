@@ -13,7 +13,8 @@
 //! stream only set atomics (nothing that locks or allocates on the audio thread), tagged
 //! with the run they belong to; the engine looks at them every 20 ms and acts with the
 //! driver stopped. An input and an output stream on the same driver share its buffers:
-//! opening or closing one sets the buffers up again for both.
+//! opening or closing one sets the buffers up again for both. A driver whose rate changes
+//! is let go with both: they were opened at the old rate, and are opened again.
 
 // The interface's own names (ST_Int16LSB, kAsio…), as cwASIO spells them.
 #![allow(non_upper_case_globals)]

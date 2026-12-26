@@ -304,7 +304,15 @@ impl SiteManager {
     /// Offers release `r` to machine `fp` over the link (`when`: now or restart): the
     /// newest offer only (an earlier one held for it withdrawn), its pieces served to it,
     /// held until it connects (a day).
-    fn hold_offer(&self, fp: &str, r: &Release, when: &str, by: &str) -> Result<(), String> {
+    /// `downgrade`: also where a newer one is installed.
+    fn hold_offer(
+        &self,
+        fp: &str,
+        r: &Release,
+        when: &str,
+        downgrade: bool,
+        by: &str,
+    ) -> Result<(), String> {
         let m = self
             .find_machine(fp)
             .map_err(|e| e.to_string())?
@@ -312,7 +320,7 @@ impl SiteManager {
         let b64 = |b: &[u8]| idn_common::text::base64(b);
         let body = serde_json::json!({
             "manifest": b64(&r.manifest_bytes), "signature": b64(&r.signature), "when": when,
-            "version": r.manifest.version,
+            "version": r.manifest.version, "downgrade": downgrade,
         });
         self.cancel_updates_for(fp, by);
         self.set_offer(fp, Some((&r.manifest.product, &r.manifest.version)))
@@ -388,6 +396,7 @@ impl crate::updates::UpdateWay for LinkWay {
         r: &Release,
         _token: &str,
         when: &str,
+        downgrade: bool,
         by: &str,
     ) -> crate::updates::Tried<()> {
         use crate::updates::Tried;
@@ -399,7 +408,7 @@ impl crate::updates::UpdateWay for LinkWay {
                 sent: false,
             };
         };
-        match sm.hold_offer(fp, r, when, by) {
+        match sm.hold_offer(fp, r, when, downgrade, by) {
             Ok(()) => Tried::Taken(()),
             Err(why) => Tried::Refused(why),
         }

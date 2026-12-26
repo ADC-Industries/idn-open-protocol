@@ -798,13 +798,7 @@ impl Desk {
             // A raw input tap is cleaned as a strip's input is: no NaN or infinity from a
             // float source reaches a card or the network.
             if matches!(tap, Tap::In(_)) {
-                for v in dst.iter_mut() {
-                    *v = if v.is_finite() {
-                        v.clamp(-64.0, 64.0)
-                    } else {
-                        0.0
-                    };
-                }
+                clean(dst);
             }
             // Its delay (§M.15), to the sample.
             let ms = s.output_delay.get(o).copied().unwrap_or(0.0);

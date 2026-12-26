@@ -1,6 +1,8 @@
 //! The broker (the `broker` feature); the crate's own documentation says what it does.
 
+use idn_common::code::{Code, code_of};
 use idn_common::sync::LockOk as _;
+use idn_web::shares::Shares;
 use idn_web::{LoginRefused, Logins, PasswordChecks};
 mod v311;
 
@@ -26,7 +28,11 @@ mod packets;
 use packets::*;
 
 mod client;
+mod retained;
+pub use retained::RetainedLimits;
+use retained::*;
 mod store;
+use store::Clock;
 mod users;
 
 fn err(m: impl std::fmt::Display) -> io::Error {
@@ -39,7 +45,8 @@ const MAX_PACKET: u32 = (16 << 20) + 65536;
 const IN_FLIGHT: u16 = 100;
 
 const SESSIONS: Table<str, [u8]> = Table::new("sessions");
-/// A persistent session's waiting messages: client id, a NUL, the sequence (u64 BE).
+/// A persistent session's waiting messages: client id, a NUL, the sequence (u64 BE). The
+/// last row of a session is where its numbers go on after a start ([`last_seq`]).
 const QUEUE: Table<[u8], [u8]> = Table::new("queue");
 const RETAINED: Table<str, [u8]> = Table::new("retained");
 /// Logins: user name → Argon2id hash.
@@ -56,6 +63,22 @@ const MAX_HELD_BYTES: u64 = 256 * 1024 * 1024;
 /// never holds them all in memory at once.
 const RELEASE_ROWS: usize = 256;
 const RELEASE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Clients not logged in yet at once, in all ([`idn_web::shares`]): each a connection and up
+/// to a CONNECT's 64 KB, from anyone who reaches the port.
+const LOGGING_IN: usize = 256;
+/// ... and from one address: a machine's programs all connect at once after a restart.
+const LOGGING_IN_PER_ADDRESS: usize = 32;
+/// The bytes a topic, a property's name and its value may each take: MQTT writes their
+/// length in two bytes.
+const TEXT_MOST: usize = u16::MAX as usize;
+/// The bytes the topic of a message to retain may take: it is a key in the store.
+const RETAINED_TOPIC_MOST: usize = idn_store::KEY_MOST;
+/// The bytes a client id may take: with what [`queue_key`] adds it is a key in the store.
+const CLIENT_ID_MOST: usize = idn_store::KEY_MOST - 9;
+
+/// What [`Msg::too_long`] says of a topic only too long to be retained.
+const RETAINED_TOPIC: &str = "topic to retain";
 
 /// Every table of the broker's store, for a program moving an old `mqtt.redb` into its
 /// own store (`idn_store::snapshot::move_from_redb`).
@@ -112,6 +135,48 @@ impl Msg {
             qos,
             retain,
             props: Props::default(),
+        }
+    }
+
+    /// What of the message is longer than MQTT can carry (its topic, or a property), or,
+    /// the topic of one to retain, than the store can keep: refused before it is kept or
+    /// sent on. (Its length wrapped round in what was stored, and a client it was sent to
+    /// was thrown off at every connect.)
+    pub fn too_long(&self) -> Option<&'static str> {
+        let p = &self.props;
+        let long = |s: &Option<String>| s.as_ref().is_some_and(|s| s.len() > TEXT_MOST);
+        if self.topic.len() > TEXT_MOST {
+            return Some("topic");
+        }
+        // (One with no payload only deletes what is retained: nothing is stored.)
+        if self.retain && !self.payload.is_empty() && self.topic.len() > RETAINED_TOPIC_MOST {
+            return Some(RETAINED_TOPIC);
+        }
+        if long(&p.response_topic) {
+            return Some("response topic");
+        }
+        if long(&p.content_type) {
+            return Some("content type");
+        }
+        if p.correlation.as_ref().is_some_and(|c| c.len() > TEXT_MOST) {
+            return Some("correlation data");
+        }
+        p.user
+            .iter()
+            .any(|(k, v)| k.len() > TEXT_MOST || v.len() > TEXT_MOST)
+            .then_some("user property")
+    }
+
+    fn check_length(&self) -> io::Result<()> {
+        match self.too_long() {
+            Some(what) => {
+                let most = match what {
+                    RETAINED_TOPIC => RETAINED_TOPIC_MOST,
+                    _ => TEXT_MOST,
+                };
+                Err(Code::TooLarge.io(format!("mqtt: the message's {what} is over {most} bytes")))
+            }
+            None => Ok(()),
         }
     }
 
@@ -232,12 +297,19 @@ struct SessionRec {
     expiry_s: u32,
     /// When its client went away (ms), if it did.
     gone_ms: Option<i64>,
-    #[serde(default)]
+    /// The last sequence number taken for its queue. Not saved with the session, which a
+    /// message stored doesn't write again: read from the queue at a start.
+    #[serde(skip)]
     next_seq: u64,
     /// The login that made it: another login's client with the same id may not take it
     /// over, nor its messages. `None`: an open (loopback) client's.
     #[serde(default)]
     user: Option<String>,
+    /// Made anew, and what the store keeps for its client from before not forgotten yet
+    /// ([`Broker::save_session`]): the next save forgets that first, and no connection is
+    /// told that it is present.
+    #[serde(skip)]
+    fresh: bool,
 }
 
 /// What a connection is told to do.
@@ -285,13 +357,29 @@ impl Live {
     }
 }
 
+/// How a message is taken ([`Broker::route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Take {
+    /// Stored, or refused whole: who sent it sends it again.
+    Whole,
+    /// The program's own, or a will: nobody sends it again, so what the store doesn't take
+    /// still goes to who is connected, and a retained one is stored later.
+    Once,
+    /// For the persistent sessions only.
+    Persistent,
+}
+
+/// The name of the store's writes of messages among [`Inner::troubles`].
+const STORING: &str = "storing messages";
+
 /// What [`Broker::keep`] stored: for how many sessions; the messages for clients connected
 /// now (client, its connection, message), to hand over once stored; the connections whose
-/// queue grew.
+/// queue grew; what the retained messages come to with it.
 type Kept = (
     usize,
     Vec<(String, u64, Msg)>,
     Vec<mpsc::UnboundedSender<Out>>,
+    Option<RetainedSize>,
 );
 
 #[derive(Default)]
@@ -379,6 +467,9 @@ pub enum Hook {
         machine: String,
         topic: String,
         msg: Msg,
+        /// Said once it is held for the machine (saved), or that it couldn't be: the
+        /// client's PUBACK waits for it.
+        saved: Saved,
     },
     /// A local broker's message taken into the Node's outbox: the PUBACK waits for it.
     Local { msg: Msg, saved: Saved },
@@ -462,6 +553,8 @@ struct Inner {
     /// Failed logins by address and by name (as the Site Managers' web logins: 5 an
     /// address and 20 a name in a minute).
     logins: Logins,
+    /// The clients not logged in yet.
+    logging_in: Shares,
     /// The held messages' topics ([`Broker::publish_or_hold`]) with how many each, and
     /// their count and bytes, read from the store at first use; its lock is held across a hold or a release, so
     /// the two never interleave (a message published twice, or a newer one going before
@@ -469,14 +562,32 @@ struct Inner {
     held: Mutex<Option<Held>>,
     /// Held over a stored message's write and its hand-over to the clients connected, so
     /// that they get the messages in the order the store took them (the last one given is
-    /// the one retained).
-    order: Mutex<()>,
+    /// the one retained). With it, what the retained messages come to, once read.
+    order: Mutex<Option<RetainedSize>>,
+    /// How much may be retained ([`Broker::set_retained_limits`]).
+    retained_limits: Mutex<RetainedLimits>,
+    /// When the log last said a retained message was refused.
+    said_refused: Mutex<Option<std::time::Instant>>,
     /// Whether the last save of a session failed: said once an outage, not for each
     /// client's.
     sessions_unsaved: std::sync::atomic::AtomicBool,
+    /// Retained messages the store didn't take, kept until it does ([`Unstored`]).
+    unstored: Mutex<Unstored>,
+    /// What the store refuses now: said once an outage.
+    troubles: idn_common::log::Troubles,
+    /// The clock at the last look of [`Broker::expire`].
+    clock: Mutex<Clock>,
+    /// The runtime the broker was opened on, for its own tasks.
+    runtime: tokio::runtime::Handle,
     /// The store's writes fail at their end (the tests' full disk).
     #[cfg(test)]
     fail_writes: std::sync::atomic::AtomicBool,
+    /// The store's writes so far (the tests count them).
+    #[cfg(test)]
+    writes: std::sync::atomic::AtomicU64,
+    /// The store's reads fail (the tests' database away).
+    #[cfg(test)]
+    fail_reads: std::sync::atomic::AtomicBool,
 }
 
 /// What is held ([`Broker::publish_or_hold`]), as the store has it.
@@ -530,6 +641,10 @@ impl Broker {
         f: impl FnOnce(&idn_store::Write<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         #[cfg(test)]
+        self.0
+            .writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
         if self
             .0
             .fail_writes
@@ -558,6 +673,10 @@ impl Broker {
         &self,
         f: impl FnOnce(&idn_store::Read<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
+        #[cfg(test)]
+        if self.0.fail_reads.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(err("the read failed"));
+        }
         match self.0.db.is_postgres() {
             true => off_runtime(|| self.0.db.read(f)),
             false => self.0.db.read(f),
@@ -579,6 +698,20 @@ fn queue_key(client: &str, seq: u64) -> Vec<u8> {
     k.push(0);
     k.extend_from_slice(&seq.to_be_bytes());
     k
+}
+
+/// The highest sequence number in `client`'s stored queue; 0 with none. Numbers go on from
+/// it after a start: past every message still stored, so none is written over (one of a
+/// message delivered and gone may come again, which no connection has seen).
+fn last_seq(r: &idn_store::Read<'_>, client: &str) -> io::Result<u64> {
+    let (from, to) = (queue_key(client, 0), queue_key(client, u64::MAX));
+    let last = r.range_rev(QUEUE, from.as_slice()..=to.as_slice(), 1)?;
+    Ok(last.first().map_or(0, |(k, _)| seq_of(k)))
+}
+
+/// The sequence number at the end of a queue key ([`queue_key`]).
+fn seq_of(key: &[u8]) -> u64 {
+    key.last_chunk::<8>().map_or(0, |b| u64::from_be_bytes(*b))
 }
 
 impl Broker {
@@ -605,6 +738,8 @@ impl Broker {
         db: Store,
         role: Role,
     ) -> io::Result<(Broker, mpsc::UnboundedReceiver<Hook>)> {
+        // (Before the sessions are read: their times are taken from this clock.)
+        let clock = Clock::now();
         let mut sessions = HashMap::new();
         // The start's own store call, before there is a broker to make it through
         // [`Broker::db_write`]: a program that opens its broker on a runtime's thread
@@ -623,9 +758,29 @@ impl Broker {
                 })?;
                 w.create_table(SESSIONS)?;
                 w.create_table(QUEUE)?;
+                for (client, s) in &mut sessions {
+                    s.next_seq = last_seq(w, client)?;
+                }
                 w.create_table(RETAINED)?;
                 w.create_table(HELD)?;
-                w.create_table(USERS)
+                w.create_table(USERS)?;
+                // Sessions of a login that is gone (its removal cut short): nobody may take
+                // them up, and they kept their client ids from every other login.
+                let mut orphans = Vec::new();
+                for (client, s) in &sessions {
+                    if let Some(u) = &s.user
+                        && w.get(USERS, u.as_str())?.is_none()
+                    {
+                        orphans.push(client.clone());
+                    }
+                }
+                for client in orphans {
+                    let (from, to) = (queue_key(&client, 0), queue_key(&client, u64::MAX));
+                    w.remove(SESSIONS, client.as_str())?;
+                    w.remove_range(QUEUE, from.as_slice()..=to.as_slice())?;
+                    sessions.remove(&client);
+                }
+                Ok(())
             })
         })?;
         let (tx, rx) = mpsc::unbounded_channel();
@@ -652,15 +807,26 @@ impl Broker {
                 waiting: 1024,
                 ..Default::default()
             }),
+            logging_in: Shares::new(LOGGING_IN, LOGGING_IN_PER_ADDRESS),
             held: Mutex::new(None),
-            order: Mutex::new(()),
+            order: Mutex::new(None),
+            retained_limits: Mutex::new(RetainedLimits::from_env()),
+            said_refused: Mutex::new(None),
             sessions_unsaved: false.into(),
+            unstored: Mutex::default(),
+            troubles: idn_common::log::Troubles::new(),
+            clock: Mutex::new(clock),
+            runtime: tokio::runtime::Handle::current(),
             #[cfg(test)]
             fail_writes: false.into(),
+            #[cfg(test)]
+            writes: 0.into(),
+            #[cfg(test)]
+            fail_reads: false.into(),
         }));
-        // Sessions whose expiry passed are forgotten, with their queues. Held weakly: a
-        // broker let go of (stopped, or a start that failed after this) closes its store
-        // and the task ends; it kept the file open for good.
+        // Sessions whose expiry passed are forgotten, with their queues, and so are retained
+        // messages. Held weakly: a broker let go of (stopped, or a start that failed after
+        // this) closes its store and the task ends; it kept the file open for good.
         let me = Arc::downgrade(&b.0);
         tokio::spawn(async move {
             loop {
@@ -680,14 +846,117 @@ impl Broker {
 
     /// Publishes as the Site Manager (any topic). Returns how many persistent sessions
     /// stored it and how many connected clients it went to straight.
+    ///
+    /// An error: it couldn't be stored. It is not to be published again then: the clients
+    /// connected got it all the same, and one to retain is kept in memory and stored once
+    /// the store takes it (the persistent sessions get it with that), unless a newer one
+    /// on its topic took its place.
     pub fn publish(&self, msg: &Msg) -> io::Result<(usize, usize)> {
-        self.route(msg, None, false)
+        self.route(msg, None, Take::Once)
+    }
+
+    /// Publishes `msgs` as the Site Manager, in order, all in one write of the store (each
+    /// published by itself takes a write of its own, which waits for the disk): how many
+    /// persistent sessions stored them, added up.
+    ///
+    /// An error: one of them couldn't be stored, so none was and nobody got any. They are to
+    /// be published again.
+    pub fn publish_together(&self, msgs: &[Msg]) -> io::Result<usize> {
+        for m in msgs {
+            m.check_length()?;
+        }
+        // (Nothing to store: to the connected clients, no write.)
+        if !msgs
+            .iter()
+            .any(|m| m.retain || self.has_persistent_subscriber(&m.topic))
+        {
+            let mut stored = 0;
+            for m in msgs {
+                stored += self.route(m, None, Take::Whole)?.0;
+            }
+            return Ok(stored);
+        }
+        off_runtime(|| {
+            // (Held until all are handed over, as for one: [`Broker::route`].)
+            let mut order = self.0.order.lock_ok();
+            let kept = self.retained_size(&mut order).and_then(|mut size| {
+                self.store_write(|w| {
+                    let mut all = Vec::with_capacity(msgs.len());
+                    for m in msgs {
+                        let k = self.keep(w, m, None, false, m.retain.then_some(size))?;
+                        size = k.3.unwrap_or(size);
+                        all.push(k);
+                    }
+                    Ok((all, size))
+                })
+            });
+            let (all, size) = match kept {
+                Ok(k) => k,
+                Err(e) => {
+                    if self.0.db.is_postgres() {
+                        // (A commit whose answer was lost may have been made: read again.)
+                        *order = None;
+                    }
+                    return Err(e);
+                }
+            };
+            *order = Some(size);
+            let mut stored = 0;
+            for (m, (n, direct, notify, _)) in msgs.iter().zip(all) {
+                stored += n;
+                self.hand_over(m, m.retain, direct, notify);
+            }
+            Ok(stored)
+        })
+    }
+
+    /// [`publish_together`](Self::publish_together), and when the store doesn't take them
+    /// each by itself: as [`Broker::publish`] does it, so who is connected gets them all the
+    /// same, and those to retain are stored later.
+    pub fn publish_all(&self, msgs: &[Msg]) {
+        if self.publish_together(msgs).is_err() {
+            for m in msgs {
+                let _ = self.publish(m);
+            }
+        }
+    }
+
+    /// `msg` was stored: the connections whose queue grew (`notify`) told, and the clients
+    /// connected given theirs (`direct`); how many of these. `retained`: as its topic's.
+    /// (Called with the order's lock held.)
+    fn hand_over(
+        &self,
+        msg: &Msg,
+        retained: bool,
+        direct: Vec<(String, u64, Msg)>,
+        notify: Vec<mpsc::UnboundedSender<Out>>,
+    ) -> usize {
+        if retained {
+            // (An older one of its topic still to be stored is of the past.)
+            self.0.unstored.lock_ok().forget(&msg.topic);
+        }
+        if self.0.troubles.over(STORING) {
+            idn_open_protocol::log::log("mqtt: messages are stored again");
+        }
+        for n in notify {
+            let _ = n.send(Out::Queued);
+        }
+        let mut sent = 0;
+        let st = self.0.state.lock_ok();
+        for (client, conn, m) in direct {
+            // (The same connection still: one made meanwhile has its own subscriptions.)
+            if let Some(l) = st.live.get(&client).filter(|l| l.conn == conn) {
+                l.deliver(m);
+                sent += 1;
+            }
+        }
+        sent
     }
 
     /// As [`Broker::publish`], to persistent sessions only (a message published before,
     /// kept for want of one).
     pub fn publish_persistent(&self, msg: &Msg) -> io::Result<usize> {
-        self.route(msg, None, true).map(|r| r.0)
+        self.route(msg, None, Take::Persistent).map(|r| r.0)
     }
 
     /// Whether some persistent session would store a QoS 1 message on `topic`.
@@ -701,12 +970,14 @@ impl Broker {
         })
     }
 
-    fn route(
-        &self,
-        msg: &Msg,
-        from: Option<&str>,
-        persistent_only: bool,
-    ) -> io::Result<(usize, usize)> {
+    fn route(&self, msg: &Msg, from: Option<&str>, take: Take) -> io::Result<(usize, usize)> {
+        if let Err(e) = msg.check_length() {
+            if from.is_some() {
+                self.say_refused(from, &e);
+            }
+            return Err(e);
+        }
+        let persistent_only = take == Take::Persistent;
         // Nothing to keep (not retained, no persistent session takes it): straight to the
         // connected clients, no transaction. A commit syncs the disk, and one for each
         // message to connected clients alone limited a Site Manager's intake. A session
@@ -748,43 +1019,60 @@ impl Broker {
         // take the numbers, never across a store call: a slow store (Postgres) holds up
         // the publishers storing, not every client. The clients connected get it once it is
         // stored: a write that fails has handed nothing over, and the message sent again
-        // comes once.
+        // comes once. (One that isn't sent again is handed over without the store.)
         off_runtime(|| {
-            let _order = self.0.order.lock_ok();
-            let (stored, direct, notify) =
-                self.store_write(|w| self.keep(w, msg, from, persistent_only))?;
-            for n in notify {
-                let _ = n.send(Out::Queued);
-            }
-            let mut sent = 0;
-            let st = self.0.state.lock_ok();
-            for (client, conn, m) in direct {
-                // (The same connection still: one made meanwhile has its own subscriptions.)
-                if let Some(l) = st.live.get(&client).filter(|l| l.conn == conn) {
-                    l.deliver(m);
-                    sent += 1;
+            let mut order = self.0.order.lock_ok();
+            let retain = msg.retain && !persistent_only;
+            let retained = match retain {
+                true => self.retained_size(&mut order).map(Some),
+                false => Ok(None),
+            };
+            let kept = retained.and_then(|retained| {
+                self.store_write(|w| self.keep(w, msg, from, persistent_only, retained))
+            });
+            let (stored, direct, notify, retained) = match kept {
+                Ok(k) => k,
+                Err(e) => {
+                    if is_retained_full(&e) {
+                        self.say_refused(from, &e);
+                    } else if self.0.db.is_postgres() {
+                        // (A commit whose answer was lost may have been made: read again.)
+                        *order = None;
+                    }
+                    if take == Take::Once && !is_retained_full(&e) {
+                        self.not_stored(msg, from, &e);
+                    }
+                    return Err(e);
                 }
+            };
+            if retained.is_some() {
+                *order = retained;
             }
-            Ok((stored, sent))
+            Ok((stored, self.hand_over(msg, retain, direct, notify)))
         })
     }
 
     /// Stores `msg` in the write `w`, for the sessions kept and as retained; how many
-    /// sessions, and who is to be told once the write is done.
+    /// sessions, and who is to be told once the write is done. `retained`: what is
+    /// retained before it, for a message to retain; a client's that takes it past the
+    /// limits is refused whole, before anything is stored or a number taken.
     fn keep(
         &self,
         w: &idn_store::Write<'_>,
         msg: &Msg,
         from: Option<&str>,
         persistent_only: bool,
+        retained: Option<RetainedSize>,
     ) -> io::Result<Kept> {
+        let retained = match retained {
+            Some(size) => Some(self.keep_retained(w, msg, from.is_some(), size)?),
+            None => None,
+        };
         let mut stored = 0;
         let mut direct = Vec::new();
         let mut notify = Vec::new();
         // (Client, its sequence, the message as stored.)
         let mut rows: Vec<(String, u64, Vec<u8>)> = Vec::new();
-        // The sessions given a new number, as they are after it.
-        let mut changed: Vec<(String, Vec<u8>)> = Vec::new();
         {
             let mut st = self.0.state.lock_ok();
             let State { live, sessions, .. } = &mut *st;
@@ -805,7 +1093,6 @@ impl Broker {
                     // a gap in the numbers, never a number used twice.
                     s.next_seq += 1;
                     rows.push((client.clone(), s.next_seq, m.encode()));
-                    changed.push((client.clone(), serde_json::to_vec(&*s).map_err(err)?));
                     stored += 1;
                     if let Some(l) = live.get(client) {
                         notify.push(l.tx.clone());
@@ -813,13 +1100,6 @@ impl Broker {
                 } else if !persistent_only && let Some(l) = live.get(client) {
                     direct.push((client.clone(), l.conn, m));
                 }
-            }
-        }
-        if msg.retain && !persistent_only {
-            if msg.payload.is_empty() {
-                w.remove(RETAINED, msg.topic.as_str())?;
-            } else {
-                w.insert(RETAINED, msg.topic.as_str(), msg.encode().as_slice())?;
             }
         }
         for (client, seq, m) in &rows {
@@ -831,16 +1111,32 @@ impl Broker {
                 w.remove(QUEUE, queue_key(client, old).as_slice())?;
             }
         }
-        for (client, rec) in &changed {
-            w.insert(SESSIONS, client.as_str(), rec.as_slice())?;
-        }
-        Ok((stored, direct, notify))
+        Ok((stored, direct, notify, retained))
     }
 
     // ---- connections
 
-    /// Hands `m` to the program; for a command (or a local message to bridge up), what
-    /// says when it is kept.
+    /// Whether a client may publish to `topic`: one there is, and not the Site Manager's own.
+    pub fn client_may_publish(&self, topic: &str) -> bool {
+        mb::valid_topic(topic) && !self.0.role.reserves(topic)
+    }
+
+    /// Whether a client from `remote` (`IP:PORT`, or the IP) that hasn't logged in yet would
+    /// be taken now; not: counted in [`refused`](Self::refused).
+    pub fn has_room(&self, remote: &str) -> bool {
+        self.0
+            .logging_in
+            .has_room(idn_web::shares::from_remote(remote))
+    }
+
+    /// Connections closed before their login since the start: too many were logging in, from
+    /// their address or in all.
+    pub fn refused(&self) -> u64 {
+        self.0.logging_in.refused()
+    }
+
+    /// Hands `m` to the program; for a command, a message for a machine's local MQTT or a
+    /// local message to bridge up, what says when it is kept.
     fn hook(&self, m: &Msg) -> Option<tokio::sync::oneshot::Receiver<bool>> {
         if self.0.role == Role::Local {
             let (saved, rx) = Saved::new();
@@ -896,11 +1192,16 @@ impl Broker {
                 id: id.to_owned(),
                 msg,
             },
-            Act::Down { machine, topic } => Hook::Down {
-                machine: machine.to_owned(),
-                topic: topic.to_owned(),
-                msg,
-            },
+            Act::Down { machine, topic } => {
+                let (saved, rx) = Saved::new();
+                let _ = self.0.hooks.send(Hook::Down {
+                    machine: machine.to_owned(),
+                    topic: topic.to_owned(),
+                    msg,
+                    saved,
+                });
+                return Some(rx);
+            }
         };
         let _ = self.0.hooks.send(hook);
         None

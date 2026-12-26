@@ -7,7 +7,7 @@ use idn_open_protocol::trust::pki::KeyFile;
 use idn_open_protocol::trust::token::{self, Claims, Scope};
 use idn_web::{Request, SiteKeys, TokenCheck};
 
-/// What a test has called before each look at the disk ([`Service`]'s `on_look`).
+/// What a test has called before each look at the disk ([`Files`]'s `on_look`).
 pub(super) type OnLook = Arc<dyn Fn() + Send + Sync>;
 
 /// What the fake screens were sent, and what they are to say next, by screen.
@@ -34,6 +34,7 @@ enum Asked {
     Mute(Option<bool>),
 }
 
+#[derive(Default)]
 struct Fake {
     screens: Mutex<Vec<ScreenInfo>>,
     shared: Arc<Mutex<Shared>>,
@@ -237,6 +238,8 @@ fn service(d: &Path) -> (Arc<Service>, Arc<Mutex<Shared>>, KeyFile, String) {
         shared: shared.clone(),
     };
     let svc = Service::new(d, Some(d.join("media")), Box::new(fake), Some(check));
+    // (A busy machine's disk is waited for: only a look made to hang isn't answered.)
+    svc.files.wait_ms.store(20_000, Ordering::Relaxed);
     (svc, shared, key, site)
 }
 
@@ -535,6 +538,48 @@ fn a_change_that_cant_be_saved_is_refused() {
     assert!(!svc.lan_off());
 }
 
+/// Screens whose file can't be read when the service starts (a folder in its place) are not
+/// saved over: a change is refused as busy, and once the file can be read its screens are
+/// taken up.
+#[test]
+fn screens_that_cant_be_read_are_not_saved_over() {
+    use idn_common::code::Code;
+    let d = dir("unread");
+    std::fs::create_dir(d.join(FILE)).unwrap();
+    std::fs::create_dir(d.join(SERVICE_FILE)).unwrap();
+    let (svc, _, _, _) = service(&d);
+    svc.tend();
+    let label = |n: u64| svc.command_by("label", &json!({"screen": n, "label": "Left"}), "");
+    assert_eq!(label(1).unwrap_err().code, Code::Busy);
+    let lan = |on: bool| svc.command_by("lan", &json!({"on": on}), "");
+    assert_eq!(lan(false).unwrap_err().code, Code::Busy);
+    assert!(d.join(FILE).is_dir() && d.join(SERVICE_FILE).is_dir());
+    // Said, and the network's API closed: it may have been turned off.
+    let st = svc.state();
+    let unread: Vec<&Value> = st["problems"].as_array().unwrap().iter().collect();
+    assert_eq!(unread.len(), 2, "{unread:?}");
+    assert!(unread.iter().all(|p| p["problem"] == "settings_unread"));
+    assert!(svc.lan_off());
+    assert_eq!(st["lan"]["on"], false);
+
+    std::fs::remove_dir(d.join(FILE)).unwrap();
+    std::fs::write(d.join(FILE), r#"{"DP-1": {"feed": "BOOTH (Program)"}}"#).unwrap();
+    std::fs::remove_dir(d.join(SERVICE_FILE)).unwrap();
+    std::fs::write(d.join(SERVICE_FILE), r#"{"lan_off": true}"#).unwrap();
+    {
+        let mut g = svc.inner.lock_ok();
+        g.saved_unread.look_now();
+        g.own_unread.look_now();
+    }
+    svc.tend();
+    assert_eq!(svc.state()["screens"][0]["feed"], "BOOTH (Program)");
+    assert!(svc.lan_off());
+    label(2).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(d.join(FILE)).unwrap()).unwrap();
+    assert_eq!(saved["DP-1"]["feed"], "BOOTH (Program)");
+    assert_eq!(saved["HDMI-A-1"]["label"], "Left");
+}
+
 /// Identify over moves the state's version, so a long poll hears it at once (
 /// on a screen playing its feed nothing else moved it, and the poll waited 20 s).
 #[test]
@@ -723,6 +768,8 @@ fn settings_are_resolved_again_only_when_changed() {
     std::fs::create_dir_all(d.join("media")).unwrap();
     let logo = idn_common::jpeg::encode_rgba(8, 8, &[255u8; 8 * 8 * 4], 80);
     std::fs::write(d.join("media/church.jpg"), &logo).unwrap();
+    // (Another file: an empty media folder is one not mounted now.)
+    std::fs::write(d.join("media/other.jpg"), &logo).unwrap();
     let (svc, shared, _, _) = service(&d);
     svc.tend();
     let fallback = json!({"screen": "DP-1", "fallback": {"show": "logo", "logo": "church.jpg"}});
@@ -758,6 +805,325 @@ fn settings_are_resolved_again_only_when_changed() {
     assert_eq!(all[1].fallback.logo, "", "the logo gone");
 }
 
+/// A media folder away (its share not mounted: missing, or an empty mount point) takes no
+/// logo off a screen; a logo removed from it does.
+#[test]
+fn a_media_folder_away_keeps_the_logo() {
+    let d = dir("media-away");
+    let media = d.join("media");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join("church.jpg"), b"x").unwrap();
+    std::fs::write(media.join("other.jpg"), b"x").unwrap();
+    let files = Files::new(&d, Some(media.clone()));
+    assert!(
+        files
+            .find("church.jpg")
+            .is_some_and(|p| p.ends_with("church.jpg"))
+    );
+    assert_eq!(files.find("").as_deref(), Some(""), "no site logo in it");
+    std::fs::rename(&media, d.join("elsewhere")).unwrap();
+    assert_eq!(files.find("church.jpg"), None);
+    assert_eq!(files.find(""), None);
+    std::fs::create_dir(&media).unwrap();
+    assert_eq!(files.find("church.jpg"), None);
+    // The service's own logo is still found.
+    std::fs::write(d.join("logo.png"), b"x").unwrap();
+    assert!(files.find("").is_some_and(|p| p.ends_with("logo.png")));
+    std::fs::write(media.join("other.jpg"), b"x").unwrap();
+    assert_eq!(files.find("church.jpg").as_deref(), Some(""), "removed");
+}
+
+/// Nothing outside the media and state folders is taken as a logo or a slideshow, however
+/// it is named: a folder that is there, a way up and out, a link that leads out; nor a file
+/// of the state folder that is no picture. What was set stays.
+#[cfg(unix)]
+#[test]
+fn nothing_outside_the_folders_is_shown() {
+    use std::os::unix::fs::symlink;
+    let d = dir("folders");
+    let elsewhere = dir("folders-outside");
+    let media = d.join("media");
+    std::fs::create_dir_all(media.join("slides")).unwrap();
+    let picture = idn_common::jpeg::encode_rgba(8, 8, &[255u8; 8 * 8 * 4], 80);
+    for p in [media.join("church.jpg"), elsewhere.join("logo.jpg")] {
+        std::fs::write(p, &picture).unwrap();
+    }
+    symlink(&*elsewhere, media.join("out")).unwrap();
+    symlink(elsewhere.join("logo.jpg"), media.join("out.jpg")).unwrap();
+    let (svc, _, _, _) = service(&d);
+    svc.tend();
+    let set = |fallback: Value| {
+        post(
+            &svc,
+            "settings",
+            json!({"screen": "DP-1", "fallback": fallback}),
+        )
+    };
+    let r = set(json!({"show": "logo", "logo": "church.jpg", "slideshow": "slides"}));
+    assert_eq!(r.status, "200 OK", "{}", String::from_utf8_lossy(&r.body));
+    let settings = || svc.state()["screens"][0]["settings"].clone();
+    let before = settings();
+    let there = elsewhere.display().to_string();
+    let name = elsewhere.file_name().unwrap().to_str().unwrap();
+    let up = format!("../../{name}");
+    assert!(media.join(&up).is_dir(), "beside this test's folder");
+    for folder in [there.as_str(), up.as_str(), "out"] {
+        let r = set(json!({"show": "slideshow", "slideshow": folder}));
+        assert!(r.status.starts_with("400"), "{folder}: {}", r.status);
+    }
+    let saved = d.join(FILE).display().to_string();
+    assert!(d.join(FILE).is_file());
+    for logo in [
+        format!("{there}/logo.jpg"),
+        format!("{up}/logo.jpg"),
+        "out/logo.jpg".to_owned(),
+        "out.jpg".to_owned(),
+        saved,
+    ] {
+        let r = set(json!({"show": "logo", "logo": logo}));
+        assert!(r.status.starts_with("400"), "{logo}: {}", r.status);
+    }
+    assert_eq!(settings(), before);
+}
+
+/// The site's own logo that is a link out of the folders isn't shown; one to another
+/// picture in them is, as is a plain file beside the link.
+#[cfg(unix)]
+#[test]
+fn a_site_logo_that_leads_out_is_not_shown() {
+    use std::os::unix::fs::symlink;
+    let d = dir("logo-link");
+    let elsewhere = dir("logo-link-outside");
+    let media = d.join("media");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(elsewhere.join("logo.png"), b"x").unwrap();
+    std::fs::write(media.join("church.png"), b"x").unwrap();
+    symlink(elsewhere.join("logo.png"), media.join("logo.png")).unwrap();
+    symlink(elsewhere.join("logo.png"), d.join("logo.png")).unwrap();
+    let files = Files::new(&d, Some(media.clone()));
+    assert_eq!(files.find("").as_deref(), Some(""));
+    std::fs::write(media.join("logo.jpg"), b"x").unwrap();
+    assert!(files.find("").is_some_and(|p| p.ends_with("logo.jpg")));
+    std::fs::remove_file(media.join("logo.png")).unwrap();
+    symlink("church.png", media.join("logo.png")).unwrap();
+    assert!(files.find("").is_some_and(|p| p.ends_with("church.png")));
+}
+
+/// The ports as they are served: open on this machine, for site tokens only on the
+/// network, and the network's let go once it is no longer wanted. (Real time: that is
+/// looked at every few seconds.)
+#[test]
+fn the_network_port_asks_for_a_token() {
+    use idn_common::testing::{test_port, wait_for};
+    let d = dir("ports");
+    let (svc, _, key, site) = service(&d);
+    svc.tend();
+    let now = idn_common::epoch::secs();
+    let c = Claims::new(
+        &site,
+        "alice",
+        "alice",
+        "display",
+        "*",
+        Scope::Read,
+        now,
+        600,
+    )
+    .unwrap();
+    let token = token::sign(&c, &key).unwrap();
+    let (here, lan) = (test_port(), test_port());
+    let wanted = Arc::new(AtomicBool::new(true));
+    let want = wanted.clone();
+    let stop = api::serve_when(&svc, Some(here), Some(lan), move || {
+        want.load(Ordering::Relaxed)
+    })
+    .unwrap();
+    let get = |url: &str, token: Option<&str>| {
+        let headers: Vec<_> = token
+            .map(|t| ("Authorization".to_owned(), format!("Bearer {t}")))
+            .into_iter()
+            .collect();
+        let wait = Duration::from_secs(10);
+        idn_web::httpc::request("GET", url, &headers, None, true, wait).map(|(status, _)| status)
+    };
+    let on_lan = format!("https://127.0.0.1:{lan}/api/v1/state");
+    let on_here = format!("http://127.0.0.1:{here}/api/v1/state");
+    let wait = Duration::from_secs(30);
+    wait_for("the network port", wait, || get(&on_lan, None).is_ok());
+    assert_eq!(get(&on_lan, None).unwrap(), 401);
+    assert_eq!(get(&on_lan, Some(&token)).unwrap(), 200);
+    assert_eq!(get(&on_here, None).unwrap(), 200);
+    wanted.store(false, Ordering::Relaxed);
+    wait_for("the network port let go", wait, || {
+        std::net::TcpStream::connect(("127.0.0.1", lan)).is_err()
+    });
+    assert_eq!(get(&on_here, None).unwrap(), 200, "this machine's stays");
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// A file outside the folders gets the same answer whether it is there or not, by a full
+/// path or one that climbs out, and the answer names no folder of this machine; one
+/// missing inside them is said as missing.
+#[test]
+fn an_answer_does_not_say_which_files_exist() {
+    let d = dir("no-probing");
+    let (state, media, other) = (d.join("state"), d.join("media"), d.join("other"));
+    for f in [&state, &media, &other] {
+        std::fs::create_dir_all(f).unwrap();
+    }
+    std::fs::write(other.join("there"), b"x").unwrap();
+    let svc = Service::new(&state, None, Box::new(Fake::default()), None);
+    svc.set_media(Some(media));
+    let said = |p: &str| svc.files.allowed(p).unwrap_err().replace(p, "PATH");
+    let full = |n: &str| other.join(n).display().to_string();
+    let there = said(&full("there"));
+    assert_eq!(there, said(&full("missing")));
+    assert_eq!(there, said("../other/there"));
+    assert_eq!(there, said("../other/missing"));
+    assert!(!there.contains(&*d.to_string_lossy()), "{there}");
+    assert_ne!(said("missing.png"), there);
+}
+
+/// The media folder learned after the start is used from then on: its files are taken by the
+/// settings and its logo is the site's; the state's readers are told.
+#[test]
+fn the_media_folder_may_come_later() {
+    let d = dir("media-late");
+    let media = d.join("elsewhere");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join("logo.png"), b"x").unwrap();
+    std::fs::write(media.join("church.jpg"), b"x").unwrap();
+    let state = d.join("state");
+    let svc = Service::new(&state, None, Box::new(Fake::default()), None);
+    assert!(svc.files.allowed("church.jpg").is_err());
+    assert_eq!(svc.files.find("").as_deref(), Some(""));
+    let before = svc.version();
+    svc.set_media(Some(media.clone()));
+    assert!(svc.version() > before);
+    assert!(svc.files.allowed("church.jpg").is_ok());
+    assert!(svc.files.find("").is_some_and(|p| p.ends_with("logo.png")));
+}
+
+/// A service started before its site's keys are there refuses tokens and says the network
+/// can't use it; once they come it takes them, without a restart.
+#[test]
+fn the_sites_keys_may_come_later() {
+    let d = dir("keys-late");
+    let key = KeyFile::generate().unwrap();
+    let keys = Arc::new(std::sync::OnceLock::<SiteKeys>::new());
+    let k = keys.clone();
+    let check = TokenCheck::builder("display")
+        .keys(move || k.get().cloned())
+        .build();
+    let svc = Service::new(&d, None, Box::new(Fake::default()), Some(check));
+    let available = || svc.state()["lan"]["available"].clone();
+    assert_eq!(available(), json!(false));
+    let site = key.fingerprint()[..16].to_owned();
+    let now = idn_common::epoch::secs();
+    let claims = Claims::new(
+        &site,
+        "bob",
+        "bob",
+        "display",
+        "*",
+        Scope::Control,
+        now,
+        600,
+    )
+    .unwrap();
+    let tok = token::sign(&claims, &key).unwrap();
+    let asked = || {
+        let mut r = request("GET", "/api/v1/state", "", Some(&tok), Value::Null);
+        r.peer = "10.0.0.9".parse().unwrap();
+        r.tls = true;
+        svc.handle_lan(r).status
+    };
+    assert_eq!(asked(), "401 Unauthorized");
+    let _ = keys.set(SiteKeys {
+        ca_public: key.public,
+        site: site.clone(),
+        machine: "m1".into(),
+        options: Default::default(),
+    });
+    assert_eq!(available(), json!(true));
+    assert_eq!(asked(), "200 OK");
+}
+
+/// A screen's process that says nothing for long is ended and started again after its wait,
+/// its state meanwhile not `playing`; not when it was the service that didn't look.
+#[test]
+fn a_silent_screen_is_started_again() {
+    let d = dir("silent");
+    let (svc, shared, _, _) = service(&d);
+    svc.tend();
+    let feed = json!({"screen": 1, "source": "BOOTH (Program)"});
+    assert_eq!(post(&svc, "feed", feed).status, "200 OK");
+    svc.tend();
+    let playing = Status {
+        state: State::Playing,
+        showing: Showing::Feed,
+        ..Default::default()
+    };
+    shared
+        .lock_ok()
+        .say
+        .entry("DP-1".into())
+        .or_default()
+        .push(FromChild::Status { status: playing });
+    svc.tend();
+    assert_eq!(svc.state()["screens"][0]["status"]["state"], "playing");
+    let quiet = |by: Duration| {
+        let mut g = svc.inner.lock_ok();
+        let r = g.running.get_mut("DP-1").expect("it runs");
+        r.heard = Instant::now().checked_sub(by).expect("up that long");
+    };
+    // The service itself didn't look (the computer slept): not held against it.
+    quiet(SILENT_MOST);
+    {
+        let mut g = svc.inner.lock_ok();
+        g.tended = Instant::now().checked_sub(LOOKS_APART + Duration::from_secs(1));
+    }
+    svc.tend();
+    assert_eq!(svc.state()["screens"][0]["running"], true);
+    quiet(SILENT_MOST);
+    svc.tend();
+    let st = svc.state();
+    let s0 = &st["screens"][0];
+    assert_eq!(s0["running"], false);
+    assert_eq!(s0["status"]["state"], "connecting");
+    let why = s0["error"].as_str().unwrap();
+    assert!(why.contains("stopped answering"), "{why}");
+    let (evs, _) = svc.events_since(0);
+    assert!(evs.iter().any(|e| e["event"] == "stopped"), "{evs:?}");
+    assert_eq!(post(&svc, "restart", json!({"screen": 1})).status, "200 OK");
+    svc.tend();
+    assert_eq!(shared.lock_ok().started.get("DP-1"), Some(&2));
+}
+
+/// A screen that failed and was then unplugged is not failing any more.
+#[test]
+fn an_unplugged_screen_isnt_failing() {
+    let d = dir("unplugged-failed");
+    let (svc, shared, _, _) = service(&d);
+    svc.tend();
+    let feed = json!({"screen": "HDMI-A-1", "source": "BOOTH (Program)"});
+    assert_eq!(post(&svc, "feed", feed).status, "200 OK");
+    svc.tend();
+    {
+        let mut g = shared.lock_ok();
+        g.end.insert("HDMI-A-1".into(), "it stopped".into());
+        g.unplugged.insert("HDMI-A-1".into());
+    }
+    svc.tend();
+    assert_eq!(svc.state()["screens"][1]["error"], "it stopped");
+    svc.inner.lock_ok().list_soon();
+    svc.tend();
+    let st = svc.state();
+    assert_eq!(st["screens"][1]["connected"], false);
+    assert_eq!(st["screens"][1]["error"], "");
+    assert_eq!(st["problems"], json!([]));
+}
+
 /// The disk is never looked at with the service locked: a media folder on a share that
 /// stopped answering held up the state and every command. A setting changed during a look
 /// is resolved at the next one, and what the look found isn't sent for it.
@@ -773,7 +1139,10 @@ fn files_are_looked_for_outside_the_lock() {
     let looks = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
     let turn = Arc::new(AtomicBool::new(false));
     let (me, n, t) = (Arc::downgrade(&svc), looks.clone(), turn.clone());
-    *svc.on_look.lock_ok() = Some(Arc::new(move || {
+    let one = Mutex::new(());
+    *svc.files.on_look.lock_ok() = Some(Arc::new(move || {
+        // (One look at a time: two would find the lock held by each other.)
+        let _one = one.lock_ok();
         let svc = me.upgrade().expect("the service");
         n.0.fetch_add(1, Ordering::Relaxed);
         let Some(mut g) = svc.inner.try_lock_ok() else {
@@ -816,6 +1185,95 @@ fn files_are_looked_for_outside_the_lock() {
     assert_eq!(looks.1.load(Ordering::Relaxed), 0, "looked at while locked");
 }
 
+/// A look at the media folder that never ends (a share that stopped answering) holds up no
+/// screen: a change reaches the one running, with the logo it has, and another one starts,
+/// without its logo. One look at a file is made at a time, and what it finds in the end is
+/// used.
+#[test]
+fn a_look_that_hangs_holds_up_no_screen() {
+    let d = dir("look-hangs");
+    std::fs::create_dir_all(d.join("media")).unwrap();
+    let logo = idn_common::jpeg::encode_rgba(8, 8, &[255u8; 8 * 8 * 4], 80);
+    std::fs::write(d.join("media/church.jpg"), &logo).unwrap();
+    std::fs::write(d.join("media/logo.jpg"), &logo).unwrap();
+    let (svc, shared, _, _) = service(&d);
+    svc.tend();
+    let set = |cmd: &str, body: Value| {
+        let r = post(&svc, cmd, body);
+        assert_eq!(r.status, "200 OK", "{}", String::from_utf8_lossy(&r.body));
+    };
+    // The settings a screen was last sent: its rotation and its logo's name.
+    let sent = |screen: &str| -> Option<(u16, String)> {
+        let g = shared.lock_ok();
+        let last = g.sent.get(screen)?.iter().rev().find_map(|m| match m {
+            ToChild::Settings { settings } => Some(settings.clone()),
+            _ => None,
+        })?;
+        let logo = Path::new(&last.fallback.logo).file_name();
+        let logo = logo.map(|n| n.to_string_lossy().into_owned());
+        Some((last.view.rotation, logo.unwrap_or_default()))
+    };
+    let fallback = json!({"screen": "DP-1", "fallback": {"show": "logo", "logo": "church.jpg"}});
+    set("settings", fallback);
+    set(
+        "feed",
+        json!({"screen": "DP-1", "source": "BOOTH (Program)"}),
+    );
+    svc.tend();
+    assert_eq!(sent("DP-1"), Some((0, "church.jpg".into())));
+    // The share stops answering.
+    let hangs = Arc::new(AtomicBool::new(true));
+    let looks = Arc::new(AtomicU64::new(0));
+    let (h, n) = (hangs.clone(), looks.clone());
+    *svc.files.on_look.lock_ok() = Some(Arc::new(move || {
+        n.fetch_add(1, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(120);
+        while h.load(Ordering::Relaxed) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    svc.files.wait_ms.store(100, Ordering::Relaxed);
+    let begun = Instant::now();
+    set("settings", json!({"screen": "DP-1", "rotation": 90}));
+    svc.tend();
+    assert_eq!(
+        sent("DP-1"),
+        Some((90, "church.jpg".into())),
+        "its logo stays"
+    );
+    set(
+        "feed",
+        json!({"screen": "HDMI-A-1", "source": "BOOTH (Program)"}),
+    );
+    svc.tend();
+    assert_eq!(sent("HDMI-A-1"), Some((0, String::new())), "started");
+    for rotation in [180, 270] {
+        set("settings", json!({"screen": "DP-1", "rotation": rotation}));
+        svc.tend();
+        assert_eq!(sent("DP-1"), Some((rotation, "church.jpg".into())));
+    }
+    assert!(begun.elapsed() < Duration::from_secs(60), "not waited for");
+    let asked = || looks.load(Ordering::Relaxed);
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        || asked() == 2
+    ));
+    assert_eq!(svc.files.looks_under_way(), 2, "one a file");
+    // It answers again: one file gone meanwhile, the other found.
+    std::fs::remove_file(d.join("media/church.jpg")).unwrap();
+    hangs.store(false, Ordering::Relaxed);
+    assert!(
+        idn_common::testing::wait_until(Duration::from_secs(60), || {
+            svc.tend();
+            sent("DP-1") == Some((270, String::new()))
+                && sent("HDMI-A-1") == Some((0, "logo.jpg".into()))
+        }),
+        "{:?} {:?}",
+        sent("DP-1"),
+        sent("HDMI-A-1")
+    );
+}
+
 /// A damaged `screens.json` (a power cut mid-write) is set aside, not read as no screens
 /// and then saved over at the first change: the person's settings kept to put back.
 #[test]
@@ -825,6 +1283,9 @@ fn a_damaged_screens_file_is_set_aside() {
     let (svc, _, _, _) = service(&d);
     svc.tend();
     assert_eq!(svc.state()["screens"][0]["feed"], "");
+    let problems = || svc.state()["problems"].clone();
+    assert_eq!(problems()[0]["problem"], "settings_lost");
+    assert_eq!(problems()[0]["file"], FILE);
     let aside: Vec<String> = std::fs::read_dir(&*d)
         .unwrap()
         .flatten()
@@ -844,6 +1305,7 @@ fn a_damaged_screens_file_is_set_aside() {
     );
     assert_eq!(r.status, "200 OK");
     assert!(d.join(FILE).exists() && d.join(&aside[0]).exists());
+    assert_eq!(problems(), json!([]), "until the next save");
 }
 
 /// The site's tokens: a read-only one reads and is refused changes (in the audit), a
@@ -958,6 +1420,15 @@ fn the_thumbnail_is_a_jpeg() {
     assert_eq!(r.ctype, "image/jpeg");
     assert_eq!(&r.body[..2], &[0xff, 0xd8]);
     assert_eq!(&r.body[r.body.len() - 2..], &[0xff, 0xd9]);
+    // When it was taken, and how long ago.
+    let ms = |name: &str| {
+        let h = r.headers.iter().find(|(k, _)| k == name);
+        h.and_then(|(_, v)| v.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("no {name}: {:?}", r.headers))
+    };
+    let now = idn_common::epoch::now().as_millis() as u64;
+    assert!(now.abs_diff(ms("X-IDN-Taken-Ms")) < 60_000);
+    assert!(ms("X-IDN-Age-Ms") < 60_000);
 }
 
 /// Thumbnails are limited per screen: one out at a time and one a second; an asker over
@@ -1005,7 +1476,8 @@ fn thumbnails_are_limited_per_screen() {
     // Answered: the first asker has it; one asked again within the second gets the same.
     svc.tend();
     let jpeg = first.join().unwrap().unwrap();
-    assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+    assert_eq!(&jpeg.jpeg[..2], &[0xff, 0xd8]);
+    // (With the time it was taken at, not the time it was asked for.)
     let again = svc.thumbnail(&ScreenRef::Name("DP-1".into()), 320);
     assert_eq!(again, Ok(jpeg));
     assert_eq!(asked(&shared), 1);

@@ -600,11 +600,15 @@ impl State {
 
     /// `update`: an update sent to the machines named (`to`: a list of fingerprints, `all`,
     /// `machine:<fingerprint>` or `tag:<key>=<value>`), now or when asked, one machine first
-    /// unless `staged` is false. Another field is refused.
+    /// unless `staged` is false; `downgrade`: also to one with a newer version installed.
+    /// Another field is refused.
     fn cmd_update(&self, v: &Value, user: &str) -> Result<Value, ApiError> {
-        let to = only_fields(v, &["product", "version", "to", "when", "staged"])
-            .and_then(|()| crate::updates::To::from_json(&v["to"]))
-            .map_err(not_done)?;
+        let to = only_fields(
+            v,
+            &["product", "version", "to", "when", "staged", "downgrade"],
+        )
+        .and_then(|()| crate::updates::To::from_json(&v["to"]))
+        .map_err(not_done)?;
         let (_, job) = self
             .updates
             .send(
@@ -613,6 +617,7 @@ impl State {
                 &to,
                 v["when"].as_str().unwrap_or("now"),
                 v["staged"].as_bool().unwrap_or(true),
+                v["downgrade"].as_bool().unwrap_or(false),
                 user,
             )
             .map_err(not_done)?;
@@ -711,15 +716,14 @@ impl State {
             }
             // (Said off only once it is: with its file still there the token goes on
             // opening the metrics.)
-            "off" => match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            "off" => match crate::files::end(&self.dir, METRICS_TOKEN) {
+                Err(e) => {
                     self.log(&format!("panel: metrics not turned off: {e}"));
                     Err(ApiError::Internal(
                         format!("the metrics token can't be removed: {e}").into(),
                     ))
                 }
-                _ => {
-                    crate::files::changed(&self.dir);
+                Ok(()) => {
                     self.log("panel: metrics off");
                     Ok(done())
                 }
@@ -931,6 +935,7 @@ const NODE_KEYS: &[&str] = &[
     "clock_protocol",
     "clock_domain",
     "clock_priority",
+    "clock_leader",
     "audio_rate",
     "pin",
     "pin_off",
@@ -957,6 +962,7 @@ mod tests {
             "fingerprint",
             "name",
             "audio_rate",
+            "clock_leader",
             "pin_site_only",
             "video_threads",
         ] {

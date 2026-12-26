@@ -1,5 +1,7 @@
 //! The command line.
 
+use idn_aoip_device::device::Writers;
+
 /// What every start says about what this is.
 pub(crate) const NOTICE: &str = "idn-aoip works with Dante-compatible equipment. It is an unofficial \
 implementation, IDN's own, not made, authorised or supported by Audinate; Dante is a \
@@ -9,7 +11,7 @@ pub(crate) const USAGE: &str =
     "usage: idn-aoip [--name NAME] [--device-name NAME] [--channels N | --rx N --tx N]
                 [--latency-ms MS] [--receivers-latency-ms MS] [--interface ADDRESS]
                 [--seconds S] [--ports BASE] [--rate 44100|48000|96000]
-                [--subscribe-from DEVICE]
+                [--subscribe-from DEVICE] [--locked | --controllers ADDRESSES]
 
   --name NAME          the IDN source (HOST (NAME)) and receiver (NAME); default AoIP
   --device-name NAME   the device's name on the other network (up to 31 letters, digits
@@ -29,6 +31,13 @@ pub(crate) const USAGE: &str =
                        usual 4440, 8800, 4455, 8700
   --subscribe-from DEVICE  its receive channels from DEVICE's \"TX 1\".. (tests and
                        profiles; kept in its state like any subscription)
+  --locked             no controller may change it (names, subscriptions, latency,
+                       multicast flows); it is read, and sends its sound, as before.
+                       Also IDN_AOIP_LOCKED=1
+  --controllers ADDRESSES  only controllers at these IPv4 addresses (separated by commas)
+                       may change it, and this machine's own programs. Also
+                       IDN_AOIP_CONTROLLERS. Without either, any controller on that
+                       network may
 
 It needs this machine's IDN Node and its site clock following the network's PTP leader
 (`idn-node set clock-protocol=v1` where the equipment doesn't have AES67 on).";
@@ -54,6 +63,8 @@ pub(crate) struct Args {
     /// Tests and profiles (Dante Controller does this normally): subscribe receive channel
     /// i to the channel "TX i" of this device.
     pub subscribe_from: Option<String>,
+    /// Who may change it, when said here (else as the switches say).
+    pub writers: Option<Writers>,
 }
 
 /// The options from the command line's arguments (not the program's name); `Err("")`
@@ -75,6 +86,7 @@ fn parse_from(host: &str, args: impl Iterator<Item = String>) -> Result<Args, St
         ports: None,
         rate: 48_000,
         subscribe_from: None,
+        writers: None,
     };
     let mut it = args;
     while let Some(k) = it.next() {
@@ -106,6 +118,13 @@ fn parse_from(host: &str, args: impl Iterator<Item = String>) -> Result<Args, St
                     .ok_or("--rate: 44100, 48000 or 96000")?
             }
             "--subscribe-from" => a.subscribe_from = Some(v()?),
+            "--locked" => a.writers = Some(Writers::Nobody),
+            "--controllers" if a.writers == Some(Writers::Nobody) => {
+                v()?;
+            }
+            "--controllers" => {
+                a.writers = Some(Writers::listed(&v()?).map_err(|e| format!("{k}: {e}"))?)
+            }
             "-h" | "--help" => return Err(String::new()),
             _ => return Err(format!("unknown option {k:?}")),
         }
@@ -175,8 +194,21 @@ mod tests {
         .unwrap();
         assert_eq!((a.rx, a.tx, a.latency_ms), (0, 8, 5));
         assert_eq!(a.receivers_latency_ms, Some(1));
+        assert_eq!(a.writers, None);
+        let writers = |v: &[&str]| args(v).unwrap().writers;
+        assert_eq!(writers(&["--locked"]), Some(Writers::Nobody));
+        assert_eq!(
+            writers(&["--controllers", "10.0.0.4,10.0.0.5"]),
+            Some(Writers::Only(vec![
+                [10, 0, 0, 4].into(),
+                [10, 0, 0, 5].into()
+            ]))
+        );
+        let both = ["--locked", "--controllers", "10.0.0.4"];
+        assert_eq!(writers(&both), Some(Writers::Nobody));
         for bad in [
-            &["--channels", "0"][..],
+            &["--controllers", "desk"][..],
+            &["--channels", "0"],
             &["--rx", "0", "--tx", "0"],
             &["--latency-ms", "41"],
             &["--receivers-latency-ms", "0"],

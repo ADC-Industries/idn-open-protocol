@@ -3,6 +3,7 @@
 //! made with ([`crate::OutputSettings`]'s keys), and a change checked before it is taken.
 
 use idn_open_protocol::discovery::extra_source_name;
+use idn_open_protocol::secure::check_passphrase;
 use serde_json::{Value, json};
 
 /// The settings as first saved: both outputs off, named after the host.
@@ -71,7 +72,11 @@ pub fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
             "name" | "preview_name" => val
                 .as_str()
                 .is_some_and(|n| !n.trim().is_empty() && n.len() <= 100),
-            "passphrase" | "server" | "trust_dir" => val.is_string(),
+            "passphrase" => val
+                .as_str()
+                .is_some_and(|p| p.is_empty() || check_passphrase(p).is_ok()),
+            "server" => val.is_string(),
+            "trust_dir" => val.as_str().is_some_and(|d| !crate::is_network_path(d)),
             _ => return Err(format!("no setting {k:?}")),
         };
         if !ok {
@@ -113,8 +118,13 @@ mod tests {
             (json!("Cue"), json!("preview"))
         );
         assert!(!has_passphrase(&s));
-        assert!(has_passphrase(
-            &apply_patch(&s, &json!({"passphrase": "x"})).unwrap()
-        ));
+        let long = json!({"passphrase": "twelve chars"});
+        assert!(has_passphrase(&apply_patch(&s, &long).unwrap()));
+        // One too short is refused as it is set; none is taken.
+        assert!(apply_patch(&s, &json!({"passphrase": "x"})).is_err());
+        assert!(apply_patch(&s, &json!({"passphrase": ""})).is_ok());
+        // A trust directory is on this machine.
+        assert!(apply_patch(&s, &json!({"trust_dir": r"\\host\share"})).is_err());
+        assert!(apply_patch(&s, &json!({"trust_dir": "/var/lib/idn"})).is_ok());
     }
 }

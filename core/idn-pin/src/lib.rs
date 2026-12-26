@@ -15,7 +15,9 @@
 //!    certificate the site CA signed (a device certificate: `urn:idn:fp:`, no DNS name,
 //!    valid until 9999) is refused as one it didn't sign. A LAN certificate lives 7 days
 //!    and a revoked machine can't renew it, so a revoked machine stops passing within 7
-//!    days;
+//!    days. With [`Pin::machine`], only the certificate of that machine: any other machine
+//!    of the site answering at its address (or having taken its name) is refused, which a
+//!    client that sends a token or a password wants;
 //! 4. one a public authority vouches for, name checked ([`Pin::public_authorities`]: a
 //!    server behind a tunnel).
 //!
@@ -64,10 +66,10 @@ pub fn parse_fingerprint(s: &str) -> Option<[u8; 32]> {
 /// follows).
 const LAN_URN: &[u8] = b"urn:idn:lan:";
 
-/// Whether `der` is a certificate whose subjectAltName has a URI starting `urn:idn:lan:`
-/// with something after it. Anything not shaped so (or not DER) is `false`.
-fn is_lan_certificate(der: &[u8]) -> bool {
-    lan_marker(der).unwrap_or(false)
+/// What follows `urn:idn:lan:` in a URI of the subjectAltName of the certificate `der` (the
+/// machine's fingerprint, in hex). `None`: no such URI, nothing after it, or not DER.
+fn lan_machine(der: &[u8]) -> Option<&[u8]> {
+    lan_marker(der).flatten()
 }
 
 /// One DER element of `b`: its tag (one byte; high tag numbers aren't used here), its
@@ -95,7 +97,7 @@ fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     Some((tag, &b[..len], &b[len..]))
 }
 
-fn lan_marker(der: &[u8]) -> Option<bool> {
+fn lan_marker(der: &[u8]) -> Option<Option<&[u8]>> {
     const SEQUENCE: u8 = 0x30;
     // 2.5.29.17, subjectAltName.
     const SAN: &[u8] = &[0x55, 0x1d, 0x11];
@@ -141,13 +143,15 @@ fn lan_marker(der: &[u8]) -> Option<bool> {
                 let (tag, name, rest) = tlv(names)?;
                 names = rest;
                 // [6] uniformResourceIdentifier.
-                if tag == 0x86 && name.len() > LAN_URN.len() && name.starts_with(LAN_URN) {
-                    return Some(true);
+                if tag == 0x86
+                    && let Some(m) = name.strip_prefix(LAN_URN).filter(|m| !m.is_empty())
+                {
+                    return Some(Some(m));
                 }
             }
         }
     }
-    Some(false)
+    Some(None)
 }
 
 /// The check: what is pinned, and what else (if anything) is trusted. Build it with
@@ -159,6 +163,8 @@ pub struct Pin {
     sha256: Option<[u8; 32]>,
     /// The pinned certificate as the one root.
     signed_by: Option<Arc<WebPkiServerVerifier>>,
+    /// The one machine whose certificate signed by it is trusted; `None`: any.
+    machine: Option<[u8; 32]>,
     authorities: Option<Arc<WebPkiServerVerifier>>,
     refusal: rustls::Error,
     provider: Arc<CryptoProvider>,
@@ -171,6 +177,7 @@ impl Pin {
             cert: None,
             sha256: None,
             signed_by: None,
+            machine: None,
             authorities: None,
             refusal: rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer),
             provider,
@@ -184,7 +191,8 @@ impl Pin {
     }
 
     /// Trusts this certificate (DER), and every certificate for a machine's HTTPS ports
-    /// (`urn:idn:lan:`) it signed, whatever its name (a site CA's machines).
+    /// (`urn:idn:lan:`) it signed, whatever its name (a site CA's machines; one alone with
+    /// [`machine`](Self::machine)).
     pub fn certificate(mut self, der: Vec<u8>) -> Pin {
         let mut roots = RootCertStore::empty();
         self.signed_by = roots
@@ -197,6 +205,28 @@ impl Pin {
             });
         self.cert = Some(der);
         self
+    }
+
+    /// Of the certificates the pinned one signed, trusts only those of the machine with this
+    /// fingerprint (the site's name for it, as in its list of machines).
+    pub fn machine(mut self, fingerprint: [u8; 32]) -> Pin {
+        self.machine = Some(fingerprint);
+        self
+    }
+
+    /// Whether `der`, before its signature is looked at, is a certificate the pinned one may
+    /// vouch for: for a machine's HTTPS ports, and for the machine asked for.
+    fn for_our_machine(&self, der: &[u8]) -> bool {
+        lan_machine(der).is_some_and(|m| match &self.machine {
+            None => true,
+            Some(ours) => {
+                std::str::from_utf8(m)
+                    .ok()
+                    .and_then(parse_fingerprint)
+                    .as_ref()
+                    == Some(ours)
+            }
+        })
     }
 
     /// Trusts what these authorities vouch for, name checked (e.g. `webpki-roots`' public
@@ -240,12 +270,12 @@ impl ServerCertVerifier for Pin {
             return Ok(ServerCertVerified::assertion());
         }
         let mut signed_err = None;
-        // Only a certificate for a machine's HTTPS ports goes the pinned CA's way; any
+        // Only a certificate for a machine's HTTPS ports (the one asked for's) goes the pinned CA's way; any
         // other is treated as one it didn't sign.
         if let Some(v) = self
             .signed_by
             .as_ref()
-            .filter(|_| is_lan_certificate(end_entity.as_ref()))
+            .filter(|_| self.for_our_machine(end_entity.as_ref()))
         {
             match v.verify_server_cert(end_entity, intermediates, name, ocsp, now) {
                 Ok(ok) => return Ok(ok),
@@ -561,6 +591,34 @@ mod tests {
         assert_eq!(check(&mine, unknown.der(), "desk.site"), Err(refusal));
     }
 
+    /// Two machines of one site, their certificates with the same names: only the one asked
+    /// for is taken, and another CA's certificate that claims its fingerprint isn't.
+    #[test]
+    fn a_pinned_machine_is_told_from_the_sites_others() {
+        let (ca, issuer) = site_ca();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let lan = |fp: &str, by: &rcgen::Issuer<'static, rcgen::KeyPair>| {
+            let mut p = lan_params();
+            p.subject_alt_names.pop();
+            p.subject_alt_names.push(uri(&format!("urn:idn:lan:{fp}")));
+            p.signed_by(&key, by).unwrap().der().to_vec()
+        };
+        let (desk, other) = (
+            lan(&"ab".repeat(32), &issuer),
+            lan(&"cd".repeat(32), &issuer),
+        );
+        let any = Pin::new(provider()).certificate(ca.clone());
+        assert!(check(&any, &desk, "desk.site").is_ok());
+        assert!(check(&any, &other, "desk.site").is_ok());
+        let pin = Pin::new(provider()).certificate(ca).machine([0xab; 32]);
+        assert!(check(&pin, &desk, "desk.site").is_ok());
+        assert!(check(&pin, &desk, "10.1.2.3").is_ok(), "name not checked");
+        assert!(check(&pin, &other, "desk.site").is_err());
+        assert!(check(&pin, &lan("ab", &issuer), "desk.site").is_err());
+        let foreign = lan(&"ab".repeat(32), &site_ca().1);
+        assert!(check(&pin, &foreign, "desk.site").is_err());
+    }
+
     #[test]
     fn a_pinned_ca_refuses_what_else_it_signed() {
         let (ca, issuer) = site_ca();
@@ -605,6 +663,9 @@ mod tests {
 
     #[test]
     fn the_lan_marker_is_read_safely() {
+        fn is_lan_certificate(der: &[u8]) -> bool {
+            lan_machine(der).is_some()
+        }
         let (_, issuer) = site_ca();
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         let mut critical = lan_params();
@@ -614,7 +675,7 @@ mod tests {
             .unwrap()
             .der()
             .to_vec();
-        assert!(is_lan_certificate(&lan));
+        assert_eq!(lan_machine(&lan), Some("ab".repeat(32).as_bytes()));
         assert!(!is_lan_certificate(&self_signed("desk.site")));
         // A SAN marked critical (no subject name) still reads.
         critical

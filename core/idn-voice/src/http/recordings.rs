@@ -5,13 +5,14 @@
 //! program only. A recording's sound is read from disk, else from where it was put (the site's
 //! bucket then), whatever the setting says now.
 
-use super::{admin, asked_here, bad, err, not_here};
-use crate::Voice;
+use super::{Admin, bad, err};
 use crate::hub::Sound;
 use crate::store::{ClipAt, ListenedPick, Pick, Removal, Transmission};
+use crate::{User, Voice};
+use axum::Extension;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 #[cfg(feature = "opus")]
 use idn_common::code::Code;
@@ -207,6 +208,7 @@ pub(super) fn pick_of(
         before_id: q.before_id,
         limit: q.limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX),
         newest_first,
+        ..Pick::default()
     };
     let takes = q.filter.takes(v)?;
     let protected = yes(q.protected.as_deref(), "protected")?;
@@ -246,14 +248,7 @@ pub(super) fn entry(v: &Voice, t: &Transmission, peaks: bool) -> Value {
 
 /// `GET BASE/api/recordings`: the newest `limit` that match, oldest first unless asked
 /// otherwise (`order=desc`, or paging with `before_id`).
-pub(super) async fn list(
-    State(v): State<Voice>,
-    headers: HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    if let Err(e) = admin(&v, &headers).await {
-        return e;
-    }
+pub(super) async fn list(State(v): State<Voice>, Query(q): Query<ListQuery>) -> Response {
     // (The store's scan off the runtime that carries everyone's sound.)
     let r = tokio::task::spawn_blocking(move || {
         let peaks = yes(q.peaks.as_deref(), "peaks").map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -280,16 +275,9 @@ pub(super) async fn list(
 /// it is protected.
 pub(super) async fn remove(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(id): Path<u64>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
     let hub = v.hub.clone();
     let gone = tokio::task::spawn_blocking(move || hub.store.remove_unprotected(id))
         .await
@@ -308,7 +296,11 @@ pub(super) async fn remove(
                 c.delete(at);
             }
         }
-        Ok(Removal::Missing) => {}
+        Ok(Removal::Missing) => {
+            // (A file left without its entry goes all the same.)
+            crate::record::remove(&v.hub.dir, id);
+            return err(StatusCode::NOT_FOUND, "no such recording");
+        }
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
     // (Its transcripts went with its entry; one being made is of no use now.)
@@ -323,14 +315,7 @@ pub(super) async fn remove(
 /// `POST BASE/api/recordings/{id}/protect` (`on`) and `DELETE` (off): kept whatever the
 /// retention and not removed while protected; who did it and when kept with it, audited.
 /// The entry as it is now; 404 for none.
-async fn set_protected(v: Voice, headers: HeaderMap, id: u64, on: bool) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
+async fn set_protected(v: Voice, who: User, id: u64, on: bool) -> Response {
     let (hub, name) = (v.hub.clone(), who.name.clone());
     let r = tokio::task::spawn_blocking(move || {
         let by = on.then(|| (name.as_str(), crate::hub::now_ms()));
@@ -355,25 +340,25 @@ async fn set_protected(v: Voice, headers: HeaderMap, id: u64, on: bool) -> Respo
 
 pub(super) async fn protect(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(id): Path<u64>,
 ) -> Response {
-    set_protected(v, headers, id, true).await
+    set_protected(v, who, id, true).await
 }
 
 pub(super) async fn unprotect(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(id): Path<u64>,
 ) -> Response {
-    set_protected(v, headers, id, false).await
+    set_protected(v, who, id, false).await
 }
 
 /// `POST BASE/api/recordings/{id}/listened`'s body.
 #[derive(Deserialize)]
 pub(super) struct ListenedBody {
     /// Who listened, as the site's program names them.
-    who: String,
+    user: String,
     /// How much of it was played, ms.
     ms: Option<u64>,
 }
@@ -383,22 +368,15 @@ const LISTENER_MAX: usize = 200;
 
 /// `POST BASE/api/recordings/{id}/listened`: the site's program says who listened to a
 /// recording (now): kept for the site's `listened_keep_days`, after the recording too.
-/// The record kept; 404 for a recording there is none of.
+/// The entry kept; 404 for a recording there is none of.
 pub(super) async fn listened_add(
     State(v): State<Voice>,
-    headers: HeaderMap,
     Path(id): Path<u64>,
     axum::Json(b): axum::Json<ListenedBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    if let Err(e) = admin(&v, &headers).await {
-        return e;
-    }
-    let who: String = b.who.trim().chars().filter(|c| !c.is_control()).collect();
-    if who.is_empty() || who.chars().count() > LISTENER_MAX {
-        return bad(format!("who: a name of 1 to {LISTENER_MAX} characters"));
+    let user: String = b.user.trim().chars().filter(|c| !c.is_control()).collect();
+    if user.is_empty() || user.chars().count() > LISTENER_MAX {
+        return bad(format!("user: a name of 1 to {LISTENER_MAX} characters"));
     }
     let hub = v.hub.clone();
     let r = tokio::task::spawn_blocking(move || {
@@ -406,7 +384,7 @@ pub(super) async fn listened_add(
             return Ok(None);
         }
         hub.store
-            .add_listened(id, &who, crate::hub::now_ms(), b.ms)
+            .add_listened(id, &user, crate::hub::now_ms(), b.ms)
             .map(Some)
     })
     .await
@@ -418,39 +396,17 @@ pub(super) async fn listened_add(
     }
 }
 
-/// `GET BASE/api/recordings/listened`'s filters, all optional.
-#[derive(Deserialize)]
-pub(super) struct ListenedQuery {
-    id: Option<u64>,
-    who: Option<String>,
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
-    /// At most this many ([`LIST_DEFAULT`], at most [`LIST_MAX`]).
-    limit: Option<usize>,
-    /// Only records numbered below this (paging back: the last one's `seq`).
-    before: Option<u64>,
-}
-
-/// `GET BASE/api/recordings/listened`: who listened to what, newest first.
+/// `GET BASE/api/recordings/listened`: who listened to what, oldest first, a page at a time,
+/// asked and answered as the media library's log is ([`idn_common::listened`]).
 pub(super) async fn listened_list(
     State(v): State<Voice>,
-    headers: HeaderMap,
-    Query(q): Query<ListenedQuery>,
+    Query(mut pick): Query<ListenedPick>,
 ) -> Response {
-    if let Err(e) = admin(&v, &headers).await {
-        return e;
-    }
-    let pick = ListenedPick {
-        id: q.id,
-        who: q.who.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()),
-        since_ms: q.since_ms,
-        until_ms: q.until_ms,
-        before: q.before,
-        limit: q.limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX),
-    };
+    // (As a name is kept: trimmed.)
+    pick.user = pick.user.map(|u| u.trim().to_owned());
     let hub = v.hub.clone();
     match tokio::task::spawn_blocking(move || hub.store.listened(&pick)).await {
-        Ok(Ok(list)) => axum::Json(json!(list)).into_response(),
+        Ok(Ok(page)) => axum::Json(page).into_response(),
         Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -460,17 +416,7 @@ pub(super) async fn listened_list(
 /// sound (a recording from before they were made, or one the thread that makes them
 /// missed) and kept; the entry with its `peaks`. 404 for no such recording or sound; 502
 /// when the bucket can't be read; 501 on a server built without Opus.
-pub(super) async fn analyse(
-    State(v): State<Voice>,
-    headers: HeaderMap,
-    Path(id): Path<u64>,
-) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    if let Err(e) = admin(&v, &headers).await {
-        return e;
-    }
+pub(super) async fn analyse(State(v): State<Voice>, Path(id): Path<u64>) -> Response {
     analyse_now(v, id).await
 }
 
@@ -529,13 +475,10 @@ enum Format {
 /// when that place can't be read.
 pub(super) async fn sound(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(id): Path<u64>,
     Query(q): Query<SoundQuery>,
 ) -> Response {
-    if let Err(e) = admin(&v, &headers).await {
-        return e;
-    }
     let format = match q.format.as_deref() {
         None | Some("ogg") => Format::Ogg,
         Some("raw") => Format::Raw,
@@ -552,7 +495,7 @@ pub(super) async fn sound(
     .unwrap_or_else(|e| Err(io::Error::other(e)));
     let frames = match opened {
         Ok(Sound::Disk(f)) => f,
-        Ok(Sound::Bucket(at)) => return from_bucket(&v, id, &at, format).await,
+        Ok(Sound::Bucket(at)) => return from_bucket(&v, &who.name, id, &at, format).await,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return err(StatusCode::NOT_FOUND, "no such recording");
         }
@@ -563,12 +506,12 @@ pub(super) async fn sound(
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|c| (c, rx))
     }));
-    sound_answer(format, id, body)
+    sound_answer(&v, &who.name, format, id, body)
 }
 
 /// A recording's sound from its object, where that was put: the Ogg Opus file as it is,
 /// or its packets read out of it.
-async fn from_bucket(v: &Voice, id: u64, at: &ClipAt, format: Format) -> Response {
+async fn from_bucket(v: &Voice, who: &str, id: u64, at: &ClipAt, format: Format) -> Response {
     let Some(c) = v.hub.clips() else {
         return err(StatusCode::NOT_FOUND, crate::clips::not_open(at));
     };
@@ -596,15 +539,26 @@ async fn from_bucket(v: &Voice, id: u64, at: &ClipAt, format: Format) -> Respons
             }
         },
     };
-    sound_answer(format, id, Body::from(body))
+    sound_answer(v, who, format, id, Body::from(body))
 }
 
-/// A sound answer: its type and file name as `format` says, never cached.
-fn sound_answer(format: Format, id: u64, body: Body) -> Response {
-    let (ctype, name) = match format {
-        Format::Ogg => (crate::clips::CONTENT_TYPE, format!("voice-{id}.opus")),
-        Format::Raw => ("application/octet-stream", format!("voice-{id}.raw")),
+/// The answer to `who` with a recording's sound, once that is opened: its type and file
+/// name as `format` says, never cached. Audited, as a replay in a session is. (Fetched
+/// here, a recording was heard with no word of it in the audit.)
+fn sound_answer(v: &Voice, who: &str, format: Format, id: u64, body: Body) -> Response {
+    let (ctype, name, kind) = match format {
+        Format::Ogg => (
+            crate::clips::CONTENT_TYPE,
+            format!("voice-{id}.opus"),
+            "ogg",
+        ),
+        Format::Raw => ("application/octet-stream", format!("voice-{id}.raw"), "raw"),
     };
+    v.hub.host.audit(
+        who,
+        "voice.recording.sound",
+        json!({"id": id, "format": kind}),
+    );
     (
         [
             (header::CONTENT_TYPE, ctype.to_owned()),
@@ -704,6 +658,10 @@ pub(super) struct ExportBody {
     level_match: Option<bool>,
     /// `packed`: each gap longer than this (ms) shortened to it.
     packed_gap_ms: Option<u64>,
+    /// (Last: what the fields and the filters left. A misspelt filter was passed over, and
+    /// the file had everybody's recordings.)
+    #[serde(flatten)]
+    _other: super::NoOther,
 }
 
 /// The recordings an export is asked for.
@@ -784,16 +742,9 @@ const PACKED_GAP_MAX: u64 = 60_000;
 /// on a server built without Opus.
 pub(super) async fn export(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     axum::Json(b): axum::Json<ExportBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
     export_now(v, who.name, b).await
 }
 
@@ -1090,6 +1041,14 @@ mod tests {
         serde_json::from_value::<ExportBody>(body)
             .unwrap()
             .wanted(most)
+    }
+
+    /// A misspelt filter is refused, not passed over: the file would have everybody's.
+    #[test]
+    fn a_misspelt_filter_is_refused() {
+        let body = json!({"since_ms": 1, "until_ms": 5, "chanel": "Yard"});
+        let e = serde_json::from_value::<ExportBody>(body).err().unwrap();
+        assert!(e.to_string().contains("unknown field `chanel`"), "{e}");
     }
 
     /// Ids or a range, one of them; no filters with ids; each id once.

@@ -465,3 +465,60 @@ fn a_recording_read_from_another_machine() {
     drop(lib);
     drop(server);
 }
+
+/// The library's refusals, which come as text alone, reach a program as errors with their
+/// codes, the text as it was; none is a fault of our own.
+#[test]
+fn a_librarys_refusal_has_its_code() {
+    use idn_common::code::{Code, LIBRARY_AWAY, LIBRARY_FOLDER_AWAY, LIBRARY_VIEWER, code_of};
+    for (text, code) in [
+        ("changed_elsewhere {\"id\": \"a\"}", Code::Conflict),
+        ("archived: 900 MB in the library's bucket", Code::Archived),
+        ("restoring: 1 of 2 bytes back", Code::Busy),
+        (COMING, Code::Busy),
+        ("protected: kept by ann", Code::NotAllowed),
+        ("in use by show", Code::InUse),
+        (NO_SUCH_ITEM, Code::NotFound),
+        (server::NO_DOWNLOADS, Code::Unsupported),
+        (LIBRARY_AWAY, Code::Busy),
+        (LIBRARY_FOLDER_AWAY, Code::Busy),
+        (LIBRARY_VIEWER, Code::NotAllowed),
+        ("name: a file name the library takes", Code::BadRequest),
+    ] {
+        let e = refusal(text);
+        assert_eq!((code_of(&e), e.to_string()), (code, text.to_owned()));
+    }
+    let full = server::room_for(Some(0), 1).unwrap_err();
+    assert_eq!(code_of(&refusal(full)), Code::NoRoom);
+}
+
+/// Items of one name in different folders are fetched to files of their own; a file there
+/// with the item's size and other bytes isn't taken for it.
+#[test]
+fn items_of_one_name_are_fetched_beside_each_other() {
+    let base = idn_common::testing::TempDir::new("lib-prefetch");
+    let dir = base.join("library");
+    for (folder, bytes) in [("A", b"first bytes"), ("B", b"other bytes")] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        std::fs::write(dir.join(folder).join("Clip.mp4"), bytes).unwrap();
+    }
+    let s = server::LibraryServer::open(&dir, "Lib").unwrap();
+    let lib = Library::over(served(&s), Duration::from_secs(5)).unwrap();
+    idn_common::testing::wait_for("their SHA-256s", Duration::from_secs(20), || {
+        let c = s.catalog();
+        c.items.len() == 2 && c.items.iter().all(|i| i.sha256.is_some())
+    });
+    let ids = ["A", "B"].map(|f| s.id_of(&format!("{f}/Clip.mp4")).unwrap());
+    let to = base.join("today");
+    let ahead = || -> Vec<PathBuf> {
+        let r = lib.prefetch(&ids, &to, &mut |_, _, _| {});
+        r.into_iter().map(|(_, p)| p.unwrap()).collect()
+    };
+    let paths = ahead();
+    assert_eq!(paths[0], to.join("Clip.mp4"));
+    assert_eq!(paths[1], to.join(format!("Clip ({}).mp4", ids[1])));
+    std::fs::write(&paths[0], b"wrong bytes").unwrap();
+    assert_eq!(ahead(), paths);
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"first bytes");
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"other bytes");
+}

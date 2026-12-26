@@ -388,10 +388,18 @@ pub fn command_for(msg: &Message, settings: &Value) -> Result<Option<(String, Va
 
 /// The replies to a query: every value under the address.
 pub fn query(addr: &str, settings: &Value) -> Vec<Message> {
+    query_flat(addr, &flatten(settings))
+}
+
+/// [`query`] over settings flattened before ([`flatten`]).
+pub(super) fn query_flat(addr: &str, flat: &[(String, Value)]) -> Vec<Message> {
     let addr = addr.trim_end_matches('/');
-    flatten(settings)
-        .into_iter()
-        .filter(|(a, _)| a == addr || a.starts_with(&format!("{addr}/")))
-        .filter_map(|(a, v)| Some(Message::new(a, vec![arg_of(&v)?])))
+    let under = |a: &str| {
+        a.strip_prefix(addr)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    flat.iter()
+        .filter(|(a, _)| under(a))
+        .filter_map(|(a, v)| Some(Message::new(a.clone(), vec![arg_of(v)?])))
         .collect()
 }

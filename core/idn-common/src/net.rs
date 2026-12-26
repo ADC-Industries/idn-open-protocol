@@ -410,6 +410,30 @@ pub fn accept_or_wait(
     }
 }
 
+/// The wait of [`recv_or_wait`] after an error that may last: short, as sound may be what
+/// the socket carries.
+pub const RECV_ERROR_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// One turn of a datagram socket's receive loop: a datagram, else `None` after the socket's
+/// read timeout, at once (an error that passes on its own,
+/// [`crate::backoff::retry_at_once`]) or after [`RECV_ERROR_WAIT`] (one that may last: the
+/// socket broken, the interface gone). A loop that simply went on took a whole processor
+/// core for as long as such an error lasted.
+pub fn recv_or_wait(
+    s: &std::net::UdpSocket,
+    buf: &mut [u8],
+) -> Option<(usize, std::net::SocketAddr)> {
+    match s.recv_from(buf) {
+        Ok(got) => Some(got),
+        Err(e) => {
+            if !crate::backoff::retry_at_once(&e) {
+                std::thread::sleep(RECV_ERROR_WAIT);
+            }
+            None
+        }
+    }
+}
+
 /// Whether an accept error passes on its own: [`crate::backoff::retry_at_once`]'s, and a
 /// queued connection that died before it was taken (ECONNABORTED, WSAECONNABORTED): one
 /// connection's, so a flood of them doesn't cost a wait each.
@@ -538,6 +562,50 @@ pub fn resolve_with_default(s: &str, port: u16) -> std::io::Result<Vec<std::net:
     Ok(list)
 }
 
+/// Whether `ip` is of a kind that can be another machine's: not loopback, unspecified or
+/// link-local (`169.254/16`, a cloud's metadata service among them, and `fe80::/10`), nor
+/// one of those written as IPv6 (`::ffff:127.0.0.1`).
+pub fn may_be_elsewhere(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    let link_local = match ip {
+        std::net::IpAddr::V4(a) => a.is_link_local(),
+        std::net::IpAddr::V6(a) => (a.segments()[0] & 0xffc0) == 0xfe80,
+    };
+    !(ip.is_loopback() || ip.is_unspecified() || link_local)
+}
+
+/// The rule for an address the site names for this machine to fetch from (a feed's, a
+/// download's link, and every address either leads to): [`not_this_machine`], and not
+/// link-local ([`may_be_elsewhere`]).
+pub fn elsewhere(ip: std::net::IpAddr) -> bool {
+    may_be_elsewhere(ip) && not_this_machine(ip)
+}
+
+/// An address that isn't this machine: not loopback (`127.0.0.0/8`, `::1`), not
+/// unspecified (`0.0.0.0`, `::`, which reach this machine), not IPv6 link-local
+/// (`fe80::/10`: which interface it is on isn't in an `IpAddr`, so the machine's own can't
+/// be told from a neighbour's), and not an address one of its interfaces holds (a name
+/// for the machine's own LAN address; told by binding to it, so an address the system
+/// won't say, e.g. a bind refused for another reason, counts as this machine's). IPv4
+/// written in IPv6 (`::ffff:127.0.0.1`) is judged as the IPv4 address. IPv4 link-local
+/// (`169.254/16`) passes: equipment plugged in directly has such an address. For an address
+/// something is sent to (a cue); one to fetch from goes by [`elsewhere`]. Not covered: an
+/// address that comes back to this machine through a router (a site's own public
+/// address forwarded to it), or local routes without an interface's address; a local
+/// API should still check that its caller is loopback, not just "local".
+pub fn not_this_machine(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    let link_local_v6 =
+        matches!(ip, std::net::IpAddr::V6(v) if (v.segments()[0] & 0xffc0) == 0xfe80);
+    if ip.is_loopback() || ip.is_unspecified() || link_local_v6 {
+        return false;
+    }
+    // Held by an interface here: a socket can be bound to it. Only "not available"
+    // means it isn't (out of file handles, a sandbox: not proven, refused).
+    std::net::UdpSocket::bind((ip, 0))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable)
+}
+
 /// An address's IP alone, for counting logins by address: `1.2.3.4:5678` → `1.2.3.4`,
 /// `[::1]:80` → `::1`, a bare IP as it is; one that isn't an address ("unknown", a
 /// connection not over TCP) is the unspecified one, all such counted together.
@@ -550,6 +618,35 @@ pub fn ip_of_addr(addr: &str) -> std::net::IpAddr {
 
 #[cfg(test)]
 mod tests {
+    /// This machine's own and link-local addresses, however written, are never elsewhere.
+    #[test]
+    fn an_address_elsewhere() {
+        use super::{elsewhere, may_be_elsewhere};
+        for own in [
+            "127.0.0.1",
+            "127.9.9.9",
+            "0.0.0.0",
+            "169.254.169.254",
+            "::1",
+            "::",
+            "fe80::1",
+            "febf::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.1.1",
+        ] {
+            let ip = own.parse().unwrap();
+            assert!(!may_be_elsewhere(ip) && !elsewhere(ip), "{own}");
+        }
+        for web in [
+            "192.0.2.7",
+            "10.255.255.1",
+            "2001:db8::1",
+            "::ffff:192.0.2.7",
+        ] {
+            assert!(may_be_elsewhere(web.parse().unwrap()), "{web}");
+        }
+    }
+
     #[test]
     fn hosts_and_ports() {
         use super::{resolve_with_default, split_host, with_default_port};
@@ -585,6 +682,30 @@ mod tests {
         )));
         assert!(super::accept_retries_at_once(&Error::from(K::WouldBlock)));
         assert!(!super::accept_retries_at_once(&Error::from(K::Other)));
+    }
+
+    /// A datagram is given at once; a socket that fails for good is not a spin.
+    #[test]
+    fn a_receive_loop_waits_on_a_lasting_error() {
+        use super::recv_or_wait;
+        use std::net::UdpSocket;
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let from = UdpSocket::bind("127.0.0.1:0").unwrap();
+        from.send_to(b"abc", s.local_addr().unwrap()).unwrap();
+        let mut buf = [0u8; 16];
+        let got = recv_or_wait(&s, &mut buf);
+        assert_eq!(got, Some((3, from.local_addr().unwrap())));
+        #[cfg(unix)]
+        {
+            // A listening TCP socket taken as a datagram one: every receive fails at once.
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let broken = UdpSocket::from(std::os::fd::OwnedFd::from(l));
+            let t = std::time::Instant::now();
+            assert_eq!(recv_or_wait(&broken, &mut buf), None);
+            assert!(t.elapsed() >= super::RECV_ERROR_WAIT);
+        }
     }
 
     #[test]

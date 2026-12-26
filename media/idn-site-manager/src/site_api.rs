@@ -220,6 +220,8 @@ pub(crate) trait SiteSide {
     fn users(&self) -> &Users;
     /// A user changed or removed: their sessions on the LAN API end (§SM.3.1).
     fn user_changed(&self, name: &str);
+    /// Where the site's Voice is, once it runs (§SM.12).
+    fn voice(&self) -> Option<crate::voice::Found>;
     /// The one revoke rule (§SM.4.5): `Ok(false)` for no such machine.
     fn revoke(&self, fp: &str, by: &str) -> io::Result<bool>;
     /// The folder's files written: what changed sent to the store at once (Postgres).
@@ -243,6 +245,11 @@ impl SiteSide for crate::State {
 
     fn user_changed(&self, name: &str) {
         self.sessions.end_user(name);
+    }
+
+    fn voice(&self) -> Option<crate::voice::Found> {
+        use idn_common::sync::LockOk as _;
+        self.voice.lock_ok().clone()
     }
 
     fn revoke(&self, fp: &str, by: &str) -> io::Result<bool> {
@@ -276,6 +283,10 @@ impl SiteSide for crate::link::server::SiteManager {
 
     fn user_changed(&self, name: &str) {
         crate::link::server::SiteManager::user_changed(self, name);
+    }
+
+    fn voice(&self) -> Option<crate::voice::Found> {
+        self.voice_found()
     }
 
     fn revoke(&self, fp: &str, by: &str) -> io::Result<bool> {
@@ -361,35 +372,65 @@ pub(crate) fn role_of(given: Option<&str>) -> Result<Option<Role>, ApiError> {
 /// `POST /api/v1/user {"action": "set"}` and `POST /api/users` (admins): a user added or
 /// changed ([`crate::users::set_user`]: their tokens withdrawn first). No password (or an
 /// empty one) keeps theirs; no role keeps theirs (a new user: a viewer). Their LAN
-/// sessions end; the folder sent to the store at once. Whether they existed.
+/// sessions end; the folder sent to the store at once. Whether they existed. A new user's
+/// name is forgotten by Voice first, for a removal it wasn't told of; not done, an error and
+/// no user made. On a thread that may wait (Voice's store).
 pub(crate) fn user_set(
     side: &dyn SiteSide,
     name: &str,
     password: Option<&str>,
     role: Option<Role>,
 ) -> Result<bool, ApiError> {
-    let existed = crate::users::set_user(
-        side.authority(),
-        side.dir(),
-        side.users(),
-        name,
-        password.filter(|p| !p.is_empty()),
-        role,
-    )?;
+    let password = password.filter(|p| !p.is_empty());
+    let (trimmed, users) = (name.trim(), side.users());
+    if trimmed != crate::users::ADMIN && users.try_role(trimmed)?.is_none() {
+        // (A change the users refuse is refused before anything is forgotten.)
+        users.check_set(trimmed, password)?;
+        voice_forgets(side, trimmed).map_err(|e| {
+            io::Error::other(format!(
+                "what Voice kept under the name {trimmed} not removed ({e}): not added"
+            ))
+        })?;
+    }
+    let existed =
+        crate::users::set_user(side.authority(), side.dir(), users, name, password, role)?;
     side.user_changed(name.trim());
     side.files_changed();
     Ok(existed)
 }
 
-/// `POST /api/v1/user {"action": "remove"}` and `DELETE /api/users/{name}` (admins): a
+/// Voice forgets site user `name` (removed, or about to be made): now where it runs, else
+/// at its next start, before anyone reaches it ([`crate::voice::owe_forget`]). The name is
+/// owed first, so a Voice that stops or fails half way leaves nothing of it readable.
+fn voice_forgets(side: &dyn SiteSide, name: &str) -> io::Result<()> {
+    crate::voice::owe_forget(side.dir(), name)?;
+    match side.voice().map(|v| v.forget_user(name)) {
+        Some(Ok(true)) => crate::voice::forget_done(side.dir(), name),
+        Some(Err(e)) => Err(e),
+        Some(Ok(false)) | None => Ok(()),
+    }
+}
+
 /// user removed ([`crate::users::remove_user`]: their tokens withdrawn first), their LAN
-/// sessions ended. None so named: 404.
+/// sessions ended, and Voice told: their sessions there end, their messages and settings go.
+/// (Whoever was given the name next had them.) None so named: 404. On a thread that may wait
+/// (Voice's store).
 pub(crate) fn user_remove(side: &dyn SiteSide, name: &str) -> Result<(), ApiError> {
     if !crate::users::remove_user(side.authority(), side.dir(), side.users(), name)? {
         return Err(ApiError::NotFound("no such user".into()));
     }
     side.user_changed(name.trim());
     side.files_changed();
+    if let Err(e) = voice_forgets(side, name.trim()) {
+        // (The user is gone all the same: done when the name is given again.)
+        crate::link::server::log_as(
+            side.users().log_name(),
+            &format!(
+                "site manager: what Voice kept of removed user {} not removed: {e}",
+                name.trim()
+            ),
+        );
+    }
     Ok(())
 }
 

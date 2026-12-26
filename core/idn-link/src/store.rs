@@ -88,6 +88,15 @@ pub struct Outbox {
     pub(crate) fail_removes: std::sync::atomic::AtomicBool,
 }
 
+/// A damaged outbox set aside at a start ([`Outbox::open_or_new`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetAside {
+    /// Where it is now, with what was waiting in it.
+    pub file: std::path::PathBuf,
+    /// What was wrong with it.
+    pub error: String,
+}
+
 /// Where a push's sequence number (or why not) goes.
 type Answer = std::sync::mpsc::SyncSender<io::Result<u64>>;
 
@@ -153,6 +162,28 @@ impl Outbox {
             #[cfg(test)]
             fail_removes: Default::default(),
         })
+    }
+
+    /// [`open`](Self::open); a damaged file is set aside beside it (`outbox.redb.bad-…`, never
+    /// deleted) and a new one begun, with where the damaged one is and what was wrong with
+    /// it. (It failed at every start, and the machine was without its link for good.) Only
+    /// for damage: a file in use, or on a disk that is full or fails, is the error and stays
+    /// where it is, its items with it.
+    pub fn open_or_new(path: &Path) -> io::Result<(Outbox, Option<SetAside>)> {
+        let error = match Outbox::open(path) {
+            Ok(o) => return Ok((o, None)),
+            Err(e) if Store::is_damaged(&e) => e.to_string(),
+            Err(e) => return Err(e),
+        };
+        let file = idn_common::fsutil::set_aside(path)?;
+        match Outbox::open(path) {
+            Ok(o) => Ok((o, Some(SetAside { file, error }))),
+            Err(e) => {
+                // (Back in its place: the next try finds it, and says so.)
+                let _ = std::fs::rename(&file, path);
+                Err(e)
+            }
+        }
     }
 
     /// Stores an item; returns its sequence number. Returns only once it is on disk. Items
@@ -441,6 +472,68 @@ impl Outbox {
 mod tests {
     use super::*;
     use crate::wire::{OP_MESSAGE, OP_VALUES};
+
+    /// A damaged outbox is set aside whole and a new one begun; one that only can't be opened
+    /// now is an error, and stays.
+    #[test]
+    fn a_damaged_outbox_is_set_aside_never_deleted() {
+        let dir = idn_common::testing::TempDir::new("outbox-damaged");
+        let path = dir.path().join("outbox.redb");
+        let bytes = vec![b'x'; 8192];
+        std::fs::write(&path, &bytes).unwrap();
+        let (o, aside) = Outbox::open_or_new(&path).unwrap();
+        let aside = aside.expect("set aside");
+        assert!(!aside.error.is_empty());
+        assert_eq!(std::fs::read(&aside.file).unwrap(), bytes);
+        assert_eq!(idn_common::fsutil::set_aside_copies(&path), [aside.file]);
+        assert!(o.is_empty().unwrap());
+        // In use: an error, nothing moved.
+        assert!(Outbox::open_or_new(&path).is_err());
+        assert_eq!(idn_common::fsutil::set_aside_copies(&path).len(), 1);
+        o.close();
+        let (o, aside) = Outbox::open_or_new(&path).unwrap();
+        assert!(aside.is_none(), "the new one is whole");
+        o.close();
+    }
+
+    /// A new outbox whose making was cut short (a full disk) held nothing: begun anew, and
+    /// nothing is told of a damaged one.
+    #[test]
+    fn an_outbox_half_made_is_not_a_damaged_one() {
+        let dir = idn_common::testing::TempDir::new("outbox-half-made");
+        let path = dir.path().join("outbox.redb");
+        let part = dir.path().join("outbox.redb.new.tmp");
+        // (A folder in the way: it can't be made now.)
+        std::fs::create_dir(&part).unwrap();
+        assert!(Outbox::open_or_new(&path).is_err());
+        std::fs::remove_dir(&part).unwrap();
+        std::fs::write(&part, vec![0u8; 4096]).unwrap();
+        let (o, aside) = Outbox::open_or_new(&path).unwrap();
+        assert_eq!(aside, None);
+        assert!(idn_common::fsutil::set_aside_copies(&path).is_empty());
+        assert!(o.is_empty().unwrap());
+        o.close();
+    }
+
+    /// An outbox others may read is made its user's alone at its opening, with what waits
+    /// in it.
+    #[cfg(unix)]
+    #[test]
+    fn an_outbox_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = idn_common::testing::TempDir::new("outbox-private");
+        let path = dir.path().join("outbox.redb");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let o = Outbox::open(&path).unwrap();
+        assert_eq!(mode(), 0o600);
+        o.push(&Item::new(OP_MESSAGE, "a.b", vec![1])).unwrap();
+        o.close();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (o, aside) = Outbox::open_or_new(&path).unwrap();
+        assert_eq!((aside, mode()), (None, 0o600));
+        assert_eq!(o.len().unwrap(), 1);
+        o.close();
+    }
 
     /// A close waits for a call still under way: the file can be opened again at once.
     #[test]

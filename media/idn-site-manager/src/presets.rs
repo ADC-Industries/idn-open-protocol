@@ -116,7 +116,7 @@ mod tests {
         }
         NodeReport {
             fingerprint: fp.into(),
-            report: e,
+            report: e.into(),
             age: std::time::Duration::ZERO,
             address: None,
         }

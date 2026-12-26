@@ -8,6 +8,7 @@
 use super::media::{NOT_WAITED_FOR, Ready};
 use super::setups::Missing;
 use super::*;
+use idn_common::backoff::Backoff;
 
 /// A new input's uid.
 pub(super) fn new_uid() -> String {
@@ -26,6 +27,21 @@ pub(super) fn made_from(x: &Value) -> Value {
         o.remove("uid");
     }
     x
+}
+
+/// The first wait and the longest between two tries of a sound card that couldn't be opened
+/// (as one lost while it plays).
+const CARD_WAITS: (Duration, Duration) = (Duration::from_secs(3), Duration::from_secs(60));
+
+/// How often what keeps trying looks whether it still should.
+const STILL_WANTED: Duration = Duration::from_millis(500);
+
+/// The monitor's saved sound card that couldn't be opened ([`Service::restore_monitor`]).
+#[derive(Debug, Clone)]
+pub(super) struct CardWanted {
+    /// As saved (`""`: the default one).
+    pub(super) card: String,
+    pub(super) error: String,
 }
 
 /// A saved layer of a scene whose input isn't here: kept for the next save, and put in the
@@ -290,14 +306,67 @@ impl Service {
     /// Keeps the mixes' names and formats in the state directory (`mixes.json`).
     pub(super) fn save_mixes(&self) {
         let saving = self.store.saving();
-        let mixes = saved_mixes(&self.sw.state_to_keep());
+        let mixes = self.mixes_to_keep();
         saving.keep(MIXES_FILE, &mixes);
+    }
+
+    /// The mixes as `mixes.json` keeps them: those here, then those that couldn't be made
+    /// ([`Service::unmade_mixes`]) but whose name another has now.
+    fn mixes_to_keep(&self) -> Value {
+        let mut mixes = saved_mixes(&self.sw.state_to_keep());
+        if let Value::Array(list) = &mut mixes {
+            for m in self.unmade_mixes.lock_ok().iter() {
+                if !list.iter().any(|x| x["name"] == m["name"]) {
+                    list.push(m.clone());
+                }
+            }
+        }
+        mixes
+    }
+
+    /// The files whose last save failed (a full disk) written again, as things are now.
+    /// (A setup's settings by input and `program.json` are tried again by their own
+    /// threads.)
+    pub(super) fn save_unsaved(&self) {
+        for name in self.store.to_save_again() {
+            match name.as_str() {
+                SOURCES_FILE => self.save_sources(),
+                GLOBALS_FILE => self.save_globals(),
+                SCENES_FILE => self.save_scenes(),
+                MIXES_FILE => self.save_mixes(),
+                MULTIVIEW_FILE => self.save_multiview(),
+                SCREENS_FILE => self.save_screens(),
+                MONITOR_FILE => self.save_monitor(),
+                CHROMA_FILE => self.save_chroma(),
+                CLOCK_FILE => self.save_clock(),
+                RECORDINGS_FILE => self.save_recordings(),
+                TIMERS_FILE => self.save_timers(),
+                SHOW_FILE => {
+                    // (The show held first, then the store: as everywhere.)
+                    let r = self.show.lock_ok();
+                    self.store.keep(SHOW_FILE, &r.show.to_json());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A saved mix `m` that couldn't be made: kept for the next start unless it is the mix's
+    /// own fault (its size, its name). (It was gone from the file at the next save.)
+    fn mix_not_made(&self, m: &Value, e: &std::io::Error, not_here: &mut Missing) {
+        let own = e.kind() == std::io::ErrorKind::InvalidInput;
+        idn_open_protocol::log::log(&format!("switcher: a saved mix: {e}"));
+        not_here.gone("mix", m["name"].as_str().unwrap_or(""), &e.to_string());
+        if !own {
+            self.unmade_mixes.lock_ok().push(m.clone());
+        }
     }
 
     /// Brings the `saved` mixes back, their buses' inputs found by uid, and their transition
     /// (a luma wipe's pattern by uid too: one whose pattern isn't here comes back as a mix).
     /// What isn't as saved is said in `not_here`.
     pub(super) fn restore_mixes(&self, saved: Vec<Value>, not_here: &mut Missing) {
+        self.unmade_mixes.lock_ok().clear();
         for m in saved {
             let (w, h) = (
                 m["width"].as_u64().unwrap_or(0),
@@ -312,16 +381,14 @@ impl Service {
             if m["follow"].as_bool().unwrap_or(false) {
                 // (Its buses are the program's: nothing else of it kept.)
                 if let Err(e) = made {
-                    idn_open_protocol::log::log(&format!("switcher: a saved mix: {e}"));
-                    not_here.gone("mix", name, &e.to_string());
+                    self.mix_not_made(&m, &e, not_here);
                 }
                 continue;
             }
             let id = match made {
                 Ok(id) => id,
                 Err(e) => {
-                    idn_open_protocol::log::log(&format!("switcher: a saved mix: {e}"));
-                    not_here.gone("mix", name, &e.to_string());
+                    self.mix_not_made(&m, &e, not_here);
                     continue;
                 }
             };
@@ -351,31 +418,35 @@ impl Service {
     }
 
     /// Keeps `mixes.json` up to date: written whenever the saved form of the mixes changes
-    /// (a bus, a transition, an AUTO finishing), checked at each change of the state.
-    pub(super) fn keep_mixes_saved(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("mixes-save".into())
-            .spawn(move || {
-                let (mut version, mut last) = (0, None);
-                while let Some(api) = weak.upgrade() {
-                    let now = saved_mixes(&api.sw.state_to_keep());
-                    if last.as_ref() != Some(&now) {
-                        if last.is_some() {
-                            api.save_mixes();
-                        }
-                        last = Some(now);
-                    }
-                    // (Waited without the service held: dropped by its host, it goes then,
-                    // not up to 5 s later on this thread.)
-                    drop(api);
-                    let Some(v) = wait_change_weak(&weak, version, Duration::from_secs(5)) else {
-                        return;
-                    };
-                    version = v;
+    /// (a bus, a transition, an AUTO finishing), checked at each change of the state. And
+    /// writes again, every [`SAVE_AGAIN`], what couldn't be saved.
+    pub(super) fn keep_mixes_saved(self: &Arc<Self>) -> std::io::Result<()> {
+        let what = "the saving of the switcher's mixes";
+        let (mut version, mut last) = (0, None);
+        let mut again = Instant::now();
+        self.keep_thread("mixes-save", "mixes", what, move |service, rounds| {
+            while let Some(api) = service.upgrade() {
+                if again.elapsed() >= SAVE_AGAIN {
+                    api.save_unsaved();
+                    again = Instant::now();
                 }
-            })
-            .expect("a thread");
+                let now = api.mixes_to_keep();
+                if last.as_ref() != Some(&now) {
+                    if last.is_some() {
+                        api.save_mixes();
+                    }
+                    last = Some(now);
+                }
+                rounds.done();
+                // (Waited without the service held: dropped by its host, it goes then,
+                // not up to 5 s later on this thread.)
+                drop(api);
+                let Some(v) = wait_change_weak(service, version, Duration::from_secs(5)) else {
+                    return;
+                };
+                version = v;
+            }
+        })
     }
 
     /// How an input is kept with the setup (`sources.json`, §S.28): its uid, its label and
@@ -424,14 +495,18 @@ impl Service {
                 json!({"input": input, "view": src["virtual"]["to"]}),
             ))
         } else {
-            if let Some(url) = i["id"].as_u64().and_then(|id| {
+            if let Some((url, channels)) = i["id"].as_u64().and_then(|id| {
                 self.media
                     .streams_in
                     .lock_ok()
                     .get(&(id as u32))
-                    .map(|(u, _)| u.clone())
+                    .map(|(u, s)| (u.clone(), s.channels()))
             }) {
-                return Some(kept("stream", json!(url)));
+                let mut x = kept("stream", json!(url));
+                if channels != crate::streams::CHANNELS {
+                    x["channels"] = json!(channels);
+                }
+                return Some(x);
             }
             #[cfg(feature = "ffmpeg")]
             if let Some(made) = i["id"].as_u64().and_then(|id| {
@@ -492,22 +567,45 @@ impl Service {
     /// "saved" ones). One that can't be made holds its place and is tried again; so does one
     /// whose making waits on the network, made by the retry thread from now on: neither the
     /// start nor a setup's load waits for a server. (The start did, with the API not served
-    /// yet.) One no place can be held for is said in `not_here`.
+    /// yet.) A file on this machine's disks is waited for [`FILE_WAIT`]: one that hasn't
+    /// answered by then (a share whose server is gone) is left to that thread, and so are
+    /// the files after it. One no place can be held for is said in `not_here`.
     pub(super) fn restore_inputs(&self, whose: &str, list: Vec<Value>, not_here: &mut Missing) {
-        let mut later = false;
+        let (mut later, mut disk_hangs) = (false, false);
         for x in list {
-            let error = if MediaFiles::opens_address(&x) || self.media.files.asks_library(&x) {
-                later = true;
-                NOT_ANSWERED.to_owned()
+            let files = &self.media.files;
+            let opens_file = MediaFiles::opens_file(&x);
+            let put_off = if MediaFiles::opens_address(&x) || files.asks_library(&x) {
+                Some(NOT_ANSWERED)
             } else {
-                let Err(e) = self.restore_input(&x) else {
-                    continue;
-                };
-                idn_open_protocol::log::log(&format!(
-                    "switcher: the {whose} input {} wasn't made ({e}); kept in the saved inputs",
-                    x["label"].as_str().unwrap_or("?")
-                ));
-                e
+                (disk_hangs && opens_file).then_some(DISK_NOT_ANSWERED)
+            };
+            // (`None`: left to the retry thread.)
+            let made = if put_off.is_some() {
+                None
+            } else if opens_file {
+                let ready = files.ready_within(&x, FILE_WAIT);
+                disk_hangs = ready.is_none();
+                ready.map(|ready| {
+                    let ready = ready.map_err(|e| hide_in_text(&e, &x))?;
+                    self.restore_ready(&x, ready)
+                })
+            } else {
+                Some(self.restore_input(&x))
+            };
+            let error = match made {
+                Some(Ok(_)) => continue,
+                None => {
+                    later = true;
+                    put_off.unwrap_or(DISK_NOT_ANSWERED).to_owned()
+                }
+                Some(Err(e)) => {
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: the {whose} input {} wasn't made ({e}); kept in the saved inputs",
+                        x["label"].as_str().unwrap_or("?")
+                    ));
+                    e
+                }
             };
             let label = hide_in_text(x["label"].as_str().unwrap_or("Input"), &x);
             if self.hold_place(x, error.clone()).is_none() {
@@ -545,20 +643,26 @@ impl Service {
 
     /// Tries the saved inputs still to be made again every [`RETRY_EVERY`], and when
     /// `asked`, until the service is closed or dropped. (On a thread of their own: they may
-    /// be on a slow disk; those that wait for the network are on others yet.)
-    pub(super) fn keep_retrying(self: &Arc<Self>, asked: std::sync::mpsc::Receiver<()>) {
+    /// be on a slow disk; those that wait for the network or a disk are on others yet.)
+    pub(super) fn keep_retrying(
+        self: &Arc<Self>,
+        asked: std::sync::mpsc::Receiver<()>,
+    ) -> std::io::Result<()> {
         use std::sync::mpsc::RecvTimeoutError::Timeout;
-        let weak = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("idn-switcher-restore".into())
-            .spawn(move || {
+        let what = "the retry of the switcher's saved inputs";
+        self.keep_thread(
+            "idn-switcher-restore",
+            "restore",
+            what,
+            move |service, rounds| {
                 while let Ok(()) | Err(Timeout) = asked.recv_timeout(RETRY_EVERY) {
                     // (Asked several times: tried once.)
                     while asked.try_recv().is_ok() {}
-                    Self::retry_unrestored(&weak);
+                    Self::retry_unrestored(service);
+                    rounds.done();
                 }
-            })
-            .expect("a thread");
+            },
+        )
     }
 
     /// Asks for the saved inputs still to be made to be tried now, on their thread.
@@ -569,9 +673,10 @@ impl Service {
     }
 
     /// The saved inputs still to be made (one from the site's library with no Node then, a
-    /// file not there, a server that didn't answer) tried again. Each at a network address
-    /// or from the library is tried on a thread of its own, not waited for here: a server
-    /// that doesn't answer or a long fetch holds up none of the others, nor the next ask.
+    /// file not there, a server that didn't answer) tried again. Each that opens a file, at a
+    /// network address, from the library or on this machine, is tried on a thread of its
+    /// own, not waited for here: a server or a disk that doesn't answer or a long fetch
+    /// holds up none of the others, nor the next ask.
     /// Such a thread holds neither the service nor its engine; it stops waiting for the
     /// library soon after its input is gone or the service closed, and gives an address up
     /// as ever. One still being tried isn't tried again meanwhile.
@@ -584,7 +689,8 @@ impl Service {
                 continue;
             };
             let library = files.asks_library(&u.saved);
-            if !library && !MediaFiles::opens_address(&u.saved) {
+            let address = MediaFiles::opens_address(&u.saved);
+            if !library && !address && !MediaFiles::opens_file(&u.saved) {
                 Self::retry_one(service, &files, &u, |files, x| {
                     files.make_ready(x, &|| !Self::still_waits(service, u.id))
                 });
@@ -597,15 +703,20 @@ impl Service {
                     let _trying = trying;
                     Self::retry_one(&of, &files, &u, |files, x| {
                         let gone = || !Self::still_waits(&of, u.id);
-                        // (A few at once: each may find the library, and fetch, for long.)
-                        let _asking = match library {
-                            true => Some(
+                        // (A few at once: each may find the library, and fetch, for long.
+                        // Of those on this machine too, but a turn that doesn't come, the
+                        // others' disk hanging, isn't waited for long.)
+                        let since = Instant::now();
+                        let tired = || gone() || since.elapsed() >= FILE_TURN;
+                        let _turn = match (library, address) {
+                            (true, _) => Some(
                                 files
                                     .asking
                                     .wait(u.id, LIBRARY_TRIES, &gone)
                                     .ok_or(NOT_WAITED_FOR)?,
                             ),
-                            false => None,
+                            (false, true) => None,
+                            (false, false) => files.opening.wait(u.id, FILE_TRIES, &tired),
                         };
                         files.make_ready(x, &gone)
                     });
@@ -863,25 +974,102 @@ impl Service {
             o.remove("solo");
             o.remove("card_status");
         }
+        // (Its saved card not opened yet: kept.)
+        if m["card"].is_null()
+            && let Some(wanted) = &*self.monitor_card.lock_ok()
+        {
+            m["card"] = json!(wanted.card);
+        }
         saving.keep(MONITOR_FILE, &m);
     }
 
-    /// Brings the monitor's settings back (a sound card that can't be opened is left off).
+    /// Brings the monitor's settings back. A sound card that can't be opened is left off, and
+    /// tried again ([`keep_monitor_card`](Self::keep_monitor_card)); the others stand
+    /// without it. (None was given back then, and the next change saved them as gone.)
     pub(super) fn restore_monitor(&self) {
         let Some(m) = self.store.value(MONITOR_FILE) else {
             return;
         };
-        let card = m["card"].as_str().map(str::to_owned);
         let r = self.sw.monitor(
             m["preview"].as_bool(),
             None,
             m["volume_db"].as_f64().map(|v| v as f32),
             m["mute"].as_bool(),
-            Some(card),
+            None,
         );
         if let Err(e) = r {
             idn_open_protocol::log::log(&format!("switcher: the monitor: {e}"));
         }
+        if let Some(card) = m["card"].as_str()
+            && let Err(error) = self.open_monitor_card(card)
+        {
+            idn_open_protocol::log::log(&format!("switcher: the monitor: {error} (tried again)"));
+            let card = card.to_owned();
+            *self.monitor_card.lock_ok() = Some(CardWanted { card, error });
+        }
+    }
+
+    fn open_monitor_card(&self, card: &str) -> Result<(), String> {
+        let card = Some(Some(card.to_owned()));
+        self.sw.monitor(None, None, None, None, card)
+    }
+
+    /// Tries the monitor's saved card that couldn't be opened again, less and less often
+    /// ([`CARD_WAITS`]), until it opens or a command sets the card. (Nothing to do, and no
+    /// thread, when it did open.)
+    pub(super) fn keep_monitor_card(self: &Arc<Self>) -> std::io::Result<()> {
+        if self.monitor_card.lock_ok().is_none() {
+            return Ok(());
+        }
+        let what = "the retry of the monitor's saved sound card";
+        let mut waits = Backoff::new(CARD_WAITS.0, CARD_WAITS.1);
+        let mut next = Instant::now() + waits.next();
+        self.keep_thread(
+            "idn-switcher-monitor-card",
+            "monitor_card",
+            what,
+            move |service, rounds| {
+                loop {
+                    std::thread::sleep(STILL_WANTED);
+                    let Some(api) = service.upgrade().filter(|api| !api.is_closing()) else {
+                        return;
+                    };
+                    if api.monitor_card.lock_ok().is_none() {
+                        return;
+                    }
+                    if Instant::now() >= next {
+                        // (The next one set first: a panic in this one doesn't bring it on.)
+                        next = Instant::now() + waits.next();
+                        api.try_monitor_card();
+                        rounds.done();
+                    }
+                }
+            },
+        )
+    }
+
+    /// One try of the monitor's card still wanted.
+    fn try_monitor_card(&self) {
+        let _opening = self.monitor_opening.lock_ok();
+        // (Set by a command meanwhile: that stands.)
+        let Some(wanted) = self.monitor_card.lock_ok().clone() else {
+            return;
+        };
+        match self.open_monitor_card(&wanted.card) {
+            Ok(()) => {
+                *self.monitor_card.lock_ok() = None;
+                idn_open_protocol::log::log("switcher: the monitor's saved sound card is open now");
+            }
+            Err(error) if error != wanted.error => {
+                idn_open_protocol::log::log(&format!(
+                    "switcher: the monitor: {error} (tried again)"
+                ));
+                let card = wanted.card;
+                *self.monitor_card.lock_ok() = Some(CardWanted { card, error });
+            }
+            Err(_) => return,
+        }
+        self.show_changed();
     }
 
     /// Keeps the compositor's chroma setting in the state directory (`chroma.json`).
@@ -1121,7 +1309,8 @@ impl Service {
     }
 
     /// Makes a saved preset input or virtual shot (§S.21) if its camera, by uid, is here:
-    /// whether it is now (made, or failed for good).
+    /// whether it is now (made, or failed for good). One that failed for a reason that isn't
+    /// its own waits on, and is said once.
     pub(super) fn make_shot(&self, x: &Value) -> bool {
         let label = x["label"].as_str().unwrap_or("Shot");
         let by_uid = |u: &Value| u.as_str().and_then(|u| self.sw.input_by_uid(u));
@@ -1140,10 +1329,14 @@ impl Service {
             return false;
         };
         let uid = uid_in(x).map_or_else(new_uid, str::to_owned);
-        if let Err(e) = self.sw.add_input_as(label, src, &uid) {
+        let Err(e) = self.sw.add_input_as(label, src, &uid) else {
+            self.shot_troubles.over(&uid);
+            return true;
+        };
+        if self.shot_troubles.is_new(&uid, &e.to_string()) {
             idn_open_protocol::log::log(&format!("switcher: a saved shot {label:?}: {e}"));
         }
-        true
+        e.kind() == std::io::ErrorKind::InvalidInput
     }
 
     /// Makes the pending shots whose camera is here now. They stay in the list until they
@@ -1179,23 +1372,21 @@ impl Service {
     }
 
     /// Makes the pending shots whose camera has appeared (checked at each change).
-    pub(super) fn keep_pending_shots(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("shots-pending".into())
-            .spawn(move || {
-                let mut version = 0;
-                while let Some(api) = weak.upgrade() {
-                    api.make_pending_shots();
-                    // (Waited without the service held: dropped by its host, it goes then,
-                    // not up to 5 s later on this thread.)
-                    drop(api);
-                    let Some(v) = wait_change_weak(&weak, version, Duration::from_secs(5)) else {
-                        return;
-                    };
-                    version = v;
-                }
-            })
-            .expect("a thread");
+    pub(super) fn keep_pending_shots(self: &Arc<Self>) -> std::io::Result<()> {
+        let what = "the making of saved shots whose camera came";
+        let mut version = 0;
+        self.keep_thread("shots-pending", "shots", what, move |service, rounds| {
+            while let Some(api) = service.upgrade() {
+                api.make_pending_shots();
+                rounds.done();
+                // (Waited without the service held: dropped by its host, it goes then,
+                // not up to 5 s later on this thread.)
+                drop(api);
+                let Some(v) = wait_change_weak(service, version, Duration::from_secs(5)) else {
+                    return;
+                };
+                version = v;
+            }
+        })
     }
 }

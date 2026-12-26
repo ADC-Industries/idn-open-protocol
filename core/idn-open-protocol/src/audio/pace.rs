@@ -491,6 +491,8 @@ impl Pacer {
         reference: Option<ClockRef>,
     ) -> Pacer {
         let block_ns = frames as f64 * 1e9 / rate.max(1) as f64;
+        // (Its lines are written by another thread: this one keeps a sound thread's time.)
+        crate::log::later_ready();
         Pacer {
             what,
             reference_name,
@@ -650,7 +652,7 @@ impl Pacer {
         // still usable). Waited out, the program was silent for the step and its stop
         // waited too: on from now.
         if self.source == Source::Site && at - now as f64 > self.step_ns() {
-            crate::log::log(&format!(
+            crate::log::log_later(format!(
                 "{} clock: its time stepped back {:.0} ms; on from now",
                 self.what,
                 (at - now as f64) / 1e6
@@ -693,7 +695,7 @@ impl Pacer {
             let site = self.site_ns(self.site_frames(k));
             let sooner = (was.mono(site) - m.mono(site)) as f64;
             if sooner > self.step_ns() {
-                crate::log::log(&format!(
+                crate::log::log_later(format!(
                     "{} clock: its time stepped forward {:.0} ms; on from now",
                     self.what,
                     sooner / 1e6
@@ -746,7 +748,7 @@ impl Pacer {
         let was = self.describe();
         self.source = to;
         self.ppm = 0.0;
-        crate::log::log(&format!(
+        crate::log::log_later(format!(
             "{} clock follows {} (was {was})",
             self.what,
             self.describe()

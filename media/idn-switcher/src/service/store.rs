@@ -1,10 +1,13 @@
 //! The switcher's folder: every file of what it keeps between runs is written and read
 //! here. One write at a time, each file whole or not at all, for this account only where
 //! it can hold a secret. A save that fails is said and stays among the problems until that
-//! file is saved again. What the state shows of the files is read once, and again after a
-//! write: nothing but the switcher writes them while it runs.
+//! file is saved again. A file that is there but can't be read is never saved over
+//! ([`HELD_FILES`], [`READ_FILES`]). What the state shows of the files is read once, and
+//! again after a write: nothing but the switcher writes them while it runs.
 
 use super::*;
+use idn_common::code::Code;
+use idn_common::fsutil::{Saved, read_saved};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,23 +22,63 @@ const OPEN_FILES: &[&str] = &[
     MONITOR_FILE,
     CHROMA_FILE,
     CLOCK_FILE,
+    RECORDINGS_FILE,
     TIMERS_FILE,
     super::format::FORMAT_FILE,
     SETUP_CURRENT,
+    SETUP_LOADING,
 ];
+
+/// The files read at the start and held in memory from then on ([`SETTING_FILES`] too). One
+/// that couldn't be read then is not saved this run, as what is in memory never was what it
+/// holds: it is a problem until the switcher starts again, or a setup takes its place.
+const HELD_FILES: &[&str] = &[
+    SOURCES_FILE,
+    GLOBALS_FILE,
+    SCENES_FILE,
+    MIXES_FILE,
+    MULTIVIEW_FILE,
+    TIMERS_FILE,
+    SHOW_FILE,
+    SCREENS_FILE,
+    MONITOR_FILE,
+    CHROMA_FILE,
+    CLOCK_FILE,
+    super::kept_program::PROGRAM_FILE,
+];
+
+/// The files read again at each use and before each change: a change is refused while one
+/// can't be read.
+const READ_FILES: &[&str] = &[
+    SHOWS_FILE,
+    TEMPLATES_FILE,
+    super::destinations::DESTINATIONS_FILE,
+];
+
+fn held(name: &str) -> bool {
+    HELD_FILES.contains(&name) || SETTING_FILES.contains(&name)
+}
 
 /// A service's folder and the files in it, each by its name (`setups/NAME.json` a setup).
 pub(super) struct Store {
     dir: PathBuf,
+    /// The disk the folder was on at the start ([`disk_of`]; `None`: not known).
+    disk: Mutex<Option<u64>>,
     /// Held while something kept is looked at and written: an older look never goes over a
     /// newer one. (Taken after the show's lock, never before it.)
     one: Mutex<()>,
     /// The files whose last save failed, and why.
     unsaved: Mutex<BTreeMap<String, String>>,
+    /// The files there that couldn't be read, and why: not written.
+    unread: Mutex<BTreeMap<String, String>>,
     /// What the state shows of the files ([`shown`](Self::shown)).
     shown: Mutex<BTreeMap<&'static str, Arc<Value>>>,
     /// The service's count of changes: the clients hear of a problem that comes or goes.
     changed: Arc<AtomicU64>,
+    /// The files whose write fails, for the tests: one file's own failure, the one before it
+    /// still there to be read.
+    #[cfg(test)]
+    pub(super) refused: Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// The one save under way: what is kept is looked at and written while this is held.
@@ -47,11 +90,15 @@ pub(super) struct Saving<'a> {
 impl Store {
     pub(super) fn new(dir: PathBuf, changed: Arc<AtomicU64>) -> Store {
         Store {
+            disk: Mutex::new(disk_of(&dir)),
             dir,
             one: Mutex::new(()),
             unsaved: Mutex::default(),
+            unread: Mutex::default(),
             shown: Mutex::default(),
             changed,
+            #[cfg(test)]
+            refused: Mutex::default(),
         }
     }
 
@@ -92,7 +139,121 @@ impl Store {
     /// The file `name` as saved: `None` when there is none, or (said in the log, the file
     /// set aside) when it can't be read or parsed as `T`.
     pub(super) fn load<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
+        if held(name) || READ_FILES.contains(&name) {
+            return self.read(name).ok().flatten();
+        }
         load_state(&self.path(name))
+    }
+
+    /// One of [`HELD_FILES`] or [`READ_FILES`] as saved: `None` when there is none. The error
+    /// (said in the log, once): it was damaged, and is set aside; or it can't be read now, and
+    /// isn't written until it is.
+    pub(super) fn read<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Result<Option<T>, String> {
+        let path = self.path(name);
+        let say = |why: &str| idn_open_protocol::log::log(&format!("switcher: {why}"));
+        let read = match read_saved(&path, |b| serde_json::from_slice(b).ok()) {
+            Saved::Unread(why) => {
+                if idn_common::log::file_trouble(&path, Some(&why)) {
+                    say(&why);
+                }
+                let why = match held(name) {
+                    true => format!("{why}; it comes back when the switcher starts again"),
+                    false => why,
+                };
+                let was = self.unread.lock_ok().insert(name.to_owned(), why.clone());
+                if was.as_ref() != Some(&why) {
+                    self.changed.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(why);
+            }
+            Saved::Read(t) => Ok(t),
+            Saved::Damaged(why) => {
+                say(&why);
+                Err(why)
+            }
+        };
+        idn_common::log::file_trouble(&path, None);
+        // (A held one stays unread: what is in memory isn't what it holds.)
+        if !held(name) && self.unread.lock_ok().remove(name).is_some() {
+            self.changed.fetch_add(1, Ordering::Relaxed);
+        }
+        read
+    }
+
+    /// Whether `name` may be changed: refused with why it couldn't be read.
+    pub(super) fn known(&self, name: &str) -> Result<(), String> {
+        match self.unread.lock_ok().get(name) {
+            Some(why) => Err(why.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// `name` holds more than what was read of it, and no copy of it could be made (`why`):
+    /// it isn't written in this run.
+    pub(super) fn leave_alone(&self, name: &str, why: String) {
+        self.unread.lock_ok().insert(name.to_owned(), why);
+        self.changed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Why the last save of `name` failed, if it did.
+    pub(super) fn why_unsaved(&self, name: &str) -> Option<String> {
+        self.unsaved.lock_ok().get(name).cloned()
+    }
+
+    /// The files whose last save failed and that may be written.
+    pub(super) fn to_save_again(&self) -> Vec<String> {
+        let unread = self.unread.lock_ok().clone();
+        let unsaved = self.unsaved.lock_ok();
+        let names = unsaved.keys().filter(|n| !unread.contains_key(*n));
+        names.cloned().collect()
+    }
+
+    /// Refused when the folder is on another disk than at the start: what is there now was
+    /// never read, and a save would go over it. (The disk was mounted after the start: the
+    /// setup on it was replaced by the few settings of an empty switcher.)
+    fn same_disk(&self) -> io::Result<()> {
+        let now = disk_of(&self.dir);
+        let mut disk = self.disk.lock_ok();
+        match (*disk, now) {
+            (Some(was), Some(now)) if was != now => Err(Code::Busy.io(
+                "the switcher's folder is on another disk than when it started: it is read, and \
+                 saved in, once the switcher starts again",
+            )),
+            // (Not there at the start, or not known: made by this save.)
+            (None, Some(now)) => {
+                *disk = Some(now);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `text`, a command's error, says that a file can't be read ([`Code::Busy`]).
+    pub(super) fn says_unread(&self, text: &str) -> bool {
+        self.unread
+            .lock_ok()
+            .values()
+            .any(|why| text.contains(why.as_str()))
+    }
+
+    /// Before a setup takes the place of what is here: its files that couldn't be read at the
+    /// start copied aside, to be written from now on; refused while one still can't be read.
+    pub(super) fn make_way(&self) -> Result<(), String> {
+        for name in SETUP_FILES {
+            self.known(name).or_else(|why| {
+                match idn_common::fsutil::copy_aside(&self.path(name)) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(why),
+                }
+                self.unread.lock_ok().remove(*name);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// [`load`](Self::load), of any JSON.
@@ -115,10 +276,15 @@ impl Store {
     ) -> Arc<Value> {
         // (Held while it is read: a write meanwhile lets go of it after.)
         let mut shown = self.shown.lock_ok();
-        shown
-            .entry(name)
-            .or_insert_with(|| Arc::new(read(self)))
-            .clone()
+        if let Some(v) = shown.get(name) {
+            return v.clone();
+        }
+        let v = Arc::new(read(self));
+        // (One that can't be read is read again the next time.)
+        if self.known(name).is_ok() {
+            shown.insert(name, v.clone());
+        }
+        v
     }
 
     /// Lets go of what the state shows of `name` (of the setups' folder, for a setup).
@@ -127,16 +293,27 @@ impl Store {
         self.shown.lock_ok().remove(of);
     }
 
-    /// The files that couldn't be saved, as problems (§S.37).
+    /// The files that couldn't be saved, or aren't as they couldn't be read, as problems
+    /// (§S.37).
     pub(super) fn problems(&self) -> Vec<Value> {
-        self.unsaved
-            .lock_ok()
-            .iter()
-            .map(|(file, e)| problems::state_not_saved(file, e))
+        let unread = self.unread.lock_ok().clone();
+        let mut all = self.unsaved.lock_ok().clone();
+        all.extend(unread.clone());
+        all.iter()
+            .map(|(file, e)| match unread.contains_key(file) {
+                true => problems::state_not_read(file, e),
+                false => problems::state_not_saved(file, e),
+            })
             .collect()
     }
 
     fn put(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.known(name).map_err(|why| Code::Busy.io(why))?;
+        self.same_disk()?;
+        #[cfg(test)]
+        if self.refused.lock_ok().contains(name) {
+            return Err(Code::NoRoom.io("no room for it"));
+        }
         let path = self.path(name);
         // Whole or not at all: written in place, a crash mid-write lost the inputs.
         if OPEN_FILES.contains(&name) {
@@ -196,6 +373,19 @@ impl Saving<'_> {
     }
 }
 
+/// The disk the folder `dir` is on, as the system numbers it.
+#[cfg(unix)]
+fn disk_of(dir: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(dir).ok().map(|m| m.dev())
+}
+
+/// (Not told here: a disk has its letter from the start.)
+#[cfg(not(unix))]
+fn disk_of(_dir: &Path) -> Option<u64> {
+    None
+}
+
 /// A saved file read back as `T`: `None` when there is none, or (said in the log, the
 /// file set aside, so the next save can't write over it) when it can't be read.
 pub(super) fn load_state<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -246,6 +436,65 @@ mod tests {
         assert!(s.write(SCENES_FILE, &json!([])).is_ok());
         assert!(s.problems().is_empty());
         assert_eq!(s.list(SCENES_FILE), Some(Vec::new()));
+    }
+
+    /// A file that can't be read (a folder in its place) is not saved over. One held in
+    /// memory is a problem, and not saved this run even once it can be read, until a setup
+    /// takes its place (what it held copied aside); one read at each use is changed again as
+    /// soon as it can be.
+    #[test]
+    fn a_file_that_cant_be_read_is_not_saved_over() {
+        let dir = idn_common::testing::TempDir::new("switcher-store-unread");
+        let s = store(&dir);
+        let (scenes, shows) = (dir.join(SCENES_FILE), dir.join(SHOWS_FILE));
+        for file in [&scenes, &shows] {
+            std::fs::create_dir(file).unwrap();
+        }
+        assert_eq!((s.list(SCENES_FILE), s.value(SHOWS_FILE)), (None, None));
+        assert!(!s.keep(SCENES_FILE, &json!([])));
+        let e = s.write(SHOWS_FILE, &json!({})).unwrap_err();
+        assert!(s.says_unread(&e) && !s.says_unread("no show \"A\""), "{e}");
+        assert_eq!(s.problems().len(), 2);
+        assert!(s.make_way().is_err());
+        assert!(scenes.is_dir() && shows.is_dir());
+
+        for (file, text) in [(&scenes, "[1]"), (&shows, r#"{"A": 1}"#)] {
+            std::fs::remove_dir(file).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        assert_eq!(s.value(SHOWS_FILE), Some(json!({"A": 1})));
+        s.write(SHOWS_FILE, &json!({"A": 1, "B": 2})).unwrap();
+        assert!(!s.keep(SCENES_FILE, &json!([])));
+        assert_eq!(s.list(SCENES_FILE), Some(vec![json!(1)]));
+        assert!(
+            !s.keep(SCENES_FILE, &json!([])),
+            "memory isn't what it holds"
+        );
+        s.make_way().unwrap();
+        assert_eq!(idn_common::fsutil::set_aside_copies(&scenes).len(), 1);
+        assert!(s.keep(SCENES_FILE, &json!([2])));
+        assert!(s.problems().is_empty());
+    }
+
+    /// A folder that is on another disk than at the start isn't saved in; the files that
+    /// couldn't be saved are those to save again, but for one that isn't to be written.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_on_another_disk_is_not_saved_in() {
+        let dir = idn_common::testing::TempDir::new("switcher-store-disk");
+        let s = store(&dir);
+        assert!(s.keep(CLOCK_FILE, &json!([1])));
+        let disk = s.disk.lock_ok().replace(u64::MAX);
+        assert!(!s.keep(CLOCK_FILE, &json!([2])));
+        assert!(s.why_unsaved(CLOCK_FILE).unwrap().contains("another disk"));
+        assert!(!s.keep(SHOW_FILE, &json!({})));
+        *s.disk.lock_ok() = disk;
+        assert_eq!(s.list(CLOCK_FILE), Some(vec![json!(1)]));
+        s.leave_alone(SHOW_FILE, "no copy".into());
+        assert_eq!(s.to_save_again(), [CLOCK_FILE]);
+        assert!(s.keep(CLOCK_FILE, &json!([2])));
+        assert!(s.to_save_again().is_empty());
+        assert!(!s.keep(SHOW_FILE, &json!({})));
     }
 
     /// What the state shows is read once, and again after a write or a removal.

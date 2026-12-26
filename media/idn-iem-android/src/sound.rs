@@ -7,7 +7,8 @@
 //! shared one where the device has none; its buffer starts at two bursts and grows by
 //! one at each underrun (up to [`MAX_BURSTS`]). A stream the system ends (headphones
 //! plugged in or out, a Bluetooth device, another app taking the device) is opened
-//! again by the stream's own thread. Each stream is made, kept and closed on a thread of
+//! again by the stream's own thread; one that can't be for [`LOST_SAID`] is told to the
+//! app, until it is back. Each stream is made, kept and closed on a thread of
 //! its own, so nothing here needs AAudio's objects to move between threads.
 
 use idn_iem::receiver::Receiver;
@@ -16,6 +17,36 @@ use std::sync::Arc;
 
 /// The most bursts the output's buffer grows to after underruns.
 pub const MAX_BURSTS: i32 = 8;
+
+/// A stream lost this long is told of: changing from the speaker to headphones takes less.
+#[cfg(any(target_os = "android", test))]
+const LOST_SAID: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A stream lost, and whether it was told of.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct Outage {
+    since: Option<std::time::Instant>,
+    said: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl Outage {
+    /// It couldn't be opened again at `now`: true when that is to be told, once.
+    fn failed(&mut self, now: std::time::Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        !self.said && now.duration_since(since) >= LOST_SAID && {
+            self.said = true;
+            true
+        }
+    }
+
+    /// It is open again, or no longer wanted: true when it had been told of.
+    fn over(&mut self) -> bool {
+        self.since = None;
+        std::mem::take(&mut self.said)
+    }
+}
 
 #[cfg(target_os = "android")]
 pub use imp::{Mic, Output};
@@ -38,13 +69,20 @@ mod none {
         pub fn start(_rx: Arc<Receiver>) -> Result<Output, String> {
             Err(Self::unsupported())
         }
+
+        pub fn playing(&self) -> bool {
+            false
+        }
     }
 
     /// No microphone here (Android only).
     pub struct Mic;
 
     impl Mic {
-        pub fn start(_tb: Arc<Talkback>) -> Result<Mic, String> {
+        pub fn start(
+            _tb: Arc<Talkback>,
+            _say: impl FnMut(Option<String>) + Send + 'static,
+        ) -> Result<Mic, String> {
             Err("the library's own microphone is Android's (AAudio): feed it instead".into())
         }
     }
@@ -60,7 +98,7 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::thread::JoinHandle;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const RATE: i32 = 48_000;
     /// How often a stream's thread looks at it (underruns, the latency, a lost stream).
@@ -77,11 +115,13 @@ mod imp {
     impl Kept {
         /// `open` made and started on the thread (its first result returned here), then
         /// `look` called every [`LOOK`] with it (and whether it is new since the last
-        /// look); a stream the system ended (`lost`) made again.
+        /// look); a stream the system ended (`lost`) made again. `say`: why it can't be,
+        /// once that has lasted, and `None` when it is over.
         fn start(
             name: &str,
             open: impl Fn(Arc<AtomicBool>) -> Result<AudioStream, String> + Send + 'static,
             mut look: impl FnMut(&AudioStream, bool) + Send + 'static,
+            mut say: impl FnMut(Option<String>) + Send + 'static,
         ) -> Result<Kept, String> {
             let stop = Arc::new(AtomicBool::new(false));
             let (tx, rx) = mpsc::channel::<Result<(), String>>();
@@ -101,8 +141,13 @@ mod imp {
                         }
                     };
                     let mut fresh = true;
+                    let mut outage = Outage::default();
                     while !st.load(Ordering::Relaxed) {
-                        std::thread::sleep(LOOK);
+                        // (Both waits end at once when it is dropped: it is woken.)
+                        std::thread::park_timeout(LOOK);
+                        if st.load(Ordering::Relaxed) {
+                            break;
+                        }
                         if lost.swap(false, Ordering::SeqCst)
                             && let Some(old) = s.take()
                         {
@@ -117,10 +162,21 @@ mod imp {
                                 Ok(n) => {
                                     s = Some(n);
                                     fresh = true;
+                                    if outage.over() {
+                                        say(None);
+                                    }
                                 }
-                                Err(_) => std::thread::sleep(REOPEN_AFTER),
+                                Err(e) => {
+                                    if outage.failed(Instant::now()) {
+                                        say(Some(e));
+                                    }
+                                    std::thread::park_timeout(REOPEN_AFTER);
+                                }
                             },
                         }
+                    }
+                    if outage.over() {
+                        say(None);
                     }
                     if let Some(s) = s {
                         let _ = s.request_stop();
@@ -148,6 +204,8 @@ mod imp {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
             if let Some(t) = self.thread.take() {
+                // (Waited for a sleep of up to 600 ms, on the app's thread.)
+                t.thread().unpark();
                 let _ = t.join();
             }
         }
@@ -161,6 +219,7 @@ mod imp {
     impl Output {
         pub fn start(rx: Arc<Receiver>) -> Result<Output, String> {
             let r = rx.clone();
+            let said = rx.clone();
             let mut xruns = 0;
             let kept = Kept::start(
                 "idn-iem-out",
@@ -187,8 +246,15 @@ mod imp {
                     };
                     rx.set_output_latency_ms(queued.max(0) as f32 * 1000.0 / RATE as f32);
                 },
+                move |why| said.set_output_error(why),
             )?;
             Ok(Output { _kept: kept })
+        }
+
+        /// True while there is one, a lost stream's too: it is opened again by itself, and
+        /// `say` told why it can't be yet.
+        pub fn playing(&self) -> bool {
+            true
         }
     }
 
@@ -252,12 +318,17 @@ mod imp {
     }
 
     impl Mic {
-        /// Needs the app's `RECORD_AUDIO` permission (granted by the user).
-        pub fn start(tb: Arc<Talkback>) -> Result<Mic, String> {
+        /// Needs the app's `RECORD_AUDIO` permission (granted by the user). `say`: why the
+        /// microphone is lost, once that has lasted, and `None` when it is back.
+        pub fn start(
+            tb: Arc<Talkback>,
+            say: impl FnMut(Option<String>) + Send + 'static,
+        ) -> Result<Mic, String> {
             let kept = Kept::start(
                 "idn-iem-mic",
                 move |lost| open_mic(tb.clone(), lost),
                 |_, _| {},
+                say,
             )?;
             Ok(Mic { _kept: kept })
         }
@@ -285,12 +356,34 @@ mod imp {
             }))
             .error_callback(Box::new(move |_s, _e| lost.store(true, Ordering::SeqCst)))
             .open_stream()
-            .map_err(|e| format!("the microphone (RECORD_AUDIO granted?): {e}"))?;
+            .map_err(|e| format!("AAudio (RECORD_AUDIO granted?): {e}"))?;
         if s.format() != AudioFormat::PCM_Float {
-            return Err(format!("the microphone gives {:?}", s.format()));
+            return Err(format!("it gives {:?}", s.format()));
         }
         s.request_start()
-            .map_err(|e| format!("the microphone's start: {e}"))?;
+            .map_err(|e| format!("AAudio start: {e}"))?;
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A stream lost for a moment (headphones plugged in) isn't told of; one that stays
+    /// away is, once, and its return too.
+    #[test]
+    fn a_stream_that_stays_lost_is_told_once() {
+        let mut o = Outage::default();
+        let t0 = Instant::now();
+        assert!(!o.failed(t0));
+        assert!(!o.over(), "back within the time: nothing to say");
+        assert!(!o.failed(t0));
+        assert!(!o.failed(t0 + LOST_SAID - Duration::from_millis(1)));
+        assert!(o.failed(t0 + LOST_SAID));
+        assert!(!o.failed(t0 + 2 * LOST_SAID), "once");
+        assert!(o.over());
+        assert!(!o.over());
     }
 }

@@ -86,6 +86,7 @@ fn dropping_an_hx_frame_never_leaves_a_broken_sequence() {
         q: Mutex::default(),
         ready: Condvar::new(),
         cap: 3,
+        sound_cap: Duration::from_millis(500),
         keep: false,
         stats: Default::default(),
         hx_broken: AtomicBool::new(false),
@@ -100,8 +101,12 @@ fn dropping_an_hx_frame_never_leaves_a_broken_sequence() {
     }
     // P-frame 3 overflows it: keyframe 0 goes, so 1 and 2 (and 3) can't be decoded.
     q.push(hx(false, 3));
-    let media = q.q.lock_ok().iter().filter(|e| e.is_media()).count();
-    assert_eq!(media, 0, "no orphaned P-frames are delivered");
+    let frames =
+        q.q.lock_ok()
+            .iter()
+            .filter(|e| matches!(e, InputEvent::Compressed(_)))
+            .count();
+    assert_eq!(frames, 0, "no orphaned P-frames are delivered");
     assert!(
         q.hx_broken.load(Ordering::Relaxed),
         "the worker waits for a keyframe"
@@ -118,6 +123,7 @@ fn dropping_an_hx_frame_keeps_frames_from_a_queued_keyframe() {
         q: Mutex::default(),
         ready: Condvar::new(),
         cap: 4,
+        sound_cap: Duration::from_millis(500),
         keep: false,
         stats: Default::default(),
         hx_broken: AtomicBool::new(false),
@@ -205,10 +211,11 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
             present_site_us: None,
         })
     };
-    let make = |keep| Queue {
+    let make = |keep, sound_ms| Queue {
         q: Mutex::default(),
         ready: Condvar::new(),
         cap: 2,
+        sound_cap: Duration::from_millis(sound_ms),
         keep,
         stats: Default::default(),
         hx_broken: AtomicBool::new(false),
@@ -226,7 +233,7 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
         q.push(hx(false, 1));
         q.push(hx(false, 2));
     };
-    let kept = make(true);
+    let kept = make(true, 0);
     fill(&kept);
     let (mut sound, mut pictures, mut frames) = (Vec::new(), Vec::new(), 0);
     for e in kept.q.lock_ok().iter() {
@@ -248,13 +255,85 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
     assert_eq!((st.dropped, st.video_dropped), (8, 8));
     assert!(!kept.hx_broken.load(Ordering::Relaxed));
     drop(st);
-    // Live (the default): the oldest media of any kind goes, sound too.
-    let live = make(false);
+    // Live (the default): the pictures past the cap of them, and the sound past its time
+    // (blocks of 1 ms here), each apart: neither pushes the other out.
+    let waiting = |q: &Queue| {
+        let (mut sound, mut video) = (Vec::new(), 0);
+        for e in q.q.lock_ok().iter() {
+            match e {
+                InputEvent::Audio(a) => sound.push(a.header.timecode / 10_000),
+                InputEvent::Video(_) | InputEvent::Compressed(_) => video += 1,
+                _ => {}
+            }
+        }
+        (sound, video)
+    };
+    let live = make(false, 500);
     fill(&live);
-    let media = live.q.lock_ok().iter().filter(|e| e.is_media()).count();
-    assert!(media <= 2, "{media}");
-    let st = live.stats.lock_ok();
-    assert!(st.dropped > st.video_dropped, "sound dropped live");
+    let (sound, video) = waiting(&live);
+    assert_eq!(sound, (0..10).collect::<Vec<i64>>(), "within its time");
+    assert!(video <= 2, "{video}");
+    let st = live.stats.lock_ok().clone();
+    assert_eq!(st.dropped, st.video_dropped, "no sound dropped");
+    let short = make(false, 4);
+    fill(&short);
+    assert_eq!(waiting(&short).0, [6, 7, 8, 9], "the newest 4 ms");
+    let st = short.stats.lock_ok().clone();
+    assert_eq!(st.dropped - st.video_dropped, 6, "counted");
+}
+
+/// A burst of small blocks, as after a hold-up on the network, waits whole and in order
+/// for a live program, far past the number of pictures that may wait; room is made again as
+/// blocks are read; and a program that reads nothing keeps the newest sound only.
+#[test]
+fn a_burst_of_small_blocks_comes_whole_and_in_order() {
+    // (32 samples at 48 kHz: 750 blocks are 500 ms.)
+    let block = |n: i64| {
+        InputEvent::Audio(AudioIn::new(
+            AudioHeader {
+                fourcc: crate::media::FOURCC_IDF3,
+                samples: 32,
+                channels: 1,
+                sample_rate: 48_000,
+                timecode: n,
+                timestamp: 0,
+                metadata: None,
+            },
+            vec![vec![0.0; 32]],
+            "test",
+            Instant::now(),
+        ))
+    };
+    let q = queue();
+    let take = |most: usize| -> Vec<i64> {
+        std::iter::from_fn(|| q.q.lock_ok().pop_front())
+            .take(most)
+            .filter_map(|e| match e {
+                InputEvent::Audio(a) => Some(a.header.timecode),
+                _ => None,
+            })
+            .collect()
+    };
+    for n in 0..300 {
+        q.push(block(n));
+    }
+    assert_eq!(take(100), (0..100).collect::<Vec<i64>>());
+    for n in 300..800 {
+        q.push(block(n));
+    }
+    assert_eq!(take(usize::MAX), (100..800).collect::<Vec<i64>>());
+    assert_eq!(q.stats.lock_ok().dropped, 0);
+    assert_eq!(q.q.lock_ok().sound, Duration::ZERO);
+    // Nobody reads.
+    for n in 0..5000 {
+        q.push(block(n));
+    }
+    let dropped = q.stats.lock_ok().dropped;
+    let kept = take(usize::MAX);
+    assert_eq!(kept.len() + dropped, 5000);
+    assert!((740..=760).contains(&kept.len()), "{}", kept.len());
+    assert_eq!(kept.last(), Some(&4999));
+    assert!(kept.windows(2).all(|w| w[1] == w[0] + 1));
 }
 
 #[test]
@@ -427,7 +506,10 @@ fn pictures_of(w: &mut Worker, messages: Vec<Frame>) -> Vec<VideoIn> {
     }
     w.collect_ahead(true);
     assert_eq!(errors(w), Vec::<String>::new());
-    std::mem::take(&mut *w.queue.q.lock_ok())
+    w.queue
+        .q
+        .lock_ok()
+        .take_all()
         .into_iter()
         .filter_map(|e| match e {
             InputEvent::Video(v) => Some(v),
@@ -630,9 +712,10 @@ fn inputs_refuse_pictures_beyond_4k_by_default() {
 
 fn queue() -> Arc<Queue> {
     Arc::new(Queue {
-        q: Mutex::new(VecDeque::new()),
+        q: Mutex::default(),
         ready: Condvar::new(),
         cap: 8,
+        sound_cap: Duration::from_millis(500),
         keep: false,
         stats: Default::default(),
         hx_broken: AtomicBool::new(false),
@@ -917,6 +1000,7 @@ fn a_failed_rejoin_for_another_quality_keeps_the_groups_joined() {
         trx::Allowed::default(),
         w.intake.sink.clone(),
         Arc::default(),
+        false,
     )
     .unwrap();
     w.multicast = Some(u.endpoint);
@@ -984,10 +1068,10 @@ fn reordered_pictures_find_their_own_headers() {
     assert_eq!(left, [6], "P6's header waits for its picture");
 }
 
-/// A secure QUIC stream with a wrong media token ends the session: only
-/// reported, the session ran on and the reconnect never started.
+/// A secure QUIC stream with a wrong media token is said and ends nothing: another
+/// machine of the site could end the session whenever it liked.
 #[test]
-fn a_wrong_secure_quic_token_ends_the_session() {
+fn a_wrong_secure_quic_token_leaves_the_session() {
     let mut w = worker();
     let (c, _peer) = tcp_pair();
     w.conns.insert(1, c);
@@ -999,12 +1083,10 @@ fn a_wrong_secure_quic_token_ends_the_session() {
         Err(FrameError::BadText),
         epoch,
     ));
-    assert!(lost.is_some());
-    assert!(
-        w.conns.is_empty(),
-        "the reconnect waits for no open connections"
-    );
-    assert_eq!(w.active, 0);
+    assert!(lost.is_none());
+    assert_eq!((w.conns.len(), w.active), (1, 1));
+    let said = |e: &InputEvent| matches!(e, InputEvent::Error(m) if m.contains("wrong session"));
+    assert!(w.queue.q.lock_ok().iter().any(said));
 }
 
 /// Only the session's sender's QUIC connection is watched for going silent:
@@ -1085,6 +1167,89 @@ fn the_worker_wakes_up_for_a_held_message() {
     // 2 lost: 3 waits for it.
     w.mc_seq[0].push(3, msg(), Duration::from_millis(10));
     assert!(w.longest_wait() <= Duration::from_millis(10));
+}
+
+/// Where the source's sound leaves the connection for the rings (§E.26), the rings' blocks
+/// wait for the last one it sent over the connection, and not for ever (they overtook it).
+#[test]
+fn ring_sound_waits_for_the_connections_last_block() {
+    let with_rings = || {
+        let ring =
+            crate::machine::Ring::create("idn-test-s", 4096, crate::machine::AUDIO_SLOTS).unwrap();
+        for seq in 1..=3u64 {
+            let tc = seq as i64 * 100;
+            assert!(crate::machine::put_sound(
+                &ring,
+                seq,
+                48_000,
+                tc,
+                tc,
+                &[vec![0.5f32; 32]],
+                None
+            ));
+        }
+        let mut w = worker();
+        w.session.machine = Some(MachineIn {
+            control: String::new(),
+            generation: "1".into(),
+            epoch: 1,
+            #[cfg(feature = "gpu")]
+            host: None,
+            pic: None,
+            sound: Some(ring),
+            from: (None, None),
+            seen: (0, 2),
+            held: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "gpu")]
+            gpu: None,
+        });
+        w
+    };
+    let heard = |w: &Worker| -> Vec<i64> {
+        let q = w.queue.q.lock_ok();
+        q.iter()
+            .filter_map(|e| match e {
+                InputEvent::Audio(a) => Some(a.header.timecode),
+                _ => None,
+            })
+            .collect()
+    };
+    let from = |w: &mut Worker, after: &str| {
+        let xml = format!(r#"<x_idn_machine_from gen="1" sound="2"{after}/>"#);
+        w.on_machine_from(&control::parse_element(&xml).unwrap());
+    };
+    // The connection's last block (100) isn't in: held, a later one too, then all in order.
+    let mut w = with_rings();
+    from(&mut w, r#" sound_after="100""#);
+    assert!(w.longest_wait() <= RING_SOUND_WAIT);
+    // (Longer here: a busy test machine.)
+    let held = w.session.machine.as_mut().unwrap().held.as_mut().unwrap();
+    held.until += Duration::from_secs(60);
+    w.machine_item(1, true, 3);
+    w.release_ring_sound(false);
+    assert_eq!(heard(&w), [] as [i64; 0]);
+    w.session.source.last_audio = Some(AudioHeader {
+        fourcc: crate::media::FOURCC_IDF3,
+        samples: 32,
+        channels: 1,
+        sample_rate: 48_000,
+        timecode: 100,
+        timestamp: 100,
+        metadata: None,
+    });
+    w.release_ring_sound(false);
+    assert_eq!(heard(&w), [200, 300]);
+    // It never comes: not waited for longer than that.
+    let mut w = with_rings();
+    from(&mut w, r#" sound_after="100""#);
+    std::thread::sleep(RING_SOUND_WAIT);
+    w.release_ring_sound(false);
+    assert_eq!(heard(&w), [200]);
+    // A source that doesn't say: at once.
+    let mut w = with_rings();
+    from(&mut w, "");
+    assert_eq!(heard(&w), [200]);
 }
 
 /// Multicast messages held for a lost one go with their session: they
@@ -1268,7 +1433,9 @@ fn pictures_still_in_the_decoder_go_with_their_source() {
         };
         w.decoded(Codec::H264, Ok(Ok(Some(p))), None);
         let mut q = w.queue.q.lock_ok();
-        q.drain(..).any(|e| matches!(e, InputEvent::Video(_)))
+        q.take_all()
+            .iter()
+            .any(|e| matches!(e, InputEvent::Video(_)))
     };
     given(&mut w);
     assert!(shown(&mut w), "while its session runs");
@@ -1483,7 +1650,7 @@ fn keyframe_events(w: &mut Worker, n: i64, data: &[u8]) -> Vec<InputEvent> {
     w.on_video(f, "quic", Instant::now());
     w.poll_decoder();
     let mut q = w.queue.q.lock_ok();
-    q.drain(..).collect()
+    q.take_all().into_iter().collect()
 }
 
 /// A video the GPU can't decode reaches software at its third keyframe, though each error
@@ -1635,6 +1802,7 @@ fn worker_in_a_used_session() -> Worker {
         trx::Allowed::default(),
         w.intake.sink.clone(),
         Arc::default(),
+        false,
     )
     .unwrap();
     let s = &mut w.session;
@@ -1686,7 +1854,7 @@ fn worker_in_a_used_session() -> Worker {
     for n in 0..32 {
         s.thin.as_mut().unwrap().arrived(n * 166_667);
     }
-    s.aac = Some((vec![1], Box::new(Silent)));
+    s.aac.decode(&[1], b"x", |_| Ok(Box::new(Silent))).unwrap();
     s.last_video = Some(header(0));
     s.last_audio = Some(AudioHeader {
         fourcc: AudioHeader::FOWT,
@@ -1731,7 +1899,7 @@ fn assert_nothing_of_a_source(s: &Source) {
         last_audio: _,
         last_via: _,
     } = s;
-    assert!(decoder.is_none() && codec_meta.is_empty() && aac.is_none());
+    assert!(decoder.is_none() && codec_meta.is_empty() && !aac.is_open_for(&[1]));
     assert_eq!((*dec_color, *dec_color_logged), (None, None));
     assert_eq!((*hx_need_key, *hx_wait), (true, Some(HX_WAIT_NEW)));
     assert_eq!((*dec_time, *dec_n), (0.0, 0));
@@ -1840,7 +2008,73 @@ fn a_session_moved_to_the_link_keeps_its_source() {
     w.replace_session(Session::new(w.cfg.picture_rate), true);
     assert_nothing_of_a_session(&w.session);
     let s = &w.session.source;
-    assert!(s.decoder.is_some() && s.codec_meta.len() == 1 && s.aac.is_some());
+    assert!(s.decoder.is_some() && s.codec_meta.len() == 1 && s.aac.is_open_for(&[1]));
     assert!(!s.hx_need_key && s.regions_peer && s.reference.is_some() && s.hdr_seen);
     assert_eq!((s.dec_n, s.last_via), (9, "quic"));
+}
+
+/// A control message on a media transport is not the session's: whoever knows the input's
+/// ids could otherwise send it to a source of their own. The same one on the control
+/// connection is followed.
+#[test]
+fn a_control_message_on_a_media_transport_is_not_heard() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let xml = format!(
+        r#"<ndi_routing name="OTHER (X)" ip="{}" version="embedded_v4"/>"#,
+        l.local_addr().unwrap()
+    );
+    for kind in [kind::CONTROL, kind::METADATA] {
+        let frame = || Frame::text(kind, 0, &xml);
+        let mut w = worker();
+        let (c, _peer) = tcp_pair();
+        w.conns.insert(1, c);
+        w.active = 1;
+        let epoch = w.intake.media_epoch.load(Ordering::Relaxed);
+        for via in ["quic", "udp", "tcp", "multicast"] {
+            let m = Incoming::Media(MediaKind::Video, via, Ok(frame()), epoch);
+            assert!(w.handle(m).is_none());
+            assert_eq!((w.routing, w.active), (None, 1), "{via}");
+        }
+        let m = Incoming::Quic(QEvent::Message(MediaKind::Audio, frame()));
+        assert!(w.handle(m).is_none());
+        assert_eq!((w.routing, w.active), (None, 1));
+        assert_eq!(w.queue.stats.lock_ok().metadata, 0);
+        let _ = w.handle(Incoming::Tcp(1, Ok(Some(frame()))));
+        assert_eq!(w.routing, Some(1));
+    }
+}
+
+/// Sound at a rate no sound card has (everything after converts from it: from 1 Hz, a
+/// block of a few samples becomes hundreds of megabytes) is refused, and said.
+#[test]
+fn sound_at_an_impossible_rate_is_refused() {
+    let mut w = worker();
+    let block = |sample_rate: u32| Frame {
+        kind: kind::AUDIO,
+        scrambled: true,
+        version: 1,
+        ext: AudioHeader {
+            fourcc: *b"fowt",
+            samples: 2,
+            channels: 1,
+            sample_rate,
+            timecode: 0,
+            timestamp: 0,
+            metadata: None,
+        }
+        .encode(),
+        // One channel of scale 1.0, two samples.
+        payload: vec![0, 0, 0x80, 0x3f, 0xff, 0x7f, 0, 0],
+    };
+    for (n, rate) in [0, 1, 7_999, 384_001, u32::MAX].into_iter().enumerate() {
+        w.on_audio(block(rate), "quic", Instant::now());
+        assert_eq!(w.queue.stats.lock_ok().audio_errors, n + 1, "{rate}");
+        assert!(errors(&w)[n].contains(&format!("{rate} Hz")), "{rate}");
+    }
+    assert_eq!(w.queue.stats.lock_ok().audio, 0);
+    for rate in [8_000, 384_000] {
+        w.on_audio(block(rate), "quic", Instant::now());
+    }
+    let s = w.queue.stats.lock_ok();
+    assert_eq!((s.audio, s.audio_errors), (2, 5));
 }

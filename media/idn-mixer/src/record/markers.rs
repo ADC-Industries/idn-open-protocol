@@ -5,9 +5,11 @@
 //! each change, so they survive a crash as the audio does. A finished recording has them
 //! in each track WAV's own chunks too (`cue ` points and `LIST`/`adtl` labels, after the
 //! sound data), so other audio editors show them; a track in parts has each marker in the
-//! part its sample falls in, at its place in that part.
+//! part its sample falls in, at its place in that part. A finished recording's WAVs get
+//! its changes together, shortly after the last one ([`Wavs`]).
 
 use super::Session;
+use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_common::wav::{Chunk, WavChunks, WavFmt, chunks_to, marker_chunk_at, said_data};
 use idn_library::recording::RecordingFolder;
@@ -19,6 +21,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// The markers' file in a recording's folder.
 pub const FILE: &str = "markers.json";
@@ -259,22 +262,165 @@ impl Store {
     }
 }
 
-/// Every change of any recording's markers takes its turn on this: the file read, changed
+/// Every change of a recording's markers takes its turn on this: the file read, changed
 /// and written (and the WAVs) as one, and a stop writes its WAVs' markers between two
 /// changes, never during one.
-static EDITS: Mutex<()> = Mutex::new(());
+static EDITS: super::Turns = super::Turns::new();
+
+/// A finished recording's WAVs get its markers this long after the last change (each
+/// write syncs every track's file: a row of changes to many tracks took minutes on a slow
+/// disk).
+const QUIET: Duration = Duration::from_secs(2);
+
+/// WAVs that couldn't be given their markers are tried again this long after, then twice as
+/// long each time up to the second, this many times in all.
+const AGAIN: (Duration, Duration) = (Duration::from_secs(4), Duration::from_secs(300));
+const TRIES: u32 = 10;
+
+/// Told why a recording's WAVs couldn't be given its markers.
+type Say = Box<dyn FnOnce(String) + Send>;
+
+/// WAVs owed their markers.
+struct Owed {
+    /// When they are written.
+    due: Instant,
+    /// Who is told of a failure, once.
+    say: Option<Say>,
+    waits: Backoff,
+    tries: u32,
+}
+
+/// The recordings whose WAVs are owed their markers, and whether the thread that writes
+/// them runs.
+struct Owing {
+    dirs: BTreeMap<PathBuf, Owed>,
+    runs: bool,
+}
+
+static OWED: Mutex<Owing> = Mutex::new(Owing {
+    dirs: BTreeMap::new(),
+    runs: false,
+});
+
+/// What a change leaves to be done: a finished recording's WAVs given their markers
+/// (nothing for the one being made: its stop does it).
+#[must_use = "the WAVs aren't given the change yet"]
+#[derive(Debug, PartialEq)]
+pub struct Wavs(Option<PathBuf>);
+
+impl Wavs {
+    /// In the background once the changes stop ([`QUIET`]): `say` told why when they
+    /// couldn't be written (the change itself is kept).
+    pub fn later(self, say: impl FnOnce(String) + Send + 'static) {
+        let Some(dir) = self.0 else { return };
+        let mut o = OWED.lock_ok();
+        let owed = Owed {
+            due: Instant::now() + QUIET,
+            say: Some(Box::new(say)),
+            waits: Backoff::new(AGAIN.0, AGAIN.1),
+            tries: 0,
+        };
+        o.dirs.insert(dir.clone(), owed);
+        if o.runs {
+            return;
+        }
+        o.runs = std::thread::Builder::new()
+            .name("idn-mixer-markers".into())
+            .spawn(write_owed)
+            .is_ok();
+        let runs = o.runs;
+        drop(o);
+        if !runs {
+            settle(&dir);
+        }
+    }
+
+    /// At once: why they couldn't be written, if they couldn't.
+    pub fn now(self) -> Option<String> {
+        let dir = self.0?;
+        let turn = EDITS.of(&dir);
+        let _turn = turn.lock_ok();
+        wavs_from_disk(&dir).err().map(|e| e.to_string())
+    }
+}
+
+/// The WAVs owed their markers written, each once its recording is quiet (again later where
+/// they couldn't be), until none is.
+fn write_owed() {
+    loop {
+        let next = {
+            let mut o = OWED.lock_ok();
+            let first = o.dirs.iter().min_by_key(|(_, w)| w.due);
+            let next = first.map(|(d, w)| (d.clone(), w.due));
+            o.runs = next.is_some();
+            next
+        };
+        let Some((dir, due)) = next else { return };
+        let wait = due.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            write_one(&dir, true);
+        } else {
+            // (Looked at again each time: another may be due before it.)
+            std::thread::sleep(wait.min(QUIET));
+        }
+    }
+}
+
+/// The WAVs of the recording in `dir` given the markers they are still owed, now: before
+/// its folder is moved, renamed or deleted.
+pub fn settle(dir: &Path) {
+    write_one(dir, false);
+}
+
+/// The WAVs of the recording in `dir` given what they are owed. `again`: where they can't
+/// be, they are still owed it, to be tried later. (They were tried once, and other editors
+/// never saw the markers.)
+fn write_one(dir: &Path, again: bool) {
+    // (The turn first: one being written now is waited for.)
+    let turn = EDITS.of(dir);
+    let _turn = turn.lock_ok();
+    let Some(mut owed) = OWED.lock_ok().dirs.remove(dir) else {
+        return;
+    };
+    let Err(e) = wavs_from_disk(dir) else { return };
+    // (A folder gone, or its disk away, is not told; it may be back.)
+    if dir.is_dir()
+        && let Some(say) = owed.say.take()
+    {
+        say(e.to_string());
+    }
+    owed.tries += 1;
+    if again && owed.tries < TRIES {
+        owed.due = Instant::now() + owed.waits.next();
+        // (A change since has its own turn.)
+        OWED.lock_ok().dirs.entry(dir.to_owned()).or_insert(owed);
+    }
+}
+
+/// [`settle`] for every recording: as the desk closes.
+pub fn settle_all() {
+    let dirs: Vec<PathBuf> = OWED.lock_ok().dirs.keys().cloned().collect();
+    for d in dirs {
+        settle(&d);
+    }
+}
+
+/// The markers `markers.json` holds now into the WAVs beside it.
+fn wavs_from_disk(dir: &Path) -> io::Result<()> {
+    write_wavs(dir, &MarkerList::load(dir, 0)?)
+}
 
 /// Changes the markers of the recording in `dir` by `f` (given the list and the
-/// recording's length in samples): `markers.json` written whole and synced, then, for a
-/// finished recording, its WAVs' marker chunks. `live`: the recording being made, and the
-/// sample it is at. With what `f` gave, and why the WAVs couldn't be written, if they
-/// couldn't (the change itself is kept).
+/// recording's length in samples): `markers.json` written whole and synced. `live`: the
+/// recording being made, and the sample it is at. With what `f` gave, and a finished
+/// recording's WAVs still to be given the change.
 pub fn change<T>(
     dir: &Path,
     live: Option<(&Store, u64)>,
     f: impl FnOnce(&mut MarkerList, u64) -> Result<T, String>,
-) -> Result<(T, Option<String>), String> {
-    let _turn = EDITS.lock_ok();
+) -> Result<(T, Wavs), String> {
+    let turn = EDITS.of(dir);
+    let _turn = turn.lock_ok();
     let saving = |e: io::Error| format!("the markers couldn't be saved: {e}");
     if let Some((store, now)) = live.filter(|(s, _)| !s.finished.load(Ordering::Acquire)) {
         // (A copy changed and saved, then put in place: the state never shows a marker
@@ -283,7 +429,7 @@ pub fn change<T>(
         let out = f(&mut l, now)?;
         l.save(dir).map_err(saving)?;
         *store.list.lock_ok() = l;
-        return Ok((out, None));
+        return Ok((out, Wavs(None)));
     }
     let (rate, len) = {
         let s = Session::open(dir).map_err(|e| e.to_string())?;
@@ -292,8 +438,7 @@ pub fn change<T>(
     let mut l = MarkerList::load(dir, rate).map_err(|e| e.to_string())?;
     let out = f(&mut l, len)?;
     l.save(dir).map_err(saving)?;
-    let wav = write_wavs(dir, &l).err().map(|e| e.to_string());
-    Ok((out, wav))
+    Ok((out, Wavs(Some(dir.to_owned()))))
 }
 
 /// A marker placed in the recording being made: `ago_ms` before sample `now` (at its
@@ -304,22 +449,32 @@ pub fn place(
     f: MarkerFields,
     ago_ms: u64,
     by: Option<String>,
-) -> Result<(Marker, Option<String>), String> {
+) -> Result<(Marker, Wavs), String> {
     let back = (u128::from(ago_ms) * u128::from(store.rate) + 500) / 1000;
     let at = now.saturating_sub(u64::try_from(back).unwrap_or(u64::MAX));
     change(&store.dir, Some((store, now)), |l, _| l.add(at, f, by))
 }
 
-/// A recording's stop, its files finished: its markers into its track WAVs.
-pub fn finish(store: &Store) -> io::Result<()> {
-    let _turn = EDITS.lock_ok();
+/// A recording's stop, its files finished: its markers into its track WAVs. `cut`: its
+/// writer ended at an error, and the WAVs' headers may say less than they hold (a full disk
+/// took no last update of them, and up to 2 s that were in the files were not seen): they
+/// are put right too.
+pub fn finish(store: &Store, cut: bool) -> io::Result<()> {
+    let turn = EDITS.of(&store.dir);
+    let _turn = turn.lock_ok();
     store.finished.store(true, Ordering::Release);
     let l = store.list.lock_ok().clone();
     // (New files have no marker chunks to take out.)
-    if l.markers.is_empty() {
+    if l.markers.is_empty() && !cut {
         return Ok(());
     }
     write_wavs(&store.dir, &l)
+}
+
+/// The finished recording in `dir`, whose WAVs couldn't be given its markers as it
+/// stopped, is still owed them.
+pub(super) fn owe(dir: &Path) {
+    Wavs(Some(dir.to_owned())).later(|_| {});
 }
 
 /// The markers of the recording in `dir` (none: an empty list; a damaged file too).

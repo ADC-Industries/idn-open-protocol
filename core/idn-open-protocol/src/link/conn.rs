@@ -21,7 +21,14 @@ pub fn connect(
     }
     let cfg = client_config(&local)?;
     crate::quic::runtime().block_on(async move {
-        let mut ep = quinn::Endpoint::client(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0))?;
+        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        crate::quic::room_for_bursts(&sock);
+        let mut ep = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            sock,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         ep.set_default_client_config(cfg);
         let connecting = ep.connect(addr, SERVER_NAME).map_err(io::Error::other)?;
         let conn = match tokio::time::timeout(timeout, connecting).await {

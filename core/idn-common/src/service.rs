@@ -5,6 +5,8 @@
 //! The service manager's three calls are declared here (advapi32, as the system has them)
 //! rather than through a crate: this crate takes no dependency for a few functions.
 
+#[cfg(any(windows, test))]
+use std::path::Path;
 use std::path::PathBuf;
 
 /// `%ProgramData%\<name>` (`C:\ProgramData` when the variable is missing): the folder a
@@ -14,6 +16,24 @@ pub fn program_data(name: &str) -> PathBuf {
     std::env::var_os("ProgramData")
         .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from)
         .join(name)
+}
+
+/// Makes `dir`, a service's folder, and has `lock` make it SYSTEM's and administrators'
+/// only: what failed of it, for the log (empty: all done). Neither was said, and a service's
+/// keys could then lie where others read them without a word.
+#[cfg(any(windows, test))]
+fn prepare(dir: &Path, lock: impl FnOnce(&Path) -> std::io::Result<()>) -> Vec<String> {
+    let mut failed = Vec::new();
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        failed.push(format!("{}: can't be made: {e}", dir.display()));
+    }
+    if let Err(e) = lock(dir) {
+        failed.push(format!(
+            "the service's folder isn't kept to SYSTEM and administrators, other accounts \
+             may read or change what is in it: {e}"
+        ));
+    }
+    failed
 }
 
 #[cfg(windows)]
@@ -114,7 +134,8 @@ mod windows {
     /// Runs this process as the Windows service `name` (started by the service manager
     /// with the program's `service` argument; a console start is refused with the
     /// system's error). At the service's start, its folder `state_dir` is made and set
-    /// SYSTEM's and administrators' only ([`lock_down_dir`](crate::fsutil::lock_down_dir)),
+    /// SYSTEM's and administrators' only ([`lock_down_dir`](crate::fsutil::lock_down_dir);
+    /// what fails of that is logged, and the service goes on),
     /// and an earlier failure's `service-error.txt` is removed; then `body` runs until it
     /// returns, `stop` called once when Windows stops the service or shuts down. A `body`
     /// that fails says so to Windows (the System log's "terminated with service-specific
@@ -217,6 +238,16 @@ mod windows {
         )
     }
 
+    /// The service's folder made and locked down ([`prepare`](super::prepare)), what failed
+    /// of it logged: whether all of it was done.
+    fn folder_ready(name: &str, dir: &Path) -> bool {
+        let failed = super::prepare(dir, crate::fsutil::lock_down_dir);
+        for e in &failed {
+            crate::log::log_or_stderr(&format!("{name}: {e}"));
+        }
+        failed.is_empty()
+    }
+
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         let Some(p) = take(&PENDING) else {
             return;
@@ -231,11 +262,13 @@ mod windows {
             // Said, not silent: Windows would only report that the start timed out.
             let e = io::Error::last_os_error();
             crate::log::log_or_stderr(&format!("{}: the service manager refused: {e}", p.name));
-            let _ = std::fs::create_dir_all(&p.dir);
-            let _ = std::fs::write(
-                p.dir.join("service-error.txt"),
-                format!("{}: the service manager refused: {e}\n", stamp()),
-            );
+            // (Never written through a link someone else put there.)
+            if folder_ready(&p.name, &p.dir) {
+                let _ = std::fs::write(
+                    p.dir.join("service-error.txt"),
+                    format!("{}: the service manager refused: {e}\n", stamp()),
+                );
+            }
             return;
         }
         set_status(
@@ -245,8 +278,8 @@ mod windows {
             false,
         );
         let dir = &p.dir;
-        let _ = std::fs::create_dir_all(dir);
-        let _ = crate::fsutil::lock_down_dir(dir);
+        // (Said, and the service goes on: its folder may be a link its administrator made.)
+        folder_ready(&p.name, dir);
         // (An earlier failure's note gone: a later good start isn't read as failing.)
         let _ = std::fs::remove_file(dir.join("service-error.txt"));
         // A panic can't unwind out of this `extern "system"` function (the process would
@@ -271,5 +304,28 @@ mod windows {
             }
         };
         set_status(h, SERVICE_STOPPED, 0, failed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A service's folder that can't be made, or can't be locked down, is said; one that
+    /// can be says nothing.
+    #[test]
+    fn a_folder_that_cant_be_locked_down_is_said() {
+        let d = crate::testing::TempDir::new("service-folder");
+        let dir = d.join("IDN Something");
+        assert!(prepare(&dir, |_| Ok(())).is_empty());
+        assert!(dir.is_dir(), "made before it is locked down");
+        let said = prepare(&dir, |_| Err(std::io::Error::other("a link or junction")));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].ends_with("a link or junction"), "{said:?}");
+        // (A file where the folder goes.)
+        std::fs::write(d.join("file"), b"x").unwrap();
+        let said = prepare(&d.join("file"), |_| Err(std::io::Error::other("no")));
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("can't be made"), "{said:?}");
     }
 }

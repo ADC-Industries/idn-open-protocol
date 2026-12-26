@@ -18,24 +18,23 @@ impl Service {
             screens.push(self.screen_json(&g, name, None));
         }
         // What is wrong now (idn-node.md §N.41), from each screen's status.
-        let problems: Vec<Value> = screens
-            .iter()
-            .flat_map(|s| {
-                let st: Status = serde_json::from_value(json!({
-                    "state": s["status"]["state"], "showing": s["status"]["showing"],
-                    "reason": s["status"]["reason"],
-                    "attempts": s["status"]["attempts"], "gave_up": s["status"]["gave_up"],
-                }))
-                .unwrap_or_default();
-                let mut p = screen_problems(
-                    s["id"].as_str().unwrap_or(""),
-                    &st,
-                    s["error"].as_str().unwrap_or(""),
-                );
-                p.extend(size_and_drop_problems(s));
-                p
-            })
-            .collect();
+        let mut problems = file_problems(&g);
+        let screens_wrong = screens.iter().flat_map(|s| {
+            let st: Status = serde_json::from_value(json!({
+                "state": s["status"]["state"], "showing": s["status"]["showing"],
+                "reason": s["status"]["reason"],
+                "attempts": s["status"]["attempts"], "gave_up": s["status"]["gave_up"],
+            }))
+            .unwrap_or_default();
+            let mut p = screen_problems(
+                s["id"].as_str().unwrap_or(""),
+                &st,
+                s["error"].as_str().unwrap_or(""),
+            );
+            p.extend(size_and_drop_problems(s));
+            p
+        });
+        problems.extend(screens_wrong);
         serde_json::to_value(DisplayState {
             service: "IDN Display".into(),
             version: self.version.current(),
@@ -46,8 +45,8 @@ impl Service {
             problems,
             sound_cards: g.cards.clone(),
             lan: LanView {
-                on: !g.lan_off,
-                available: self.tokens.is_some(),
+                on: !g.lan_closed(),
+                available: self.lan_available(),
             },
         })
         .unwrap_or_default()
@@ -61,9 +60,19 @@ impl Service {
     ) -> Value {
         let saved = g.saved.get(name).cloned().unwrap_or_default();
         let r = g.running.get(name);
+        // With no process that says one: a loss goes on, anything else (it was playing) is
+        // connecting again.
+        let kept = || match g.last.get(name) {
+            Some(l) if matches!(l.state, State::Lost | State::Fallback) => Some(l.clone()),
+            None if !g.failed.contains_key(name) => None,
+            _ => Some(Status {
+                state: State::Connecting,
+                ..Default::default()
+            }),
+        };
         let status = r
             .and_then(|r| r.status.clone())
-            .or_else(|| g.last.get(name).cloned())
+            .or_else(kept)
             .filter(|_| !saved.feed.is_empty())
             .unwrap_or_default();
         let error = g
@@ -169,6 +178,33 @@ pub(super) fn event_words(event: &str, screen: &str, f: &Value) -> (&'static str
         ),
         e => ("info", format!("{screen}: {e}")),
     }
+}
+
+/// The service's saved files that can't be read now, or were damaged.
+fn file_problems(g: &Inner) -> Vec<Value> {
+    use idn_web::problems::problem;
+    let mut out = Vec::new();
+    for (file, unread, lost) in [
+        (FILE, &g.saved_unread, &g.saved_lost),
+        (SERVICE_FILE, &g.own_unread, &g.own_lost),
+    ] {
+        if unread.is() {
+            out.push(problem(
+                "settings_unread",
+                "error",
+                &format!("{file} can't be read now: what it holds isn't used, no change is taken"),
+                json!({"file": file}),
+            ));
+        } else if let Some(why) = lost {
+            out.push(problem(
+                "settings_lost",
+                "warning",
+                why,
+                json!({"file": file, "error": why}),
+            ));
+        }
+    }
+    out
 }
 
 /// What is wrong on a screen now (idn-node.md §N.41): its feed lost, the fallback up,
@@ -377,7 +413,9 @@ pub struct DisplayState {
 /// machine in a site).
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct LanView {
+    /// Not turned off with `lan`.
     pub on: bool,
+    /// The machine is in a site: the network's tokens can be checked.
     pub available: bool,
 }
 

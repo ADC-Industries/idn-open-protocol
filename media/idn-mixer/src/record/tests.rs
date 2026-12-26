@@ -58,6 +58,25 @@ fn lost_blocks_are_silence_in_the_recording() {
     assert!(out[0][10_096..].iter().all(|v| *v == 0.25));
 }
 
+/// A sample that is no number is silence in a recording, a wild one held as the desk holds
+/// it; the rest is as it came, above full scale too.
+#[test]
+fn wild_samples_are_held_in_the_recording() {
+    let root = dir("wild");
+    let tracks = vec![Track {
+        input: 0,
+        channel: 1,
+        name: "Lead".into(),
+    }];
+    let rec = Recorder::start(&root, Some("Wild"), tracks, 48_000, 6).unwrap();
+    rec.push(&[vec![0.1, f32::NAN, 1e38, -1e38, f32::INFINITY, 1.5]]);
+    rec.stop();
+    let mut w = WavIn::open(&root.join("Wild").join("01 Lead.wav")).unwrap();
+    let mut out = vec![Vec::new()];
+    w.read(6, &mut out).unwrap();
+    assert_eq!(out[0], [0.1, 0.0, 64.0, -64.0, 0.0, 1.5]);
+}
+
 /// Samples lost after the last block, before the stop, are silence at the recording's end,
 /// counted as any others.
 #[test]
@@ -81,6 +100,39 @@ fn samples_lost_before_the_stop_are_written() {
     w.read(5096, &mut out).unwrap();
     assert!(out[0][..96].iter().all(|v| *v == 0.25));
     assert!(out[0][96..].iter().all(|v| *v == 0.0));
+}
+
+/// A disk that takes nothing more isn't waited for without an end: the stop answers, saying
+/// so, and the recording is marked as being made until its files are finished.
+#[test]
+fn a_stop_leaves_a_disk_that_hangs() {
+    let root = dir("hung");
+    let tracks = vec![Track {
+        input: 0,
+        channel: 1,
+        name: "Lead".into(),
+    }];
+    let mut rec = Recorder::start(&root, Some("Hung"), tracks, 48_000, 96).unwrap();
+    rec.push(&[vec![0.25f32; 96]]);
+    // Its writer's end held back, as a disk does.
+    rec.disk_wait = Duration::from_millis(50);
+    let writer = rec.thread.take().unwrap();
+    let (answers, disk) = std::sync::mpsc::channel::<()>();
+    rec.thread = Some(std::thread::spawn(move || {
+        let _ = disk.recv();
+        writer.join().unwrap()
+    }));
+    let folder = rec.dir.clone();
+    let st = rec.stop();
+    let e = st["error"].as_str().unwrap();
+    assert!(e.contains("doesn't answer"), "{e}");
+    assert!(made_here(&folder), "its files aren't finished yet");
+    answers.send(()).unwrap();
+    idn_common::testing::wait_for("its files' end", Duration::from_secs(20), || {
+        !made_here(&folder)
+    });
+    let w = WavIn::open(&folder.join("01 Lead.wav")).unwrap();
+    assert_eq!(w.frames, 96);
 }
 
 /// A gap as long as the most silence written for one is filled; a longer one (a machine
@@ -256,7 +308,10 @@ fn an_empty_recording_ends_rather_than_spinning() {
     // (No played blocks come back in this test: the sender is kept so the reader's
     // channel stays open.)
     let (_used_tx, used_rx) = std::sync::mpsc::sync_channel::<Block>(1);
-    let t = std::thread::spawn(move || read_ahead(session, &s2, &stop2, &used_rx, 96, 4, 16));
+    let at = root.to_path_buf();
+    let t = std::thread::spawn(move || {
+        read_ahead(session, &at, &s2, &stop2, &used_rx, 96, 4, 16);
+    });
     let mut ended = false;
     for _ in 0..200 {
         if st.0.lock_ok().ended {
@@ -477,9 +532,9 @@ fn a_recording_whose_desk_stopped_is_played_to_all_it_wrote() {
         s.frames, 7200,
         "all that was written, not the header's 4800"
     );
-    let s = Session::open_now(&root).unwrap();
-    assert!(!s.following());
-    assert_eq!(s.frames, 7200);
+    let mut again = Session::open_now(&root).unwrap();
+    assert!(!again.following());
+    assert_eq!(again.frames, 7200);
     // Its mark touched: being made again.
     let lock = root.join(idn_library::recording::LOCK);
     std::fs::File::options()
@@ -489,6 +544,26 @@ fn a_recording_whose_desk_stopped_is_played_to_all_it_wrote() {
         .set_modified(std::time::SystemTime::now())
         .unwrap();
     assert!(being_made(&root));
+    // (It had only paused: followed again, by the one that followed it and the one opened
+    // meanwhile.)
+    s.look();
+    again.look();
+    assert!(s.following() && again.following());
+    // Its folder gone from sight (its disk is away): neither ended nor cut short.
+    let away = root.with_extension("away");
+    std::fs::rename(&root, &away).unwrap();
+    s.look();
+    assert!(s.following());
+    assert_eq!((s.frames, making(&root)), (7200, Making::Unknown));
+    std::fs::rename(&away, &root).unwrap();
+    // Nothing changed for longer than the library waits: ended for good.
+    age(
+        &root,
+        idn_library::recording::STALE + Duration::from_secs(5),
+    );
+    s.look();
+    assert!(!s.looking());
+    assert_eq!(making(&root), Making::Ended);
 }
 
 /// What the desk plays of every WAV it may meet: its rate, a frame's bytes, where its

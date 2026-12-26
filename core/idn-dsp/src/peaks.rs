@@ -2,7 +2,7 @@
 //! signed byte (full scale ±127), so a long sound is drawn without reading it. The desk's
 //! recordings keep them in a file beside each track (a pair for every 256 samples); IDN
 //! Voice keeps them with each recorded talk. Both build them here ([`Pairs`]) and read
-//! them at a coarser level here ([`reduce`]).
+//! them at a coarser level here ([`reduce`]). A recording's file begins with a [`Head`].
 
 /// A sample as its low byte: rounded down, so the pair always holds the sound (a quiet
 /// track still shows as a line, not as nothing).
@@ -13,6 +13,46 @@ pub fn low(x: f32) -> i8 {
 /// A sample as its high byte: rounded up.
 pub fn high(x: f32) -> i8 {
     (x.clamp(-1.0, 1.0) * 127.0).ceil() as i8
+}
+
+/// The start of a recording's peaks file: `IDNPEAK1`, then the numbers below in this order,
+/// all little-endian; after it the pairs (low, high) to the file's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Head {
+    /// The track's samples a second.
+    pub rate: u32,
+    /// Samples a pair covers.
+    pub per: u32,
+    /// The track's samples; 0 while it is being written.
+    pub frames: u64,
+}
+
+impl Head {
+    /// Its length in bytes.
+    pub const LEN: usize = 24;
+    const MAGIC: &'static [u8; 8] = b"IDNPEAK1";
+
+    pub fn bytes(&self) -> [u8; Head::LEN] {
+        let mut h = [0u8; Head::LEN];
+        h[..8].copy_from_slice(Head::MAGIC);
+        h[8..12].copy_from_slice(&self.rate.to_le_bytes());
+        h[12..16].copy_from_slice(&self.per.to_le_bytes());
+        h[16..].copy_from_slice(&self.frames.to_le_bytes());
+        h
+    }
+
+    /// The head `b` starts with; `None` for another file, a cut one, or one that says a
+    /// rate or a pair of no samples.
+    pub fn parse(b: &[u8]) -> Option<Head> {
+        let h: &[u8; Head::LEN] = b.first_chunk()?;
+        let word = |at: usize| u32::from_le_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
+        let head = Head {
+            rate: word(8),
+            per: word(12),
+            frames: u64::from(word(16)) | (u64::from(word(20)) << 32),
+        };
+        (h[..8] == Head::MAGIC[..] && head.rate > 0 && head.per > 0).then_some(head)
+    }
 }
 
 /// Pairs built as samples come: one (low, high) for every `per` samples.
@@ -92,6 +132,28 @@ pub fn reduce(pairs: &[u8], group: usize, min: &mut Vec<i8>, max: &mut Vec<i8>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peaks file's head as it lies in the file, and back; what isn't one is refused.
+    #[test]
+    fn a_files_head() {
+        let h = Head {
+            rate: 48_000,
+            per: 256,
+            frames: 0x0102_0304_0506,
+        };
+        let b = h.bytes();
+        assert_eq!(&b[..8], b"IDNPEAK1");
+        assert_eq!(b[8..16], [0x80, 0xBB, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(b[16..], [6, 5, 4, 3, 2, 1, 0, 0]);
+        let mut file = b.to_vec();
+        file.extend_from_slice(&[1, 2]);
+        assert_eq!(Head::parse(&file), Some(h));
+        assert_eq!(Head::parse(&b[..23]), None);
+        assert_eq!(Head::parse(&Head { rate: 0, ..h }.bytes()), None);
+        assert_eq!(Head::parse(&Head { per: 0, ..h }.bytes()), None);
+        file[0] = b'X';
+        assert_eq!(Head::parse(&file), None);
+    }
 
     #[test]
     fn bytes_hold_the_sound() {

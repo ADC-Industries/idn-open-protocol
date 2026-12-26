@@ -76,7 +76,7 @@ impl Machine {
 
     fn tell_desk(&self, rec: &Path) {
         self.cloud
-            .told(vec![OwnFolder::recordings("desk", rec)])
+            .told(vec![OwnFolder::recordings("desk", rec)], &Asker::Own)
             .unwrap();
     }
 
@@ -175,7 +175,7 @@ fn a_programs_settings_are_copied_when_asked_for() {
     let m = Machine::new("idn-node-cloud-settings");
     let own = OwnFolder::settings("desk", &m.d.join("desk"));
     put(&own.path, "2030-01-01/desk.json", b"{}");
-    m.cloud.told(vec![own]).unwrap();
+    m.cloud.told(vec![own], &Asker::Own).unwrap();
     let mut v = json!({"plan": m.plan(""), "library": true, "recordings": true});
     let a = m.send(v.clone()).unwrap();
     assert_eq!(a["has"]["settings"], true);
@@ -254,11 +254,49 @@ fn the_plan_goes_with_the_site() {
     m.cloud.forget_plan();
     let a = m.send(json!({"status": true})).unwrap();
     assert!(a["backup"].is_null() && !file.exists(), "{a}");
+    // In no site.
+    m.send(on()).unwrap();
+    m.cloud.site_changed(None);
+    assert!(!file.exists());
     m.send(on()).unwrap();
     m.cloud.set_revoked(|| true);
     m.cloud.runner.follow();
     let a = m.send(json!({"status": true})).unwrap();
     assert!(a["backup"].is_null() && !file.exists(), "{a}");
+}
+
+/// A plan that can't be read as the site changes is looked at again once it can: another
+/// site's goes, after a start of the Node too, the active one's stays.
+#[test]
+fn an_unread_plan_of_another_site_goes_once_it_is_read() {
+    let m = Machine::new("idn-node-cloud-unread");
+    put(&m.state(), "media/song.mp4", b"x");
+    let file = m.state().join(PLAN_FILE);
+    m.send(json!({"plan": m.plan(""), "library": true}))
+        .unwrap();
+    let plan = std::fs::read(&file).unwrap();
+    // (A folder in its place: there, and no file that reads.)
+    let changed_unread = |site: &str| {
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        m.cloud.site_changed(Some(site));
+        assert!(matches!(m.cloud.here.kept(), Kept::Broken(_)));
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, &plan).unwrap();
+        m.cloud.runner.follow();
+    };
+    changed_unread("site");
+    assert!(file.exists());
+    changed_unread("another");
+    assert!(!file.exists());
+    assert!(m.cloud.here.storage.used_by(DEST).is_empty());
+    // Read again only by the next start.
+    std::fs::write(&file, &plan).unwrap();
+    let again = CloudCopy::new(&m.state());
+    assert!(file.exists(), "whose site this is isn't known yet");
+    let a = again.handle(br#"{"status": true}"#, Some("another"));
+    assert!(a.unwrap()["backup"].is_null() && !file.exists());
+    again.stop();
 }
 
 /// A plan kept here whose location isn't here (yet) is said, and followed once it comes; its
@@ -414,10 +452,14 @@ fn a_machine_with_no_site_restores_from_a_destination_it_is_given() {
         for (k, x) in more.as_object().unwrap() {
             v[k] = x.clone();
         }
-        m.cloud.here_asked(&v, false)
+        m.cloud.here_asked(&v, false, &Asker::Own)
     };
     ask(json!({"op": "sources"})).unwrap();
-    let state = || m.cloud.here_asked(&json!({"op": "state"}), false).unwrap();
+    let state = || {
+        m.cloud
+            .here_asked(&json!({"op": "state"}), false, &Asker::Own)
+            .unwrap()
+    };
     wait_for("the list", WAIT, || state()["sources"]["running"].is_null());
     let c = state()["sources"]["last"]["copies"][0].clone();
     assert_eq!(c["machine"], "Old PC (aa11bb)", "{c}");
@@ -448,7 +490,75 @@ fn a_machine_with_no_site_restores_from_a_destination_it_is_given() {
         .unwrap_err();
     assert!(e.text.contains("to:"), "{e}");
     assert!(m.send(json!({"restore_first": {"items": ["a"]}})).is_err());
-    assert!(m.cloud.here_asked(&json!({"op": "go"}), false).is_err());
+    assert!(
+        m.cloud
+            .here_asked(&json!({"op": "go"}), false, &Asker::Own)
+            .is_err()
+    );
+}
+
+/// A program of another account than the Node's starts no restore, and neither lists nor looks
+/// at the copies of a place, the site's by its id among them; the Node's own account does
+/// all of it (an application with a Node in it), and so does an administrator.
+#[cfg(unix)]
+#[test]
+fn another_account_has_no_file_read_or_written_by_a_path_it_names() {
+    let m = Machine::new("idn-node-cloud-other-account");
+    let copy = m.d.join("dest/IDN/settings-desk/Old PC (aa11bb)/current");
+    put(&copy, "desk.json", b"{}");
+    let mine = crate::asker::tests::this_account(m.d.path());
+    let to = m.d.join("new/settings");
+    let ask = |op: &str, place: Value, asker: &Asker| {
+        let mut v = json!({"op": op, "job": "settings-desk", "mode": "merge",
+            "from": "Old PC (aa11bb)", "keep_free": 0, "to": to});
+        for (k, x) in place.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        m.cloud.here_asked(&v, false, asker)
+    };
+    let folder =
+        || json!({"remote": {"kind": "folder", "path": m.d.join("dest").to_string_lossy()}});
+    m.has_location("");
+    for op in ["sources", "preview", "start"] {
+        for asker in [&mine, &Asker::Other(None)] {
+            for place in [folder(), json!({ "location": DEST })] {
+                let e = ask(op, place, asker).unwrap_err();
+                assert_eq!(e.code, Code::NotAllowed, "{op}: {e}");
+            }
+        }
+    }
+    assert!(m.cloud.runner.sources_state()["last"].is_null() && !to.exists());
+    // Nor what one of the Node's own account had listed.
+    ask("sources", json!({ "location": DEST }), &Asker::Own).unwrap();
+    wait_for("the list", WAIT, || {
+        m.cloud.runner.sources_state()["running"].is_null()
+    });
+    let state = |asker: &Asker| ask("state", json!({}), asker).unwrap()["sources"]["last"].clone();
+    assert!(state(&Asker::Own)["copies"].is_array());
+    assert!(state(&mine).is_null());
+    ask("start", folder(), &Asker::Own).unwrap();
+    assert_eq!(m.restored()["error"], "");
+    assert_eq!(read(&to, "desk.json").as_deref(), Some("{}"));
+}
+
+/// A folder told that leads into the Node's own state folder by the time a restore is asked
+/// for: refused, nothing written.
+#[cfg(unix)]
+#[test]
+fn a_told_folder_turned_into_a_link_is_not_restored_into() {
+    let m = Machine::new("idn-node-cloud-told-link");
+    let copy = m.d.join("dest/IDN/recordings-desk/box/current");
+    put(&copy, "node.json", b"theirs");
+    let rec = m.d.join("rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    m.tell_desk(&rec);
+    std::fs::remove_dir(&rec).unwrap();
+    std::os::unix::fs::symlink(m.state(), &rec).unwrap();
+    let r = json!({"do": "start", "job": "recordings-desk", "mode": "replace",
+        "keep_free": 0, "plan": m.plan("")});
+    let e = m.send(json!({ "restore": r })).unwrap_err();
+    assert_eq!(e.code, Code::NotAllowed, "{e}");
+    assert!(!m.state().join("node.json").exists());
 }
 
 /// A program names no raw rclone remote, and puts none of a recovery file's locations into
@@ -459,7 +569,7 @@ fn a_program_names_no_raw_remote_and_keeps_nothing_in_a_site() {
     for op in ["sources", "preview", "start"] {
         let v = json!({"op": op, "job": "settings-desk", "mode": "merge", "from": "x",
             "remote": {"kind": "rclone", "fs": ":sftp,host=h,user=u,pass=raw-pass-1:x"}});
-        let e = m.cloud.here_asked(&v, false).unwrap_err();
+        let e = m.cloud.here_asked(&v, false, &Asker::Own).unwrap_err();
         assert!(
             e.text.contains("raw rclone") && !e.text.contains("raw-pass-1"),
             "{e}"
@@ -471,10 +581,10 @@ fn a_program_names_no_raw_remote_and_keeps_nothing_in_a_site() {
     let file = idn_storage::recovery::export(old.locations(), "a long passphrase").unwrap();
     let v = json!({"op": "sources", "recovery": idn_common::text::base64(&file),
         "passphrase": "a long passphrase", "keep": true});
-    let e = m.cloud.here_asked(&v, true).unwrap_err();
+    let e = m.cloud.here_asked(&v, true, &Asker::Own).unwrap_err();
     assert!(e.text.starts_with("keep:"), "{e}");
     assert!(m.cloud.here.storage.locations().is_empty());
-    m.cloud.here_asked(&v, false).unwrap();
+    m.cloud.here_asked(&v, false, &Asker::Own).unwrap();
     wait_for("the list", WAIT, || {
         m.cloud.runner.sources_state()["running"].is_null()
     });

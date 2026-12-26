@@ -6,7 +6,9 @@ use super::*;
 impl Clock {
     /// The multiview, about 15 times a second, while it's sent or looked at: a job for
     /// its thread with the program `out` at its tile's size and this frame's `usage`
-    /// (its tally).
+    /// (its tally). Not drawn while its output is on but nothing takes its pictures (its
+    /// inputs stay received: that is [`multiview_wanted`]'s): from the next one on after a
+    /// receiver asks.
     pub(super) fn send_multiview(
         &mut self,
         sh: &Shared,
@@ -23,6 +25,7 @@ impl Clock {
         if let Some(out) = out
             && wanted
             && self.k.is_multiple_of(every)
+            && self.multiview_taken(sh)
         {
             // The program at its tile's size: on the GPU, shrunk there and read back (the
             // whole 2160p program was read back every frame for it); else scaled
@@ -51,7 +54,7 @@ impl Clock {
                 small = Some(MultiviewProgram::Here(out.fitted(tw, th)));
             }
             if let Some(program) = small {
-                let _ = self.mv_jobs.try_send(MultiviewJob {
+                let sent = self.mv_jobs.try_send(MultiviewJob {
                     state: s.clone(),
                     inputs: inputs.clone(),
                     scenes: scene_defs.clone(),
@@ -60,8 +63,30 @@ impl Clock {
                     program: Some(program),
                     size: (w, h),
                 });
+                if sent.is_ok()
+                    && let Some(o) = sh.mv.multiview_out.lock_ok().as_ref()
+                {
+                    self.mv_drawn = Arc::downgrade(o);
+                }
             }
         }
+    }
+
+    /// Whether the multiview (wanted: [`multiview_wanted`]) is drawn now: someone looks at
+    /// it through the API, something takes its output's pictures, or it is that output's
+    /// first (what the GPU makes once for it is then made before anyone looks). While it
+    /// isn't, the last one drawn is let go: the API is never given an old picture.
+    fn multiview_taken(&self, sh: &Shared) -> bool {
+        // (A copy, let go at once: `Switcher::multiview_output` waits for it.)
+        let out = sh.mv.multiview_out.lock_ok().clone();
+        let Some(o) = out else { return true };
+        let taken = !std::ptr::eq(self.mv_drawn.as_ptr(), Arc::as_ptr(&o))
+            || o.pictures_taken()
+            || Instant::now() < *sh.mv.multiview_wanted.lock_ok();
+        if !taken {
+            sh.mv.multiview.lock_ok().1 = None;
+        }
+        taken
     }
 }
 

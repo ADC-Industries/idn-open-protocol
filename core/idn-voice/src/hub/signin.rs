@@ -173,12 +173,24 @@ impl Hub {
     /// `have` (the client's last `seq` from each talker): what it didn't get is sent again,
     /// from what the session kept. `None` (a fresh connect then): no such session (its
     /// window over, a wrong token), or a credential no longer the handset's. Its session,
-    /// its sound queue and connection number.
+    /// its sound queue and connection number. (`tx`: a plain channel, not bounded in
+    /// bytes; a client's connection has its own.)
     pub fn handset_resume(
         &self,
         handset: &HandsetTag,
         token: &str,
         tx: tokio::sync::mpsc::UnboundedSender<Out>,
+        have: Option<&HashMap<Sid, u32>>,
+    ) -> Option<(Sid, Arc<FrameQueue>, u64)> {
+        self.handset_resume_on(handset, token, super::out::OutTx::plain(tx), have)
+    }
+
+    /// [`Self::handset_resume`] on a connection's own queue.
+    pub(crate) fn handset_resume_on(
+        &self,
+        handset: &HandsetTag,
+        token: &str,
+        tx: super::out::OutTx,
         have: Option<&HashMap<Sid, u32>>,
     ) -> Option<(Sid, Arc<FrameQueue>, u64)> {
         let find = |st: &State| {
@@ -362,13 +374,29 @@ impl Hub {
         if self.follows(&who, |st| Self::handset_sessions(st, id)) {
             return;
         }
-        let settings = self.store.user_settings(who.key());
+        let settings = self.settings_followed(who.key());
         let dispatch = self.dispatch(&who);
         let mut st = self.st.lock_ok();
         for sid in Self::handset_sessions(&st, id) {
-            self.follow_locked(&mut st, sid, &who, &settings, dispatch);
+            self.follow_locked(&mut st, sid, &who, settings.as_ref(), dispatch);
         }
         Self::presence_changed(&mut st);
+    }
+
+    /// The settings kept under `key`, for sessions that become whose they are; `None`
+    /// (said): they can't be read now.
+    pub(super) fn settings_followed(&self, key: &str) -> Option<UserSettings> {
+        self.store
+            .try_user_settings(key)
+            .inspect_err(|e| {
+                crate::log_as(
+                    self.log_name.as_deref(),
+                    &format!(
+                        "voice: the settings of {key} can't be read, their switches stay: {e}"
+                    ),
+                );
+            })
+            .ok()
     }
 
     /// Session `sid` (a handset's, a person's) becomes `who`, as its record says now:
@@ -378,15 +406,27 @@ impl Hub {
     /// longer be in left, a fresh `hello`, its assignment's channels joined. The same
     /// person otherwise: the assignment's channels followed (left where no longer assigned
     /// and not otherwise allowed, joined where newly assigned, talk in each as it allows
-    /// now).
+    /// now). With no `settings` (they can't be read now) the session's switches stay as
+    /// they are: nothing switched off is on for it.
     pub(super) fn follow_locked(
         &self,
         st: &mut State,
         sid: Sid,
         who: &Who,
-        settings: &UserSettings,
+        settings: Option<&UserSettings>,
         dispatch: bool,
     ) {
+        let unread;
+        let settings = match settings {
+            Some(s) => s,
+            None => {
+                unread = UserSettings {
+                    switches: st.sessions[&sid].who.switches,
+                    ..Default::default()
+                };
+                &unread
+            }
+        };
         // (Its record says nothing of its switches: those are its key's.)
         let who = &Who {
             switches: Self::switches_now(st, who.key(), settings.switches),

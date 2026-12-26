@@ -10,7 +10,7 @@ test('two endpoints in one process stay apart', { timeout: 90000 }, async (t) =>
   const { ep: a } = await startEndpoint(t, dirA);
   const { ep: b } = await startEndpoint(t, dirB);
   assert.notEqual(a.info().caFingerprint, b.info().caFingerprint);
-  assert.notEqual(a.linkAddress.port, b.linkAddress.port);
+  assert.notEqual(a.info().linkPort, b.info().linkPort);
 
   const sa = collect(a.stream());
   const sb = collect(b.stream());

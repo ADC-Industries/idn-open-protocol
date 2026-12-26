@@ -142,10 +142,10 @@ fn blocked_udp_falls_back_to_encrypted_inline_media() {
     let _g = SQUIC.lock_ok();
     idn_open_protocol::squic::simulate_udp_blocked(true);
     let port = free_port();
-    let src = source(port, Some(SecureConfig::new("site").unwrap()));
+    let src = source(port, Some(SecureConfig::new("site passphrase").unwrap()));
     let rx = input(
         &format!("127.0.0.1:{port}"),
-        Some(SecureConfig::new("site").unwrap()),
+        Some(SecureConfig::new("site passphrase").unwrap()),
     );
     let n = videos(&rx, 5);
     idn_open_protocol::squic::simulate_udp_blocked(false);
@@ -167,10 +167,10 @@ fn blocked_udp_falls_back_to_encrypted_inline_media() {
 #[test]
 fn different_passphrases_fall_back_to_plain() {
     let port = free_port();
-    let _src = source(port, Some(SecureConfig::new("site A").unwrap()));
+    let _src = source(port, Some(SecureConfig::new("site A passphrase").unwrap()));
     let rx = input(
         &format!("127.0.0.1:{port}"),
-        Some(SecureConfig::new("site B").unwrap()),
+        Some(SecureConfig::new("site B passphrase").unwrap()),
     );
     assert!(videos(&rx, 4) > 20);
     assert!(!rx.stats().encrypted);
@@ -179,7 +179,7 @@ fn different_passphrases_fall_back_to_plain() {
 #[test]
 fn optional_encryption_serves_plain_receivers() {
     let port = free_port();
-    let _src = source(port, Some(SecureConfig::new("site").unwrap()));
+    let _src = source(port, Some(SecureConfig::new("site passphrase").unwrap()));
     let rx = input(&format!("127.0.0.1:{port}"), None);
     assert!(videos(&rx, 4) > 20);
     assert!(!rx.stats().encrypted);
@@ -189,17 +189,17 @@ fn optional_encryption_serves_plain_receivers() {
 fn require_on_the_sender_refuses_plain_receivers() {
     let _g = SQUIC.lock_ok();
     let port = free_port();
-    let mut sc = SecureConfig::new("site").unwrap();
+    let mut sc = SecureConfig::new("site passphrase").unwrap();
     sc.require = true;
     let _src = source(port, Some(sc.clone()));
     let plain = input(&format!("127.0.0.1:{port}"), None);
     let other = input(
         &format!("127.0.0.1:{port}"),
-        Some(SecureConfig::new("other").unwrap()),
+        Some(SecureConfig::new("other passphrase").unwrap()),
     );
     let good = input(
         &format!("127.0.0.1:{port}"),
-        Some(SecureConfig::new("site").unwrap()),
+        Some(SecureConfig::new("site passphrase").unwrap()),
     );
     assert_eq!(videos(&plain, 3), 0);
     assert_eq!(videos(&other, 1), 0);
@@ -210,7 +210,7 @@ fn require_on_the_sender_refuses_plain_receivers() {
 fn require_on_the_receiver_refuses_plain_sources() {
     let port = free_port();
     let _src = source(port, None);
-    let mut sc = SecureConfig::new("site").unwrap();
+    let mut sc = SecureConfig::new("site passphrase").unwrap();
     sc.require = true;
     let rx = input(&format!("127.0.0.1:{port}"), Some(sc));
     assert_eq!(videos(&rx, 3), 0);
@@ -221,9 +221,9 @@ fn sticky_secure_refuses_a_later_downgrade() {
     let _g = SQUIC.lock_ok();
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-    let sc = SecureConfig::new("site").unwrap();
+    let sc = SecureConfig::new("site passphrase").unwrap();
     {
-        let _src = source(port, Some(SecureConfig::new("site").unwrap()));
+        let _src = source(port, Some(SecureConfig::new("site passphrase").unwrap()));
         let rx = input(&addr, Some(sc.clone()));
         assert!(videos(&rx, 3) > 10);
         assert!(rx.stats().encrypted);
@@ -245,7 +245,7 @@ fn sticky_secure_refuses_a_later_downgrade() {
 fn tampered_offer_fails_the_transcript_check() {
     let _g = SQUIC.lock_ok();
     let port = free_port();
-    let _src = source(port, Some(SecureConfig::new("site").unwrap()));
+    let _src = source(port, Some(SecureConfig::new("site passphrase").unwrap()));
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let paddr = proxy.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -274,7 +274,10 @@ fn tampered_offer_fails_the_transcript_check() {
             });
         }
     });
-    let rx = input(&paddr.to_string(), Some(SecureConfig::new("site").unwrap()));
+    let rx = input(
+        &paddr.to_string(),
+        Some(SecureConfig::new("site passphrase").unwrap()),
+    );
     let end = Instant::now() + Duration::from_secs(3);
     let mut seen = String::new();
     while Instant::now() < end {
@@ -292,7 +295,7 @@ fn tampered_offer_fails_the_transcript_check() {
 #[test]
 fn plain_ndi_peer_sees_nothing_new() {
     let port = free_port();
-    let _src = source(port, Some(SecureConfig::new("site").unwrap()));
+    let _src = source(port, Some(SecureConfig::new("site passphrase").unwrap()));
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     for x in [
         r#"<ndi_version text="3" video="7" audio="5" sdk="6.3.0" platform="LINUX"/>"#.to_string(),
@@ -325,7 +328,7 @@ fn plain_ndi_peer_sees_nothing_new() {
 #[test]
 fn refused_connections_are_held_to_slow_retry_storms() {
     let port = free_port();
-    let mut sc = SecureConfig::new("site").unwrap();
+    let mut sc = SecureConfig::new("site passphrase").unwrap();
     sc.require = true;
     let _src = source(port, Some(sc));
     let src_out = _src.out.clone();
@@ -356,10 +359,10 @@ fn refused_connections_are_held_to_slow_retry_storms() {
 fn sticky_refusal_is_held_and_not_counted() {
     let _g = SQUIC.lock_ok();
     let port = free_port();
-    let src = source(port, Some(SecureConfig::new("site").unwrap()));
+    let src = source(port, Some(SecureConfig::new("site passphrase").unwrap()));
     let rx = input(
         &format!("127.0.0.1:{port}"),
-        Some(SecureConfig::new("site").unwrap()),
+        Some(SecureConfig::new("site passphrase").unwrap()),
     );
     assert!(videos(&rx, 2) > 5);
     drop(rx);
@@ -399,8 +402,8 @@ fn a_refusing_source_makes_the_receiver_back_off() {
     let _g = SQUIC.lock_ok();
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-    let src = source(port, Some(SecureConfig::new("site").unwrap()));
-    let rx = input(&addr, Some(SecureConfig::new("site").unwrap()));
+    let src = source(port, Some(SecureConfig::new("site passphrase").unwrap()));
+    let rx = input(&addr, Some(SecureConfig::new("site passphrase").unwrap()));
     assert!(videos(&rx, 2) > 5);
     drop(rx);
     std::thread::sleep(Duration::from_millis(300));
@@ -426,4 +429,55 @@ fn a_refusing_source_makes_the_receiver_back_off() {
         "no back-off: {texts:?}"
     );
     assert!(connects <= 6, "{connects} attempts in 20 s: {texts:?}");
+}
+
+/// An output started before its encryption was there refuses everybody; given it, it goes on
+/// at its port, its tap undisturbed, and lets in who has the passphrase and nobody else.
+#[test]
+fn an_output_that_refused_takes_its_encryption_while_it_runs() {
+    let _g = SQUIC.lock_ok();
+    let port = free_port();
+    let src = source(port, Some(SecureConfig::refusing()));
+    let addr = format!("127.0.0.1:{port}");
+    let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _tap = src.out.tap({
+        let taken = taken.clone();
+        move |_: &idn_open_protocol::api::TappedFrame| {
+            taken.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let with_key = || Some(SecureConfig::new("St Mark's AV").unwrap());
+    assert_eq!(videos(&input(&addr, None), 1), 0);
+    assert_eq!(videos(&input(&addr, with_key()), 1), 0);
+    let site = |secure| {
+        Publisher::new(PublisherConfig {
+            mdns: Some(false),
+            secure,
+            link: None,
+            host_name: Some("BOOTH".into()),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    // No encryption to give, or none yet: it goes on refusing.
+    let named = src.out.name().to_owned();
+    assert!(src.out.take_site(&site(None)).is_err());
+    let none_yet = site(Some(SecureConfig::refusing()));
+    assert!(src.out.take_site(&none_yet).is_err());
+    assert_eq!(src.out.name(), named);
+    let mut secure = with_key().unwrap();
+    secure.require = true;
+    let publisher = site(Some(secure));
+    src.out.take_site(&publisher).unwrap();
+    assert_eq!((src.out.name(), src.out.port()), ("BOOTH (Secure)", port));
+    assert!(src.out.listed());
+    let before = taken.load(Ordering::Relaxed);
+    let rx = input(&addr, with_key());
+    assert!(videos(&rx, 4) > 20);
+    assert!(rx.stats().encrypted);
+    assert!(taken.load(Ordering::Relaxed) > before + 20);
+    assert_eq!(videos(&input(&addr, None), 2), 0);
+    // Once: it has an encryption now, and keeps it.
+    src.out.take_site(&site(with_key())).unwrap();
+    assert_eq!(videos(&input(&addr, None), 1), 0);
 }

@@ -4,7 +4,7 @@ use std::time::Duration;
 fn report(fp: &str, xml: &str) -> NodeReport {
     NodeReport {
         fingerprint: fp.into(),
-        report: idn_open_protocol::xml::parse(xml).unwrap(),
+        report: idn_open_protocol::xml::parse(xml).unwrap().into(),
         age: Duration::ZERO,
         address: None,
     }
@@ -188,7 +188,8 @@ fn the_matrix_with_the_networks_devices_and_pools() {
     ro[0].report = idn_open_protocol::xml::parse(
         r#"<idn_node_report name="A"><netaudio read_only="true"/></idn_node_report>"#,
     )
-    .unwrap();
+    .unwrap()
+    .into();
     let m = build(&ro, &[]);
     assert_eq!(
         (m["read_only"].as_bool(), m["read_only_on"][0].as_str()),

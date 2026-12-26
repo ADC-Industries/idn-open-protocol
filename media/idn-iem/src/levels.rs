@@ -18,6 +18,16 @@ pub fn gain(db: f32) -> f32 {
     }
 }
 
+/// A level as it is kept: within [`LEVEL_MIN`] to [`LEVEL_MAX`], off when it is no number.
+/// The desk's rule for its mixes, and the phone's for what a desk sends it.
+pub fn level(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(LEVEL_MIN, LEVEL_MAX)
+    } else {
+        LEVEL_MIN
+    }
+}
+
 /// A linear level (a peak, an RMS) in dB with one decimal, as meters are shown: from
 /// [`LEVEL_MIN`] (silence, and anything not a number).
 pub fn level_db(v: f32) -> f64 {
@@ -47,7 +57,12 @@ pub fn meter_fall(secs: f32, time_s: f32) -> f32 {
 /// ([`meter_fall`]). A sample not a number is left out, a wild one clamped
 /// ([`METER_SAMPLE_MAX`]): the levels stay finite. The desk's meters for the phones and
 /// the phone's own output meter (idn-iem.md §I.7.1), one rule.
-pub fn measure(peak: &mut f32, mean_square: &mut f32, samples: impl Iterator<Item = f32>, fall: f32) {
+pub fn measure(
+    peak: &mut f32,
+    mean_square: &mut f32,
+    samples: impl Iterator<Item = f32>,
+    fall: f32,
+) {
     let (mut top, mut sum, mut n) = (0f32, 0f32, 0usize);
     for v in samples {
         n += 1;
@@ -82,6 +97,8 @@ mod tests {
     fn levels_and_pans() {
         assert_eq!(gain(LEVEL_MIN), 0.0);
         assert_eq!(gain(f32::NAN), 0.0);
+        assert_eq!((level(300.0), level(-300.0)), (LEVEL_MAX, LEVEL_MIN));
+        assert_eq!((level(-6.5), level(f32::INFINITY)), (-6.5, LEVEL_MIN));
         assert!((gain(-6.0) - 0.501).abs() < 0.001);
         let (l, r) = pan_law(0.0);
         assert!((l - r).abs() < 1e-6 && (l - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);

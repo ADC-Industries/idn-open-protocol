@@ -36,15 +36,26 @@ data class IdnIemConfig(
     /** The mix to play; null: the token's (its first of several). */
     val mix: String? = null,
     val transport: IdnIemTransport = IdnIemTransport.AUTO,
-    /** A certificate to pin, DER: the site CA's or the desk's. */
+    /** A certificate to pin, DER: the site CA's (then give [machine] too) or the desk's. */
     val caDer: ByteArray? = null,
     /** Or the desk's certificate's SHA-256 fingerprint, hex. */
     val caSha256: String? = null,
+    /**
+     * With the site CA pinned: the fingerprint of the desk's machine, hex, as the site lists
+     * it. Null: any machine of the site is taken for the desk, and sent the token.
+     */
+    val machine: String? = null,
+    /**
+     * Without a certificate, plain HTTP to another machine too. Unsafe: the token and the
+     * session's keys cross the network in clear. For a network of your own under test, or a
+     * tunnel that encrypts; else a desk that isn't this machine is refused.
+     */
+    val plain: Boolean = false,
     /** The jitter buffer: where it starts and its bounds (ms); null: the library's. */
     val bufferMs: Double? = null,
     val minBufferMs: Double? = null,
     val maxBufferMs: Double? = null,
-    /** How long a connect may take (ms); null: 5 s. */
+    /** How long a connect may take in all (ms); null: 5 s. */
     val connectTimeoutMs: Long? = null,
 ) {
     // (The keys are the native library's `Config` fields: a Rust test reads them here.)
@@ -55,6 +66,8 @@ data class IdnIemConfig(
             .put("transport", transport.name.lowercase())
         mix?.let { j.put("mix", it) }
         caSha256?.let { j.put("ca_sha256", it) }
+        machine?.let { j.put("machine", it) }
+        if (plain) j.put("plain", true)
         bufferMs?.let { j.put("buffer_ms", it) }
         minBufferMs?.let { j.put("min_buffer_ms", it) }
         maxBufferMs?.let { j.put("max_buffer_ms", it) }
@@ -141,7 +154,8 @@ class IdnIem private constructor(
         f(handle)
     }
 
-    /** Plays the mix on the phone's output (AAudio, low latency) until [stopPlaying]. */
+    /** Plays the mix on the phone's output (AAudio, low latency) until [stopPlaying].
+     *  Throws an [IdnIemException] of kind `output` when there is none to open. */
     fun play() = call { nativePlay(it) }
 
     fun stopPlaying() = call { nativeStopPlaying(it) }
@@ -172,7 +186,9 @@ class IdnIem private constructor(
     /** The flow's channels: `[{"id","name","color","pair","side","talkback"?}]`. */
     fun channels(): JSONArray = JSONArray(call { nativeChannels(it) } ?: "[]")
 
-    /** How it goes: connected, transport, buffer_ms, loss_pct, latency_ms, playing, … */
+    /** How it goes: connected, transport, buffer_ms, loss_pct, latency_ms, playing, … While
+     *  the phone's sound output is lost, `error` says why (`playing` stays true: it is
+     *  opened again as soon as it can be). */
     fun status(): JSONObject = JSONObject(call { nativeStatus(it) } ?: "{}")
 
     /** The desk's and the phone's own meters (on after [setMeters]`(true)`). */
@@ -205,8 +221,10 @@ class IdnIem private constructor(
     fun setOutputLatencyMs(ms: Float) = call { nativeSetOutputLatencyMs(it, ms) }
 
     /**
-     * Events as they happen (`{"type": "mix_changed" | "channels_changed" | "error" |
-     * "push_connected" | …}`), on a thread of the library's; null: none.
+     * Events as they happen (`{"type": "connected" | "disconnected" | "transport" |
+     * "push_connected" | "push_disconnected" | "mix_changed" | "channels_changed" |
+     * "error", …}`; their fields: media/idn-iem/README.md, "Events"), on a thread of the
+     * library's; null: none.
      */
     fun setListener(l: ((JSONObject) -> Unit)?) {
         listener = l

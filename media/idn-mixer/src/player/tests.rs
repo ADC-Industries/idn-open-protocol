@@ -48,7 +48,10 @@ fn open(root: &Path, tracks: &[&str]) -> (Player, Arc<Mutex<Vec<PlayerEvent>>>) 
             tracks: tracks.iter().map(|t| (*t).to_owned()).collect(),
             rate: RATE,
             block: BLOCK,
-            cache: root.join(".cache"),
+            cache: track::Cache {
+                dir: root.join(".cache"),
+                max: u64::MAX,
+            },
         },
         Box::new(move |e| s2.lock_ok().push(e)),
     )
@@ -339,6 +342,61 @@ fn another_rate_is_converted() {
     assert!((peak - 0.5).abs() < 0.02, "{peak}");
 }
 
+/// A conversion that doesn't come to its end leaves nothing in the cache.
+#[test]
+fn a_conversion_cut_short_leaves_nothing() {
+    let root = TempDir::new("player-cut");
+    let dir = root.join("Slow");
+    std::fs::create_dir_all(&dir).unwrap();
+    wav(&dir.join("pad.wav"), 44_100, &[vec![0.5; 44_100]]);
+    let info = Arc::new(TrackInfo::open(root.path(), "Slow", RATE).unwrap());
+    let cache = track::Cache {
+        dir: root.join(".cache"),
+        max: u64::MAX,
+    };
+    let roles = Roles::of(std::slice::from_ref(&info));
+    let stop = AtomicBool::new(true);
+    assert!(track::prepare(info, &roles, &cache, &stop).is_err());
+    assert!(!cache.dir.join("Slow").join(RATE.to_string()).exists());
+}
+
+/// The converted tracks kept are held to their limit: a conversion cut short goes first,
+/// then those not loaded for longest; those loaded stay, and what isn't the cache's.
+#[test]
+fn converted_tracks_are_held_to_a_limit() {
+    let root = TempDir::new("player-cache");
+    let dir = root.join("Loaded");
+    std::fs::create_dir_all(&dir).unwrap();
+    wav(&dir.join("pad.wav"), 44_100, &[vec![0.5; 441]]);
+    let loaded = Arc::new(TrackInfo::open(root.path(), "Loaded", RATE).unwrap());
+    let at = root.join(".cache");
+    let made = |name: &str, age: Option<u64>| {
+        let d = at.join(name).join(RATE.to_string());
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("01.wav"), vec![0; 1000]).unwrap();
+        if let Some(s) = age {
+            let f = std::fs::File::create(d.join("source.txt")).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(s))
+                .unwrap();
+        }
+    };
+    made("Loaded", Some(9_000));
+    made("Old", Some(500));
+    made("New", Some(5));
+    made("Cut", None);
+    std::fs::create_dir_all(at.join("notes").join("mine")).unwrap();
+    let left = |max: u64| {
+        let dir = at.clone();
+        track::Cache { dir, max }.trim(std::slice::from_ref(&loaded));
+        ["Loaded", "Old", "New", "Cut"].map(|n| at.join(n).exists())
+    };
+    assert_eq!(left(4_000), [true; 4], "within it");
+    assert_eq!(left(3_000), [true, true, true, false]);
+    assert_eq!(left(2_999), [true, false, true, false]);
+    assert_eq!(left(0), [true, false, false, false], "those loaded stay");
+    assert!(at.join("notes").join("mine").is_dir());
+}
+
 /// A pause holds the place, a play goes on from it; a stop fades and goes back to the
 /// track's start.
 #[test]
@@ -367,6 +425,35 @@ fn pause_and_stop() {
     pull(&p, 100_000);
     assert_eq!(p.position()["playing"], false);
     assert_eq!(p.position()["position_samples"], 0);
+}
+
+/// A track started while a stop fades comes up from the level the fade had reached: at once
+/// back to full, what was fading out jumped. And a play just as a stop has ended plays.
+#[test]
+fn a_play_during_a_fade_does_not_jump() {
+    let root = TempDir::new("player-fade-play");
+    let song = vec![1.0f32; 4 * RATE as usize];
+    track(
+        root.path(),
+        "Song",
+        &[("keys.wav", "keys", song)],
+        json!({}),
+    );
+    let (p, _) = open(root.path(), &["Song"]);
+    p.play(None, None).unwrap();
+    pull(&p, 4_800);
+    p.stop(Some(1.0)).unwrap();
+    let mut heard = pull(&p, RATE as usize / 2).remove(0);
+    assert!(*heard.last().unwrap() < 0.7, "fading");
+    p.play(Some("Song"), None).unwrap();
+    heard.extend(pull(&p, 4_800).remove(0));
+    let step = heard.windows(2).map(|w| (w[1] - w[0]).abs());
+    let most = step.fold(0.0f32, f32::max);
+    assert!(most < 0.05, "a jump of {most}");
+    assert!(*heard.last().unwrap() > 0.99);
+    p.stop(Some(0.0)).unwrap();
+    p.play(Some("Song"), None).unwrap();
+    assert!(pull(&p, 4_800)[0].len() >= 4_800, "it plays");
 }
 
 /// A folder without `track.json`: its WAVs as stems by name (roles lower case); one

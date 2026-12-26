@@ -129,7 +129,7 @@ test(
       access: 'guest',
       record: true,
     });
-    const ws = new WebSocket(`ws://127.0.0.1:${ep.linkAddress.port}/voice/ws?guest=Ann`);
+    const ws = new WebSocket(`ws://127.0.0.1:${ep.info().linkPort}/voice/ws?guest=Ann`);
     t.after(() => ws.close());
     const ask = (m, type) => {
       const answer = nextOfType(ws, type);

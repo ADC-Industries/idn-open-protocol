@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,9 @@ const START_WAIT: Duration = Duration::from_secs(15);
 /// The longest one call to rclone waits (a long job runs with `_async`, looked at in
 /// short calls).
 const CALL_WAIT: Duration = Duration::from_secs(120);
+/// How many runs in a row may end without having listened on the port before rclone counts as
+/// not to be reached on it any more ([`Rclone::is_deaf`]).
+const DEAF_RUNS: u32 = 3;
 
 /// rclone running, and the way to its remote-control API.
 pub struct Rclone {
@@ -36,6 +39,8 @@ pub struct Rclone {
     port: u16,
     /// This run of rclone said it listens on `port` (cleared as it starts and ends).
     serving: Arc<AtomicBool>,
+    /// The runs begun since one last said so.
+    unheard: Arc<AtomicU32>,
     auth: String,
     work: PathBuf,
     /// The secrets in what it was given (the remotes' connection strings): hidden
@@ -139,6 +144,8 @@ impl Rclone {
         }
         let serving = Arc::new(AtomicBool::new(false));
         let seen = serving.clone();
+        let unheard = Arc::new(AtomicU32::new(0));
+        let runs = unheard.clone();
         let speed = Arc::new(Mutex::new(Limit {
             wanted: limit.to_owned(),
             holds: true,
@@ -157,12 +164,14 @@ impl Rclone {
             .watch(move |_, e| match e {
                 Event::Started => {
                     seen.store(false, Ordering::SeqCst);
+                    runs.fetch_add(1, Ordering::SeqCst);
                     // (A run started afresh has its command line's speed.)
                     let mut l = restarted.lock_ok();
                     l.holds = l.wanted == given;
                 }
                 Event::Ended { .. } => seen.store(false, Ordering::SeqCst),
                 Event::Line { text, .. } if serving_line(text, port) => {
+                    runs.store(0, Ordering::SeqCst);
                     seen.store(true, Ordering::SeqCst)
                 }
                 Event::Line { .. } => {}
@@ -171,6 +180,7 @@ impl Rclone {
             keeper: Mutex::new(Some(Keeper::start(spec))),
             port,
             serving,
+            unheard,
             auth: format!("Basic {}", idn_common::text::base64(format!("idn:{pass}"))),
             work: work.to_owned(),
             secrets,
@@ -214,6 +224,13 @@ impl Rclone {
             .lock_ok()
             .as_ref()
             .is_none_or(|k| k.state().gave_up)
+    }
+
+    /// Whether run after run of it ended without listening on its port, as when another program
+    /// took that while rclone was down: this one is of no more use, one started anew chooses
+    /// another port.
+    pub fn is_deaf(&self) -> bool {
+        self.unheard.load(Ordering::SeqCst) > DEAF_RUNS
     }
 
     /// Its working folder (as given to [`Rclone::start`]).

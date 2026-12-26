@@ -54,12 +54,33 @@ use std::ops::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use idn_common::code::Code;
+
 #[cfg(feature = "postgres")]
 pub use pg::PgConfig;
 
 /// Rows fetched at a time by [`Read::scan`], [`Write::retain`] and the like: a table of
 /// any size is walked without holding it in memory.
 const PAGE: usize = 512;
+
+/// The most bytes a key may have, as stored: a longer one is refused by
+/// [`Write::insert`] on every backend. Postgres keeps a key in an index whose entries end
+/// at some 2,700 bytes after its own compression, so whether a longer one went in depended
+/// on what it held, and the file store took them all.
+pub const KEY_MOST: usize = 2048;
+
+/// `k` as stored, for table `t`; one longer than [`KEY_MOST`] is refused
+/// ([`Code::TooLarge`]).
+fn key_that_fits<K: KeyCodec + ?Sized>(t: &str, k: &K) -> io::Result<Vec<u8>> {
+    let b = K::encode(k);
+    if b.len() > KEY_MOST {
+        return Err(Code::TooLarge.io(format!(
+            "store: a key of {} bytes for the table {t:?}, at most {KEY_MOST}",
+            b.len()
+        )));
+    }
+    Ok(b)
+}
 
 /// How a key or value is kept. Implemented for the types IDN's programs keep; the
 /// encodings are fixed (a database written by one version is read by the next).
@@ -346,6 +367,15 @@ impl Backend {
         ))
     }
 
+    /// The redb file it names; `None` for a Postgres.
+    pub fn redb_file(&self) -> Option<&Path> {
+        match self {
+            Backend::Redb(p) => Some(p),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(_) => None,
+        }
+    }
+
     /// Whether `IDN_STORE` holds a Postgres URL, for a program that has to tell the two
     /// stores apart before it opens one: on Postgres the state folder isn't the state
     /// (backups and restores are the application's), and each tenant needs its own
@@ -379,7 +409,7 @@ impl Backend {
 
     /// The store of another part of the same program beside this one: on redb the file
     /// `redb` (each part its own file, as before), on Postgres the same database in the
-    /// schema `SCHEMA__PART` (each part its own schema, its own lock and connections, so
+    /// schema `SCHEMA__PART` (each part its own schema, its own lock and writer, so
     /// parts that use the same table names never meet). For a Site Manager's Voice
     /// (`voice`) and MQTT broker (`mqtt`) beside its own store.
     pub fn sibling(&self, redb: &Path, part: &str) -> io::Result<Backend> {
@@ -445,16 +475,62 @@ enum Kept {
 /// (Fields drop in order: the mark goes only once the database has closed.)
 struct Open {
     kept: Kept,
+    failing: Arc<Failing>,
     mark: Arc<()>,
+}
+
+/// Since when the store's own reads and its own writes fail (ms since 1970; 0: they
+/// don't). Apart, as on a full disk every read works and no write does. A caller's own
+/// error inside a transaction says nothing of the store.
+#[derive(Default)]
+struct Failing {
+    reads: std::sync::atomic::AtomicI64,
+    writes: std::sync::atomic::AtomicI64,
+}
+
+impl Failing {
+    /// `r`, a read's or a write's outcome (`of`: its own time), noted.
+    fn noted<T>(of: &std::sync::atomic::AtomicI64, r: io::Result<T>) -> io::Result<T> {
+        use std::sync::atomic::Ordering::Relaxed;
+        match &r {
+            Ok(_) => of.store(0, Relaxed),
+            Err(e) if e.to_string().starts_with(rb::OWN_ERROR) => {
+                let now = i64::try_from(idn_common::epoch::millis()).unwrap_or(i64::MAX);
+                let _ = of.compare_exchange(0, now.max(1), Relaxed, Relaxed);
+            }
+            Err(_) => {}
+        }
+        r
+    }
+
+    fn since_ms(&self) -> Option<i64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        [&self.reads, &self.writes]
+            .into_iter()
+            .map(|t| t.load(Relaxed))
+            .filter(|t| *t != 0)
+            .min()
+    }
 }
 
 impl Open {
     fn new(kept: Kept) -> Arc<Open> {
         Arc::new(Open {
             kept,
+            failing: Arc::default(),
             mark: Arc::new(()),
         })
     }
+}
+
+/// What a store's copy of the state folder lacks ([`Store::files_behind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilesBehind {
+    /// Since when (ms since 1970).
+    pub since_ms: i64,
+    /// How many files are known to differ, at least; 0 when the last sync couldn't compare
+    /// them.
+    pub files: u64,
 }
 
 /// The store. Cheap to clone; every clone is the same store.
@@ -466,9 +542,18 @@ pub struct Store(Arc<Open>);
 /// be opened again at once (its lock let go); a Postgres store's connections have been
 /// told to end, and end on their own threads just after. Holds nothing open itself.
 #[derive(Clone)]
-pub struct Probe(std::sync::Weak<()>);
+pub struct Probe(std::sync::Weak<()>, Arc<Failing>);
 
 impl Probe {
+    /// [`Store::failing_since_ms`] of the store it was made from, but for what only the
+    /// store itself knows ([`Store::unreachable_since_ms`]). `None` once it is closed.
+    pub fn failing_since_ms(&self) -> Option<i64> {
+        if self.is_closed() {
+            return None;
+        }
+        self.1.since_ms()
+    }
+
     /// Whether the store is closed.
     pub fn is_closed(&self) -> bool {
         self.0.strong_count() == 0
@@ -523,10 +608,18 @@ impl Store {
         Ok(Store(Open::new(Kept::Redb(rb::File::open(path)?))))
     }
 
-    /// An application's Postgres: connects now (one writer, [`pg::READERS`] readers; the
-    /// reader for reads inside a write connects at its first), so a
-    /// wrong URL, a missing schema or a second program on the same schema is an error at
-    /// the start.
+    /// Whether `e`, from [`open_redb`](Self::open_redb) or the first
+    /// [`create_table`](Write::create_table), says that the file itself is damaged: opening
+    /// it again won't help. Never for one that is in use, can't be reached now, or is on a
+    /// full or failing disk.
+    pub fn is_damaged(e: &io::Error) -> bool {
+        rb::is_damaged(e)
+    }
+
+    /// An application's Postgres: connects now (its writer, and one reader unless another
+    /// store of this process that connects alike has made one already,
+    /// [`PgConfig::pool`]), so a wrong URL, a missing schema or a second program on the same
+    /// schema is an error at the start.
     #[cfg(feature = "postgres")]
     pub fn open_postgres(cfg: &PgConfig) -> io::Result<Store> {
         Ok(Store(Open::new(Kept::Pg(Box::new(pg::Pg::open(cfg)?)))))
@@ -556,7 +649,7 @@ impl Store {
     /// What tells when this store has closed: every clone dropped and the database
     /// closed ([`Probe`]).
     pub fn probe(&self) -> Probe {
-        Probe(Arc::downgrade(&self.0.mark))
+        Probe(Arc::downgrade(&self.0.mark), self.0.failing.clone())
     }
 
     /// Where it is, for a log line (never a password).
@@ -594,6 +687,19 @@ impl Store {
         }
     }
 
+    /// Since when the store doesn't work (ms since 1970), whatever the reason: the database
+    /// gives no answer ([`unreachable_since_ms`](Self::unreachable_since_ms)), or its own
+    /// reads or writes fail (a full disk, a refused login, a database that is read only).
+    /// The earliest of them. A read that works says nothing of the writes, nor the other way
+    /// round; each is over at its next one that works. `None` while nothing is known to
+    /// fail. Never waits for the database.
+    pub fn failing_since_ms(&self) -> Option<i64> {
+        self.unreachable_since_ms()
+            .into_iter()
+            .chain(self.0.failing.since_ms())
+            .min()
+    }
+
     /// Drops a Postgres store's schema with everything in it (a test's own schema, a
     /// tenant removed for good); the store is no use afterwards. On redb: `Unsupported`
     /// (remove the file).
@@ -626,7 +732,7 @@ impl Store {
 
     /// Runs `f` on one consistent view of the store.
     pub fn read<T>(&self, f: impl FnOnce(&Read<'_>) -> io::Result<T>) -> io::Result<T> {
-        match &self.0.kept {
+        let out = match &self.0.kept {
             Kept::Redb(file) => file.with(|db| {
                 use ::redb::ReadableDatabase as _;
                 let r = db.begin_read().map_err(rb::db_err)?;
@@ -634,12 +740,17 @@ impl Store {
             }),
             #[cfg(feature = "postgres")]
             Kept::Pg(p) => p.read(|s| f(&Read(Inner::Pg(s)))),
-        }
+        };
+        Failing::noted(&self.0.failing.reads, out)
     }
 
     /// Runs `f` in a write transaction: committed if it returns `Ok`, nothing kept if it
     /// returns `Err` or panics. One at a time (others wait); reads go on meanwhile and
     /// don't see it until it is committed.
+    ///
+    /// A call of `f`'s that the store itself failed can't be passed over: the write is an
+    /// error then and nothing of it is kept, whatever `f` returns. (A key refused for its
+    /// length, [`KEY_MOST`], is no such failure: nothing was asked of the store.)
     pub fn write<T>(&self, f: impl FnOnce(&Write<'_>) -> io::Result<T>) -> io::Result<T> {
         let id = self.id();
         if WRITING.with(|w| w.borrow().contains(&id)) {
@@ -650,7 +761,7 @@ impl Store {
         }
         WRITING.with(|w| w.borrow_mut().push(id));
         let _mark = WritingMark(id);
-        match &self.0.kept {
+        let out = match &self.0.kept {
             Kept::Redb(file) => file.with(|db| {
                 let w = db.begin_write().map_err(rb::db_err)?;
                 let made = rb::Made::default();
@@ -668,6 +779,10 @@ impl Store {
                     }
                 };
                 match out {
+                    Ok(_) if made.failed() => {
+                        let _ = w.abort();
+                        Err(rb::db_err(NOTHING_KEPT))
+                    }
                     Ok(v) => {
                         w.commit().map_err(rb::db_err)?;
                         Ok(v)
@@ -680,14 +795,17 @@ impl Store {
             }),
             #[cfg(feature = "postgres")]
             Kept::Pg(p) => p.write(|s| f(&Write(Read(Inner::Pg(s))))),
-        }
+        };
+        Failing::noted(&self.0.failing.writes, out)
     }
 
     /// Puts the files the store keeps into the program's state folder `dir` at the start,
     /// before anything there is opened (a CA's folder, the settings): on Postgres, after a
     /// restore the database's files (it is what is backed up and restored), else the files
     /// the folder lacks written from the database and the folder's changes sent (all of
-    /// them the first time). Nothing to do on redb (the files are the folder's). Returns
+    /// them the first time). A folder older than the database (an old copy of the volume put
+    /// back; told by a number both keep) takes the database's files as after a restore, its
+    /// own set aside in `old-files.bad-TIME`. Nothing to do on redb (the files are the folder's). Returns
     /// how many files were written or sent.
     pub fn files_start(&self, dir: &Path) -> io::Result<u64> {
         self.not_writing()?;
@@ -735,6 +853,23 @@ impl Store {
                     .iter()
                     .map(|(rel, why)| (rel.clone(), why.clone()))
                     .collect()
+            }
+        }
+    }
+
+    /// Since when the store's copy of the state folder isn't whole, as far as the last
+    /// [`files_sync`](Self::files_sync) knows: files it couldn't read or send, or none looked
+    /// at because the sync was held back or the database didn't take it. `None` once a sync
+    /// has sent everything, and always on redb. Files over the cap
+    /// ([`set_files_cap`](Self::set_files_cap)) are in the folder alone by intent: not
+    /// counted.
+    pub fn files_behind(&self) -> Option<FilesBehind> {
+        match &self.0.kept {
+            Kept::Redb(_) => None,
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => {
+                use idn_common::sync::LockOk as _;
+                *p.files_behind.lock_ok()
             }
         }
     }
@@ -948,7 +1083,7 @@ impl Store {
     /// Whether the application marked the store restored (Postgres: the `restored` row in
     /// `meta`, which the application sets after putting a backup back). The mark stays:
     /// the caller does what a restore needs (the Site Manager: a new stream id, unused
-    /// tokens voided), then [`clear_restored`](Self::clear_restored), so a renewal that
+    /// tokens voided, the backup's API keys and login tokens switched off), then [`clear_restored`](Self::clear_restored), so a renewal that
     /// fails is done again at the next start. Always `false` on redb (its restores are the
     /// program's own commands, [`snapshot`]).
     pub fn restored(&self) -> io::Result<bool> {
@@ -1038,9 +1173,12 @@ impl Store {
     }
 }
 
+/// Why a write isn't kept though its code said it was done.
+const NOTHING_KEPT: &str = "a statement in the transaction failed; nothing of it was kept";
+
 enum Inner<'a> {
     RedbRead(&'a ::redb::ReadTransaction),
-    /// With the tables it is known to hold ([`rb::Made`]).
+    /// With what is known of it: the tables it holds, whether a call failed ([`rb::Made`]).
     RedbWrite(&'a ::redb::WriteTransaction, &'a rb::Made),
     #[cfg(feature = "postgres")]
     Pg(&'a pg::Session),
@@ -1098,7 +1236,7 @@ impl Read<'_> {
     ) -> io::Result<Option<V::Owned>> {
         match &self.0 {
             Inner::RedbRead(r) => rb::get_r(r, t, k),
-            Inner::RedbWrite(w, made) => rb::get_w(w, made, t, k),
+            Inner::RedbWrite(w, made) => made.noted(rb::get_w(w, made, t, k)),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s
                 .get(t.name(), K::encode(k))?
@@ -1121,7 +1259,7 @@ impl Read<'_> {
         }
         match &self.0 {
             Inner::RedbRead(r) => rb::page_r(r, t, lo, hi, rev, limit),
-            Inner::RedbWrite(w, made) => rb::page_w(w, made, t, lo, hi, rev, limit),
+            Inner::RedbWrite(w, made) => made.noted(rb::page_w(w, made, t, lo, hi, rev, limit)),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s
                 .page(t.name(), encoded_bound(lo), encoded_bound(hi), rev, limit)?
@@ -1211,7 +1349,7 @@ impl Read<'_> {
     pub fn len<K: KeyCodec + ?Sized, V: Codec + ?Sized>(&self, t: Table<K, V>) -> io::Result<u64> {
         match &self.0 {
             Inner::RedbRead(r) => rb::len_r(r, t),
-            Inner::RedbWrite(w, made) => rb::len_w(w, made, t),
+            Inner::RedbWrite(w, made) => made.noted(rb::len_w(w, made, t)),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s.count(t.name(), Bound::Unbounded, Bound::Unbounded),
         }
@@ -1251,7 +1389,7 @@ impl Read<'_> {
     pub fn tables(&self) -> io::Result<Vec<String>> {
         match &self.0 {
             Inner::RedbRead(r) => rb::tables_r(r),
-            Inner::RedbWrite(w, _) => rb::tables_w(w),
+            Inner::RedbWrite(w, made) => made.noted(rb::tables_w(w)),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s.tables(),
         }
@@ -1267,26 +1405,54 @@ impl Write<'_> {
         t: Table<K, V>,
     ) -> io::Result<()> {
         match &self.0.0 {
-            Inner::RedbWrite(w, _) => rb::create_table(w, t),
+            Inner::RedbWrite(w, made) => made.noted(rb::create_table(w, t)),
             #[cfg(feature = "postgres")]
             Inner::Pg(_) => Ok(()),
             Inner::RedbRead(_) => Err(read_only()),
         }
     }
 
-    /// Puts `v` at `k` (replacing what was there).
+    /// Puts `v` at `k` (replacing what was there). A key longer than [`KEY_MOST`] is
+    /// refused ([`Code::TooLarge`]) before anything is asked of the store: the write goes
+    /// on without it, and keeps the rest when its code passes over the refusal.
     pub fn insert<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
         &self,
         t: Table<K, V>,
         k: &K,
         v: &V,
     ) -> io::Result<()> {
+        let _key = key_that_fits(t.name(), k)?;
         match &self.0.0 {
-            Inner::RedbWrite(w, _) => rb::insert(w, t, k, v),
+            Inner::RedbWrite(w, made) => made.noted(rb::insert(w, t, k, v)),
             #[cfg(feature = "postgres")]
-            Inner::Pg(s) => s.insert(t.name(), K::encode(k), V::encode(v)),
+            Inner::Pg(s) => s.insert(t.name(), _key, V::encode(v)),
             Inner::RedbRead(_) => Err(read_only()),
         }
+    }
+
+    /// [`insert`](Self::insert) for a row copied from another store; whether it went in.
+    /// A file takes a key of any length (a copy leaves nothing out); Postgres can't, so
+    /// such a row is left out there, and the log says which: a program whose old file held
+    /// one didn't start at all once it was moved.
+    fn insert_copy<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
+        &self,
+        t: Table<K, V>,
+        k: &K,
+        v: &V,
+    ) -> io::Result<bool> {
+        match &self.0.0 {
+            Inner::RedbWrite(w, made) => made.noted(rb::insert(w, t, k, v))?,
+            #[cfg(feature = "postgres")]
+            Inner::Pg(_) => {
+                if let Err(e) = key_that_fits(t.name(), k) {
+                    idn_common::log::log(&format!("{e}: that row is left out of the copy"));
+                    return Ok(false);
+                }
+                self.insert(t, k, v)?;
+            }
+            Inner::RedbRead(_) => return Err(read_only()),
+        }
+        Ok(true)
     }
 
     /// Removes `k`; what was there.
@@ -1296,7 +1462,7 @@ impl Write<'_> {
         k: &K,
     ) -> io::Result<Option<V::Owned>> {
         match &self.0.0 {
-            Inner::RedbWrite(w, _) => rb::remove(w, t, k),
+            Inner::RedbWrite(w, made) => made.noted(rb::remove(w, t, k)),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s
                 .remove(t.name(), K::encode(k))?
@@ -1328,7 +1494,7 @@ impl Write<'_> {
         last: bool,
     ) -> io::Result<Option<Row<K, V>>> {
         match &self.0.0 {
-            Inner::RedbWrite(w, _) => rb::pop(w, t, last),
+            Inner::RedbWrite(w, made) => made.noted(rb::pop(w, t, last)),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s
                 .pop(t.name(), last)?
@@ -1411,7 +1577,7 @@ impl Write<'_> {
             return Ok(0);
         }
         match &self.0.0 {
-            Inner::RedbWrite(w, _) => rb::remove_keys(w, t, &keys),
+            Inner::RedbWrite(w, made) => made.noted(rb::remove_keys(w, t, &keys)),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s.remove_keys(
                 t.name(),
@@ -1429,7 +1595,8 @@ fn read_only() -> io::Error {
 
 /// Copies table `t` as `from` sees it into the write transaction `w` (of another store);
 /// how many rows. An empty table is made all the same. For a small copy made in one
-/// commit ([`snapshot::copy_tables_in_one`]).
+/// commit ([`snapshot::copy_tables_in_one`]). Into Postgres, a row whose key is over
+/// [`KEY_MOST`] is left out, with a line in the log.
 pub fn copy_table_in<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
     from: &Read<'_>,
     w: &Write<'_>,
@@ -1437,8 +1604,7 @@ pub fn copy_table_in<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
 ) -> io::Result<u64> {
     let mut rows = 0u64;
     from.scan(t, .., false, |k, v| {
-        w.insert(t, k.borrow(), v.borrow())?;
-        rows += 1;
+        rows += u64::from(w.insert_copy(t, k.borrow(), v.borrow())?);
         Ok(true)
     })?;
     if rows == 0 {
@@ -1450,7 +1616,8 @@ pub fn copy_table_in<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
 /// Copies table `t` as `from` sees it into `to`, a commit every `per_commit` rows
 /// (`from`'s view keeps the one moment however long it takes); how many rows. An empty
 /// table is made in `to` all the same. For a snapshot (Postgres or redb into a redb file,
-/// [`snapshot::copy_tables`]) and for moving a program's redb file into Postgres.
+/// [`snapshot::copy_tables`]) and for moving a program's redb file into Postgres (a row
+/// whose key is over [`KEY_MOST`] is left out there, with a line in the log).
 pub fn copy_table<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
     from: &Read<'_>,
     to: &Store,
@@ -1460,28 +1627,28 @@ pub fn copy_table<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
     let per_commit = per_commit.max(1);
     let mut batch: Vec<Row<K, V>> = Vec::new();
     let mut rows = 0u64;
-    let flush = |batch: &mut Vec<Row<K, V>>| -> io::Result<()> {
+    let flush = |batch: &mut Vec<Row<K, V>>| -> io::Result<u64> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        to.write(|w| {
+        let went = to.write(|w| {
+            let mut went = 0;
             for (k, v) in batch.iter() {
-                w.insert(t, k.borrow(), v.borrow())?;
+                went += u64::from(w.insert_copy(t, k.borrow(), v.borrow())?);
             }
-            Ok(())
+            Ok(went)
         })?;
         batch.clear();
-        Ok(())
+        Ok(went)
     };
     from.scan(t, .., false, |k, v| {
         batch.push((k, v));
-        rows += 1;
         if batch.len() >= per_commit {
-            flush(&mut batch)?;
+            rows += flush(&mut batch)?;
         }
         Ok(true)
     })?;
-    flush(&mut batch)?;
+    rows += flush(&mut batch)?;
     if rows == 0 {
         to.write(|w| w.create_table(t))?;
     }

@@ -428,6 +428,34 @@ fn fixed_frames_follow_the_source_rate_and_unclocked_waits_from_arrival() {
     assert_eq!(r.stats().mode, "unclocked");
 }
 
+/// A receiver without credentials moves no group that has one with them, and a group of its
+/// kind only so far.
+#[test]
+fn a_receiver_without_credentials_holds_nobody_back() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let w = Arc::new(Mutex::new(
+        TcpStream::connect(l.local_addr().unwrap()).unwrap(),
+    ));
+    let (display, stranger) = (member_id(), member_id());
+    let group = format!("open-{display}");
+    let delay = || {
+        REGISTRY.lock_ok().as_ref().unwrap().groups[&group]
+            .delay_ms
+            .unwrap()
+    };
+    report(stranger, false, &group, Some(2000.0), 0.0, 33.3, w.clone());
+    tick();
+    assert_eq!(delay(), max_open_need_ms());
+    report(display, true, &group, Some(80.0), 80.0, 33.3, w.clone());
+    tick();
+    assert_eq!(delay(), 80.0, "at once: the one that set it no longer does");
+    report(stranger, false, &group, Some(2000.0), 0.0, 33.3, w);
+    tick();
+    assert_eq!(delay(), 80.0);
+    leave(display);
+    leave(stranger);
+}
+
 #[test]
 fn the_group_delay_rises_at_once_and_falls_slowly() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -436,9 +464,17 @@ fn the_group_delay_rises_at_once_and_falls_slowly() {
     ));
     let (a, b, other) = (member_id(), member_id(), member_id());
     let group = format!("test-{a}");
-    report(a, &group, Some(80.0), 80.0, 33.3, w.clone());
-    report(b, &group, Some(120.0), 80.0, 33.3, w.clone());
-    report(other, "elsewhere", Some(900.0), 900.0, 33.3, w.clone());
+    report(a, true, &group, Some(80.0), 80.0, 33.3, w.clone());
+    report(b, true, &group, Some(120.0), 80.0, 33.3, w.clone());
+    report(
+        other,
+        true,
+        "elsewhere",
+        Some(900.0),
+        900.0,
+        33.3,
+        w.clone(),
+    );
     tick();
     let delay = |g: &str| {
         REGISTRY.lock_ok().as_ref().unwrap().groups[g]
@@ -448,7 +484,7 @@ fn the_group_delay_rises_at_once_and_falls_slowly() {
     assert_eq!(delay(&group), 120.0, "the largest need of the group");
     assert_eq!(delay("elsewhere"), 900.0, "groups are independent");
     // The slow display improves: no change before 30 s.
-    report(b, &group, Some(60.0), 120.0, 33.3, w.clone());
+    report(b, true, &group, Some(60.0), 120.0, 33.3, w.clone());
     tick();
     assert_eq!(delay(&group), 120.0);
     // After 30 s: one frame period down at a time.
@@ -460,7 +496,7 @@ fn the_group_delay_rises_at_once_and_falls_slowly() {
     tick();
     assert!((delay(&group) - 86.7).abs() < 0.1, "{}", delay(&group));
     // A larger need raises it at once.
-    report(a, &group, Some(200.0), 86.7, 33.3, w);
+    report(a, true, &group, Some(200.0), 86.7, 33.3, w);
     tick();
     assert_eq!(delay(&group), 200.0);
     for id in [a, b, other] {
@@ -483,11 +519,11 @@ fn a_rogue_need_is_capped_and_forgotten_when_it_leaves() {
             .delay_ms
             .unwrap()
     };
-    report(a, &group, Some(40.0), 40.0, 33.3, w.clone());
-    report(b, &group, Some(36.0), 40.0, 33.3, w.clone());
+    report(a, true, &group, Some(40.0), 40.0, 33.3, w.clone());
+    report(b, true, &group, Some(36.0), 40.0, 33.3, w.clone());
     tick();
     assert_eq!(delay(&group), 40.0);
-    report(rogue, &group, Some(1e300), 1e300, 33.3, w.clone());
+    report(rogue, true, &group, Some(1e300), 1e300, 33.3, w.clone());
     tick();
     assert_eq!(
         delay(&group),
@@ -499,7 +535,7 @@ fn a_rogue_need_is_capped_and_forgotten_when_it_leaves() {
     set_max_need_ms(1000.0);
     let g2 = format!("cfg-{rogue}");
     let c = member_id();
-    report(c, &g2, Some(1e300), 1e300, 33.3, w.clone());
+    report(c, true, &g2, Some(1e300), 1e300, 33.3, w.clone());
     tick();
     assert_eq!(delay(&g2), 1000.0, "held to the configured cap");
     set_max_need_ms(5e9); // beyond the ceiling → clamped
@@ -510,7 +546,7 @@ fn a_rogue_need_is_capped_and_forgotten_when_it_leaves() {
     tick();
     assert_eq!(delay(&group), 40.0, "back at once, not a frame per 30 s");
     // An honest member's need falling still steps down slowly.
-    report(a, &group, Some(20.0), 40.0, 33.3, w.clone());
+    report(a, true, &group, Some(20.0), 40.0, 33.3, w.clone());
     tick();
     assert_eq!(delay(&group), 40.0);
     for id in [a, b] {
@@ -529,6 +565,7 @@ fn absurd_figures_are_held_to_sense() {
     let id = member_id();
     report(
         id,
+        true,
         "absurd",
         Some(f64::INFINITY),
         f64::INFINITY,
@@ -536,7 +573,7 @@ fn absurd_figures_are_held_to_sense() {
         w.clone(),
     );
     assert_eq!(member_delay(id), Some(Duration::ZERO));
-    report(id, "absurd", Some(1e300), 1e300, 1e300, w);
+    report(id, true, "absurd", Some(1e300), 1e300, 1e300, w);
     assert_eq!(member_delay(id), Some(Duration::from_secs(10)));
     tick();
     leave(id);
@@ -604,11 +641,11 @@ fn a_stuck_receiver_holds_up_no_one_elses_delay() {
     let (a, b) = (member_id(), member_id());
     let group = format!("stuck-{a}");
     let held = stuck.lock_ok();
-    report(a, &group, Some(70.0), 70.0, 20.0, stuck.clone());
-    report(b, &group, Some(60.0), 60.0, 20.0, fine.clone());
+    report(a, true, &group, Some(70.0), 70.0, 20.0, stuck.clone());
+    report(b, true, &group, Some(60.0), 60.0, 20.0, fine.clone());
     tick();
     assert!(told(&mut fine_end, "delay_ms=\"70.0\""));
-    report(b, &group, Some(90.0), 70.0, 20.0, fine.clone());
+    report(b, true, &group, Some(90.0), 70.0, 20.0, fine.clone());
     tick();
     assert!(told(&mut fine_end, "delay_ms=\"90.0\""));
     drop(held);

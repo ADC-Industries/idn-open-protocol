@@ -98,8 +98,108 @@ pub fn trim() -> bool {
     }
 }
 
+/// How long after the last ask a [`trim_soon`] trims.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`trim`] a little after the last ask, on a thread of its own: for work that takes much
+/// memory for a moment at times nobody plans (a GPU driver compiling a shader when it is
+/// first used). Asks that come while one waits are served by the same trim, so many in a
+/// row cost one. Returns at once; elsewhere than Linux with glibc: nothing.
+pub fn trim_soon() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static SOON: Soon = Soon::new();
+        SOON.ask(SETTLE, || {
+            trim();
+        });
+    }
+}
+
+/// One piece of work done a while after the last ask for it ([`trim_soon`]).
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", target_env = "gnu"))),
+    allow(dead_code)
+)]
+struct Soon {
+    /// Counts the asks.
+    asked: std::sync::atomic::AtomicU64,
+    /// A thread waits to do the work.
+    waiting: std::sync::atomic::AtomicBool,
+}
+
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", target_env = "gnu"))),
+    allow(dead_code)
+)]
+impl Soon {
+    const fn new() -> Soon {
+        Soon {
+            asked: std::sync::atomic::AtomicU64::new(0),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Does `work` once no ask has come for `settle`. (A thread that can't be started: not
+    /// done, and the next ask tries again.)
+    fn ask(&'static self, settle: std::time::Duration, work: fn()) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.asked.fetch_add(1, SeqCst);
+        if self.waiting.swap(true, SeqCst) {
+            return;
+        }
+        let started = std::thread::Builder::new()
+            .name("idn-trim".into())
+            .spawn(move || {
+                loop {
+                    let seen = self.asked.load(SeqCst);
+                    std::thread::sleep(settle);
+                    if self.asked.load(SeqCst) != seen {
+                        continue;
+                    }
+                    work();
+                    self.waiting.store(false, SeqCst);
+                    // An ask that came during the work found a thread waiting: it is this
+                    // one's to serve, unless another has started meanwhile.
+                    if self.asked.load(SeqCst) == seen || self.waiting.swap(true, SeqCst) {
+                        return;
+                    }
+                }
+            });
+        if started.is_err() {
+            self.waiting.store(false, SeqCst);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Many asks in a row are one piece of work, done after the last; a later ask is done
+    /// too.
+    #[test]
+    fn asks_in_a_row_are_served_once() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        use std::time::Duration;
+        static SOON: super::Soon = super::Soon::new();
+        static DONE: AtomicU32 = AtomicU32::new(0);
+        let work: fn() = || {
+            DONE.fetch_add(1, SeqCst);
+        };
+        for _ in 0..20 {
+            SOON.ask(Duration::from_millis(150), work);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(DONE.load(SeqCst), 0, "not before the asks have ended");
+        crate::testing::wait_for("the work", Duration::from_secs(10), || {
+            DONE.load(SeqCst) == 1 && !SOON.waiting.load(SeqCst)
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(DONE.load(SeqCst), 1);
+        SOON.ask(Duration::from_millis(50), work);
+        crate::testing::wait_for("the later one", Duration::from_secs(10), || {
+            DONE.load(SeqCst) == 2
+        });
+    }
+
     /// The defaults are what glibc takes (unless this test's environment sets its own).
     #[test]
     fn the_defaults_are_set_on_glibc() {

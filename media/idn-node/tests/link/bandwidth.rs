@@ -4,9 +4,9 @@
 //! one runs, and a test under what the site needs telling `site_link_slow` and its end.
 
 use crate::common;
-use common::{dir, free_tcp, free_udp, wait};
+use common::{dir, free_tcp, free_udp, link_config, serve_http, wait};
 
-use idn_node::link::client::{LinkClient, LinkConfig};
+use idn_node::link::client::LinkClient;
 use idn_site_manager::link::server::{
     Config, Door, LinkNeedChange, LinkTest, Listen, Machine, OffSite, SiteManager, TestRefused,
 };
@@ -53,20 +53,7 @@ impl Hub {
         };
         f(&mut cfg);
         let sm = rt.block_on(SiteManager::start(cfg)).unwrap();
-        let router = sm.router("test-key".into());
-        // Bound before anything may connect: a listener bound inside the task can come
-        // after the first caller.
-        let l = rt
-            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", http)))
-            .unwrap();
-        rt.spawn(async move {
-            axum::serve(
-                l,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
+        serve_http(&rt, &sm, http);
         Hub { rt, sm }
     }
 
@@ -77,15 +64,7 @@ impl Hub {
             .mint_token(None, BTreeMap::new(), Duration::from_secs(60))
             .unwrap()
             .0;
-        let n = LinkClient::start(LinkConfig {
-            state_dir: d.join(name),
-            name: name.into(),
-            version: "test".into(),
-            sites: None,
-            settings: None,
-            carrier: None,
-        })
-        .unwrap();
+        let n = LinkClient::start(link_config(d.join(name), name)).unwrap();
         n.enrol(&token).unwrap();
         wait("linked", 20, || n.status().connected);
         let fp = self

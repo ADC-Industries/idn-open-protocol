@@ -56,7 +56,7 @@ impl Switcher {
         let lane_json = program_lane_json(sh, &s, &heard);
         let routed_lanes: Vec<Value> = routed_lanes_json(sh);
         let feeds: Vec<t::Feed> = feeds_state(sh);
-        json!({
+        let mut state = json!({
             // (The public version: the timers' seconds moving on count, see `version`.)
             "version": s.version + sh.titling.timer_ticks.load(Ordering::Relaxed),
             "multiview": {
@@ -152,7 +152,12 @@ impl Switcher {
             // and its restarts after a panic.
             "clock_alive": !sh.clock.frame_beat.started() || sh.clock.frame_beat.alive(std::time::Duration::from_secs(2)),
             "clock_restarts": sh.clock.frame_beat.restarts(),
-        })
+        });
+        // The preview output's pictures its thread had no time for.
+        state["preview_dropped_frames"] = json!(sh.outs.preview_dropped.load(Ordering::Relaxed));
+        // Its outputs take no receiver: the Node hasn't answered yet.
+        state["waiting_for_node"] = json!(sh.waits_for_node());
+        state
     }
 
     /// The state's `audio`: where the stream's sound comes from and how it is taken,
@@ -263,7 +268,7 @@ fn input_state(
                 sound_ms,
                 held: pictures as u32,
                 held_mb: mb(bytes),
-                held_mb_most: mb(held_bytes_most()),
+                held_mb_most: mb(i.pics.held_most),
                 hold_ms: picture_hold_ms(i),
                 reached_ms: i.pics.reached_ms.load(Ordering::Relaxed),
                 cut_short: cut_by(i).map(|c| c.name().to_owned()),
@@ -389,7 +394,7 @@ fn input_source(sh: &Shared, i: &Arc<Slot>) -> t::InputSource {
             let run = sh.cams.views.lock_ok().get(&i.id).copied();
             let (v, moving) = run.map_or((View::WHOLE, false), |r| r.now());
             let to = run.map_or(View::WHOLE, |r| r.to);
-            let r = |x: f32| (x as f64 * 1e4).round() / 1e4;
+            let r = crate::json_num::r4;
             t::InputSource {
                 r#virtual: Some(json!({
                     "input": input,
@@ -489,6 +494,7 @@ fn program_lane_json(sh: &Shared, s: &State, heard: &[(u32, f32)]) -> Option<Val
         json!({
             "from": from,
             "underruns": st.underruns, "pauses": st.pauses,
+            "held_silent": st.held_silent,
             "target_ms": st.target_ms, "margin_ms": st.margin_ms,
             "fill_ms": st.fill_ms, "source_block_ms": st.source_block_ms,
             "dropped_ms": st.dropped_ms,
@@ -561,6 +567,7 @@ fn mixes_state(s: &State) -> Vec<t::Mix> {
             program: if m.follow { s.program } else { m.program },
             preview: if m.follow { s.preview } else { m.preview },
             follows_program: m.follow,
+            dropped_frames: m.dropped.load(Ordering::Relaxed),
             transition: t::Transition {
                 kind: m.kind.name().to_owned(),
                 duration: m.duration as f64,

@@ -4,8 +4,11 @@
 // for one that has an answer. After a drop, what wasn't confirmed or answered is sent
 // again on the next session. Not for ever: one not yet sent after its hold (30 s; a text
 // message 600 s; an SOS 3600 s) is dropped, and past the most kept waiting the oldest
-// goes (an SOS only when no other is left). Joins and leaves are never dropped.
+// goes (an SOS only when no other is left). Joins and leaves are never dropped and don't
+// count, nor does a command sent, until a drop puts it back among those waiting.
 // Pure: time comes in as arguments.
+
+import { VoiceError } from './error.js';
 
 export const HOLD_CMD_MS = 30_000;
 export const HOLD_MESSAGE_MS = 600_000;
@@ -13,6 +16,9 @@ export const HOLD_SOS_MS = 3_600_000;
 export const HOLD_CMDS = 100;
 
 const KEEP = new Set(['join', 'leave']);
+
+/** Whether the count limit counts `e` and may drop it: not sent, and no join or leave. */
+const droppable = (e) => e.conn === null && !KEEP.has(e.msg.t);
 
 /**
  * @typedef {object} Entry
@@ -31,7 +37,7 @@ export class Outbox {
     this.holdCmdMs = limits.holdCmdMs ?? HOLD_CMD_MS;
     this.holdMessageMs = limits.holdMessageMs ?? HOLD_MESSAGE_MS;
     this.holdSosMs = limits.holdSosMs ?? HOLD_SOS_MS;
-    this.max = limits.max ?? HOLD_CMDS;
+    this.max = Math.max(1, limits.max ?? HOLD_CMDS);
     /** @type {Entry[]} */
     this.entries = [];
   }
@@ -45,34 +51,46 @@ export class Outbox {
   }
 
   /**
-   * A command to send. Returns the entry, and those dropped to make room.
+   * A command to send. Returns the entry, and those the count limit dropped.
    * @returns {{entry: Entry, dropped: Entry[]}}
    */
   add(msg, now, answer = null, resolve = () => {}, reject = () => {}) {
     const entry = { msg, addedAt: now, conn: null, cover: 0, confirmed: false, answer, resolve, reject };
     this.entries.push(entry);
-    const dropped = [];
-    while (this.entries.length > this.max) {
-      const i = this._oldestDroppable();
-      if (i < 0) break;
-      dropped.push(...this.entries.splice(i, 1));
-    }
-    return { entry, dropped };
+    return { entry, dropped: this._limit() };
   }
 
+  /**
+   * Past the most waiting, the oldest go; returns them. (Joins counted too: a page with many
+   * channels to join again after a drop threw a waiting SOS out. Those sent counted too: one
+   * the server carried out was told as not sent.)
+   */
+  _limit() {
+    const dropped = [];
+    let waiting = this.entries.filter(droppable).length;
+    for (; waiting > this.max; waiting--) dropped.push(...this.entries.splice(this._oldestDroppable(), 1));
+    return dropped;
+  }
+
+  /** Where the oldest waiting command that may go is; an SOS only when nothing else can (-1: none). */
   _oldestDroppable() {
-    // Not joins or leaves; an SOS only when nothing else can go.
     let sos = -1;
     for (let i = 0; i < this.entries.length; i++) {
-      const t = this.entries[i].msg.t;
-      if (KEEP.has(t)) continue;
-      if (t === 'sos') {
+      if (!droppable(this.entries[i])) continue;
+      if (this.entries[i].msg.t === 'sos') {
         if (sos < 0) sos = i;
         continue;
       }
       return i;
     }
     return sos;
+  }
+
+  /** When the first command not sent has waited past its hold (Infinity: none will). */
+  nextExpiry() {
+    let at = Infinity;
+    for (const e of this.entries) if (e.conn === null) at = Math.min(at, e.addedAt + this.hold(e.msg) + 1);
+    return at;
   }
 
   /** Commands not sent before their hold ran out (removed). */
@@ -98,13 +116,17 @@ export class Outbox {
     e.confirmed = false;
   }
 
-  /** A new connection: nothing is sent on it yet; unconfirmed or unanswered go again. */
+  /**
+   * The connection is gone: unconfirmed or unanswered commands wait again, to go on the next
+   * one. Returns those the count limit dropped then.
+   */
   dropped() {
     for (const e of this.entries) {
       e.conn = null;
       e.cover = 0;
       e.confirmed = false;
     }
+    return this._limit();
   }
 
   /** The pong of ping `k` came: commands sent before it are confirmed; those with no answer are done. */
@@ -141,11 +163,7 @@ export class Outbox {
     });
     if (i < 0) return null;
     const [e] = this.entries.splice(i, 1);
-    const err = new Error(m.error);
-    err.code = m.code || 'refused';
-    err.error = m.error;
-    err.what = m.what ?? e.msg.t;
-    e.reject(err);
+    e.reject(new VoiceError(m.error, m.code || 'refused', { error: m.error, what: m.what || e.msg.t }));
     return e;
   }
 

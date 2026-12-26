@@ -254,6 +254,25 @@ pub fn refusal(service: &str, status: u8, why: &[u8]) -> io::Error {
     no.code.io_as(kind, format_args!("{service}: {what}"))
 }
 
+/// How an HTTP server answers for a stream that couldn't be opened or used ([`open`]): the
+/// status and the code. One that says nothing of its own is the service behind the link
+/// failing, or the link breaking under it, not a fault of the program that answers.
+pub fn http_refusal(e: &io::Error) -> (u16, Code) {
+    let status = match e.kind() {
+        io::ErrorKind::NotFound => 404,
+        io::ErrorKind::PermissionDenied => 403,
+        io::ErrorKind::NotConnected => 503,
+        io::ErrorKind::InvalidInput => 400,
+        io::ErrorKind::TimedOut => 504,
+        _ => 502,
+    };
+    let code = match idn_common::code::code_of(e) {
+        Code::Internal if status == 502 => Code::OutsideFailed,
+        c => c,
+    };
+    (status, code)
+}
+
 /// Opens `service` on the other side of `link` (idn-link.md §L.9.3) with `payload` as the
 /// item's JSON (`class` added when not normal) and this side sent in `class`: the stream
 /// once answered `ST_OK`, else the refusal ([`refusal`]).
@@ -608,6 +627,19 @@ mod tests {
         assert_eq!(c.now(), 2);
         drop(a);
         assert!(c.take(2).is_some());
+    }
+
+    #[test]
+    fn a_link_breaking_under_a_stream_is_a_failure_outside() {
+        let plain = |k: io::ErrorKind| http_refusal(&io::Error::new(k, "why"));
+        assert_eq!(plain(io::ErrorKind::BrokenPipe), (502, Code::OutsideFailed));
+        assert_eq!(plain(io::ErrorKind::Other), (502, Code::OutsideFailed));
+        assert_eq!(plain(io::ErrorKind::TimedOut), (504, Code::Timeout));
+        assert_eq!(plain(io::ErrorKind::NotFound), (404, Code::NotFound));
+        assert_eq!(plain(io::ErrorKind::PermissionDenied).0, 403);
+        // One with a code of its own keeps it.
+        let e = refusal("a.b", wire::ST_ERROR, br#"{"error":"why","code":"busy"}"#);
+        assert_eq!(http_refusal(&e), (502, Code::Busy));
     }
 
     #[test]

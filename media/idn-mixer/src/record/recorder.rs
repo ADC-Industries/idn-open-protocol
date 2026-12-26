@@ -109,8 +109,36 @@ pub struct Recorder {
     pub(super) error: Arc<Mutex<Option<String>>>,
     /// The writer ended (at an error): set before it lets go of the queues.
     pub(super) ended: Arc<AtomicBool>,
+    /// Samples lost after the last block, for the writer to put as silence at the end.
+    pub(super) tail: Arc<AtomicU64>,
+    /// Moves with each thing the writer has done on the disk: a stop waits while it does.
+    pub(super) beat: Arc<AtomicU64>,
+    /// The longest a stop waits for a writer that does nothing ([`DISK_WAIT`]).
+    pub(super) disk_wait: Duration,
     /// The writer, giving back the tracks' peaks to be finished.
     pub(super) thread: Option<std::thread::JoinHandle<PeaksOut>>,
+}
+
+/// The longest a stop waits for a disk that takes nothing more: a slow one that goes on
+/// is waited for as long as it does.
+const DISK_WAIT: Duration = Duration::from_secs(20);
+/// Each file's header is brought up to date, and the file synced, this often: a file at a
+/// time, spread over it.
+const SYNC_EVERY: Duration = Duration::from_secs(2);
+
+/// Says that the writer ended, however it does: a panic is an error as any other (the
+/// recording was shown as going on, with nothing written).
+struct Ended(Arc<AtomicBool>, Arc<Mutex<Option<String>>>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.1
+                .lock_ok()
+                .get_or_insert_with(|| "its writer stopped at an internal error".to_owned());
+        }
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// A block for the writer, with the samples lost before it (silence in their place).
@@ -251,9 +279,12 @@ impl Recorder {
         let over = Arc::new(AtomicBool::new(false));
         let (fr, er, en, format) = (frames.clone(), error.clone(), ended.clone(), setup.format);
         let (fi, ov) = (filled.clone(), over.clone());
+        let (tail, beat) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (ta, be) = (tail.clone(), beat.clone());
         let thread = std::thread::Builder::new()
             .name("idn-mixer-record".into())
             .spawn(move || {
+                let _ended = Ended(en.clone(), er.clone());
                 let mut peaks = peaks;
                 let files = Files {
                     outs,
@@ -265,7 +296,7 @@ impl Recorder {
                     rx,
                     back,
                     files,
-                    (&fr, &fi),
+                    (&fr, &fi, &ta, &be),
                     &er,
                     (&en, &ov),
                     Some(note_start),
@@ -294,6 +325,9 @@ impl Recorder {
             filled,
             error,
             ended,
+            tail,
+            beat,
+            disk_wait: DISK_WAIT,
             thread: Some(thread),
         })
     }
@@ -452,23 +486,31 @@ impl Recorder {
     /// up to thousands, is copied and turned into JSON in the making).
     pub fn status_later(&self) -> impl FnOnce() -> Value + use<> {
         let frames = self.frames.load(Ordering::Relaxed);
-        let mut st = json!({
-            "folder": self.dir.file_name().map(|n| n.to_string_lossy().into_owned()),
-            "path": self.dir.to_string_lossy(),
-            "seconds": frames as f64 / self.rate as f64,
-            "running_s": self.started.elapsed().as_secs_f64(),
-            "bytes": frames * self.format.bytes() * self.tracks.len() as u64,
-            "format": self.format.name(),
-            "tracks": self.tracks.len(),
-            "dropped_blocks": self.dropped.load(Ordering::Relaxed),
-            "silence_s": self.filled.load(Ordering::Relaxed) as f64 / self.rate as f64,
-            "error": *self.error.lock_ok(),
-            "start_site_ns": self.start_site_ns(),
-        });
+        let dir = self.dir.clone();
+        let rate = f64::from(self.rate);
+        let running_s = self.started.elapsed().as_secs_f64();
+        let bytes = frames * self.format.bytes() * self.tracks.len() as u64;
+        let (format, tracks) = (self.format.name(), self.tracks.len());
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        let filled = self.filled.load(Ordering::Relaxed);
+        let error = self.error.lock_ok().clone();
+        let start_site_ns = self.start_site_ns();
         let markers = self.markers.clone();
         move || {
-            st["markers"] = json!(markers.markers());
-            st
+            json!({
+                "folder": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+                "path": dir.to_string_lossy(),
+                "seconds": frames as f64 / rate,
+                "running_s": running_s,
+                "bytes": bytes,
+                "format": format,
+                "tracks": tracks,
+                "dropped_blocks": dropped,
+                "silence_s": filled as f64 / rate,
+                "error": error,
+                "start_site_ns": start_site_ns,
+                "markers": markers.markers(),
+            })
         }
     }
 
@@ -479,12 +521,17 @@ impl Recorder {
 
     /// Finishes it, in this order: its tracks, their markers, their peaks, `desk_end` (the
     /// desk's settings now) as [`DESK_END`], and the growing mark let go last. The status
-    /// at the end.
+    /// at the end. A disk that takes nothing more is not waited for beyond a time: the
+    /// status' `error` says so, and the recording stays marked as being made until the disk
+    /// answers and its files are finished.
     pub fn stop_with(mut self, desk_end: Option<&[u8]>) -> Value {
-        let peaks = self.finish();
+        let Some(peaks) = self.finish() else {
+            return self.status();
+        };
         let mut st = self.status();
-        if let Err(e) = markers::finish(&self.markers) {
+        if let Err(e) = markers::finish(&self.markers, self.error().is_some()) {
             st["markers_error"] = json!(e.to_string());
+            markers::owe(&self.dir);
         }
         finish_peaks(peaks);
         if let Some(b) = desk_end
@@ -500,21 +547,61 @@ impl Recorder {
 
     /// The writer ended, its files finished: the tracks' peaks it gives back. Samples lost
     /// since the last block queued go first, as silence after it (no block comes to carry
-    /// them: the file ended short by them).
-    pub(super) fn finish(&mut self) -> PeaksOut {
+    /// them: the file ended short by them). `None`: its disk takes nothing more, and the
+    /// writer was left to it (a stop waited for ever, and the desk's close with it).
+    pub(super) fn finish(&mut self) -> Option<PeaksOut> {
         if let Some(tx) = self.tx.take() {
             let gap = self.owed.swap(0, Ordering::Relaxed);
-            // (Waits for room in the queue: the desk's clock no longer has this recording.
-            // An error: the writer ended before.)
-            let block = Vec::new();
-            if gap > 0 && tx.send(Queued { gap, block }).is_ok() {
+            if gap > 0 && !self.ended.load(Ordering::Acquire) {
+                self.tail.store(gap, Ordering::Release);
                 self.queued.fetch_add(gap, Ordering::Relaxed);
             }
+            // (The writer ends once it has written what is queued, then the tail.)
+            drop(tx);
         }
-        self.thread
-            .take()
-            .and_then(|t| t.join().ok())
-            .unwrap_or_default()
+        let Some(t) = self.thread.take() else {
+            return Some(PeaksOut::new());
+        };
+        let (mut did, mut since) = (self.beat.load(Ordering::Relaxed), Instant::now());
+        while !t.is_finished() {
+            std::thread::sleep(Duration::from_millis(2));
+            let now = self.beat.load(Ordering::Relaxed);
+            if now != did {
+                (did, since) = (now, Instant::now());
+            } else if since.elapsed() >= self.disk_wait {
+                self.leave(t);
+                return None;
+            }
+        }
+        Some(t.join().unwrap_or_default())
+    }
+
+    /// The writer `t` left with its disk: the files are finished, and the growing mark let
+    /// go, once the disk answers. (Until then the recording is being made here: it is not
+    /// moved, nor taken for one a dead desk left.)
+    fn leave(&self, t: std::thread::JoinHandle<PeaksOut>) {
+        let why = "the disk doesn't answer: the recording's last seconds aren't written; its \
+                   files are finished once it does";
+        {
+            let mut error = self.error.lock_ok();
+            *error = Some(match error.take() {
+                Some(before) => format!("{why}; before that: {before}"),
+                None => why.to_owned(),
+            });
+        }
+        let (dir, markers) = (self.dir.clone(), self.markers.clone());
+        let name = "idn-mixer-record-end".to_owned();
+        let _ = std::thread::Builder::new().name(name).spawn(move || {
+            finish_peaks(t.join().unwrap_or_default());
+            if markers::finish(&markers, true).is_err() {
+                markers::owe(&dir);
+            }
+            let _ = let_go(&dir);
+            idn_open_protocol::log::log(&format!(
+                "mixer: recording: {}: its disk answers again; its files are finished",
+                dir.display()
+            ));
+        });
     }
 
     /// Its folder made ready: each track's file and peaks.
@@ -549,8 +636,14 @@ impl Recorder {
 impl Drop for Recorder {
     /// Not stopped (its desk gone): its tracks and peaks finished, the growing mark let go.
     fn drop(&mut self) {
-        if self.thread.is_some() {
-            finish_peaks(self.finish());
+        if self.thread.is_some()
+            && let Some(peaks) = self.finish()
+        {
+            finish_peaks(peaks);
+            // (Ended at an error: its headers may say less than its files hold.)
+            if self.error().is_some() {
+                let _ = markers::finish(&self.markers, true);
+            }
             let _ = let_go(&self.dir);
         }
     }
@@ -584,6 +677,27 @@ pub(super) struct Files<'a> {
 }
 
 impl Files<'_> {
+    /// `gap` samples of silence on every track (`none`: some, to write it from); `false` as
+    /// [`Files::write`]'s.
+    fn silence(
+        &mut self,
+        gap: u64,
+        none: &[f32],
+        fail: &dyn Fn(io::Error),
+        did: &dyn Fn(),
+    ) -> bool {
+        let mut left = gap;
+        while left > 0 {
+            let k = left.min(none.len() as u64) as usize;
+            if !self.write(&|_| &none[..k], fail) {
+                return false;
+            }
+            did();
+            left -= k as u64;
+        }
+        true
+    }
+
     /// One block (each track's samples from `of`) to the files and the peaks, a new part
     /// begun near 4 GB: `false` at the error that ends the recording (told to `fail`).
     fn write<'a>(&mut self, of: &dyn Fn(usize) -> &'a [f32], fail: &dyn Fn(io::Error)) -> bool {
@@ -620,45 +734,56 @@ impl Files<'_> {
     }
 }
 
-/// The writer: blocks to their files (and each track's peaks), headers up to date every
-/// 2 s, a new part near 4 GB; `first` once the first block is written. It ends when the
-/// recording is stopped, at an error, and once `over` is set and the queue is empty; then
-/// `ended` is set.
+/// The writer: blocks to their files (and each track's peaks), each file's header brought
+/// up to date and the file synced every 2 s, a new part near 4 GB; `first` once the first
+/// block is written. It ends when the recording is stopped (then `tail`, the samples lost
+/// after the last block, as silence), at an error, and once `over` is set and the queue is
+/// empty; then `ended` is set. `beat` moves with each thing done.
+///
+/// The files are synced one at a time between the blocks, never for more than half of the
+/// time: with all of them in a row, a disk slow to sync filled the queue of blocks behind
+/// it, and sound was lost.
 pub(super) fn write_loop(
     rx: Receiver<Queued>,
     back: SyncSender<Vec<Vec<f32>>>,
     files: Files<'_>,
-    (frames, filled): (&AtomicU64, &AtomicU64),
+    (frames, filled, tail, beat): (&AtomicU64, &AtomicU64, &AtomicU64, &AtomicU64),
     error: &Mutex<Option<String>>,
     (ended, over): (&AtomicBool, &AtomicBool),
     mut first: Option<Box<dyn FnOnce() + Send>>,
 ) {
     let mut files = files;
-    let mut synced = Instant::now();
     let fail = |e: io::Error| *error.lock_ok() = Some(e.to_string());
+    let did = || {
+        beat.fetch_add(1, Ordering::Relaxed);
+    };
     let silence = [0f32; 4096];
     let mut stopped = false;
+    // The next file to sync, when the last one was done, and the wait from then.
+    let spread = SYNC_EVERY / u32::try_from(files.outs.len().max(1)).unwrap_or(u32::MAX);
+    let (mut turn, mut synced, mut wait) = (0, Instant::now(), spread);
     loop {
         // (Read before the wait: nothing is queued once it is set, so a wait after that with
         // nothing in it means all is written.)
         let ending = over.load(Ordering::Acquire);
-        let queued = match rx.recv_timeout(Duration::from_millis(500)) {
+        let queued = match rx.recv_timeout(wait.min(Duration::from_millis(500))) {
             Ok(b) => Some(b),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if ending => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        if let Some(Queued { gap, block }) = queued {
-            // The samples lost before it, as silence on every track.
-            let mut left = gap;
-            while left > 0 && !stopped {
-                let k = left.min(silence.len() as u64) as usize;
-                stopped = !files.write(&|_| &silence[..k], &fail);
-                left -= k as u64;
+        if let Some(Queued { gap, mut block }) = queued {
+            // (Taken before the desk's own guard, and of files played too: held as the desk
+            // holds its inputs, here and not on its clock.)
+            for t in &mut block {
+                idn_common::pcm::clean(t);
             }
+            // The samples lost before it, as silence on every track.
+            stopped = !files.silence(gap, &silence, &fail, &did);
             let n = block.first().map_or(0, Vec::len) as u64;
             if !stopped {
                 stopped = !files.write(&|i| block.get(i).map_or(&[], Vec::as_slice), &fail);
+                did();
             }
             if stopped {
                 break;
@@ -670,19 +795,29 @@ pub(super) fn write_loop(
                 f();
             }
         }
-        if synced.elapsed() >= Duration::from_secs(2) {
-            for (_, w, _) in &mut files.outs {
+        if synced.elapsed() >= wait {
+            let began = Instant::now();
+            if let Some((_, w, _)) = files.outs.get_mut(turn) {
                 if let Err(e) = w.sync() {
                     fail(e);
                 }
+                did();
             }
+            turn = (turn + 1) % files.outs.len().max(1);
             synced = Instant::now();
+            wait = spread.max(synced.saturating_duration_since(began));
         }
+    }
+    let gap = tail.load(Ordering::Acquire);
+    if !stopped && files.silence(gap, &silence, &fail, &did) {
+        filled.fetch_add(gap, Ordering::Relaxed);
+        frames.fetch_add(gap, Ordering::Relaxed);
     }
     for (_, w, _) in &mut files.outs {
         if let Err(e) = w.sync() {
             fail(e);
         }
+        did();
     }
     // (Before the queues go, with the function's end: the clock sees it first.)
     ended.store(true, Ordering::Release);

@@ -539,7 +539,7 @@ fn library_v2(
     );
     let cdir = TempDir::new("showcache");
     let c = Cache::open(&cdir, 10_000_000, lib.clone()).unwrap();
-    c.pin(&[w.id.clone(), uid.clone()]);
+    c.pin(&[w.id.clone(), uid.clone()]).unwrap();
     poll(Duration::from_secs(30), || {
         let s = c.states();
         if matches!(s.get(&w.id), Some(ItemState::Local(_)))
@@ -571,7 +571,7 @@ fn library_v2(
         }
     });
     c.set_cap(400_000);
-    c.pin(std::slice::from_ref(&uid));
+    c.pin(std::slice::from_ref(&uid)).unwrap();
     wait_for("room made", Duration::from_secs(10), || {
         c.path(&w.id).is_none()
     });

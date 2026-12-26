@@ -128,8 +128,8 @@ pub struct PlayerConfig {
     /// The desk's rate and block.
     pub rate: u32,
     pub block: usize,
-    /// Where tracks at another rate are kept once converted.
-    pub cache: PathBuf,
+    /// Where tracks at another rate are kept once converted, and how much of them.
+    pub cache: track::Cache,
 }
 
 /// A place in a block where a run of the source starts.
@@ -659,7 +659,7 @@ impl Drop for Player {
 fn load_loop(
     tracks: &[Arc<TrackInfo>],
     roles: &Roles,
-    cache: &std::path::Path,
+    cache: &track::Cache,
     stop: &AtomicBool,
     ask: &Receiver<usize>,
     made: &Sender<(usize, Result<Arc<track::Prepared>, String>)>,
@@ -673,6 +673,9 @@ fn load_loop(
             continue;
         };
         let r = track::prepare(info.clone(), roles, cache, stop).map(Arc::new);
+        if info.rate != info.desk_rate {
+            cache.trim(tracks);
+        }
         if made.send((slot, r)).is_err() {
             return;
         }

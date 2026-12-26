@@ -136,6 +136,8 @@ impl Code {
 #[derive(Debug, Default)]
 pub struct Codes {
     list: Vec<Code>,
+    /// Codes that matched, until [`settle`](Self::settle) says they were used up.
+    matched: Vec<Code>,
     next_id: u64,
     /// Failed tries by address.
     fails: AddressFails,
@@ -172,6 +174,7 @@ impl Codes {
         let next_id = list.iter().map(|c| c.id).max().unwrap_or(0) + 1;
         Codes {
             list,
+            matched: Vec::new(),
             next_id,
             fails: AddressFails::default(),
         }
@@ -235,9 +238,10 @@ impl Codes {
 
     /// Removes the code `id`; whether it was there.
     pub fn cancel(&mut self, id: u64) -> bool {
-        let n = self.list.len();
+        let n = self.list.len() + self.matched.len();
         self.list.retain(|c| c.id != id);
-        n != self.list.len()
+        self.matched.retain(|c| c.id != id);
+        n != self.list.len() + self.matched.len()
     }
 
     /// The codes waiting, oldest first.
@@ -270,14 +274,31 @@ impl Codes {
     /// The exchange matched `used`: it is gone (single use), and the other codes it ran
     /// against get their try back. Whether `used` was still there: two exchanges may run
     /// against the same code at once (or it was cancelled meanwhile), and only the one
-    /// that takes it away may enrol.
+    /// that takes it away may enrol, once [`settle`](Self::settle) was told it is kept.
     pub fn matched(&mut self, used: u64, others: &[u64]) -> bool {
-        let n = self.list.len();
-        self.list.retain(|c| c.id != used);
+        let at = self.list.iter().position(|c| c.id == used);
+        if let Some(at) = at {
+            let code = self.list.remove(at);
+            self.matched.push(code);
+        }
         for c in self.list.iter_mut().filter(|c| others.contains(&c.id)) {
             c.one.give_back();
         }
-        n != self.list.len()
+        at.is_some()
+    }
+
+    /// The code [`matched`](Self::matched) took away is used up (`kept`: that was
+    /// written), or it waits again as it was, its try taken, unless it was cancelled
+    /// meanwhile.
+    pub fn settle(&mut self, used: u64, kept: bool) {
+        let Some(at) = self.matched.iter().position(|c| c.id == used) else {
+            return;
+        };
+        let code = self.matched.remove(at);
+        if !kept {
+            let at = self.list.partition_point(|c| c.id < code.id);
+            self.list.insert(at, code);
+        }
     }
 
     /// The exchange over `ids` failed: their tries stay taken. Returns the most tries any
@@ -598,6 +619,14 @@ mod tests {
         assert!(c.matched(x.id, &[y.id]));
         // A second exchange that matched the same code doesn't get it again.
         assert!(!c.matched(x.id, &[]));
+        // What couldn't be written: the code waits again, its try taken.
+        c.settle(x.id, false);
+        let back = c.info(3001);
+        assert_eq!((back[0].id, back[0].tries_left), (x.id, CODE_TRIES - 1));
+        // Cancelled before that was known: it doesn't come back.
+        assert!(c.matched(x.id, &[]));
+        assert!(c.cancel(x.id));
+        c.settle(x.id, false);
         let left = c.info(3001);
         assert_eq!(left.len(), 1);
         assert_eq!((left[0].id, left[0].tries_left), (y.id, CODE_TRIES));
@@ -653,5 +682,44 @@ mod tests {
             Some(JoinMode::CodeOrApproval)
         );
         assert_eq!(JoinMode::default().as_str(), "approval");
+    }
+
+    /// §E.10.10: what an exchange binds, written out (each field as its length in 4 bytes,
+    /// big-endian, then itself), and the two confirmations.
+    #[test]
+    fn the_exchange_binds_the_spec_s_bytes() {
+        let mut m = b"IDN join code".to_vec();
+        for f in [
+            &b"\x00\x00\x00\x03dev"[..],
+            b"\x00\x00\x00\x02ca",
+            b"\x00\x00\x00\x05Lobby",
+            b"\x00\x00\x00\x03app",
+            b"\x00\x00\x00\x02nd",
+            b"\x00\x00\x00\x02na",
+            b"\x00\x00\x00\x01x",
+            b"\x00\x00\x00\x01y",
+        ] {
+            m.extend_from_slice(f);
+        }
+        let t: [u8; 32] = Sha256::digest(&m).into();
+        assert_eq!(
+            transcript(b"dev", b"ca", "Lobby", "app", b"nd", b"na", b"x", b"y"),
+            t
+        );
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"k");
+        let mac = |who: &[u8]| ring::hmac::sign(&key, &[who, &t[..]].concat());
+        let (authority, device) = confirmations(b"k", &t);
+        assert_eq!(&authority[..], mac(b"authority").as_ref());
+        assert_eq!(&device[..], mac(b"device").as_ref());
+    }
+
+    /// §E.10.10: the SPAKE2 messages begin with their side's letter and are 33 bytes.
+    #[test]
+    fn exchange_messages_name_their_side() {
+        let d = DeviceSide::new("482913", DEV, CA);
+        assert_eq!((d.x.len(), d.x[0]), (33, 0x41));
+        let (y, _, _) =
+            authority_run("482913", DEV, CA, "Cam", "app", &d.nd, &[7; 32], &d.x).unwrap();
+        assert_eq!((y.len(), y[0]), (33, 0x42));
     }
 }

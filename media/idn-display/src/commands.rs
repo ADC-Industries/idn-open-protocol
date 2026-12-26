@@ -10,6 +10,7 @@ use crate::receive::{self, Latest, Link};
 use crate::render::Mode;
 use crate::timing::{self, Target};
 use crate::{App, Wake};
+use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_display_proto::fallback;
 use std::io::Write as _;
@@ -25,6 +26,15 @@ use tick::*;
 const TEST_PATTERN: &str = "\u{0}test-pattern";
 /// How often a slideshow's folder with no pictures is listed again.
 const EMPTY_SLIDES_EVERY: Duration = Duration::from_secs(2);
+/// How long a logo or slide being read counts as shown (what was on the screen stays
+/// meanwhile); after it the screen is black, and said to be.
+const STILL_WAIT: Duration = Duration::from_secs(2);
+/// The waits between looks for this machine's Node, when it was away at the start.
+pub(crate) const NODE_AGAIN: Duration = Duration::from_secs(5);
+pub(crate) const NODE_AGAIN_MOST: Duration = Duration::from_secs(30);
+/// The waits before a receiver whose thread ended by itself is started again.
+const RX_AGAIN: Duration = Duration::from_secs(1);
+const RX_AGAIN_MOST: Duration = Duration::from_secs(30);
 
 /// One feed being received.
 struct Rx {
@@ -52,6 +62,11 @@ impl Rx {
         }
     }
 
+    /// Its thread ended though nobody stopped it (a panic in it).
+    fn dead(&self) -> bool {
+        !self.stop.load(Ordering::Relaxed) && self.thread.as_ref().is_some_and(|t| t.is_finished())
+    }
+
     fn input_stats(&self) -> Option<idn_open_protocol::input::InputStats> {
         self.link.input.lock_ok().as_ref().map(|i| i.stats())
     }
@@ -73,13 +88,20 @@ pub struct Child {
     /// When the fallback began (the slideshow counts from it), and the still shown.
     fallback_since: Option<Instant>,
     still: Option<PathBuf>,
-    /// It could be read (else black is shown).
+    /// The renderer holds it (else black is shown).
     still_ok: bool,
+    /// Set on the renderer again though it is the same (the settings changed).
+    still_again: bool,
+    /// Since when a still is being read with none to show meanwhile.
+    still_wait: Option<Instant>,
     slides: Vec<PathBuf>,
     /// When the slideshow's folder was last listed.
     slides_at: Option<Instant>,
-    /// The logo and slides read so far (each file decoded once per settings).
+    /// The logo and slides read so far, and the reading of others.
     stills: crate::still::Kept,
+    /// When a receiver that ended by itself is started again, and the waits between.
+    rx_again: Option<Instant>,
+    rx_waits: Backoff,
     identify_until: Option<Instant>,
     /// A thumbnail on its way back from the GPU, answered at a tick once it is.
     thumb: Option<crate::render::ThumbRead>,
@@ -110,9 +132,13 @@ impl Default for Child {
             fallback_since: None,
             still: None,
             still_ok: false,
+            still_again: false,
+            still_wait: None,
             slides: Vec::new(),
             slides_at: None,
             stills: crate::still::Kept::default(),
+            rx_again: None,
+            rx_waits: Backoff::new(RX_AGAIN, RX_AGAIN_MOST),
             identify_until: None,
             thumb: None,
             test: false,
@@ -127,6 +153,12 @@ impl Default for Child {
 }
 
 impl Child {
+    /// A still is being read, for less than [`STILL_WAIT`]: what was shown stays.
+    fn still_coming(&self, now: Instant) -> bool {
+        self.still_wait
+            .is_some_and(|t| now.duration_since(t) < STILL_WAIT)
+    }
+
     /// The receiver the status follows: a new feed connecting, else the one shown (also
     /// while the same feed is received again for a new sound card or wall group, which
     /// is no loss).
@@ -186,6 +218,33 @@ pub fn read_stdin(proxy: crate::Waker) {
         }
         std::process::exit(0);
     });
+}
+
+/// Looks for this machine's Node until it answers (it was away, restarted or updated, when
+/// this process started: without it a protected feed was tried for ever), then hands it to
+/// the event loop. Not with `IDN_NODE=off`.
+pub fn find_node(proxy: crate::Waker) {
+    if idn_common::switches::value("IDN_NODE").is_some_and(|v| idn_common::switches::says_off(&v)) {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("idn-display-node".into())
+        .spawn(move || {
+            let mut waits = Backoff::new(NODE_AGAIN, NODE_AGAIN_MOST);
+            loop {
+                std::thread::sleep(waits.next());
+                if let Ok(n) = idn_open_protocol::node::Node::connect("idn-display") {
+                    eprintln!(
+                        "idn-display: this computer's IDN Node answers: the site's keys from now on"
+                    );
+                    let _ = proxy.send_event(Wake::Node(Box::new(n)));
+                    return;
+                }
+            }
+        });
+    if let Err(e) = started {
+        eprintln!("idn-display: the IDN Node isn't looked for ({e})");
+    }
 }
 
 /// Wakes the event loop four times a second (the status, the fallback's timing, the
@@ -321,6 +380,7 @@ impl App {
             discovery_server: base.discovery_server.clone(),
             gpu: self.renderer.as_ref().map(|r| r.hand_in()),
             gpu_software: self.renderer.as_ref().is_some_and(|r| r.software),
+            gpu_errors: self.gpu_errors(),
             game: false,
             sync: with.2.as_ref().map(|g| {
                 idn_open_protocol::sync::SyncConfig::new(
@@ -357,6 +417,8 @@ impl App {
             n.stop();
         }
         ch.track.restart(Instant::now());
+        ch.rx_again = None;
+        ch.rx_waits.reset();
         if source.is_empty() {
             if let Some(s) = ch.shown.take() {
                 s.stop();
@@ -394,12 +456,18 @@ impl App {
             .is_some_and(|ch| ch.settings.mode != s.mode);
         let feed = match &mut self.cmd {
             Some(ch) => {
+                if ch.settings.fallback.slideshow != s.fallback.slideshow {
+                    ch.slides.clear();
+                }
                 ch.settings = s.clone();
-                ch.still = None;
-                ch.still_ok = false;
-                ch.slides.clear();
+                // (Pictures still named stay: their share may be away when only the sound's
+                // level is changed.)
+                ch.still_again = true;
                 ch.slides_at = None;
-                ch.stills.clear();
+                ch.stills.renew(
+                    std::path::Path::new(&s.fallback.logo),
+                    std::path::Path::new(&s.fallback.slideshow),
+                );
                 ch.feed.clone()
             }
             None => return,
@@ -477,6 +545,86 @@ impl App {
         }
     }
 
+    /// The site's trust, there once this machine's Node answers (it was away when this
+    /// process started): the feed received again with it, beside the one shown while that
+    /// plays.
+    pub(crate) fn node_there(&mut self, node: idn_open_protocol::node::Node) {
+        if let Some(b) = &mut self.base {
+            b.secure = Some(node.secure_config());
+        }
+        self.late_node = Some(node);
+        let feed = self
+            .cmd
+            .as_ref()
+            .map(|c| c.feed.clone())
+            .unwrap_or_default();
+        // (With no window yet, or no receiver: the next one is started with it.)
+        if feed.is_empty()
+            || !self
+                .cmd
+                .as_ref()
+                .is_some_and(|c| c.shown.is_some() || c.next.is_some())
+        {
+            return;
+        }
+        let rx = self.start_rx(self.feed_with(&feed));
+        let Some(ch) = &mut self.cmd else { return };
+        if let Some(n) = ch.next.take() {
+            n.stop();
+        }
+        if ch
+            .shown
+            .as_ref()
+            .is_some_and(|s| s.link.seen.lock_ok().connected)
+        {
+            ch.next = rx;
+        } else if let Some(old) = std::mem::replace(&mut ch.shown, rx) {
+            old.stop();
+        }
+    }
+
+    /// A receiver whose thread ended by itself (a panic in it: the last picture stood, said
+    /// to be playing) is lost, and started again after a wait that grows.
+    fn receivers_alive(&mut self, now: Instant) {
+        let Some(ch) = &mut self.cmd else { return };
+        let next = ch.next.as_ref().is_some_and(Rx::dead);
+        let Some(rx) = (if next { &ch.next } else { &ch.shown })
+            .as_ref()
+            .filter(|r| r.dead())
+        else {
+            return;
+        };
+        {
+            let mut s = rx.link.seen.lock_ok();
+            s.connected = false;
+            s.reason = "the receiver stopped by itself".into();
+        }
+        let with = rx.with.clone();
+        let at = *ch.rx_again.get_or_insert_with(|| {
+            let wait = ch.rx_waits.next();
+            eprintln!(
+                "idn-display: {}: its receiver stopped by itself; started again in {} s",
+                with.0,
+                wait.as_secs()
+            );
+            now + wait
+        });
+        if now < at {
+            return;
+        }
+        ch.rx_again = None;
+        let rx = self.start_rx(with);
+        let Some(ch) = &mut self.cmd else { return };
+        let old = if next {
+            std::mem::replace(&mut ch.next, rx)
+        } else {
+            std::mem::replace(&mut ch.shown, rx)
+        };
+        if let Some(o) = old {
+            o.stop();
+        }
+    }
+
     /// Once the window is up: the feed asked for before it.
     pub(crate) fn commands_ready(&mut self, info: ScreenInfo) {
         let adapter = self
@@ -503,6 +651,8 @@ impl App {
             .map(|c| c.feed.clone())
             .unwrap_or_default();
         if let Some(ch) = &mut self.cmd {
+            // (A renderer set up again holds no still.)
+            ch.still_again = true;
             ch.feed.clear();
         }
         self.set_feed(feed);
@@ -597,8 +747,9 @@ impl App {
             .renderer
             .as_ref()
             .is_some_and(|r| r.picture_size().is_some());
-        let Some(ch) = &mut self.cmd else { return };
         let now = Instant::now();
+        self.receivers_alive(now);
+        let Some(ch) = &mut self.cmd else { return };
         // The feed's pictures: back (connected, a picture since they went), or gone.
         let (attempts, retry_reason, capped) = feed_seen(ch, now);
         // The reconnect cap: no more attempts (nor the feed before it, still shown while

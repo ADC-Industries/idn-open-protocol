@@ -124,9 +124,5 @@ impl Enrollment {
 /// `<name port="…" tcp="1"/>` (§E.12.2, §E.12.8).
 fn endpoint_element(name: &str, port: u16, tcp: bool) -> Element {
     let e = Element::new(name).with_attr("port", &port.to_string());
-    if tcp {
-        e.with_attr("tcp", "1")
-    } else {
-        e
-    }
+    if tcp { e.with_attr("tcp", "1") } else { e }
 }

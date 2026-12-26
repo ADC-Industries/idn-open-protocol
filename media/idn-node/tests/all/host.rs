@@ -37,6 +37,7 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         release_key: None,
         product_version: None,
         auto_switch: None,
+        auto_site: Some(false),
         // No link or local API for programs: their port is the machine's.
         link: false,
         local_api: None,
@@ -195,6 +196,7 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     ));
     agent.stop();
     let port = node.panel_port();
+    assert_eq!(node.ended(), None, "it runs");
     node.stop().expect("it stops cleanly");
     assert!(Node::connect_to(&endpoint, "host-test").is_err());
     // Stopped is stopped: its panel's port free at once, the channel left open ended.
@@ -247,6 +249,7 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         link: false,
         local_api: None,
         product: Some("example-player".into()),
+        release_key: Some([7; 32]),
         ..Config::hosted(config.place.clone())
     })
     .expect("the hosted preset starts");
@@ -336,7 +339,12 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         at.elapsed()
     );
     linked.stop().expect("the link preset stops");
-    assert!(link.status().is_err(), "the link ended with the Node");
+    let e = link.status().expect_err("the link ended with the Node");
+    assert_eq!(
+        idn_common::code::code_of(&e),
+        Code::NotRunning,
+        "told apart from a link not started yet: {e}"
+    );
 
     // Stopped, it starts again in the same process with its link: nothing of the stopped
     // Node keeps the link's files (a second start ran on without its link).
@@ -388,6 +396,18 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         .unwrap_err();
     assert_eq!(e.code, Code::BadRequest);
     assert!(e.text.contains("streams"), "{e}");
+    // The modules' secrets, and what goes into a backup, without the local API.
+    assert_eq!(again.link_error(), None);
+    assert_eq!(again.local_api_error(), None, "none was asked for");
+    again.set_secret("example", Some("a value")).expect("kept");
+    assert_eq!(again.secret_names(), ["example"]);
+    let backup = again.settings_backup();
+    assert!(backup["files"]["node"].is_string(), "{backup}");
+    assert!(!backup.to_string().contains("a value"), "{backup}");
+    again.set_secret("example", None).expect("deleted");
+    assert!(again.secret_names().is_empty());
+    let (_, place) = again.notices_since(0);
+    assert!(again.notices_since(place).0.is_empty());
     // Nothing of a stopped Node stays in memory: its core and its link client are freed
     // some moments after the stop (parts of it held each other for the life of the
     // process, a leak in a program that stops and starts its Node).

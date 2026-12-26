@@ -230,6 +230,9 @@ pub fn run(actions: &[Action], body: &serde_json::Value) -> io::Result<serde_jso
     for (k, v) in &values {
         cmd.env(format!("IDN_PARAM_{}", k.to_ascii_uppercase()), v);
     }
+    // (What it prints goes back to the site: IDN's secrets aren't handed to it. Not started
+    // as an owned child: one that restarts the Node would end with it.)
+    idn_common::supervisor::scrub_secrets(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -330,7 +333,7 @@ fn reboot_argv() -> Vec<String> {
     #[cfg(windows)]
     {
         vec![
-            crate::service::system_tool("shutdown.exe")
+            idn_common::win::system_tool("shutdown.exe")
                 .to_string_lossy()
                 .into_owned(),
             "/r".into(),
@@ -469,5 +472,27 @@ mod tests {
         );
         let r = run(&a, &json!({"name": "slow"})).unwrap();
         assert_eq!(r["timed_out"], true);
+    }
+
+    /// An action gets its parameters and IDN's other settings, not IDN's secrets.
+    #[test]
+    fn an_action_isnt_given_idns_secrets() {
+        // SAFETY: test-only; these names are read by no other test here.
+        unsafe {
+            std::env::set_var("IDN_TUNNEL_TOKEN", "a-secret");
+            std::env::set_var("IDN_ACTIONS", "kept");
+        }
+        let a = toml::from_str::<ActionsFile>(
+            r#"
+            [[action]]
+            name = "env"
+            run = ["sh", "-c", "printf '%s|%s|%s' \"$IDN_TUNNEL_TOKEN\" \"$IDN_ACTIONS\" \"$IDN_PARAM_WHO\""]
+            params = { who = "[a-z]{1,8}" }
+            "#,
+        )
+        .unwrap()
+        .action;
+        let r = run(&a, &json!({"name": "env", "params": {"who": "batch"}})).unwrap();
+        assert_eq!(r["stdout"], "|kept|batch");
     }
 }

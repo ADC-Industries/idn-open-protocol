@@ -51,6 +51,7 @@ pub use kept::{ITEMS_DIR, RECORDING_DIR};
 use crate::index::Entry;
 use crate::kinds;
 use crate::server::{Caller, LibraryServer, refuse_unknown_fields};
+use idn_common::code::LIBRARY_VIEWER;
 use idn_common::sync::LockOk as _;
 use idn_voice_audio::transcribe::TextMatch;
 use jobs::{Asked, Job, job_json};
@@ -213,9 +214,8 @@ impl Subject {
     }
 }
 
-/// The refusals of a video and a read-only token.
+/// The refusal of a video.
 const VIDEO: &str = "a video: transcripts are made of sound items and recordings";
-const VIEWER: &str = "a read-only token doesn't make or remove transcripts";
 
 /// What a request for one subject's transcript comes to.
 enum Made {
@@ -258,7 +258,7 @@ pub(crate) fn request(
         )
         .and_then(|()| {
             if !changes {
-                return Err(VIEWER.into());
+                return Err(LIBRARY_VIEWER.into());
             }
             lib.transcribe(&who.label(), v)
         }),
@@ -267,7 +267,7 @@ pub(crate) fn request(
         kinds::TRANSCRIPT_REMOVE => refuse_unknown_fields(kind, v, &["id", "track", "language"])
             .and_then(|()| {
                 if !changes {
-                    return Err(VIEWER.into());
+                    return Err(LIBRARY_VIEWER.into());
                 }
                 lib.transcript_remove(v)
             }),
@@ -276,7 +276,7 @@ pub(crate) fn request(
         }
         kinds::TRANSCRIPT_CANCEL => refuse_unknown_fields(kind, v, &["job"]).and_then(|()| {
             if !changes {
-                return Err(VIEWER.into());
+                return Err(LIBRARY_VIEWER.into());
             }
             let job = v["job"].as_u64().ok_or("job: a job's number")?;
             lib.transcript_cancel(job)
@@ -572,6 +572,7 @@ impl LibraryServer {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut is_full = false;
         for one in list {
+            self.go_on()?;
             let subject = json!({"id": one["id"], "track": one["track"]});
             // (The item's own id where it is one, an alias's too; else the id as asked.)
             let mut said = subject_json(one);
@@ -841,6 +842,7 @@ impl LibraryServer {
                     .collect()
             };
             for (id, f) in &folders {
+                self.go_on()?;
                 self.learn_recording_at(id, f);
             }
         }
@@ -886,6 +888,7 @@ impl LibraryServer {
             if t.2.part == Part::Item {
                 continue;
             }
+            self.go_on()?;
             let k = keys
                 .entry(t.2.id.clone())
                 .or_insert_with(|| self.sound_keys(&t.2.id, mixdowns.as_ref()).ok());
@@ -900,6 +903,7 @@ impl LibraryServer {
                 if language.as_ref().is_some_and(|l| *l != lang) {
                     continue;
                 }
+                self.go_on()?;
                 let Some(t) = kept::read(&self.dir, &place, &s, &lang) else {
                     continue;
                 };
@@ -1076,13 +1080,15 @@ impl LibraryServer {
     }
 
     /// Transcript `t` of subject `s` kept (its sound as `of` said when it was asked
-    /// for): refused when the subject is gone, or its sound changed meanwhile.
+    /// for): refused when the subject is gone, its sound changed meanwhile, or the library's
+    /// disk is away.
     pub(crate) fn keep_transcript(
         &self,
         s: &Subject,
         of: Option<&Of>,
         t: &Transcript,
     ) -> Result<(), String> {
+        self.may_change()?;
         // (A recording's sound now: its mixdown or tracks may have changed meanwhile.)
         if let Some(Of::Sound(was)) = of
             && let Ok(k) = self.sound_keys(&s.id, None)

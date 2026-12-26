@@ -15,6 +15,12 @@ use std::time::{Duration, Instant};
 /// jumps.
 pub(crate) const FILL_MOST_S: i64 = 3;
 
+/// Frames of sound the AAC encoder may refuse one after another (about a second) before
+/// that is an error: it takes nothing any more.
+const REFUSED_MOST: u32 = 50;
+/// A refused frame is logged at most this often.
+const REFUSED_LOG_EVERY: Duration = Duration::from_secs(10);
+
 /// An AAC encoder (FFmpeg's own, LGPL): planar float in, 1024-sample frames.
 pub struct AacEncoder {
     ctx: *mut ff::AVCodecContext,
@@ -25,6 +31,9 @@ pub struct AacEncoder {
     /// The pts (in samples) of the next frame.
     next_pts: i64,
     synced: bool,
+    /// Frames refused one after another ([`REFUSED_MOST`]).
+    refused: u32,
+    said: idn_open_protocol::log::Throttle,
     pub rate: u32,
 }
 
@@ -81,6 +90,8 @@ impl AacEncoder {
             fifo: [Vec::new(), Vec::new()],
             next_pts: 0,
             synced: false,
+            refused: 0,
+            said: idn_open_protocol::log::Throttle::new(REFUSED_LOG_EVERY),
             rate,
         };
         // SAFETY: `ctx`, `frame` and `pkt` were allocated above (null-checked) and are ours; the
@@ -178,14 +189,30 @@ impl AacEncoder {
         };
         // SAFETY: our open encoder; a null frame asks it to finish.
         let r = unsafe { ff::avcodec_send_frame(self.ctx, ptr::null()) };
-        if r < 0 && r != ff::AVERROR_EOF {
-            check(r, "AAC")?;
+        let sent = if r == ff::AVERROR_EOF {
+            Ok(r)
+        } else {
+            check(r, "AAC")
+        };
+        // (What was made is given in any case: an error here left it all out.)
+        match sent.and_then(|_| self.receive(&mut out)) {
+            Err(e) if out.is_empty() => Err(e),
+            Err(e) => {
+                self.said
+                    .log(&format!("sound: the AAC encoder's last frame: {e}"), "such");
+                Ok(out)
+            }
+            Ok(()) => Ok(out),
         }
+    }
+
+    /// The packets the encoder has ready, added to `out`.
+    fn receive(&mut self, out: &mut Vec<(Vec<u8>, i64)>) -> io::Result<()> {
         loop {
             // SAFETY: our open encoder and our packet.
             let r = unsafe { ff::avcodec_receive_packet(self.ctx, self.pkt.0) };
             if r == EAGAIN || r == ff::AVERROR_EOF {
-                break;
+                return Ok(());
             }
             check(r, "AAC")?;
             // SAFETY: the packet just received, copied out before it is unreferenced.
@@ -198,11 +225,12 @@ impl AacEncoder {
                 }
             }
         }
-        Ok(out)
     }
 
     /// Takes planar samples (one channel is doubled; more than two: the first two) and
-    /// returns AAC packets: (data, pts in samples).
+    /// returns AAC packets: (data, pts in samples). A sample that is no number is silence.
+    /// A frame the encoder refuses is left out; an error only once it refuses
+    /// [`REFUSED_MOST`] one after another.
     pub fn push<C: AsRef<[f32]>>(&mut self, channels: &[C]) -> io::Result<Vec<(Vec<u8>, i64)>> {
         let (l, r) = match channels {
             [] => return Ok(Vec::new()),
@@ -213,6 +241,7 @@ impl AacEncoder {
         // copy below reads `n` samples from each, and a shorter right channel read past
         // its end.
         let (l, r) = (l.as_ref(), r.as_ref());
+        let held = self.fifo[0].len();
         self.fifo[0].extend_from_slice(l);
         self.fifo[1].extend(
             r.iter()
@@ -220,9 +249,14 @@ impl AacEncoder {
                 .chain(std::iter::repeat(0.0))
                 .take(l.len()),
         );
+        // (The encoder refuses a whole frame for one such sample, and those that overlap it.)
+        for f in &mut self.fifo {
+            idn_common::pcm::clean(&mut f[held..]);
+        }
         // SAFETY: our open context.
         let n = (unsafe { (*self.ctx).frame_size } as usize).max(1);
         let mut out = Vec::new();
+        let mut broken = None;
         while self.fifo[0].len() >= n {
             // SAFETY: our frame, made writable, holds `frame_size` (n) samples in each of its two
             // planes; both fifos hold at least n.
@@ -238,30 +272,24 @@ impl AacEncoder {
                 f.drain(..n);
             }
             self.next_pts += n as i64;
-            check(
-                // SAFETY: our open encoder and our frame.
-                unsafe { ff::avcodec_send_frame(self.ctx, self.frame) },
-                "AAC",
-            )?;
-            loop {
-                // SAFETY: our open encoder and our packet.
-                let r = unsafe { ff::avcodec_receive_packet(self.ctx, self.pkt.0) };
-                if r == EAGAIN || r == ff::AVERROR_EOF {
-                    break;
-                }
-                check(r, "AAC")?;
-                // SAFETY: the packet just received, copied out before it is unreferenced.
-                unsafe {
-                    let data = crate::ffi::packet_bytes(self.pkt.0);
-                    let pts = (*self.pkt.0).pts;
-                    ff::av_packet_unref(self.pkt.0);
-                    if !data.is_empty() {
-                        out.push((data, pts));
-                    }
+            // SAFETY: our open encoder and our frame.
+            let r = unsafe { ff::avcodec_send_frame(self.ctx, self.frame) };
+            // (A refused frame costs itself only: the packets made before it in this call
+            // went with it, and a file's conversion ended there.)
+            match check(r, "AAC").and_then(|_| self.receive(&mut out)) {
+                Ok(()) => (self.refused, broken) = (0, None),
+                Err(e) => {
+                    self.refused = self.refused.saturating_add(1);
+                    self.said
+                        .log(&format!("sound: a frame left out: {e}"), "left out");
+                    broken = (self.refused >= REFUSED_MOST).then_some(e);
                 }
             }
         }
-        Ok(out)
+        match broken {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(out),
+        }
     }
 }
 
@@ -505,14 +533,12 @@ impl Muxer {
 /// A URL with any stream key, passphrase or login hidden, for logs and status: the one
 /// redaction for outputs (the gateway's targets) and inputs (an ingest's address).
 pub fn redact(url: &str) -> String {
-    // (An RTMP path of one part is the application's name, not a key.)
     url_masked(
         url,
         &UrlMask {
             mark: "•••",
             keep_user: false,
             query_keys: None,
-            key_parts: 2,
         },
     )
 }
@@ -536,6 +562,8 @@ mod tests {
             "srt://ingest.example:9000?•••"
         );
         assert_eq!(redact("/tmp/service.mp4"), "/tmp/service.mp4");
+        // A path of one part: it may be the key.
+        assert_eq!(redact("rtmp://h/KEY"), "rtmp://h/•••");
         // A scheme in capitals, and a slash after the key.
         assert_eq!(redact("RTMP://h/app/key/"), "RTMP://h/app/•••/");
         assert_eq!(
@@ -569,6 +597,62 @@ mod aac_tests {
         let _ = e.push(&[vec![0.1f32; 4096], vec![0.1f32; 10]]).unwrap();
         let _ = e.push(&[vec![0.1f32; 100], vec![0.1f32; 5000]]).unwrap();
         assert_eq!(e.fifo[0].len(), e.fifo[1].len());
+    }
+
+    /// Ten frames of a quiet tone and its packets with the encoder's last ones, `spoil`
+    /// done to the first 2,000 samples before they go in.
+    fn encoded(e: &mut AacEncoder, spoil: impl Fn(&mut [f32])) -> Vec<(Vec<u8>, i64)> {
+        let mut x: Vec<f32> = (0..10 * 1024)
+            .map(|i| 0.3 * (i as f32 * 0.06).sin())
+            .collect();
+        spoil(&mut x[..2000]);
+        let mut out = e.push(&[&x[..2500], &x[..2500]]).unwrap();
+        out.extend(e.push(&[&x[2500..], &x[2500..]]).unwrap());
+        out.extend(e.finish().unwrap());
+        out
+    }
+
+    /// A sample that is no number, or infinite, is encoded as silence: every packet comes,
+    /// the same as with a 0 in its place.
+    #[test]
+    fn a_sample_that_is_no_number_costs_no_frame() {
+        for bad in [f32::NAN, f32::INFINITY] {
+            let open = || AacEncoder::open(48_000, 128, false);
+            let (Ok(mut a), Ok(mut b)) = (open(), open()) else {
+                idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
+                return;
+            };
+            let clean = encoded(&mut a, |x| x[1500] = 0.0);
+            let got = encoded(&mut b, |x| x[1500] = bad);
+            assert!(clean.len() >= 10, "{}", clean.len());
+            assert_eq!(b.refused, 0);
+            let times = |p: &[(Vec<u8>, i64)]| p.iter().map(|p| p.1).collect::<Vec<_>>();
+            assert_eq!(times(&got), times(&clean));
+            assert!(got == clean, "{bad}: another sound");
+        }
+    }
+
+    /// A frame the encoder refuses is left out alone: the frames before and after it in the
+    /// same call are given.
+    #[test]
+    fn a_refused_frame_costs_itself_only() {
+        let Ok(mut e) = AacEncoder::open(48_000, 128, false) else {
+            idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
+            return;
+        };
+        // (Put past the cleaning, among what waits for a full frame.)
+        let x = vec![0.1f32; 1000];
+        let mut got = e.push(&[&x, &x]).unwrap();
+        e.fifo[0].resize(8 * 1024, 0.1);
+        e.fifo[1].resize(8 * 1024, 0.1);
+        e.fifo[0][3 * 1024 + 7] = f32::NAN;
+        got.extend(e.push(&[&x, &x]).unwrap());
+        got.extend(e.finish().unwrap());
+        let times: Vec<i64> = got.iter().map(|p| p.1).collect();
+        println!("{times:?}");
+        // (Which frames are refused is FFmpeg's to say: those that overlap the sample.)
+        assert!(times.windows(2).all(|w| w[0] < w[1]), "{times:?}");
+        assert!(times.len() >= 6, "{times:?}");
     }
 
     /// Sound that begins 0.9 s after the track's start is preceded by silence from there;

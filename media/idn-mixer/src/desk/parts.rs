@@ -82,6 +82,10 @@ pub(super) struct Exchange {
     pub(super) pre_ins_spare: Vec<bool>,
     /// The chains' blocks to the plugins: their buffers kept between blocks.
     pub(super) outgoing: Vec<ChainAudio>,
+    /// How many of them the last block sent (none when it wasn't sent).
+    pub(super) sent_n: usize,
+    /// When the next block is due ([`Desk::next_due`]).
+    pub(super) next_due: Option<std::time::Instant>,
     /// Whether the last block was sent, and the chains it held.
     pub(super) sent: bool,
     pub(super) expect: Vec<u32>,
@@ -158,6 +162,9 @@ pub(super) struct Patching {
     /// The desk inputs something is routed to (§M.11): a channel whose input has nothing
     /// is parked (not processed).
     pub(super) routed: Vec<bool>,
+    /// The desk inputs a recording is played in place of (a soundcheck): in use as a routed
+    /// one is, with nothing routed to them too.
+    pub(super) played: Vec<bool>,
     /// The desk inputs sound arrives on now (a backup input's failover, §M.11).
     pub(super) live: Vec<bool>,
     /// Counts settings changes (the parsed output patch is for one of them).

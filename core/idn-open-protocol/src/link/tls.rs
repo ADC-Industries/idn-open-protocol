@@ -29,7 +29,7 @@ pub(super) fn server_config(local: &Arc<Local>) -> io::Result<quinn::ServerConfi
     let crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
     let mut c = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    c.transport_config(transport(false));
+    c.transport_config(transport());
     c.migration(true);
     Ok(c)
 }
@@ -56,12 +56,12 @@ pub(super) fn client_config(local: &Arc<Local>) -> io::Result<quinn::ClientConfi
     let crypto =
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let mut c = quinn::ClientConfig::new(Arc::new(crypto));
-    c.transport_config(transport(false));
+    c.transport_config(transport());
     Ok(c)
 }
 
-/// A link's QUIC transport; `site`: a site link over the internet (X.12), BBR.
-pub(super) fn transport(site: bool) -> Arc<quinn::TransportConfig> {
+/// A link's QUIC transport.
+pub(super) fn transport() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.stream_receive_window((16u32 << 20).into());
     t.receive_window((32u32 << 20).into());
@@ -73,12 +73,10 @@ pub(super) fn transport(site: bool) -> Arc<quinn::TransportConfig> {
     t.max_concurrent_uni_streams(32u32.into());
     t.keep_alive_interval(Some(KEEP_ALIVE));
     t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().unwrap()));
-    // Congestion control: BBR on site links, where random loss over a real round trip
-    // made CUBIC take it for congestion (X.12.9: 2% loss at 40 ms, 5 pictures a second
-    // against BBR's 30); quinn's default (CUBIC) on the LAN. IDN_LINK_CC=cubic|bbr|newreno
-    // overrides.
+    // Congestion control: quinn's default (CUBIC). IDN_LINK_CC=cubic|bbr|newreno overrides:
+    // BBR where random loss over a real round trip would be taken for congestion.
     let cc = idn_common::switches::value("IDN_LINK_CC");
-    match cc.as_deref().unwrap_or(if site { "bbr" } else { "cubic" }) {
+    match cc.as_deref().unwrap_or("cubic") {
         "bbr" => {
             t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         }

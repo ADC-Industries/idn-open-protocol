@@ -6,7 +6,8 @@
 
 mod card;
 
-use idn_common::hex::hex;
+use idn_common::hex::{hex, unhex};
+use idn_open_protocol::cli::Args;
 use idn_open_protocol::release;
 use std::path::PathBuf;
 
@@ -52,17 +53,78 @@ fn fail(m: &str) -> ! {
     std::process::exit(1)
 }
 
+/// What a command was given.
+#[derive(Default)]
+struct Given {
+    key: Option<String>,
+    /// `--card`: the YubiKey with this ident, or (none said) the only one plugged in.
+    card: Option<Option<String>>,
+    product: Option<String>,
+    version: Option<String>,
+    notes: String,
+    packages: Vec<(String, PathBuf)>,
+    no_passphrase: bool,
+    /// What isn't an option.
+    file: Option<String>,
+}
+
+/// In what a command takes: a file, given without an option's name.
+const FILE: &str = "FILE";
+
+/// The rest of the arguments: the options in `takes`, and a file where [`FILE`] is there.
+/// Anything else is refused, naming it. (A mistyped `--card` was passed over: the only
+/// YubiKey plugged in was taken, not the one meant.)
+fn given(a: &mut Args, takes: &[&str]) -> Given {
+    let mut g = Given::default();
+    let mut held = None;
+    while let Some(x) = held.take().or_else(|| a.next()) {
+        if x.starts_with('-') && !takes.contains(&x.as_str()) {
+            a.fail(&format!("no such option here: {x}"));
+        }
+        match x.as_str() {
+            "--key" => g.key = Some(a.value("--key")),
+            "--card" => {
+                // (Its IDENT may be left out: what follows is then the next option, or the
+                // release file.)
+                let next = a.next();
+                let ident = (next.as_deref())
+                    .is_some_and(|n| !n.starts_with('-') && !n.ends_with(".idnrelease"));
+                if ident {
+                    g.card = Some(next);
+                } else {
+                    g.card = Some(None);
+                    held = next;
+                }
+            }
+            "--product" => g.product = Some(a.value("--product")),
+            "--version" => g.version = Some(a.value("--version")),
+            "--notes" => g.notes = a.value("--notes"),
+            "--package" => {
+                let p: String = a.value("--package");
+                match p.split_once('=') {
+                    Some((platform, file)) => {
+                        g.packages.push((platform.to_owned(), PathBuf::from(file)));
+                    }
+                    None => a.fail("--package PLATFORM=FILE"),
+                }
+            }
+            "--no-passphrase" => g.no_passphrase = true,
+            _ if takes.contains(&FILE) && g.file.is_none() => g.file = Some(x),
+            _ => a.fail(&format!("one too many: {x}")),
+        }
+    }
+    g
+}
+
 fn main() {
-    let a: Vec<String> = std::env::args().skip(1).collect();
-    match a.first().map(String::as_str) {
+    let mut a = Args::new(USAGE);
+    match a.next().as_deref() {
         // A key in a file, sealed with a passphrase (until the YubiKeys come; --no-passphrase:
         // tests only).
-        Some("keygen") if (2..=3).contains(&a.len()) => {
-            let plain = a.iter().any(|x| x == "--no-passphrase");
-            let path = a[1..]
-                .iter()
-                .find(|x| !x.starts_with("--"))
-                .unwrap_or_else(|| fail(USAGE));
+        Some("keygen") => {
+            let g = given(&mut a, &["--no-passphrase", FILE]);
+            let plain = g.no_passphrase;
+            let path = g.file.unwrap_or_else(|| a.fail("keygen: KEYFILE"));
             let pass = (!plain).then(|| {
                 let p = pin(
                     "A passphrase for the key file (12 characters or more): ",
@@ -76,7 +138,7 @@ fn main() {
                 }
                 p
             });
-            match release::keygen(&PathBuf::from(path), pass.as_deref()) {
+            match release::keygen(&PathBuf::from(&path), pass.as_deref()) {
                 Ok(k) => {
                     println!("{}", hex(&k));
                     eprintln!(
@@ -92,35 +154,33 @@ fn main() {
             }
         }
         // The public key a carrier registers (`idn-node update carrier … --key HEX`).
-        Some("pubkey") => match a.get(1).map(String::as_str) {
-            Some("--key") if a.len() == 3 => match release::key_file_info(&PathBuf::from(&a[2])) {
-                Ok((sealed, k)) => {
-                    println!("{}", hex(&k));
-                    eprintln!(
-                        "idn-release: {}",
-                        if sealed {
-                            "a passphrase protects the key file"
-                        } else {
-                            "the key file has no passphrase"
-                        }
-                    );
-                }
-                Err(e) => fail(&e.to_string()),
-            },
-            Some("--card") if a.len() <= 3 => {
-                match card::public(a.get(2).map(String::as_str)) {
+        Some("pubkey") => {
+            let g = given(&mut a, &["--key", "--card"]);
+            match (g.key, g.card) {
+                (Some(key), None) => match release::key_file_info(&PathBuf::from(key)) {
+                    Ok((sealed, k)) => {
+                        println!("{}", hex(&k));
+                        eprintln!(
+                            "idn-release: {}",
+                            if sealed {
+                                "a passphrase protects the key file"
+                            } else {
+                                "the key file has no passphrase"
+                            }
+                        );
+                    }
+                    Err(e) => fail(&e.to_string()),
+                },
+                (None, Some(ident)) => match card::public(ident.as_deref()) {
                     Ok(k) => println!("{}", hex(&k)),
                     Err(e) => fail(&e.to_string()),
-                }
+                },
+                _ => a.fail("pubkey: --card (a YubiKey) or --key KEYFILE"),
             }
-            _ => fail(USAGE),
-        },
+        }
         Some("card-status") => {
-            let ident = a
-                .iter()
-                .position(|x| x == "--card")
-                .and_then(|i| a.get(i + 1))
-                .map(String::as_str);
+            let ident = given(&mut a, &["--card"]).card.flatten();
+            let ident = ident.as_deref();
             match card::list() {
                 Ok(l) if l.is_empty() => fail("no YubiKey (OpenPGP card) plugged in"),
                 Ok(l) if ident.is_none() => {
@@ -139,11 +199,10 @@ fn main() {
             }
         }
         Some("card-pins") => {
-            let ident = a
-                .iter()
-                .position(|x| x == "--card")
-                .and_then(|i| a.get(i + 1))
-                .map(String::as_str);
+            let ident = given(&mut a, &["--card"]).card.flatten();
+            // (The one meant from here on, whatever is plugged in meanwhile.)
+            let ident = card::ident(ident.as_deref()).unwrap_or_else(|e| fail(&e.to_string()));
+            eprintln!("idn-release: the YubiKey {ident}");
             for (admin, what, min, factory) in [
                 (false, "PIN", 6, "123456"),
                 (true, "admin PIN", 8, "12345678"),
@@ -160,18 +219,17 @@ fn main() {
                 if new.chars().count() < min {
                     fail(&format!("the {what}: {min} characters or more"));
                 }
-                card::change_pin(ident, admin, old, new).unwrap_or_else(|e| fail(&e.to_string()));
+                card::change_pin(Some(&ident), admin, old, new)
+                    .unwrap_or_else(|e| fail(&e.to_string()));
                 eprintln!("idn-release: the {what} is changed");
             }
         }
         Some("card-keygen") => {
-            let ident = a
-                .iter()
-                .position(|x| x == "--card")
-                .and_then(|i| a.get(i + 1))
-                .map(String::as_str);
+            let ident = given(&mut a, &["--card"]).card.flatten();
+            // (The one meant from here on, whatever is plugged in meanwhile.)
+            let ident = card::ident(ident.as_deref()).unwrap_or_else(|e| fail(&e.to_string()));
             eprintln!(
-                "idn-release: this makes a NEW signing key on the YubiKey; one there now is gone for good.\n\
+                "idn-release: this makes a NEW signing key on the YubiKey {ident}; one there now is gone for good.\n\
                  Releases signed with it would no longer install anywhere it isn't trusted. Type yes to go on:"
             );
             let mut yes = String::new();
@@ -183,7 +241,7 @@ fn main() {
                 "The YubiKey's admin PIN (OpenPGP; factory 12345678): ",
                 "IDN_CARD_ADMIN_PIN",
             );
-            match card::keygen(ident, admin) {
+            match card::keygen(Some(&ident), admin) {
                 Ok(k) => {
                     println!("{}", hex(&k));
                     eprintln!(
@@ -195,60 +253,28 @@ fn main() {
             }
         }
         Some("make") => {
-            let (mut key, mut version, mut notes, mut packages, mut out) =
-                (None, None, String::new(), Vec::new(), None);
+            let g = given(
+                &mut a,
+                &[
+                    "--key",
+                    "--card",
+                    "--product",
+                    "--version",
+                    "--notes",
+                    "--package",
+                    FILE,
+                ],
+            );
+            let (notes, packages) = (g.notes, g.packages);
+            let (Some(version), Some(out)) = (g.version, g.file.map(PathBuf::from)) else {
+                a.fail("make: --version VERSION and OUT.idnrelease")
+            };
             // The carrying application's name: no default (IDN makes no releases of its
             // own).
-            let mut product = None::<String>;
-            // --card [IDENT]: the YubiKey (the only one plugged in, or that one).
-            let mut on_card: Option<Option<String>> = None;
-            let mut i = 1;
-            while i < a.len() {
-                let v = || a.get(i + 1).cloned().unwrap_or_else(|| fail(USAGE));
-                match a[i].as_str() {
-                    "--key" => key = Some(PathBuf::from(v())),
-                    "--card" => {
-                        match a
-                            .get(i + 1)
-                            .filter(|x| !x.starts_with('-') && !x.ends_with(".idnrelease"))
-                        {
-                            Some(id) => {
-                                on_card = Some(Some(id.clone()));
-                                i += 2;
-                            }
-                            None => {
-                                on_card = Some(None);
-                                i += 1;
-                            }
-                        }
-                        continue;
-                    }
-                    "--version" => version = Some(v()),
-                    "--notes" => notes = v(),
-                    "--product" => product = Some(v()),
-                    "--package" => {
-                        let p = v();
-                        let (pl, f) = p
-                            .split_once('=')
-                            .unwrap_or_else(|| fail("--package PLATFORM=FILE"));
-                        packages.push((pl.to_owned(), PathBuf::from(f)));
-                    }
-                    o if !o.starts_with('-') && out.is_none() => {
-                        out = Some(PathBuf::from(o));
-                        i += 1;
-                        continue;
-                    }
-                    _ => fail(USAGE),
-                }
-                i += 2;
-            }
-            let (Some(version), Some(out)) = (version, out) else {
-                fail(USAGE)
-            };
-            let Some(product) = product else {
+            let Some(product) = g.product else {
                 fail("--product NAME: the carrying application's releases (a-z, 0-9 and -)")
             };
-            let made = match (key, on_card) {
+            let made = match (g.key.map(PathBuf::from), g.card) {
                 (Some(key), None) => {
                     let (sealed, _) =
                         release::key_file_info(&key).unwrap_or_else(|e| fail(&e.to_string()));
@@ -300,27 +326,24 @@ fn main() {
                 Err(e) => fail(&e.to_string()),
             }
         }
-        Some("show") if a.len() >= 2 => {
-            let keys = match a.iter().position(|x| x == "--key") {
-                Some(k) => {
-                    let h = a.get(k + 1).unwrap_or_else(|| fail(USAGE));
-                    let b: Vec<u8> = (0..h.len())
-                        .step_by(2)
-                        .filter_map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok())
-                        .collect();
-                    vec![
-                        b.try_into()
-                            .unwrap_or_else(|_| fail("--key: 64 hex digits")),
-                    ]
-                }
-                None => fail("show: --key HEX (the release's carrier key)"),
-            };
-            match release::Release::open(&PathBuf::from(&a[1]), &keys) {
+        Some("show") => {
+            let g = given(&mut a, &["--key", FILE]);
+            let file = g.file.unwrap_or_else(|| a.fail("show: FILE.idnrelease"));
+            let key =
+                (g.key).unwrap_or_else(|| fail("show: --key HEX (the release's carrier key)"));
+            let key = unhex(&key)
+                .and_then(|b| b.try_into().ok())
+                .unwrap_or_else(|| fail("--key: 64 hex digits"));
+            match release::Release::open(&PathBuf::from(&file), &[key]) {
                 Ok(r) => {
                     let m = &r.manifest;
                     println!(
                         "{} {} {} (signed by {}…), {}",
-                        m.product, m.version, m.track, &m.key[..16], m.notes
+                        m.product,
+                        m.version,
+                        m.track,
+                        &m.key[..16],
+                        m.notes
                     );
                     for p in &m.packages {
                         println!(
@@ -332,9 +355,8 @@ fn main() {
                 Err(e) => fail(&e.to_string()),
             }
         }
-        _ => {
-            eprintln!("{USAGE}");
-            std::process::exit(2)
-        }
+        Some("--help" | "-h") => a.help(),
+        Some(other) => a.fail(&format!("no such command: {other}")),
+        None => a.fail("a command is needed"),
     }
 }

@@ -35,9 +35,10 @@ impl Input {
                 .unwrap_or(true),
         );
         let queue = Arc::new(Queue {
-            q: Mutex::new(VecDeque::new()),
+            q: Mutex::default(),
             ready: Condvar::new(),
             cap: cfg.queue.max(1),
+            sound_cap: cfg.sound_queue,
             keep: cfg.keep_media,
             stats: Default::default(),
             hx_broken: AtomicBool::new(false),
@@ -294,6 +295,10 @@ fn run_local(
     stop: Arc<AtomicBool>,
     cmds: Receiver<Command>,
 ) {
+    // (For sound alone: real-time, as over the network, which this thread may go over to.)
+    if !cfg.receive_video {
+        idn_common::rt::audio_this_thread_quick();
+    }
     let mut tally = (false, false);
     let mut output = Some(output);
     loop {
@@ -341,9 +346,6 @@ fn run_local(
                         // It was connected: the next time counts as a reconnect.
                         w.finding.ever_connected = true;
                         w.tally = tally;
-                        if !cfg.receive_video {
-                            idn_common::rt::audio_this_thread_quick();
-                        }
                         return w.run(cmds);
                     }
                     // No local ports now: said, and tried again.

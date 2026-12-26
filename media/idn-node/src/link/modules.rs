@@ -302,7 +302,8 @@ pub fn load(state: &Path) -> Loaded {
 }
 
 /// Keeps the Site Manager's pushed files (`{"modules": {"name": "toml"}}`) as
-/// `pushed/<name>.toml`, removing those no longer pushed. `true` if anything changed.
+/// `pushed/<name>.toml`, then removes those no longer pushed (removed first, a write that
+/// failed left neither). `true` if anything changed.
 pub fn write_pushed(state: &Path, pushed: &serde_json::Value) -> io::Result<bool> {
     let dir = state.join(PUSHED);
     std::fs::create_dir_all(&dir)?;
@@ -323,20 +324,20 @@ pub fn write_pushed(state: &Path, pushed: &serde_json::Value) -> io::Result<bool
         })
         .unwrap_or_default();
     let mut changed = false;
+    for (f, text) in &want {
+        let p = dir.join(f);
+        if std::fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
+            // (Private: it may hold a password.)
+            idn_common::fsutil::write_private(&p, text.as_bytes())?;
+            changed = true;
+        }
+    }
     for p in toml_files(&dir) {
         let f = p
             .file_name()
             .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
         if !want.contains_key(&f) {
             std::fs::remove_file(&p)?;
-            changed = true;
-        }
-    }
-    for (f, text) in want {
-        let p = dir.join(&f);
-        if std::fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
-            // (Private: it may hold a password.)
-            idn_common::fsutil::write_private(&p, text.as_bytes())?;
             changed = true;
         }
     }
@@ -389,6 +390,21 @@ struct Running {
 /// `true` takes screen sessions without asking the person at the machine.
 pub const REMOTE_UNATTENDED: &str = "remote_unattended";
 
+/// The wait before pushed settings that couldn't be kept are written again, twice as long
+/// each time...
+const PUSHED_AGAIN: Duration = Duration::from_secs(1);
+/// ...up to this.
+const PUSHED_AGAIN_MOST: Duration = Duration::from_secs(60);
+
+/// The site's pushed settings as they are kept here ([`write_pushed`]).
+#[derive(Default)]
+struct PushedKept {
+    /// Why the latest couldn't be kept, while they aren't.
+    failed: Option<String>,
+    /// A thread tries them again.
+    trying: bool,
+}
+
 /// The modules running now, restarted when the settings change.
 pub struct Supervisor {
     node: LinkClient,
@@ -398,13 +414,17 @@ pub struct Supervisor {
     /// site change, the local API) each started a set, and one set was never stopped.
     reloading: Mutex<()>,
     warnings: Mutex<Vec<String>>,
+    /// Held through each write of the pushed settings.
+    pushed: Mutex<PushedKept>,
     /// Remote support, kept across reloads so a settings change doesn't drop a session.
     remote: Arc<crate::link::remote::Remote>,
     station: Arc<crate::link::remote::LogStation>,
     /// The settings at the start: what only a restart takes up is compared with them.
-    started: Settings,
+    started: Mutex<Settings>,
     /// What was last reported as needing a restart (`node/restart_needed`).
     restart_said: Mutex<Option<Vec<&'static str>>>,
+    /// The site the link last was in, if any: what [`Modules::site_changed`] compares with.
+    linked_site: Mutex<Option<String>>,
     /// The Node runs as the system's service (an update's helper stops and starts it so):
     /// [`Supervisor::set_service`].
     service: AtomicBool,
@@ -487,10 +507,12 @@ impl Supervisor {
             running: Mutex::new(None),
             reloading: Mutex::new(()),
             warnings: Mutex::new(Vec::new()),
+            pushed: Mutex::default(),
             remote,
             station,
-            started,
+            started: Mutex::new(started),
             restart_said: Mutex::new(None),
+            linked_site: Mutex::new(None),
             service: AtomicBool::new(service),
             storage: NodeStorage::at(&state),
             state,
@@ -499,6 +521,10 @@ impl Supervisor {
             ended: Arc::new(AtomicBool::new(false)),
         });
         s.reload();
+        // (A plan another site left here goes: it couldn't be read as the site changed.)
+        if let Some(site) = s.node.status().site {
+            s.cloud.site_changed(Some(&site));
+        }
         // This machine's part of the site's backup to the cloud, as last sent.
         s.cloud.begin(service);
         crate::link::copies::watch(s.node.clone(), s.cloud.clone(), s.ended.clone());
@@ -514,12 +540,8 @@ impl Supervisor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
             );
-            match write_pushed(&me.state, cfg) {
-                Ok(true) => me.reload(),
-                Ok(false) => {}
-                Err(e) => {
-                    idn_open_protocol::log::log(&format!("modules: the pushed settings: {e}"))
-                }
+            if me.keep_pushed(cfg) {
+                me.reload();
             }
         });
         // Another active site (or none): the last site's pushed files and its choice of
@@ -534,8 +556,15 @@ impl Supervisor {
     /// Another site is the active one, or none: the last one's pushed files, plan and choices
     /// go, and everything said only when it changes is said again (the outbox was emptied:
     /// the new Site Manager was told none of it).
-    fn site_changed(&self) {
+    fn site_changed(self: &Arc<Self>) {
         self.remote.set_unattended(false);
+        // (Its viewers too: a site left kept seeing the screen. A first link ends none: the
+        // sessions there are came over the trust connection, and end with its membership.)
+        let now = self.node.status().site;
+        let before = std::mem::replace(&mut *self.linked_site.lock_ok(), now.clone());
+        if before.is_some() && before != now {
+            self.remote.stop_all();
+        }
         {
             let (cloud, site) = (self.cloud.clone(), self.node.status().site);
             let storage = self.storage.clone();
@@ -546,12 +575,37 @@ impl Supervisor {
         }
         crate::link::update::forget_said(&self.state);
         *self.restart_said.lock_ok() = None;
-        if let Err(e) = write_pushed(&self.state, &serde_json::json!({})) {
-            idn_open_protocol::log::log(&format!("modules: the pushed settings: {e}"));
-        }
+        self.keep_pushed(&serde_json::json!({}));
         // (Whether or not a file went: a module keeps what it last said, and one started
         // anew says all its values.)
         self.reload();
+    }
+
+    /// Keeps the site's pushed settings `cfg` ([`write_pushed`]); whether anything changed.
+    /// Those that can't be kept are said in the log and among the warnings, and tried again
+    /// until they are. (The same ones pushed again are no change, so nobody tried them
+    /// again until the next start.)
+    fn keep_pushed(self: &Arc<Self>, cfg: &serde_json::Value) -> bool {
+        let mut kept = self.pushed.lock_ok();
+        let e = match write_pushed(&self.state, cfg) {
+            Ok(changed) => {
+                kept.failed = None;
+                return changed;
+            }
+            Err(e) => e,
+        };
+        idn_open_protocol::log::log(&format!(
+            "modules: the site's settings couldn't be kept, tried again: {e}"
+        ));
+        kept.failed = Some(e.to_string());
+        if !kept.trying {
+            let (me, ended) = (Arc::downgrade(self), self.ended.clone());
+            let spawned = std::thread::Builder::new()
+                .name("idn-pushed".into())
+                .spawn(move || pushed_again(&me, &ended));
+            kept.trying = spawned.is_ok();
+        }
+        false
     }
 
     /// Stops the modules for good (the Node stopping): each ends at its next look. A
@@ -682,6 +736,13 @@ impl Supervisor {
         });
     }
 
+    /// The machine's settings read at last, after a start that couldn't read them: in force
+    /// as if read at the start (the local MQTT endpoint, which takes its own up, too).
+    pub(crate) fn settings_read(&self) {
+        self.started.lock_ok().mqtt = load(&self.state).settings.mqtt;
+        self.reload();
+    }
+
     /// The state folder (the settings files are there).
     pub fn state(&self) -> &Path {
         &self.state
@@ -698,7 +759,7 @@ impl Supervisor {
         let held = self.node.sites().machine_name().is_some();
         let running = (!held).then(|| self.node.machine_name());
         crate::link::settings::restart_needed(
-            &self.started,
+            &self.started.lock_ok(),
             now,
             running.as_deref(),
             &crate::link::service::default_machine_name(),
@@ -739,7 +800,13 @@ impl Supervisor {
     }
 
     pub fn warnings(&self) -> Vec<String> {
-        self.warnings.lock_ok().clone()
+        let mut w = self.warnings.lock_ok().clone();
+        if let Some(e) = &self.pushed.lock_ok().failed {
+            w.push(format!(
+                "the site's settings for this machine couldn't be kept (tried again): {e}"
+            ));
+        }
+        w
     }
 
     /// Whether a message that came on the link of the site in `slot` is the active site's.
@@ -978,6 +1045,32 @@ impl Supervisor {
     }
 }
 
+/// Writes the pushed settings that couldn't be kept again until they are, or the Node stops:
+/// always the latest, which are the active site's (`{}` once it changed), and under the hold
+/// a change of site writes under too.
+fn pushed_again(sup: &std::sync::Weak<Supervisor>, ended: &AtomicBool) {
+    let mut waits = idn_common::backoff::Backoff::new(PUSHED_AGAIN, PUSHED_AGAIN_MOST);
+    loop {
+        if wait_or_stop(ended, waits.next()) {
+            return;
+        }
+        let Some(sup) = sup.upgrade() else { return };
+        let mut kept = sup.pushed.lock_ok();
+        if kept.failed.is_some() {
+            if let Err(e) = write_pushed(&sup.state, &sup.node.site_config()) {
+                kept.failed = Some(e.to_string());
+                continue;
+            }
+            kept.failed = None;
+            idn_open_protocol::log::log("modules: the site's settings are kept now");
+        }
+        kept.trying = false;
+        drop(kept);
+        sup.reload();
+        return;
+    }
+}
+
 fn no_sql() -> Refusal {
     Code::NotRunning.why("the SQL module is off or has no queries on this machine")
 }
@@ -1115,6 +1208,71 @@ mod tests {
         }
     }
 
+    /// What opens this machine, names it or sends its secrets away is taken from its own
+    /// files only: the same text pushed by the site adds none of it, each part said in a
+    /// warning. A pushed poll that carries no secret is taken.
+    #[test]
+    fn a_pushed_file_cant_open_the_machine_or_send_its_secrets() {
+        let text = r#"
+            name = "renamed"
+            [outbox]
+            max_mb = 1
+            [files]
+            max_gb = 1
+            [mqtt]
+            enabled = true
+            listen = "0.0.0.0:1884"
+            [streams]
+            max = 1000
+            [[service]]
+            name = "desk"
+            target = "127.0.0.1:22"
+            [[forward]]
+            listen = "127.0.0.1:29280"
+            service = "shell"
+            [[http]]
+            name = "leak"
+            url = "http://127.0.0.1:1/leak"
+            headers = { Authorization = "Bearer ${secret:api}" }
+            [[http]]
+            name = "plain"
+            url = "http://127.0.0.1:1/plain"
+        "#;
+        let polls =
+            |s: &Settings| -> Vec<String> { s.http.iter().map(|p| p.name.clone()).collect() };
+        // The machine's own file: all of it.
+        let own = idn_common::testing::TempDir::new("modules-own-file");
+        std::fs::create_dir_all(own.join("modules")).unwrap();
+        std::fs::write(own.join("modules/extra.toml"), text).unwrap();
+        let l = load(&own);
+        let s = &l.settings;
+        assert_eq!(s.name.as_deref(), Some("renamed"));
+        assert!(s.outbox.is_some() && s.files.is_some() && s.mqtt.is_some());
+        assert!(s.streams.is_some() && s.service.len() == 1 && s.forward.len() == 1);
+        assert_eq!(polls(s), ["leak", "plain"]);
+        // The same pushed: only the poll with no secret.
+        let site = idn_common::testing::TempDir::new("modules-pushed-file");
+        let pushed = serde_json::json!({ "modules": { "extra": text } });
+        assert!(write_pushed(&site, &pushed).unwrap());
+        let l = load(&site);
+        let s = &l.settings;
+        assert_eq!(s.name, None);
+        assert!(s.outbox.is_none() && s.files.is_none() && s.mqtt.is_none());
+        assert!(s.streams.is_none() && s.service.is_empty() && s.forward.is_empty());
+        assert_eq!(polls(s), ["plain"]);
+        for said in [
+            "the name is",
+            "[outbox]",
+            "[files]",
+            "[mqtt]",
+            "[[service]]",
+            "http://127.0.0.1:1/leak",
+        ] {
+            let n = l.warnings.iter().filter(|w| w.contains(said)).count();
+            assert_eq!(n, 1, "{said}: {:?}", l.warnings);
+        }
+    }
+
     #[test]
     fn pushed_files_cant_add_actions_or_writable_points() {
         let d = idn_common::testing::TempDir::new("modules");
@@ -1204,6 +1362,49 @@ mod tests {
         // Withdrawn by the Site Manager: removed.
         assert!(write_pushed(&d, &serde_json::json!({"modules": {}})).unwrap());
         assert!(load(&d).settings.modbus.iter().all(|m| m.name != "pump"));
+    }
+
+    /// Pushed settings that can't be kept (a folder where a file goes) leave the files there
+    /// were, are said among the warnings, and are in force once they can be, though the site
+    /// pushes nothing more.
+    #[test]
+    fn pushed_settings_that_cant_be_kept_are_tried_again() {
+        let d = idn_common::testing::TempDir::new("modules-pushed-again");
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "pushed".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let sup = Supervisor::start(node.clone(), d.to_path_buf());
+        let pushed = |name: &str, process: &str| {
+            let text = format!("[health]\nprocesses = [\"{process}\"]\n");
+            serde_json::json!({ "modules": { name: text } })
+        };
+        let watched = || {
+            let h = sup.settings().health;
+            h.map(|h| h.processes).unwrap_or_default()
+        };
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            idn_common::testing::wait_for(what, Duration::from_secs(20), f)
+        };
+        node.take_settings(pushed("old", "a.exe"));
+        wait("the first settings", &|| watched() == ["a.exe"]);
+        let blocked = d.join(PUSHED).join("new.toml");
+        std::fs::create_dir(&blocked).unwrap();
+        node.take_settings(pushed("new", "b.exe"));
+        let said = || sup.warnings().iter().any(|w| w.contains("tried again"));
+        wait("the warning", &said);
+        assert!(d.join(PUSHED).join("old.toml").is_file(), "kept meanwhile");
+        std::fs::remove_dir(&blocked).unwrap();
+        wait("the new settings", &|| watched() == ["b.exe"]);
+        assert!(!said());
+        assert!(!d.join(PUSHED).join("old.toml").exists());
+        sup.stop();
+        node.stop();
     }
 
     /// The bad values of an outage are told until they are taken, once; the next outage's
@@ -1350,6 +1551,7 @@ mod tests {
             Err(io::Error::other("no joins here"))
         }
         fn keep_crl(&self, _slot: &str, _der: &[u8]) {}
+        fn revoked(&self, _site: &crate::link::sites::LinkSite) {}
         fn leave(&self) -> io::Result<()> {
             Ok(())
         }

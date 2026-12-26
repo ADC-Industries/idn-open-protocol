@@ -92,6 +92,15 @@ impl Cache {
         }
     }
 
+    /// Chooses the preferred interface again, as [`Cache::preferring`] does (the machine's
+    /// interfaces changed). Whether it is another one now.
+    pub(super) fn prefer_again(&mut self, iface: Option<Ipv4Addr>) -> bool {
+        let now = preferred_interface(iface);
+        let changed = now != self.prefer;
+        self.prefer = now;
+        changed
+    }
+
     /// The address to use for `host`: one on the preferred subnet, else the newest.
     fn addr_of(&self, host: &[String]) -> Option<Ipv4Addr> {
         let addrs = self.hosts.get(&key(host))?;
@@ -307,21 +316,21 @@ pub(super) struct MdnsQuerier {
     pub(super) ifaces: Vec<Ipv4Addr>,
     pub(super) shared: Option<UdpSocket>,
     /// The interfaces `shared` has joined the mDNS group on.
-    joined: Vec<Ipv4Addr>,
+    pub(super) joined: Vec<Ipv4Addr>,
     pub(super) oneshot: Vec<(Ipv4Addr, UdpSocket)>,
 }
 
 /// The interfaces to use: the given one, else every multicast-capable IPv4 interface
 /// (the unspecified address while there is none).
 pub(super) fn mdns_interfaces(opts: &BrowseOptions) -> Vec<Ipv4Addr> {
-    let mode = match opts.interface {
-        Some(a) => engine::Interfaces::One(a),
-        None => engine::Interfaces::All {
-            main: Some(Ipv4Addr::UNSPECIFIED),
-        },
-    };
+    let mode = opts.interface.map_or(EVERY, engine::Interfaces::One);
     mode.now().into_iter().map(|i| i.addr).collect()
 }
+
+/// Every interface; the unspecified address while there is none.
+const EVERY: engine::Interfaces = engine::Interfaces::All {
+    main: Some(Ipv4Addr::UNSPECIFIED),
+};
 
 impl MdnsQuerier {
     pub(super) fn open(opts: &BrowseOptions) -> io::Result<Self> {
@@ -346,17 +355,21 @@ impl MdnsQuerier {
             self.joined.clear();
         }
         if let Some(s) = &self.shared {
-            for &i in &now {
-                if !self.joined.contains(&i) && s.join_multicast_v4(&MDNS_GROUP, &i).is_ok() {
-                    self.joined.push(i);
-                }
-            }
+            // The addresses gone first: the system takes a group once per interface, so an
+            // interface's new address can't join while its old one is still in. (Joined
+            // first, the new one was refused and the old one then left: a changed address
+            // ended what this socket heard.)
             self.joined.retain(|i| {
                 now.contains(i) || {
                     let _ = s.leave_multicast_v4(&MDNS_GROUP, i);
                     false
                 }
             });
+            for &i in &now {
+                if !self.joined.contains(&i) && s.join_multicast_v4(&MDNS_GROUP, &i).is_ok() {
+                    self.joined.push(i);
+                }
+            }
             if self.joined.is_empty() {
                 self.shared = None;
             }
@@ -373,18 +386,22 @@ impl MdnsQuerier {
     }
 
     /// With automatic interfaces: picks up interfaces that came up or went away (DHCP
-    /// finishing after start, a cable plugged in, a VPN). Returns whether one was added.
+    /// finishing after start, a cable plugged in, a VPN), from the program's shared look at
+    /// them ([`ifaces::watched`]). One that couldn't be joined is tried again each time.
+    /// Returns whether one was added, or joined at last.
     pub(super) fn refresh(&mut self) -> bool {
         if !self.auto {
             return false;
         }
-        let now = mdns_interfaces(&BrowseOptions { interface: None });
-        if now == self.ifaces {
+        let now: Vec<Ipv4Addr> = EVERY.watched().into_iter().map(|i| i.addr).collect();
+        let complete = self.shared.is_some() && now.iter().all(|i| self.joined.contains(i));
+        if now == self.ifaces && complete {
             return false;
         }
         let added = now.iter().any(|i| !self.ifaces.contains(i));
+        let had = self.joined.clone();
         self.use_interfaces(now);
-        added
+        added || self.joined.iter().any(|i| !had.contains(i))
     }
 
     /// Sends the PTR query plus follow-ups for what the cache still lacks. Fails only if

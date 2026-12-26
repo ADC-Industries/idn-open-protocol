@@ -43,6 +43,7 @@ use source::{Bytes, OUT_RATE, Source};
 
 use crate::kinds;
 use crate::server::{LibraryServer, refuse_unknown_fields};
+use idn_common::code::LIBRARY_CLOSING;
 use idn_common::sync::{LockOk as _, RwLockOk as _};
 use idn_voice_audio::{Encoder, EncoderConfig, ogg, soft_clip};
 use serde_json::{Value, json};
@@ -50,6 +51,7 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -353,8 +355,15 @@ impl Session {
         channels: usize,
     ) -> Result<Vec<Vec<f32>>, String> {
         let read = |s: &Source| {
-            s.read48(from, count, channels)
-                .map_err(|e| format!("{READING}: {e}"))
+            let mut planes = s
+                .read48(from, count, channels)
+                .map_err(|e| format!("{READING}: {e}"))?;
+            // (A float file of another program's may hold samples that are no numbers: in
+            // the mix they were every track's.)
+            for p in &mut planes {
+                idn_common::pcm::clean(p);
+            }
+            Ok::<_, String>(planes)
         };
         match pick {
             Pick::Track(k) => read(&self.track(k).ok_or("no such track")?.source),
@@ -494,27 +503,26 @@ pub(crate) fn reduce_peaks(pairs: &[u8], rate: u32, per: u32, per_s: u32, bucket
     out
 }
 
-/// A `.peaks` file (`IDNPEAK1`, the rate, the samples a pair covers, the samples; then
-/// the pairs) as (rate, samples a pair, pairs).
+/// A `.peaks` file ([`idn_dsp::peaks::Head`], then the pairs) as (rate, samples a pair,
+/// pairs).
 fn read_peaks(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let b = idn_common::fsutil::read_capped(path, PEAKS_FILE_MOST)
         .map_err(|e| format!("the waveform data: {e}"))?;
-    if b.len() < 24 || &b[..8] != b"IDNPEAK1" {
-        return Err("the waveform data: not a peaks file".into());
-    }
-    let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    let (rate, per) = (u32_at(8), u32_at(12));
-    if rate == 0 || per == 0 {
-        return Err("the waveform data: no rate".into());
-    }
-    let mut pairs = b[24..].to_vec();
+    let head = idn_dsp::peaks::Head::parse(&b).ok_or("the waveform data: not a peaks file")?;
+    let mut pairs = b[idn_dsp::peaks::Head::LEN..].to_vec();
     pairs.truncate(pairs.len() / 2 * 2);
-    Ok((rate, per, pairs))
+    Ok((head.rate, head.per, pairs))
 }
 
 /// The waveform of what `pick` plays in `s` at `per_s` pairs a second: `{"per_s",
-/// "pairs"}` (`"of": "tracks"` for the mix: the widest of its tracks').
-pub(crate) fn peaks(s: &Session, pick: Pick, per_s: u32) -> Result<Value, String> {
+/// "pairs"}` (`"of": "tracks"` for the mix: the widest of its tracks'). Given up once `stop`
+/// is set.
+pub(crate) fn peaks(
+    s: &Session,
+    pick: Pick,
+    per_s: u32,
+    stop: &AtomicBool,
+) -> Result<Value, String> {
     if !PER_S.contains(&per_s) {
         return Err(format!(
             "per_s: {} to {}, not {per_s}",
@@ -544,6 +552,9 @@ pub(crate) fn peaks(s: &Session, pick: Pick, per_s: u32) -> Result<Value, String
         Pick::Mix => {
             let mut wide: Option<Vec<u8>> = None;
             for t in s.tracks.iter().filter(|t| t.peaks.is_some()) {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(LIBRARY_CLOSING.into());
+                }
                 let Ok(p) = of(t) else { continue };
                 match &mut wide {
                     None => wide = Some(p),
@@ -735,11 +746,17 @@ pub(crate) struct Playback {
     /// The archive's reads ([`crate::archive::Archive::reads`]): a recording played lately
     /// is not archived meanwhile.
     reads: Arc<Mutex<BTreeMap<String, Instant>>>,
+    /// Set once the library closes.
+    closing: Arc<AtomicBool>,
 }
 
 impl Playback {
-    /// For the library at `dir`, noting its reads in `reads`.
-    pub(crate) fn new(dir: &Path, reads: Arc<Mutex<BTreeMap<String, Instant>>>) -> Playback {
+    /// For the library at `dir`, noting its reads in `reads`; `closing` is set once it closes.
+    pub(crate) fn new(
+        dir: &Path,
+        reads: Arc<Mutex<BTreeMap<String, Instant>>>,
+        closing: Arc<AtomicBool>,
+    ) -> Playback {
         let set = PlaySettings::default();
         let cache = Cache::new(
             dir.join(crate::META_DIR).join(CACHE_DIR),
@@ -751,6 +768,7 @@ impl Playback {
             tokens: Mutex::new(BTreeMap::new()),
             cache: Arc::new(cache),
             reads,
+            closing,
         }
     }
 
@@ -830,13 +848,15 @@ impl Playback {
         };
         self.note_read(&session.id);
         if file == "peaks" {
-            return Some(match per_s().and_then(|p| peaks(&session, pick, p)) {
-                Ok(v) => body(
-                    Response::json(v.to_string())
-                        .with("Cache-Control", "private, max-age=86400, immutable"),
-                ),
-                Err(e) => cors(Response::json_err("404 Not Found", &e)),
-            });
+            return Some(
+                match per_s().and_then(|p| peaks(&session, pick, p, &self.closing)) {
+                    Ok(v) => body(
+                        Response::json(v.to_string())
+                            .with("Cache-Control", "private, max-age=86400, immutable"),
+                    ),
+                    Err(e) => cors(Response::json_err("404 Not Found", &e)),
+                },
+            );
         }
         let index = file
             .strip_suffix(".opus")
@@ -1001,7 +1021,7 @@ impl LibraryServer {
         if session.channels(pick).is_none() {
             return Err("no such track".into());
         }
-        peaks(&session, pick, per_s)
+        peaks(&session, pick, per_s, &self.work.stop)
     }
 
     fn per_s_of(&self, v: &Value) -> Result<u32, String> {
@@ -1186,6 +1206,7 @@ impl LibraryServer {
         for t in plan.tracks {
             let mut parts = Vec::new();
             for p in &t.parts {
+                self.go_on()?;
                 let bytes = if p.archived {
                     Bytes::Archived(self.archived_track(&plan.id, &p.file)?)
                 } else {

@@ -36,6 +36,20 @@ pub fn wait_for(what: &str, within: Duration, f: impl FnMut() -> bool) {
     }
 }
 
+/// Writes `body` as the file `rel` (`/` between folders) in `dir`, its folders made; with
+/// `modified` (Unix seconds) as its time, when given.
+#[track_caller]
+pub fn put_file(dir: &Path, rel: &str, body: impl AsRef<[u8]>, modified: Option<u64>) {
+    let p = rel.split('/').fold(dir.to_owned(), |p, part| p.join(part));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, body).unwrap();
+    if let Some(s) = modified {
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(s))
+            .unwrap();
+    }
+}
+
 /// What a test may need that not every machine has: the names [`skip`] and
 /// `IDN_TEST_REQUIRE` take, and what each stands for.
 pub const NEEDS: &[(&str, &str)] = &[

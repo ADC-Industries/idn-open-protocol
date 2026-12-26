@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A track's description in its folder.
 pub const TRACK_FILE: &str = "track.json";
+/// Its size at most (names, stems and sections: a few kilobytes).
+const TRACK_MAX: u64 = 1 << 20;
 
 /// The count-in a track wants: its own (a stem of its own counts in) or the desk's click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,13 +133,14 @@ impl TrackInfo {
             return Err(format!("no track {folder:?} in {}", root.display()));
         }
         let bad = |e: String| format!("track {folder:?}: {e}");
-        let json: Option<TrackJson> = match std::fs::read(dir.join(TRACK_FILE)) {
-            Ok(b) => {
-                Some(serde_json::from_slice(&b).map_err(|e| bad(format!("{TRACK_FILE}: {e}")))?)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(bad(format!("{TRACK_FILE}: {e}"))),
-        };
+        let json: Option<TrackJson> =
+            match idn_common::fsutil::read_capped(&dir.join(TRACK_FILE), TRACK_MAX) {
+                Ok(b) => Some(
+                    serde_json::from_slice(&b).map_err(|e| bad(format!("{TRACK_FILE}: {e}")))?,
+                ),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(bad(format!("{TRACK_FILE}: {e}"))),
+            };
         let mut files: Vec<TrackFile> = Vec::new();
         let file_of =
             |files: &mut Vec<TrackFile>, name: &str| open_file(files, &dir, name).map_err(bad);
@@ -539,12 +542,85 @@ impl Reader {
     }
 }
 
+/// What a converted track was made from, in its folder of the [`Cache`]; its time is when
+/// the track was last loaded.
+const SOURCE_FILE: &str = "source.txt";
+
+/// Where tracks at another rate than the desk's are kept once converted.
+#[derive(Debug, Clone)]
+pub struct Cache {
+    pub dir: PathBuf,
+    /// How much is kept at most, bytes: past it those not loaded for longest go (those
+    /// of the set list loaded stay, whatever they take).
+    pub max: u64,
+}
+
+impl Cache {
+    /// Where `info` converted to its desk's rate is: `<folder>/<rate>/`.
+    fn place(&self, info: &TrackInfo) -> PathBuf {
+        self.dir
+            .join(info.folder.replace(['/', '\\', ':'], "_"))
+            .join(info.desk_rate.to_string())
+    }
+
+    /// The converted tracks past [`Cache::max`] taken away, those not loaded for longest
+    /// first (a conversion cut short before any), those of the `loaded` ones never.
+    pub fn trim(&self, loaded: &[std::sync::Arc<TrackInfo>]) {
+        let folders = |at: &Path| -> Vec<PathBuf> {
+            std::fs::read_dir(at)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect()
+        };
+        let mut kept: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+        for dir in folders(&self.dir).iter().flat_map(|t| folders(t)) {
+            // (A folder of the cache's own: named by its rate.)
+            let rate = dir.file_name().and_then(|n| n.to_str());
+            if rate.is_none_or(|n| n.parse::<u32>().is_err()) {
+                continue;
+            }
+            let bytes = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum();
+            let used = std::fs::metadata(dir.join(SOURCE_FILE))
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            kept.push((used, bytes, dir));
+        }
+        let mut total: u64 = kept.iter().map(|(_, b, _)| b).sum();
+        let stay: Vec<PathBuf> = loaded.iter().map(|t| self.place(t)).collect();
+        kept.retain(|(.., d)| !stay.contains(d));
+        kept.sort();
+        for (_, bytes, dir) in kept {
+            if total <= self.max {
+                break;
+            }
+            // (First what says it is whole: one only half removed is converted again.)
+            let _ = std::fs::remove_file(dir.join(SOURCE_FILE));
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                total -= bytes;
+            }
+            // (Its track's folder too, once it is empty.)
+            if let Some(track) = dir.parent() {
+                let _ = std::fs::remove_dir(track);
+            }
+        }
+    }
+}
+
 /// Makes track `info` ready: converted into `cache` when at another rate than the
 /// desk's, then each start read into memory. `stop` ends a conversion early (an error).
 pub fn prepare(
     info: std::sync::Arc<TrackInfo>,
     roles: &Roles,
-    cache: &Path,
+    cache: &Cache,
     stop: &AtomicBool,
 ) -> Result<Prepared, String> {
     let paths = if info.rate == info.desk_rate {
@@ -570,15 +646,17 @@ pub fn prepare(
     Ok(Prepared { info, paths, heads })
 }
 
+/// What a conversion leaves free on its disk at least, bytes: a recording may be going to
+/// the same one.
+const ROOM_LEFT: u64 = 500_000_000;
+
 /// Input frames the converter takes at a time.
 const CONVERT_CHUNK: usize = 1024;
 
 /// `info`'s files at the desk's rate, converted with the desk's resampler into
-/// `cache/<folder>/<rate>/` (kept, and used again while the files are unchanged).
-fn convert(info: &TrackInfo, cache: &Path, stop: &AtomicBool) -> io::Result<Vec<PathBuf>> {
-    let dir = cache
-        .join(info.folder.replace(['/', '\\', ':'], "_"))
-        .join(info.desk_rate.to_string());
+/// their place in the `cache` (kept, and used again while the files are unchanged).
+fn convert(info: &TrackInfo, cache: &Cache, stop: &AtomicBool) -> io::Result<Vec<PathBuf>> {
+    let dir = cache.place(info);
     // What they were made from: each file's path, size and time.
     let key: String = info
         .files
@@ -600,18 +678,36 @@ fn convert(info: &TrackInfo, cache: &Path, stop: &AtomicBool) -> io::Result<Vec<
     let out: Vec<PathBuf> = (0..info.files.len())
         .map(|i| dir.join(format!("{:02}.wav", i + 1)))
         .collect();
-    let key_file = dir.join("source.txt");
+    let key_file = dir.join(SOURCE_FILE);
     if std::fs::read_to_string(&key_file).is_ok_and(|k| k == key) && out.iter().all(|p| p.exists())
     {
+        // (Used now: the last to go. One that can't be marked so only goes sooner.)
+        let _ = std::fs::File::options()
+            .append(true)
+            .open(&key_file)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
         return Ok(out);
     }
     std::fs::create_dir_all(&dir)?;
     let _ = std::fs::remove_file(&key_file);
-    for (f, path) in info.files.iter().zip(&out) {
-        convert_file(f, path, info.desk_rate, stop)?;
+    let made = (|| {
+        let needed: u64 = info
+            .files
+            .iter()
+            .map(|f| at_rate(f.frames, f.rate, info.desk_rate) * u64::from(f.channels) * 4)
+            .sum();
+        crate::record::moving::room(&dir, needed.saturating_add(ROOM_LEFT))?;
+        for (f, path) in info.files.iter().zip(&out) {
+            convert_file(f, path, info.desk_rate, stop)?;
+        }
+        // (Written last: a conversion cut short is made again.)
+        idn_common::fsutil::write_atomic(&key_file, key.as_bytes())
+    })();
+    if let Err(e) = made {
+        // (Nothing in it is any use: what was made of it stayed, and filled the disk.)
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
     }
-    // (Written last: a conversion cut short is made again.)
-    idn_common::fsutil::write_atomic(&key_file, key.as_bytes())?;
     Ok(out)
 }
 
@@ -675,4 +771,20 @@ fn convert_file(f: &TrackFile, to: &Path, rate: u32, stop: &AtomicBool) -> io::R
     w.sync()?;
     drop(w);
     std::fs::rename(&tmp, to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A track's description larger than any real one is refused, not read whole.
+    #[test]
+    fn a_huge_track_file_is_refused() {
+        let root = idn_common::testing::TempDir::new("track-huge");
+        std::fs::create_dir_all(root.join("Song")).unwrap();
+        let f = std::fs::File::create(root.join("Song").join(TRACK_FILE)).unwrap();
+        f.set_len(TRACK_MAX + 1).unwrap();
+        let e = TrackInfo::open(&root, "Song", 48_000).err().unwrap();
+        assert!(e.contains("larger than"), "{e}");
+    }
 }

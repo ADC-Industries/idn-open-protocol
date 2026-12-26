@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod app_data;
 mod events;
 mod latest;
+mod notices;
 mod pump;
 #[cfg(test)]
 pub(crate) use pump::Hello;
@@ -21,9 +22,10 @@ mod snapshot;
 pub(crate) use app_data::{DataNotice, SessionNotice};
 pub use pump::{DEFAULT_WINDOW, EventPump, MAX_WINDOW, PumpHandle, blocking};
 
+pub(crate) use snapshot::MOVED_STORE;
 pub use snapshot::{
-    SnapshotOptions, backup_copy, move_redb_into, renew_after_restore, renew_after_restore_store,
-    restore_snapshot,
+    SnapshotOptions, backup_copy, move_redb_into, put_snapshot, renew_after_restore,
+    renew_after_restore_store, restore_snapshot,
 };
 
 // The site's journal (`crate::journal`, the one event log) and its own values.
@@ -114,8 +116,9 @@ pub(crate) struct State {
     /// The stream connected now: told to end when another takes its place.
     stream: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Voice's live notices to the streams connected now ([`SiteManager::voice_notice`]):
-    /// never kept, never sent again; a reader that falls behind loses the oldest.
-    voice: tokio::sync::broadcast::Sender<Arc<serde_json::Value>>,
+    /// never kept, never sent again; a reader that falls behind loses the oldest, an SOS
+    /// never for ordinary talk.
+    voice: notices::Notices,
     /// Voice's notices a slow reader lost, since the start.
     voice_dropped: std::sync::atomic::AtomicU64,
     /// App data's requests waiting for the application's answer.
@@ -134,7 +137,7 @@ impl State {
         State {
             revocations_applied: AtomicBool::new(false),
             stream: Mutex::new(None),
-            voice: tokio::sync::broadcast::channel(voice_notices.max(1)).0,
+            voice: notices::Notices::new(voice_notices),
             voice_dropped: Default::default(),
             data: Default::default(),
             health: Default::default(),
@@ -224,6 +227,19 @@ impl SiteManager {
         crate::voice::set_features(self.own_voice(), voice, messaging, data, by)
     }
 
+    /// Pages of these origins (`https://app.example.com`) may use the Voice this endpoint runs
+    /// from now on, in place of those it listed until now, as `by`: for an application whose
+    /// addresses change while it runs. Not kept: the next start takes `IDN_VOICE_ORIGINS`'s
+    /// again. `bad_request`: one of them isn't an origin, nothing changed; `not_running` when
+    /// it runs no Voice.
+    pub fn set_voice_origins(
+        &self,
+        origins: &[String],
+        by: &str,
+    ) -> Result<(), idn_common::code::Refusal> {
+        crate::voice::set_origins(self.own_voice(), origins, by)
+    }
+
     /// The Voice this endpoint runs itself. (Not used under the lock: a stop takes Voice out
     /// meanwhile.)
     fn own_voice(&self) -> Option<idn_voice::Voice> {
@@ -231,7 +247,7 @@ impl SiteManager {
             .voice
             .lock_ok()
             .as_ref()
-            .and_then(crate::voice::Running::voice)
+            .and_then(crate::voice::Kept::voice)
     }
 
     /// Where Voice's recordings are kept ([`Config::voice_recordings`]).
@@ -256,7 +272,7 @@ impl SiteManager {
     /// "body"}` ([`VoiceNotice`]): `presence` → `voice.presence`, `messages/…` →
     /// `voice.message`, an `events` one → `voice.` and its `event`. Not journaled and
     /// never sent again: a stream connected later gets none. Never waits (a reader that
-    /// falls behind loses the oldest, counted).
+    /// falls behind loses the oldest, counted; an SOS's have room of their own).
     pub(crate) fn voice_notice(&self, topic: &str, body: &serde_json::Value) {
         let Some(kind) = voice_notice_type(topic, body) else {
             return;
@@ -271,16 +287,16 @@ impl SiteManager {
     fn live_notice(&self, kind: String, body: serde_json::Value) -> bool {
         let v = serde_json::to_value(VoiceNotice {
             msg: "voice",
-            kind,
+            kind: kind.clone(),
             body,
         })
         .unwrap_or_default();
-        self.0.sidecar.voice.send(Arc::new(v)).is_ok()
+        self.0.sidecar.voice.send(&kind, v)
     }
 
-    /// A stream's own receiver of Voice's notices, from now on.
-    pub(crate) fn voice_notices(&self) -> tokio::sync::broadcast::Receiver<Arc<serde_json::Value>> {
-        self.0.sidecar.voice.subscribe()
+    /// A stream's own reader of Voice's notices, from now on.
+    pub(crate) fn voice_notices(&self) -> notices::Reader {
+        self.0.sidecar.voice.reader()
     }
 
     /// `n` of Voice's notices a slow stream reader lost.
@@ -613,7 +629,10 @@ impl SiteManager {
                 voice_notices_dropped: 0,
                 voice_recordings: None,
                 voice: None,
+                voice_error: None,
+                voice_retry_at_ms: None,
                 door: None,
+                refused: self.refused_health(),
             };
             serde_json::to_value(none).unwrap_or_default()
         });
@@ -622,14 +641,26 @@ impl SiteManager {
         v["store"] = serde_json::to_value(self.store_health()).unwrap_or_default();
         v["revocations_applied"] = self.revocations_applied().into();
         v["stream_connected"] = self.stream_connected().into();
+        v["voice_error"] = self.voice_trouble().into();
+        v["voice_retry_at_ms"] = self.voice_retry_at_ms().into();
         v["voice_notices_dropped"] = self.0.sidecar.voice_dropped.load(Ordering::Relaxed).into();
         v
     }
 
     /// How the store does, as it knows without asking.
     fn store_health(&self) -> StoreHealth {
+        // (Its broker's store too, a database of its own: what waits for a machine or a
+        // client is kept there.)
+        let others = self.0.sidecar.databases.lock_ok();
+        let behind = self.0.store.files_behind();
         StoreHealth {
-            failing_since_ms: self.0.store.unreachable_since_ms(),
+            failing_since_ms: others
+                .iter()
+                .filter_map(|p| p.failing_since_ms())
+                .chain(self.0.store.failing_since_ms())
+                .min(),
+            files_behind_since_ms: behind.map(|b| b.since_ms),
+            files_behind: behind.map_or(0, |b| b.files),
         }
     }
 
@@ -696,7 +727,18 @@ impl SiteManager {
                 }
             }),
             voice: self.voice_found().and_then(|f| f.health()),
+            voice_error: self.voice_trouble(),
+            voice_retry_at_ms: self.voice_retry_at_ms(),
             door: self.door_health(),
+            refused: self.refused_health(),
+        }
+    }
+
+    fn refused_health(&self) -> RefusedHealth {
+        RefusedHealth {
+            joins: self.0.joins.refused(),
+            mqtt: self.0.broker.refused(),
+            http: crate::link::http::http_refused() + self.0.upgraded.refused(),
         }
     }
 
@@ -904,7 +946,13 @@ mod tests {
         let cfg = idn_store::PgConfig::new(&url, &schema)
             .unwrap()
             .migrate(true);
-        let sm = SiteManager::start(Config {
+        Some((endpoint_at(dir, &cfg).await, cfg))
+    }
+
+    /// An endpoint in folder `dir` on the Postgres schema of `cfg`.
+    #[cfg(feature = "postgres")]
+    async fn endpoint_at(dir: &std::path::Path, cfg: &idn_store::PgConfig) -> SiteManager {
+        SiteManager::start(Config {
             data_dir: dir.to_owned(),
             store: StoreAt {
                 at: Some(idn_store::Backend::Postgres(cfg.clone())),
@@ -923,8 +971,64 @@ mod tests {
             ..Default::default()
         })
         .await
+        .unwrap()
+    }
+
+    /// The first start after the site's database was put back and marked restored switches
+    /// off the backup's named API keys and login tokens, and only then takes the mark away.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restored_database_switches_off_keys_and_login_tokens() {
+        use idn_open_protocol::trust::token;
+        let d = idn_common::testing::TempDir::new("idn-sm-restored-database");
+        let Some((sm, cfg)) = on_postgres(d.path()).await else {
+            return;
+        };
+        let stopped = |sm: &SiteManager, who: &str| {
+            token::not_before(&sm.0.authority.options(), "", who).is_some()
+        };
+        assert!(!stopped(&sm, "ann") && !stopped(&sm, "key:k1"));
+        let keys = d.join("api_keys.json");
+        let made = idn_common::epoch::secs() - 10;
+        std::fs::write(
+            &keys,
+            serde_json::json!([{"id": "k1", "created": made}]).to_string(),
+        )
         .unwrap();
-        Some((sm, cfg))
+        sm.files_changed();
+        assert!(sm.shutdown().await);
+        let probe = sm.closed_probe();
+        drop(sm);
+        let at = idn_store::Backend::Postgres(cfg.clone());
+        tokio::task::spawn_blocking(move || {
+            idn_common::testing::wait_for("the store closed", Duration::from_secs(10), || {
+                probe.is_closed()
+            });
+            idn_store::Store::mark_restored(&at).unwrap();
+        })
+        .await
+        .unwrap();
+        let sm = endpoint_at(d.path(), &cfg).await;
+        let (ann, key) = (stopped(&sm, "ann"), stopped(&sm, "key:k1"));
+        let list: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&keys).unwrap()).unwrap();
+        assert!(sm.shutdown().await);
+        let probe = sm.closed_probe();
+        drop(sm);
+        tokio::task::spawn_blocking(move || {
+            idn_common::testing::wait_for("the store closed", Duration::from_secs(10), || {
+                probe.is_closed()
+            });
+            let s = idn_store::Store::open_postgres(&cfg).unwrap();
+            let still = s.restored().unwrap();
+            let _ = s.drop_schema();
+            assert!(!still, "the mark gone");
+        })
+        .await
+        .unwrap();
+        assert!(ann, "every person's login tokens withdrawn");
+        assert!(key, "the API key stopped");
+        assert_eq!(list[0]["revoked"], true);
     }
 
     /// A file finished just before the stop is whole in the store after it: a start on an
@@ -1164,6 +1268,25 @@ mod tests {
         assert_eq!(times, (4..20).collect::<Vec<_>>());
         assert!(got.iter().all(|m| m["type"] == "voice.talk_start"));
         assert_eq!(sm.health()["voice_notices_dropped"], 4);
+        // An SOS and its acknowledgement among more talk than there is room for: only talk
+        // is lost, and what is left comes in the order it was sent.
+        let talk = |n: i64| {
+            for i in 0..n {
+                sm.voice_notice("events", &json!({"event": "talk_end", "time_ms": i}));
+            }
+        };
+        sm.voice_notice("events", &json!({"event": "sos", "id": 3}));
+        talk(20);
+        sm.voice_notice("events", &json!({"event": "sos_ack", "id": 3}));
+        talk(5);
+        let got = voice(pump.due().await.unwrap().0);
+        let types: Vec<&str> = got.iter().map(|m| m["type"].as_str().unwrap()).collect();
+        let mut sent = vec!["voice.sos"];
+        sent.extend(["voice.talk_end"; 11]);
+        sent.push("voice.sos_ack");
+        sent.extend(["voice.talk_end"; 5]);
+        assert_eq!(types, sent);
+        assert_eq!(sm.health()["voice_notices_dropped"], 13);
         sm.shutdown().await;
     }
 
@@ -1172,15 +1295,22 @@ mod tests {
     #[test]
     fn voices_health_names_what_is_wrong_without_the_stores_error() {
         use idn_voice::{hub::SetAside, store::WriteStatus};
-        let of = |w: &WriteStatus, unread, aside, cut, disk| {
+        let of = |w: &WriteStatus, unread, aside, cut, disk, guests: &[serde_json::Value]| {
             let on = crate::VoiceFeatures {
                 voice: true,
                 messaging: false,
                 data: true,
             };
-            serde_json::to_value(VoiceHealth::of(on, w, unread, aside, cut, disk)).unwrap()
+            serde_json::to_value(VoiceHealth::of(on, w, unread, aside, cut, disk, guests)).unwrap()
         };
-        let well = of(&WriteStatus::default(), false, SetAside::default(), 3, None);
+        let well = of(
+            &WriteStatus::default(),
+            false,
+            SetAside::default(),
+            3,
+            None,
+            &[],
+        );
         assert_eq!(
             well["features"],
             serde_json::json!({"voice": true, "messaging": false, "data": true})
@@ -1204,7 +1334,11 @@ mod tests {
             path: "/data/voice/rec".into(),
             free: 4_040_000_000,
         };
-        let v = of(&writes, true, aside, 0, Some(disk));
+        let guests = [
+            serde_json::json!({"limit": "guest_record_all_min", "since_ms": 5}),
+            serde_json::json!({"limit": "guest_record_channel_min", "since_ms": 4}),
+        ];
+        let v = of(&writes, true, aside, 0, Some(disk), &guests);
         let problems: Vec<(&str, &str)> = v["problems"]
             .as_array()
             .unwrap()
@@ -1218,6 +1352,7 @@ mod tests {
                 ("voice_entries_lost", "error"),
                 ("voice_settings_unread", "warning"),
                 ("voice_files_set_aside", "warning"),
+                ("voice_guests_unrecorded", "warning"),
                 ("disk_low", "warning"),
             ]
         );
@@ -1231,12 +1366,17 @@ mod tests {
         );
         assert_eq!(v["settings_unread"], true);
         assert_eq!(
-            v["problems"][4],
+            v["problems"][5],
             serde_json::json!({"problem": "disk_low", "level": "warning",
                 "text": "the recordings' disk is almost full (4.0 GB left)",
                 "path": "/data/voice/rec", "free_gb": 4.0, "free_bytes": 4_040_000_000u64})
         );
         assert!(v["problems"][0].get("path").is_none());
+        let guests = v["problems"][4]["text"].as_str().unwrap();
+        assert!(
+            guests.contains("guest_record_all_min, guest_record_channel_min"),
+            "{guests}"
+        );
         let text = v.to_string();
         assert!(
             !text.contains("hunter2") && !text.contains("db.example.com"),
@@ -1535,17 +1675,45 @@ pub(crate) struct Health {
     /// How Voice keeps its messages, entries and settings, and what is wrong with them;
     /// `None` while Voice isn't running.
     pub voice: Option<VoiceHealth>,
+    /// What is wrong with the Voice asked for now: `not_started`, or (both tried again until
+    /// they are there) `https_off`, it runs without the HTTPS port asked for, or `link_off`,
+    /// without IDN's link; `None`: nothing, or it wasn't asked for.
+    pub voice_error: Option<&'static str>,
+    /// With `not_started`: when Voice is tried again (ms); `None`: the try is under way, or
+    /// it isn't tried again (a wrong setting, a damaged database: the log says which).
+    pub voice_retry_at_ms: Option<u64>,
     /// The QUIC door; `None` while QUIC is off.
     pub door: Option<DoorHealth>,
+    /// Connections refused for want of room before anyone had vouched for them.
+    pub refused: RefusedHealth,
+}
+
+/// What was refused for want of room ([`Health::refused`]; the napi binding's
+/// `RefusedHealth`, held to its index.d.ts by `crate::dts`): counted, not logged one by one.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct RefusedHealth {
+    /// Machines joining with a token, since the start.
+    pub joins: u64,
+    /// MQTT clients not logged in yet, since the start.
+    pub mqtt: u64,
+    /// Connections to the link's HTTP port, for every site of the process, since it started;
+    /// and this site's WebSockets there whose TLS inside wasn't done.
+    pub http: u64,
 }
 
 /// The Site Manager's store in the health ([`Health::store`]; the napi binding's
 /// `StoreHealth`, held to its index.d.ts by `crate::dts`).
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct StoreHealth {
-    /// Since when its database gives no answer (ms); `None` while it does, and always on
-    /// redb.
+    /// Since when its database, or the MQTT broker's, doesn't work (ms): it gives no answer,
+    /// or reads or writes fail (a full disk); `None` while nothing fails.
     pub failing_since_ms: Option<i64>,
+    /// Since when the database's copy of the state folder isn't whole (ms; Postgres);
+    /// `None` while it is, and always on redb.
+    pub files_behind_since_ms: Option<i64>,
+    /// How many files are known to be missing there, or older; 0 with the one before set:
+    /// the folder couldn't be compared.
+    pub files_behind: u64,
 }
 
 /// Voice's recordings in the health ([`Health::voice_recordings`]; the napi binding's
@@ -1624,7 +1792,7 @@ pub(crate) struct VoiceSetAside {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct VoiceProblem {
     /// `voice_store_failing`, `voice_entries_lost`, `voice_settings_unread`,
-    /// `voice_files_set_aside` or `disk_low`.
+    /// `voice_files_set_aside`, `voice_guests_unrecorded` or `disk_low`.
     pub problem: &'static str,
     /// `error` or `warning`.
     pub level: &'static str,
@@ -1648,6 +1816,7 @@ impl VoiceHealth {
         aside: idn_voice::hub::SetAside,
         recordings_cut_short: u64,
         disk: Option<idn_voice::record::DiskLow>,
+        guests_unrecorded: &[serde_json::Value],
     ) -> VoiceHealth {
         let mut problems = Vec::new();
         let mut wrong = |problem, level, text| {
@@ -1698,6 +1867,21 @@ impl VoiceHealth {
                 format!(
                     "{} recordings without an entry are kept in voice/rec/unlisted",
                     aside.files
+                ),
+            );
+        }
+        if !guests_unrecorded.is_empty() {
+            let limits: Vec<&str> = guests_unrecorded
+                .iter()
+                .filter_map(|l| l["limit"].as_str())
+                .collect();
+            wrong(
+                "voice_guests_unrecorded",
+                "warning",
+                format!(
+                    "guests' talk isn't recorded any more today where a limit is reached: {} \
+                     (they can still talk)",
+                    limits.join(", ")
                 ),
             );
         }
@@ -1757,6 +1941,9 @@ pub(crate) struct DoorTurnedAway {
     pub busy: u64,
     /// Handshakes on the whole door that named a site it doesn't serve.
     pub unknown_site: u64,
+    /// Connections on the whole door refused before their handshake: no place for them, in
+    /// all or for their address.
+    pub refused: u64,
 }
 
 /// One of Voice's live notices on the event stream ([`SiteManager::voice_notice`]; the

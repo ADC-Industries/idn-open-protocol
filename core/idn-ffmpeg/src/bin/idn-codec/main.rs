@@ -86,13 +86,17 @@ const USAGE: &str = "usage: idn-codec probe\n\
      \x20      idn-codec capture encoders [--tsv]   (the encoders that work here: gpu|cpu, codec, by)\n\
      \x20      idn-codec capture screens [--tsv]   (the displays: their id (mon:…, x11:DP-1), name, mode, position)\n\
      \x20      idn-codec view [--port P (29218)] [--password TEXT|-|@FILE | env IDN_VIEW_PASSWORD] [--mbps M (for 1080p, 4)]\n\
-     \x20                     [--discovery-server HOST] [--seconds S] [--no-node]\n\
+     \x20                     [--discovery-server HOST] [--seconds S] [--no-node] [--per-address N (viewers from one, 8)]\n\
+     \x20                     [--bind ADDR (with a password every address, without one 127.0.0.1)] [--share-secured (encrypted sources without a password)]\n\
+     \x20                     [--origin http://HOST:PORT (a page elsewhere that may use it; repeat, or env IDN_VIEW_ORIGINS)]\n\
      \x20      idn-codec listen \"Name=SOURCE[|ch=N]\"… [--port P (29216)] [--title TEXT] [--kbps K (64)]\n\
      \x20                     [--password TEXT|-|@FILE | env IDN_LISTEN_PASSWORD] [--discovery-server HOST] [--seconds S] [--no-node]\n\
+     \x20                     [--bind ADDR] [--per-address N (phones from one address: 64; env IDN_LISTEN_PER_ADDRESS)]\n\
      \x20                     (WHEP at http://THIS-MACHINE:P/whep/NAME; the phones' page is the host program's)\n\
      \x20      idn-codec ingest [--name NAME] [--port P] [--no-pass-through] [--timeout S] [--seconds S] [--no-mdns] [--no-node]\n\
+     \x20                     [--channels N (its sound: 2, stereo with surround mixed down; 3 to 8, the stream's own channels, the first N)]\n\
      \x20                     [--status (a `status {json}` line on stderr each second)] [--parent-pipe (stop when standard input closes)]\n\
-     \x20                     (the address in env IDN_CODEC_INGEST_URL: srt://:9000?mode=listener, srt://HOST:PORT, rist://…, rtsp://camera/…, rtmp://…, udp://@:5000)\n\
+     \x20                     (the address in env IDN_CODEC_INGEST_URL: srt://:9000?mode=listener&passphrase=…, srt://HOST:PORT, rist://…, rtsp://camera/…, rtmp://… (rtmp://0.0.0.0:1935/live/KEY to be pushed to), udp://@:5000)\n\
      \x20      idn-codec link (serve [--local 127.0.0.1:PORT] | connect [--via 127.0.0.1:PORT]) [--limit MBIT/S (40)] [--groups G,G]\n\
      \x20                     [--mbps M (for 1080p)] [--codec h264|hevc] [--sound auto|pcm|opus] [--direct MBPS|off] [--discovery-server HOST] [--seconds S]\n\
      \x20                     [--trust-dir DIR --name NAME [--site-server HOST (the authority's; default --discovery-server)]] [--no-node]\n\

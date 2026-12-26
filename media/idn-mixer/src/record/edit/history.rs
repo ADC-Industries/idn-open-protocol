@@ -4,13 +4,17 @@
 //! The file is written to at its end: a line for each step, and one for each change of
 //! the place in the history (an undo or a redo). It is written whole again when the
 //! lines no longer wanted (steps turned back and dropped, steps fallen off) outgrow the
-//! ones kept.
+//! ones kept, and when it would grow over its limit.
+//!
+//! What one save adds ends with the list's `rev` it belongs to. The list is saved first:
+//! a power cut between the two leaves a history that isn't the list's, and undoing with
+//! it would make a list nobody made. Such a history is set aside, never used.
 
 use super::{EditList, Marker, Region};
 use idn_library::recording::NamedFiles;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +23,8 @@ use std::sync::Arc;
 pub const STEPS_DEFAULT: usize = 500;
 /// A history's file, at most (bytes): older steps fall off above it.
 pub const BYTES_MAX: usize = 64 << 20;
+/// The line of the place in the history, at most (bytes).
+const PLACE_BYTES: usize = 80;
 
 /// The difference between a list before a step and after it, by region.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -251,11 +257,47 @@ pub struct History {
     position: usize,
     max: usize,
     /// Lines to add to the file at the next save; `None`: the file is written whole.
-    pending: Option<Vec<String>>,
+    pending: Option<Vec<Value>>,
     /// Lines in the file now.
     lines: usize,
     /// Its file is there and couldn't be read: kept beside the new one at the next save.
     unread: bool,
+    /// The file's length as last read or written: one of another length is written whole.
+    bytes: u64,
+    /// The file's size, at most.
+    bytes_max: usize,
+    /// The list's `rev` this history belongs to (`None`: its file doesn't say).
+    rev: Option<u64>,
+    /// Lines came after the last one with a `rev`, or its last line is half a one: a save
+    /// that didn't come to its end.
+    unended: bool,
+}
+
+/// A history's line, read.
+enum Line {
+    Position(u64),
+    Step(Box<Step>),
+    Replace(Box<Step>),
+    /// Of another kind.
+    Other,
+}
+
+impl Line {
+    /// `None`: not one that can be read.
+    fn read(line: &str) -> Option<(Line, Option<u64>)> {
+        let mut v: Value = serde_json::from_str(line).ok()?;
+        let rev = v["rev"].as_u64();
+        let what = if let Some(p) = v["position"].as_u64() {
+            Line::Position(p)
+        } else if let Some(s) = v.get_mut("step") {
+            Line::Step(serde_json::from_value(s.take()).ok()?)
+        } else if let Some(s) = v.get_mut("replace") {
+            Line::Replace(serde_json::from_value(s.take()).ok()?)
+        } else {
+            Line::Other
+        };
+        Some((what, rev))
+    }
 }
 
 impl History {
@@ -268,35 +310,80 @@ impl History {
             pending: None,
             lines: 0,
             unread: false,
+            bytes: 0,
+            bytes_max: BYTES_MAX,
+            rev: None,
+            unended: false,
         }
     }
 
-    /// The history in a file's `text` (a torn last line is skipped).
+    /// The history in a file's `text`. A torn last line is skipped, and the file written
+    /// whole at the next save (a line added after half a one would be lost with it). With a
+    /// line that can't be read before its last one, a step is missing in the middle and the
+    /// places after it count wrong: empty, and the file set aside at the next save.
     pub fn parse(text: &str, max: usize) -> History {
         let mut h = History::new(max);
-        let mut lines = 0;
+        let mut torn = false;
         for line in text.lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
+            if torn {
+                let mut none = History::new(max);
+                none.unread = true;
+                return none;
+            }
+            let Some((what, rev)) = Line::read(line) else {
+                torn = true;
                 continue;
             };
-            lines += 1;
-            if let Some(p) = v["position"].as_u64() {
-                h.position = usize::try_from(p).unwrap_or(usize::MAX).min(h.steps.len());
-            } else if let Ok(s) = serde_json::from_value::<Step>(v["step"].clone()) {
-                h.steps.truncate(h.position);
-                h.steps.push(Arc::new(s));
-                h.position = h.steps.len();
-            } else if let Ok(s) = serde_json::from_value::<Step>(v["replace"].clone()) {
-                h.steps.truncate(h.position);
-                h.steps.pop();
-                h.steps.push(Arc::new(s));
-                h.position = h.steps.len();
+            h.lines += 1;
+            match what {
+                Line::Position(p) => {
+                    h.position = usize::try_from(p).unwrap_or(usize::MAX).min(h.steps.len());
+                }
+                Line::Step(s) => {
+                    h.steps.truncate(h.position);
+                    h.steps.push(Arc::from(s));
+                    h.position = h.steps.len();
+                }
+                Line::Replace(s) => {
+                    h.steps.truncate(h.position);
+                    h.steps.pop();
+                    h.steps.push(Arc::from(s));
+                    h.position = h.steps.len();
+                }
+                Line::Other => {}
             }
+            h.unended = rev.is_none();
+            h.rev = rev.or(h.rev);
         }
-        h.lines = lines;
-        h.pending = Some(Vec::new());
+        // (A file cut down to its newest steps for sending says no `rev` at all.)
+        h.unended = if h.rev.is_none() { torn } else { h.unended };
+        h.bytes = text.len() as u64;
+        h.pending = (!torn && text.ends_with('\n')).then(Vec::new);
         h.trim();
         h
+    }
+
+    /// This history if it is the one of the list at `rev`; else an empty one, said in the
+    /// log, its file set aside at the next save.
+    pub fn of_list(self, rev: u64, dir: &Path, name: &str) -> History {
+        if !self.unread && !self.unended && self.rev.is_none_or(|r| r == rev) {
+            return self;
+        }
+        if !self.unread {
+            idn_open_protocol::log::log(&format!(
+                "mixer: {}: the history of edit list {name} isn't the one of the list as saved \
+                 (a save was cut short): its steps can't be undone; it is kept as .bak",
+                dir.display()
+            ));
+        }
+        let mut empty = History::new(self.max);
+        empty.unread = true;
+        empty
+    }
+
+    /// It belongs to the list at `rev` from its next save.
+    pub fn set_rev(&mut self, rev: u64) {
+        self.rev = Some(rev);
     }
 
     /// The history of list `name` kept in folder `dir` (none there: empty). One that can't be
@@ -307,7 +394,18 @@ impl History {
             return empty;
         };
         match idn_common::fsutil::read_capped(&path, BYTES_MAX as u64 * 2) {
-            Ok(b) => History::parse(&String::from_utf8_lossy(&b), max),
+            Ok(b) => {
+                let mut h = History::parse(&String::from_utf8_lossy(&b), max);
+                h.bytes = b.len() as u64;
+                if h.unread {
+                    idn_open_protocol::log::log(&format!(
+                        "mixer: {}: an edit list's history has a line that can't be read: its \
+                         steps can't be undone; it is kept as .bak",
+                        path.display()
+                    ));
+                }
+                h
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => empty,
             Err(e) => {
                 idn_open_protocol::log::log(&format!(
@@ -322,24 +420,33 @@ impl History {
 
     /// Steps over the most kept fall off, the oldest first.
     fn trim(&mut self) {
-        if self.steps.len() > self.max {
-            let n = self.steps.len() - self.max;
-            self.steps.drain(..n);
-            self.position = self.position.saturating_sub(n);
+        while self.steps.len() > self.max {
+            self.drop_one();
             self.pending = None;
         }
     }
 
-    fn line(&mut self, v: &Value) {
+    /// The oldest step dropped; with none done, the last one to do again (the next redo
+    /// needs the ones before it).
+    fn drop_one(&mut self) {
+        if self.position > 0 {
+            self.steps.remove(0);
+            self.position -= 1;
+        } else {
+            self.steps.pop();
+        }
+    }
+
+    fn line(&mut self, v: Value) {
         if let Some(p) = &mut self.pending {
-            p.push(v.to_string());
+            p.push(v);
         }
     }
 
     /// A new step done: what could be done again is dropped.
     pub fn push(&mut self, step: Step) {
         self.steps.truncate(self.position);
-        self.line(&json!({"step": step}));
+        self.line(json!({"step": step}));
         self.steps.push(Arc::new(step));
         self.position = self.steps.len();
         self.trim();
@@ -351,7 +458,7 @@ impl History {
             return self.push(step);
         }
         self.steps.truncate(self.position);
-        self.line(&json!({"replace": step}));
+        self.line(json!({"replace": step}));
         self.steps.pop();
         self.steps.push(Arc::new(step));
         self.position = self.steps.len();
@@ -380,7 +487,7 @@ impl History {
         s.taken = taken;
         if last {
             let line = json!({"replace": s});
-            self.line(&line);
+            self.line(line);
         } else {
             // (Another step than the last: the file written whole.)
             self.pending = None;
@@ -413,7 +520,7 @@ impl History {
         let s = self.last()?.clone();
         self.position -= 1;
         let p = self.position;
-        self.line(&json!({"position": p}));
+        self.line(json!({"position": p}));
         Some(s)
     }
 
@@ -422,7 +529,7 @@ impl History {
         let s = Step::clone(self.steps.get(self.position)?);
         self.position += 1;
         let p = self.position;
-        self.line(&json!({"position": p}));
+        self.line(json!({"position": p}));
         Some(s)
     }
 
@@ -439,13 +546,37 @@ impl History {
         json!({"steps": steps, "position": self.position})
     }
 
-    fn whole(&self) -> String {
-        let mut t = String::new();
-        for s in &self.steps {
-            t.push_str(&json!({"step": **s}).to_string());
-            t.push('\n');
+    /// `v` as the last line of a save: with the list's `rev`.
+    fn ending(&self, mut v: Value) -> Value {
+        if let (Some(rev), Some(o)) = (self.rev, v.as_object_mut()) {
+            o.insert("rev".into(), json!(rev));
         }
-        t.push_str(&json!({"position": self.position}).to_string());
+        v
+    }
+
+    /// The whole file. Over its limit, steps fall off until a quarter of it is free (else
+    /// every step from then on would write it whole).
+    fn whole(&mut self) -> String {
+        let mut lines: VecDeque<String> = self
+            .steps
+            .iter()
+            .map(|s| format!("{}\n", json!({"step": **s})))
+            .collect();
+        let mut size: usize = lines.iter().map(String::len).sum();
+        if size + PLACE_BYTES > self.bytes_max {
+            while size + PLACE_BYTES > self.bytes_max / 4 * 3 && lines.len() > 1 {
+                let gone = if self.position > 0 {
+                    lines.pop_front()
+                } else {
+                    lines.pop_back()
+                };
+                self.drop_one();
+                size -= gone.map_or(0, |l| l.len());
+            }
+        }
+        let mut t = String::with_capacity(size + PLACE_BYTES);
+        t.extend(lines);
+        t.push_str(&self.ending(json!({"position": self.position})).to_string());
         t.push('\n');
         t
     }
@@ -464,28 +595,36 @@ impl History {
                 _ => self.unread = false,
             }
         }
-        let add = self.pending.take();
-        let grown = add.as_ref().map_or(0, Vec::len) + self.lines;
+        let add = self.pending.take().map(|mut add| {
+            let last = add.pop().map(|v| self.ending(v));
+            let n = add.len() + usize::from(last.is_some());
+            let text: String = add.iter().chain(&last).map(|v| format!("{v}\n")).collect();
+            (n, text)
+        });
+        // (Added at the end while the file is as this history left it, mostly lines still
+        // wanted, and stays under its limit.)
+        let here = std::fs::metadata(&path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| m.len());
         match add {
-            // (Added at the end while the file is mostly lines still wanted.)
-            Some(add) if path.is_file() && grown <= 2 * self.steps.len() + 16 => {
-                if !add.is_empty() {
-                    let mut t = add.join("\n");
-                    t.push('\n');
-                    append(&path, t.as_bytes())?;
+            Some((n, add))
+                if here == Some(self.bytes)
+                    && self.lines + n <= 2 * self.steps.len() + 16
+                    && self.bytes + add.len() as u64 <= self.bytes_max as u64 =>
+            {
+                if n > 0 {
+                    append(&path, add.as_bytes())?;
                 }
-                self.lines = grown;
+                self.lines += n;
+                self.bytes += add.len() as u64;
             }
             _ => {
-                let mut text = self.whole();
-                while text.len() > BYTES_MAX && self.steps.len() > 1 {
-                    self.steps.remove(0);
-                    self.position = self.position.saturating_sub(1);
-                    text = self.whole();
-                }
+                let text = self.whole();
                 std::fs::create_dir_all(dir)?;
                 idn_common::fsutil::write_atomic(&path, text.as_bytes())?;
                 self.lines = self.steps.len() + 1;
+                self.bytes = text.len() as u64;
             }
         }
         self.pending = Some(Vec::new());
@@ -508,4 +647,47 @@ fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .and_then(|f| f.set_len(was));
     }
     done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A history stays under its size as steps are added at its end, not only when it is
+    /// written whole: the newest steps are kept. (It grew past what is read back, and was
+    /// then empty at the next start.)
+    #[test]
+    fn a_history_stays_under_its_size() {
+        let dir = idn_common::testing::TempDir::new("mixer-edit-history-size");
+        let path = dir.path().join(NamedFiles::Edit.history("cut").unwrap());
+        let mut h = History::new(1000);
+        h.bytes_max = 10_000;
+        for i in 0..100 {
+            let words = format!("{i} {}", "x".repeat(500));
+            h.push(Step::new(&words, 1, Delta::default(), Vec::new()));
+            h.set_rev(i + 1);
+            h.save(dir.path(), "cut").unwrap();
+            let len = std::fs::metadata(&path).unwrap().len();
+            assert!(len <= 10_000, "{len} bytes after step {i}");
+        }
+        let mut again = History::load(dir.path(), "cut", 1000).of_list(100, dir.path(), "cut");
+        assert!((5..100).contains(&again.steps.len()));
+        assert_eq!(again.position(), again.steps.len());
+        let last = again.undo().unwrap().description;
+        assert!(last.starts_with("99 "), "{last}");
+    }
+
+    /// With every step turned back, the last ones to do again fall off: the next redo is
+    /// still the one that follows.
+    #[test]
+    fn steps_to_do_again_fall_off_from_the_end() {
+        let mut h = History::new(10);
+        for i in 0..4 {
+            h.push(Step::new(&i.to_string(), 1, Delta::default(), Vec::new()));
+        }
+        while h.undo().is_some() {}
+        h.max = 2;
+        h.trim();
+        assert_eq!((h.steps.len(), h.redo_words()), (2, Some("0")));
+    }
 }

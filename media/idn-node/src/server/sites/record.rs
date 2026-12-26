@@ -205,7 +205,17 @@ pub(in crate::server) struct RecordCache {
     /// The slots whose `site.xml` couldn't be read (said once): how it looked then, and
     /// when.
     unread: Mutex<BTreeMap<String, (Stamp, Instant)>>,
+    /// When each slot's site was last seen connected (Unix seconds), to the minute: the
+    /// record on the disk follows an hour at most behind ([`Self::active`]).
+    active: Mutex<BTreeMap<String, u64>>,
 }
+
+/// The steps the time a site was last active is told in, seconds.
+const ACTIVE_STEP: u64 = 60;
+
+/// How old the time in the active site's record may grow before it is saved again, seconds.
+/// (The record was written, with two waits for the disk, every minute.)
+const ACTIVE_SAVED: u64 = 3600;
 
 /// How long a record that couldn't be read is left before it is tried again, unless its
 /// file changed (each try takes a tenth of a second).
@@ -313,8 +323,26 @@ impl RecordCache {
         }
     }
 
+    /// The site in `slot` is connected at `now`; its record says it was last active at
+    /// `saved`. What to save there now, once that is [`ACTIVE_SAVED`] old.
+    pub(in crate::server) fn active(&self, slot: &str, saved: u64, now: u64) -> Option<u64> {
+        let mut active = self.active.lock_ok();
+        let at = active.entry(slot.to_owned()).or_insert(now);
+        if now.saturating_sub(*at) >= ACTIVE_STEP {
+            *at = now;
+        }
+        (now.saturating_sub(saved) >= ACTIVE_SAVED).then_some(now)
+    }
+
+    /// When the site in `slot` was last active, `saved` being what its record says.
+    pub(in crate::server) fn last_active(&self, slot: &str, saved: u64) -> u64 {
+        let at = self.active.lock_ok().get(slot).copied();
+        at.map_or(saved, |at| at.max(saved))
+    }
+
     /// Drops what is kept of `slot`.
     fn forget(&self, slot: &str) {
+        self.active.lock_ok().remove(slot);
         self.records.lock_ok().remove(slot);
         self.unread.lock_ok().remove(slot);
     }
@@ -412,6 +440,25 @@ impl NodeCore {
         }
     }
 
+    /// Saves when each site was last active in its record, where that is [`ACTIVE_STEP`]
+    /// or more behind; not the one in `connected`, whose record has its own turns. Under the
+    /// hold of `changing`.
+    pub(in crate::server) fn save_last_active(&self, connected: Option<&str>) {
+        let known: Vec<String> = self.records.active.lock_ok().keys().cloned().collect();
+        for slot in known.iter().filter(|s| connected != Some(s.as_str())) {
+            let mut r = self.stored_record(slot);
+            let at = self.records.last_active(slot, r.last_active);
+            // (A slot whose record is gone is being tidied away: not made again.)
+            if at.saturating_sub(r.last_active) < ACTIVE_STEP
+                || !self.slot_dir(slot).join(RECORD).exists()
+            {
+                continue;
+            }
+            r.last_active = at;
+            self.save_record(slot, &r);
+        }
+    }
+
     /// The slots there are, in order.
     pub(in crate::server) fn slots(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.dir.join(SITES_DIR))
@@ -442,6 +489,7 @@ impl NodeCore {
         // left the site loop sweeps, `sweep_slots`.)
         let d = self.slot_dir(slot);
         self.records.forget(slot);
+        self.revoked_said.lock_ok().remove(slot);
         for _ in 0..5 {
             let _ = std::fs::remove_file(d.join("device.crt"));
             if std::fs::remove_dir_all(&d).is_ok() || !d.exists() {
@@ -477,7 +525,7 @@ impl NodeCore {
             && !self.slot_joined(slot)
         {
             let r = self.record(slot);
-            if r.revoked || r.unread || !r.id.is_empty() {
+            if r.revoked || r.unread || r.damaged || !r.id.is_empty() {
                 return;
             }
             self.drop_slot(slot);
@@ -598,6 +646,65 @@ mod tests {
         assert_eq!(core.slots(), std::slice::from_ref(&member));
         core.drop_slot(&member);
         assert!(core.slots().is_empty());
+    }
+
+    /// A day connected, looked at every two seconds: the time is saved once an hour, and
+    /// told to the minute.
+    #[test]
+    fn an_active_site_is_saved_once_an_hour() {
+        let cache = RecordCache::default();
+        let start = 1_700_000_000u64;
+        let (mut saved, mut saves) = (start, 0);
+        for now in (start..=start + 86_400).step_by(2) {
+            if let Some(at) = cache.active("site-1", saved, now) {
+                (saved, saves) = (at, saves + 1);
+            }
+            assert!(now - cache.last_active("site-1", saved) < ACTIVE_STEP);
+        }
+        assert_eq!(saves, 24);
+        // A record from long ago (the first connection after a start): at once.
+        assert_eq!(cache.active("site-2", 5, start), Some(start));
+        // Another slot's, or one forgotten: what its record says.
+        cache.forget("site-1");
+        assert_eq!(cache.last_active("site-1", 7), 7);
+    }
+
+    /// The time a site was last active is saved once it is no longer connected, and at a
+    /// stop; until then the list tells it from memory. A slot removed isn't made again.
+    #[test]
+    fn a_site_let_go_of_has_its_last_time_saved() {
+        let dir = idn_common::testing::TempDir::new("idn-node-last-active");
+        let core = NodeCore::start(dir.path()).unwrap();
+        let at = 1_700_000_000u64;
+        let slot = {
+            // (The site loop's own rounds wait meanwhile.)
+            let _one_at_a_time = core.changing.lock_ok();
+            let slot = core.new_slot().unwrap();
+            let mut r = named("Church");
+            r.last_active = at;
+            core.keep_record(&slot, &r).unwrap();
+            assert_eq!(core.records.active(&slot, at, at + 600), None);
+            core.save_last_active(Some(&slot));
+            assert_eq!(core.stored_record(&slot).last_active, at);
+            let list = core.remembered_sites();
+            let told = list.iter().find(|x| x.slot == slot).unwrap();
+            assert_eq!(told.last_active, at + 600);
+            // No longer connected.
+            core.save_last_active(None);
+            assert_eq!(core.stored_record(&slot).last_active, at + 600);
+            assert_eq!(core.stored_record(&slot).name, "Church");
+            // A slot whose record is gone.
+            let gone = core.new_slot().unwrap();
+            core.records.active(&gone, 0, at);
+            std::fs::remove_file(core.slot_dir(&gone).join(RECORD)).unwrap();
+            core.save_last_active(None);
+            assert!(!core.slot_dir(&gone).join(RECORD).exists());
+            core.records.active(&slot, at + 600, at + 900);
+            slot
+        };
+        core.shutdown();
+        let r = SiteRecord::load(&core.slot_dir(&slot));
+        assert_eq!(r.last_active, at + 900);
     }
 
     /// Just written and not readable at the next look: as written.

@@ -35,9 +35,9 @@ export interface EndpointOptions {
   revocationsFirst?: boolean;
   /** Folders snapshot() may write into. */
   snapshotDirs?: string[];
-  /** The endpoint runtime's worker threads (default 2). */
+  /** The endpoint runtime's worker threads (default 2, held to 1–16). */
   workerThreads?: number;
-  /** Its threads for disk work at most (default 32). */
+  /** Its threads for disk work at most (default 32, held to 4–512). */
   maxBlockingThreads?: number;
   /** The store in the application's Postgres; the database file in `dataDir` unless set. */
   store?: StoreOptions;
@@ -280,7 +280,7 @@ export type StorageRemote =
     }
   | {
       kind: 'rclone';
-      /** Any rclone remote, as rclone writes one (`sftp,host=…:path`). */
+      /** Any rclone remote, as rclone writes one (`:sftp,host=…:path`, or `name:path` of one it has set up). */
       fs: string;
     };
 
@@ -369,9 +369,16 @@ export interface InboxLimits {
   tokens_kept_days?: number;
   /**
    * Voice's live notices held for the stream's reader, 16 to 65536 (default 1024, taken up
-   * to a power of two); past it the oldest go (`Health.voice_notices_dropped`).
+   * to a power of two); past it the oldest go (`Health.voice_notices_dropped`). An SOS's
+   * have as much room of their own.
    */
   voice_notices?: number;
+  /** One machine's requests waiting for an answer at once, 1 to 256 (default 16). */
+  requests_max?: number;
+  /** One machine's retained values, 1 to 1000000 (default 10000). */
+  values_max?: number;
+  /** Ids of one machine's items kept to tell a repeat by, 1000 to 100000000 (default 1000000). */
+  seen_max?: number;
 }
 
 export interface FileLimits {
@@ -379,6 +386,11 @@ export interface FileLimits {
   max_gb?: number;
   /** The file store in all, GiB, at least 1 (default 100). */
   store_max_gb?: number;
+  /**
+   * Percent of the store one machine's files may hold, those kept from it and those it offered
+   * that aren't fetched yet together, 1 to 100 (default 50).
+   */
+  machine_share?: number;
   /** Bytes per second at most for files each way, at least 65536; left out: no cap. */
   rate?: number;
   /** Fetches at once per machine's link each way, at least 1 (default 4). */
@@ -412,7 +424,12 @@ export interface StoreOptions {
   schema?: string;
   /** The root CA file (PEM) the server is checked against, when the URL's `sslrootcert` names none. */
   ca?: string;
-  /** Make the schema and tables at the start when missing or older (default false). */
+  /**
+   * Make the schema and tables at the start when missing or older (default false: the
+   * application runs `core/idn-store/migrations/postgres/*.sql` in the schema first). With
+   * `voice` or `messaging`, Voice's schema `<schema>__voice` is made with it; with `migrate`
+   * off, run the SQL in that one too, or Voice doesn't start (`Health.voice_error`).
+   */
   migrate?: boolean;
   /**
    * Seals the state folder's files kept in the database (the site CA's private keys among
@@ -535,10 +552,15 @@ export interface ItemMessage {
   version: unknown;
   time_ms: number;
   arrived_ms: number;
+  /** How many times it was sent again (retryDeadLetter()); absent: never. */
   retry?: number;
+  /** The payload when it is JSON; else its bytes in `payload_b64`. */
   payload?: unknown;
   payload_b64?: string;
 }
+
+/** An item waiting in the inbox, as `inbox()` lists it: the stream's own form of it. */
+export type InboxItem = Omit<ItemMessage, 'msg'>;
 
 /**
  * The site's journal events this version names (the list is open: newer ones may come, and a
@@ -552,8 +574,10 @@ export type KnownEvent =
   | 'online' | 'offline' | 'joined' | 'left' | 'revoked' | 'linked' | 'recovered'
   | 'revocations_applied' | 'compat_changed'
   // Joining and pairing.
-  | 'join_requested' | 'join_cancelled' | 'join_withdrawn' | 'join_denied' | 'join_refused'
+  | 'join_requested' | 'join_cancelled' | 'join_failed' | 'join_withdrawn' | 'join_denied'
+  | 'join_refused'
   | 'join_code_used' | 'join_code_expired' | 'join_code_burned' | 'join_code_wrong'
+  | 'join_passphrase_wrong' | 'passphrase_join_off'
   | 'join_waiting' | 'join_waiting_ended' | 'key_requested' | 'key_request_cancelled'
   // Messages of the machines.
   | 'request' | 'dead_letter' | 'inbox_full'
@@ -562,7 +586,9 @@ export type KnownEvent =
   | 'link_slow' | 'stream_loss' | 'service_failed' | 'update_failed' | 'update_rolled_back'
   | 'site_backup_failed' | 'cloud_backup_failed' | 'cloud_backup_overdue'
   | 'cloud_backup_restored' | 'cloud_backup_restore_failed' | 'cloud_backup_verified'
-  | 'cloud_backup_verify_failed' | 'storage_location_failed'
+  | 'cloud_backup_verify_failed' | 'storage_location_failed' | 'voice_failed'
+  // A machine past what one machine may have, or with another one's name.
+  | 'requests_limit' | 'audit_limit' | 'values_limit' | 'files_limit' | 'name_taken'
   // An entry without a name of its own (a program's plain alert, with `app`).
   | 'note';
 
@@ -590,6 +616,53 @@ export interface CompatChangedEvent extends EventMessage {
   max: string;
   /** What to show a person, unless `to` is `ok`. */
   reason: string | null;
+}
+
+/**
+ * A machine's program asks the application something: answer with
+ * `answerRequest(m.request, …)` by `expires_ms` (60 s after it came), or the machine is told
+ * that no answer came in time.
+ */
+export interface RequestEvent extends EventMessage {
+  event: 'request';
+  /** The request's id, which answerRequest() takes (`id` is the journal entry's). */
+  request: string;
+  /** Its kind, as the machine's program named it. */
+  item_type: string;
+  /** What it asks when that is JSON; else its bytes in `payload_b64`. */
+  payload?: unknown;
+  payload_b64?: string;
+  /** The payload was too large for an event and isn't in it (never at an endpoint, which refuses such a request to the machine). */
+  payload_cut?: boolean;
+  /** With `payload_cut`: how many bytes it has. */
+  payload_bytes?: number;
+  expires_ms: number;
+  /** The machine: its topic name, name and fingerprint. */
+  machine: string;
+  name: string;
+  fingerprint: string;
+}
+
+/**
+ * An item was refused (by the application, or a machine that wouldn't take it):
+ * `deadLetter(m.dead_letter)` has it, retryDeadLetter() sends it again.
+ */
+export interface DeadLetterEvent extends EventMessage {
+  event: 'dead_letter';
+  /** The dead letter's number. */
+  dead_letter: number;
+  /** The refused item's id (`id` is the journal entry's). */
+  item_id: string;
+  item_type?: string;
+  machine: string | null;
+  code: string | null;
+  reason: string;
+  by: string;
+  /** How many times it was refused, and sent again. */
+  times: number;
+  retries: number;
+  /** An item that was going down to its machine. */
+  down: boolean;
 }
 
 export type CompatStatus = 'ok' | 'too_old' | 'too_new' | 'unknown';
@@ -620,11 +693,22 @@ export interface EventMessage {
   [field: string]: unknown;
 }
 
+/**
+ * The stream has ended: nothing follows. `taken_over`: another stream() of this endpoint began
+ * (opening one again would end that one); `stopping`: the endpoint stops.
+ */
 export interface ClosingMessage {
   msg: 'closing';
+  cause: 'taken_over' | 'stopping';
+  /** The same in words. */
   reason: string;
 }
 
+/**
+ * The stream failed and has ended (the store doesn't answer, say): nothing follows, though the
+ * endpoint runs on. Open another with the last event's `n` and the stream's id, waiting a
+ * little longer before each try; items not acknowledged come again.
+ */
 export interface ErrorMessage {
   msg: 'error';
   error: string;
@@ -634,7 +718,7 @@ export interface ErrorMessage {
 /** Voice's notices on the stream (`VoiceMessage.type`). */
 export type VoiceNoticeType =
   | 'voice.sos' | 'voice.sos_realert' | 'voice.sos_ack' | 'voice.talk_start' | 'voice.talk_end'
-  | 'voice.message' | 'voice.presence' | 'voice.data' | 'voice.session';
+  | 'voice.message' | 'voice.presence' | 'voice.data' | 'voice.session' | 'voice.transcript';
 
 /**
  * One of Voice's live notices (with `voice`): an SOS, its re-alert and acknowledgement, a
@@ -643,7 +727,9 @@ export type VoiceNoticeType =
  * journaled, nothing to acknowledge, and never sent again: a stream that connects later gets
  * none of those before it, so read `GET /voice/api/presence` and `GET /voice/api/sos` for the
  * state at its start. A reader that falls behind by more than the room
- * (`inbox.voice_notices`, 1024) loses the oldest (`Health.voice_notices_dropped`).
+ * (`inbox.voice_notices`, 1024) loses the oldest (`Health.voice_notices_dropped`); an SOS,
+ * its re-alert and acknowledgement have as much room of their own, so talk never pushes one
+ * out.
  *
  * `voice.data` and `voice.session` (app data) are on this stream alone, not on MQTT; their
  * bodies are `VoiceDataBody` and `VoiceSessionBody`.
@@ -661,7 +747,9 @@ export interface VoiceMessage {
    * `conversation_name` (the driver's key and name, null for an announcement; `target` has
    * the `user` a dispatcher named too); `voice.message`: a MESSAGE `{seq, conv, from, text,
    * time_ms, handset?, from_id?, conversation?, conversation_name?}`; `voice.presence`: `{users, handsets, people, time_ms}`, each
-   * handset and person with `dispatch` (whether they have that permission).
+   * handset and person with `dispatch` (whether they have that permission);
+   * `voice.transcript`: a recording's transcript begun, further or ended, `{event, job, id
+   * (the recording), language, model, state, progress, error, by, time_ms}`.
    */
   body: Record<string, unknown>;
 }
@@ -704,17 +792,42 @@ export type StreamMessage =
   | HelloMessage | ItemMessage | EventMessage | VoiceMessage | ClosingMessage | ErrorMessage;
 
 export interface StreamOptions {
-  /** The last event `n` the application handled… */
+  /**
+   * The last event `n` the application handled. Give it and `stream` together, or neither:
+   * without the other, the journal comes from its start.
+   */
   eventsAfter?: number;
-  /** …and the stream id it came from (another id: the journal from its start). */
+  /** The stream id (`HelloMessage.stream`) it came from; another id: the journal from its start. */
   stream?: string;
   /** Items in flight at most (default 64, 1–1000). */
   window?: number;
 }
 
+/**
+ * An endpoint's event stream (`stream()`). It ends after a `closing` or an `error` message, and
+ * after close(): next() then gives null, and a `for await` loop is over. To go on after an
+ * `error`:
+ *
+ * ```js
+ * for (let wait = 1000; ; wait = Math.min(wait * 2, 60_000)) {
+ *   let last;
+ *   for await (const m of ep.stream(cursor)) {
+ *     last = m;
+ *     if (m.msg !== 'error') wait = 1000;
+ *     await handle(m); // keeps `cursor`: { eventsAfter: m.n, stream: hello.stream }
+ *   }
+ *   if (last?.msg !== 'error') break;
+ *   await new Promise((r) => setTimeout(r, wait));
+ * }
+ * ```
+ */
 export declare class EventStream implements AsyncIterable<StreamMessage> {
   /** The next message, or null once the stream has ended. One call at a time. */
   next(): Promise<StreamMessage | null>;
+  /**
+   * The messages until the stream ends. Leaving the loop early (`break`, `return`, an error in
+   * it) closes the stream; ack() and reject() still work for the items it gave.
+   */
   [Symbol.asyncIterator](): AsyncIterator<StreamMessage>;
   /** Items the application's database has committed. */
   ack(seqs: number | number[]): Promise<void>;
@@ -804,6 +917,8 @@ export interface Monitor {
   width: number;
   height: number;
   primary: boolean;
+  /** No monitor could be listed there: a stand-in for the one it will show. */
+  placeholder?: boolean;
 }
 
 /** A screen session started (`startScreen()`). */
@@ -811,9 +926,14 @@ export interface ScreenStarted {
   session: string;
   width: number;
   height: number;
-  /** For its WebSocket, once. */
+  /** For its WebSocket: once, within 30 s (a session nobody has opened by then ends). */
   ticket: string;
-  /** The WebSocket's path, the ticket in it. */
+  /**
+   * The path of the session's WebSocket, the ticket in it (`/api/screen/…/ws?ticket=…`): the
+   * viewer opens it at the application's own server, which hands the upgrade to
+   * handleUpgrade(). The pictures come down it and, with `control`, the input goes up
+   * (docs/MEDIA-API.md, "A machine's screen").
+   */
   ws: string;
 }
 
@@ -828,12 +948,229 @@ export interface KeptFile {
 /** The machines an update goes to. */
 export type UpdateTo = 'all' | `machine:${string}` | `tag:${string}=${string}` | string[];
 
+/** What `offerUpdate()` sends, and to whom. */
+export interface OfferUpdateOptions {
+  product: string;
+  version: string;
+  to?: UpdateTo;
+  when?: 'now' | 'restart';
+  staged?: boolean;
+  downgrade?: boolean;
+}
+
+/** An enrolment token just made (`mintToken()`): its text is given this once. */
 export interface Token {
   token: string;
   id: string;
   name: string | null;
   tags: Tags;
   expires_ms: number;
+  /** The machine that joins with it waits until it is admitted. */
+  waiting: boolean;
+}
+
+/** An enrolment token in the list (`tokens()`). */
+export interface TokenEntry {
+  id: string;
+  name: string | null;
+  tags: Tags;
+  created_ms: number;
+  expires_ms: number;
+  /** The fingerprint of the machine that used it; null: not used yet. */
+  used_by: string | null;
+  waiting: boolean;
+  /**
+   * With `waiting`, the request of the machine in `used_by`: admitted (true), refused (false)
+   * or still waiting (null); null: none asked yet.
+   */
+  asked: null | { name: string; asked_ms: number; decision: boolean | null };
+}
+
+/** A command held for a machine until it answers or the command expires (`heldCommands()`). */
+export interface HeldCommand {
+  /** What cancelCommand() takes. */
+  id: string;
+  /** The machine's topic name. */
+  machine: string;
+  type: string;
+  deadline_ms: number;
+}
+
+/** A refused item (`deadLetters()`). */
+export interface DeadLetter {
+  /** Its number: what deadLetter(), retryDeadLetter() and resolveDeadLetter() take. */
+  n: number;
+  /** The item's id. */
+  id: string;
+  /** The machine's topic name; null when not known. */
+  machine: string | null;
+  type: string | null;
+  time_ms: number | null;
+  arrived_ms: number | null;
+  code: string | null;
+  reason: string;
+  /** Who refused it, and when last. */
+  by: string;
+  at_ms: number;
+  /** How many times it was refused, and sent again. */
+  times: number;
+  retries: number;
+  resolved: null | { by: string; at_ms: number; note: string };
+  /** The item itself is still kept: it can be sent again. */
+  kept: boolean;
+  /** An item that was going down to its machine. */
+  down: boolean;
+}
+
+/** One with its item (`deadLetter()`): `text`, or in base64 `payload`, while it is `kept`. */
+export type DeadLetterItem = DeadLetter & { text?: string; payload?: string };
+
+/** What `snapshot()` wrote. */
+export interface Snapshot {
+  ok: true;
+  /** The folder it is in. */
+  path: string;
+  created_ms: number;
+  version: string;
+  /** The site CA's fingerprint. */
+  ca: string;
+  /** The stream id of an endpoint restored from it. */
+  stream: string;
+  /** The last inbox item and journal event in it. */
+  inbox_last: number;
+  events_last: number;
+  rows: number;
+  files: number;
+  bytes: number;
+  voice_recordings: boolean;
+}
+
+/** A machine revoked (`revocations()`). */
+export interface Revocation {
+  fingerprint: string;
+  at_ms?: number;
+  /** Who, and by which way (`api`, …). */
+  by?: string;
+  source?: string;
+}
+
+/** A release kept (`releases()`). */
+export interface Release {
+  product: string;
+  version: string;
+  track: string;
+  notes: string;
+  /** Seconds since the epoch. */
+  created: number;
+  platforms: Array<{ platform: string; name: string; size: number }>;
+  /** All its packages, bytes. */
+  size: number;
+}
+
+/** What request() takes beside the body: a text sent as it is, or a file's path, streamed from disk. */
+export interface RequestOptions {
+  text?: string;
+  file?: string;
+}
+
+export interface EventsOptions {
+  /** Events after this `n`. */
+  after?: number;
+  limit?: number;
+}
+
+export interface MintTokenOptions {
+  /** The name the machine gets (else its own). */
+  name?: string;
+  tags?: Tags;
+  /** Hours it is valid: 24 unless set, held to 0.01 to 8784 (366 days). */
+  hours?: number;
+  /** The machine that joins with it waits until admitMachine() or refuseMachine(). */
+  waiting?: boolean;
+}
+
+export interface LinkTestOptions {
+  needUpKbps?: number;
+  needDownKbps?: number;
+}
+
+export interface CommandOptions {
+  /** Seconds the machine's answer is waited for: 30 unless set, held to 1 to 300. */
+  timeoutS?: number;
+}
+
+/** What answerRequest() sends: `payload`, or its bytes in base64 (`payloadB64`, which goes first). */
+export interface RequestAnswer {
+  /** 0 (unless set): done. */
+  status?: number;
+  payload?: unknown;
+  payloadB64?: string;
+}
+
+export interface SendDownOptions {
+  /** Retained on the machine's broker. */
+  retain?: boolean;
+  /** 1 unless set. */
+  qos?: 0 | 1;
+  /** The payload's bytes in base64, instead of `payload`. */
+  payloadB64?: string;
+}
+
+export interface GetFileOptions {
+  /** The first and the last byte, both counted in. */
+  start?: number;
+  end?: number;
+}
+
+export interface FileNameOptions {
+  name?: string;
+}
+
+export interface InboxOptions {
+  /** Items after this `seq`. */
+  after?: number;
+  /** 100 unless set, 1000 at most. */
+  limit?: number;
+}
+
+export interface DeadLettersOptions {
+  /** The resolved ones too. */
+  all?: boolean;
+}
+
+export interface RemoveStorageLocationOptions {
+  force?: boolean;
+}
+
+/** What setSite() changes; one left out stays as it is. */
+export interface SiteChange {
+  /** Days a message no application has taken is held. */
+  holdDays?: number;
+  /** Screen sessions start without asking the person at the machine. */
+  remoteUnattended?: boolean;
+  /** What the site needs of a machine's link. */
+  linkNeed?: { up_kbps?: number; down_kbps?: number; rtt_ms?: number; loss_pct?: number };
+}
+
+export interface UserChange {
+  name: string;
+  password?: string;
+  role?: 'viewer' | 'operator' | 'admin';
+}
+
+export interface SnapshotOptions {
+  /** Voice's recordings that are on this machine's disk too (default true): they can be large. */
+  voiceRecordings?: boolean;
+}
+
+export interface AuditOptions {
+  after?: number;
+  n?: number;
+}
+
+export interface RestoreSnapshotOptions {
+  /** Empty the folder first; else it must be empty. */
+  replace?: boolean;
 }
 
 /** An item waiting to go down to a machine (`waitingDown`). */
@@ -1008,17 +1345,46 @@ export interface Health {
   voice_recordings: VoiceRecordingsHealth | null;
   /** How Voice keeps its messages, entries and settings, and what is wrong with them; null while Voice isn't running. */
   voice: VoiceHealth | null;
+  /**
+   * What is wrong with the Voice asked for: `not_started`, `https_off` (it runs without the
+   * HTTPS port asked for) or `link_off` (without IDN's link on the site's door), each
+   * tried again until it is there; null: nothing, or it wasn't asked for. The log says why.
+   */
+  voice_error: string | null;
+  /**
+   * With `not_started`: when Voice is tried again, ms since 1970 (5 s to 5 minutes apart); null
+   * while a try is under way, or when it isn't tried again (a wrong setting, a damaged database).
+   */
+  voice_retry_at_ms: number | null;
   /** The QUIC door; null while QUIC is off. */
   door: DoorHealth | null;
+  /** Connections refused for want of room before anyone had vouched for them. */
+  refused: RefusedHealth;
+}
+
+/** What was refused for want of room (`Health.refused`): counted, not logged one by one. */
+export interface RefusedHealth {
+  /** Machines joining with a token, since the start. */
+  joins: number;
+  /** MQTT clients not logged in yet, since the start. */
+  mqtt: number;
+  /** Connections to the link's HTTP port, for every endpoint of the process, since it started;
+   *  and this endpoint's WebSockets there whose TLS inside wasn't done. */
+  http: number;
 }
 
 /** The endpoint's store in the health (`Health.store`). */
 export interface StoreHealth {
   /**
-   * Since when the database gives no answer, ms: calls that need it fail at once until it does, and
-   * the health's other figures are the last ones read, or null. Null while it answers.
+   * Since when the database, or the MQTT broker's, doesn't work, ms: it gives no answer (calls that
+   * need it fail at once until it does, and the health's other figures are the last ones read, or
+   * null), or reads or writes fail (a full disk). Null while nothing fails.
    */
   failing_since_ms: number | null;
+  /** Since when the database's copy of the state folder isn't whole, ms (Postgres); null while it is. */
+  files_behind_since_ms: number | null;
+  /** How many files are known to be missing there, or older; 0 beside it: the folder couldn't be compared. */
+  files_behind: number;
 }
 
 /** Voice's recordings in the health (`Health.voice_recordings`). */
@@ -1099,7 +1465,7 @@ export interface VoiceSetAside {
 export interface VoiceProblem {
   /**
    * `voice_store_failing`, `voice_entries_lost`, `voice_settings_unread`,
-   * `voice_files_set_aside` or `disk_low`.
+   * `voice_files_set_aside`, `voice_guests_unrecorded` or `disk_low`.
    */
   problem: string;
   /** `error` or `warning`. */
@@ -1135,6 +1501,11 @@ export interface DoorTurnedAway {
   busy: number;
   /** Connections on the whole door that named a site it doesn't serve. */
   unknown_site: number;
+  /**
+   * Connections on the whole door refused before their handshake: no place for them, in all
+   * (`handshakes`) or for their address (8 at once, an IPv6 one with its /64; no option).
+   */
+  refused: number;
 }
 
 /** What `openDoor()` takes besides the address. */
@@ -1175,21 +1546,29 @@ export interface InboxMachine {
 
 export declare class Endpoint {
   constructor(options: EndpointOptions);
-  /** Makes and starts an endpoint. */
+  /** Makes and starts an endpoint; one that can't start is closed before this rejects. */
   static open(options: EndpointOptions): Promise<Endpoint>;
+  /**
+   * Once per endpoint, also when it rejects (a database not there yet, a port in use): close()
+   * it then and make another, or use `Endpoint.open()`, which does.
+   */
   start(): Promise<EndpointInfo>;
   info(): EndpointInfo;
-  readonly linkAddress: { host: string | null; port: number | null };
+  /** `info().linkAddress`: `127.0.0.1:41234` (null before start). */
+  readonly linkAddress: string | null;
 
   /**
    * A request to the engine's API (`/api/…`; with `voice`, Voice's `/voice/api/…` too, as
-   * an administrator); rejects with IdnError for a non-2xx status.
+   * an administrator); rejects with IdnError for a non-2xx status. `body` is sent as
+   * `JSON.stringify` writes it (a `Date` as its text); a BigInt as the whole number it is. A
+   * whole number past 2^53 in an answer comes as a BigInt.
    */
-  request(method: string, path: string, body?: unknown, opts?: { text?: string; file?: string }): Promise<any>;
+  request(method: string, path: string, body?: unknown, opts?: RequestOptions): Promise<any>;
   /**
    * A request as bytes both ways (a download, a body that isn't JSON): `body` a Buffer or a
    * string (sent as UTF-8), `headers` the caller's (not `Authorization`, the endpoint's own).
-   * Resolves whatever the status.
+   * Resolves whatever the status. The answer is held in memory, 256 MiB at most: a longer one
+   * is refused `too_large` (ask for it in parts, a `Range` header, where the route takes one).
    */
   requestRaw(
     method: string,
@@ -1198,12 +1577,17 @@ export declare class Endpoint {
     headers?: Record<string, string> | null,
   ): Promise<RawAnswer>;
 
+  /**
+   * The event stream: journal events, inbox items and Voice's notices. One per endpoint: a
+   * second one ends the first (`closing`, `cause: 'taken_over'`), so open one and share what
+   * it gives among the application's readers.
+   */
   stream(opts?: StreamOptions): EventStream;
-  events(opts?: { after?: number; limit?: number }): Promise<{ stream: string; events_reset: boolean; events: EventMessage[] }>;
+  events(opts?: EventsOptions): Promise<{ stream: string; events_reset: boolean; events: EventMessage[] }>;
 
-  /** `waiting`: the machine that joins with it waits until admitMachine() or refuseMachine(). */
-  mintToken(opts?: { name?: string; tags?: Tags; hours?: number; waiting?: boolean }): Promise<Token>;
-  tokens(): Promise<Array<Omit<Token, 'token'> & { created_ms: number; used_by: string | null }>>;
+  /** An enrolment token. `conflict` while the site has no address to give machines (`publicUrls`, a tunnel). */
+  mintToken(opts?: MintTokenOptions): Promise<Token>;
+  tokens(): Promise<TokenEntry[]>;
   /** A machine that asks with it from then on is told `code_revoked`. */
   withdrawToken(id: string): Promise<null>;
   /** Everything that waits for a person's answer, the longest waiting first. */
@@ -1227,7 +1611,7 @@ export declare class Endpoint {
    */
   linkTest(
     fingerprint: string,
-    opts?: { needUpKbps?: number; needDownKbps?: number },
+    opts?: LinkTestOptions,
   ): Promise<{ ok: true; started_ms: number; max_bytes: number; max_ms: number; need_up_kbps: number; need_down_kbps: number }>;
   /** Its latest values, by name. */
   machineValues(fingerprint: string): Promise<Record<string, unknown>>;
@@ -1237,22 +1621,28 @@ export declare class Endpoint {
   pin(fingerprint: string, pinned: boolean): Promise<null>;
 
   applyRevocations(fingerprints: string[]): Promise<{ ok: true; added: number; already: number; links_open: boolean }>;
-  revocations(): Promise<unknown[]>;
+  revocations(): Promise<Revocation[]>;
 
-  command(fingerprint: string, type: string, payload?: unknown, opts?: { timeoutS?: number }): Promise<{ status: number; ok: boolean; payload: string; error?: string; code?: RefusalCode | (string & {}) }>;
-  heldCommands(): Promise<unknown[]>;
+  /**
+   * A command to a connected machine's program, its answer waited for. `type` is the
+   * program's own word; those starting `idn.` or `remote.` are the Site Manager's
+   * (`not_allowed`). The answer's `payload` is text (its bytes in `payload_b64` too when they
+   * aren't UTF-8).
+   */
+  command(fingerprint: string, type: string, payload?: unknown, opts?: CommandOptions): Promise<{ status: number; ok: boolean; payload: string; payload_b64?: string; error?: string; code?: RefusalCode | (string & {}) }>;
+  heldCommands(): Promise<HeldCommand[]>;
   cancelCommand(id: string): Promise<null>;
   /**
-   * A machine's `request` event answered by its request's id: `status` 0 is done; `payload`,
-   * or `payloadB64` for bytes. `not_found` when it isn't waiting any more.
+   * A machine's `request` event answered: `id` is its `request` (`RequestEvent`), within 60 s;
+   * `status` 0 is done. `not_found` when it isn't waiting any more.
    */
-  answerRequest(id: string, answer?: { status?: number; payload?: unknown; payloadB64?: string }): Promise<null>;
+  answerRequest(id: string, answer?: RequestAnswer): Promise<null>;
   /** Published on the machine's own MQTT broker, kept for it while it is away. */
   sendDown(
     fingerprint: string,
     topic: string,
     payload?: unknown,
-    opts?: { retain?: boolean; qos?: 0 | 1 | 2 },
+    opts?: SendDownOptions,
   ): Promise<{ id: string }>;
   /** Items waiting to go down to one machine (operators). */
   waitingDown(fingerprint: string): Promise<WaitingDown[]>;
@@ -1265,26 +1655,33 @@ export declare class Endpoint {
    * A kept file's bytes, whole or `start` to `end` (both counted in). Held in memory, 256 MiB
    * at most: ask for a larger one in parts.
    */
-  getFile(id: string, opts?: { start?: number; end?: number }): Promise<Buffer>;
+  getFile(id: string, opts?: GetFileOptions): Promise<Buffer>;
   /** The file at path `file` kept as `id`, streamed from disk. */
-  putFile(id: string, file: string, opts?: { name?: string }): Promise<KeptFile>;
+  putFile(id: string, file: string, opts?: FileNameOptions): Promise<KeptFile>;
   removeFile(id: string): Promise<null>;
   /** The kept file `file` (its id) offered to one machine, which fetches it. */
-  offerFile(fingerprint: string, file: string, opts?: { name?: string }): Promise<{ id: string }>;
+  offerFile(fingerprint: string, file: string, opts?: FileNameOptions): Promise<{ id: string }>;
 
   /** The screen sessions open now. */
   screens(): Promise<Array<{ session: string; fp: string; machine: string | null; user: string; control: boolean; started_ms: number; via: string }>>;
-  /** `machine_refused` when the person there says no, or nobody is there to ask. */
+  /**
+   * A screen session: its pictures and input go over the WebSocket at `ws`, which the
+   * application passes to handleUpgrade(). `machine_refused` when the person there says no, or
+   * nobody is there to ask.
+   */
   startScreen(fingerprint: string, options?: { control?: boolean; notify?: boolean; [option: string]: unknown }): Promise<ScreenStarted>;
   monitors(fingerprint: string): Promise<{ monitors: Monitor[] }>;
   stopScreen(session: string): Promise<null>;
 
-  inbox(opts?: { after?: number; limit?: number }): Promise<unknown[]>;
+  /** The items waiting, oldest first, each as the stream gives it (none is taken by reading it). */
+  inbox(opts?: InboxOptions): Promise<InboxItem[]>;
   inboxDone(seq: number): Promise<null>;
   inboxReject(seq: number, code: string | null, reason?: string): Promise<{ ok: true; dead_letter: number }>;
-  deadLetters(opts?: { all?: boolean }): Promise<unknown[]>;
-  deadLetter(n: number): Promise<Record<string, unknown>>;
+  /** The refused items not resolved yet, newest first, the newest 1000. */
+  deadLetters(opts?: DeadLettersOptions): Promise<DeadLetter[]>;
+  deadLetter(n: number): Promise<DeadLetterItem>;
   refuse(id: string, code: string | null, reason?: string): Promise<{ dead_letter: number }>;
+  /** Its item sent again where it was going; one for the application comes with `retry`. */
   retryDeadLetter(n: number): Promise<null>;
   resolveDeadLetter(n: number, note?: string): Promise<null>;
 
@@ -1318,27 +1715,22 @@ export declare class Endpoint {
    * (`busy`), and resolves with who still names it (`used_by`): recordings wait in the state
    * folder until a location with the same `id` is added or `voiceRecordings` names another.
    */
-  removeStorageLocation(id: string, opts?: { force?: boolean }): Promise<{ ok: true; used_by?: string[] }>;
+  removeStorageLocation(id: string, opts?: RemoveStorageLocationOptions): Promise<{ ok: true; used_by?: string[] }>;
   /** Writes a small file there, reads it back and removes it; `ok`: that worked. A minute or so at most. */
   testStorageLocation(id: string): Promise<{ ok: boolean; health: StorageHealth }>;
 
-  releases(): Promise<unknown[]>;
+  releases(): Promise<Release[]>;
   addRelease(file: string): Promise<unknown>;
   removeRelease(product: string, version: string): Promise<null>;
   /** The machines left on their version, and the update sent last (null: none). */
   updates(): Promise<{ pinned: string[]; job: Record<string, unknown> | null }>;
   /**
    * A release sent to machines (`to`, default `'all'`). `staged` (the default): one machine
-   * first, the others once it is well; `false`: all at once. `busy` while another is under way.
+   * first, the others once it is well; `false`: all at once. `downgrade`: also to a machine
+   * with a newer version installed, which refuses it otherwise. `busy` while another is under way.
    * An option it doesn't know is refused (`bad_request`).
    */
-  offerUpdate(opts: {
-    product: string;
-    version: string;
-    to?: UpdateTo;
-    when?: 'now' | 'restart';
-    staged?: boolean;
-  }): Promise<{
+  offerUpdate(opts: OfferUpdateOptions): Promise<{
     machines: string[];
     via: Record<string, 'lan' | 'link'>;
     held: string[];
@@ -1356,19 +1748,12 @@ export declare class Endpoint {
   health(): Promise<Health>;
   site(): Promise<Record<string, unknown>>;
   /** Those given are changed. */
-  setSite(change: {
-    /** Days a message no application has taken is held. */
-    holdDays?: number;
-    /** Screen sessions start without asking the person at the machine. */
-    remoteUnattended?: boolean;
-    /** What the site needs of a machine's link. */
-    linkNeed?: { up_kbps?: number; down_kbps?: number; rtt_ms?: number; loss_pct?: number };
-  }): Promise<null>;
+  setSite(change: SiteChange): Promise<null>;
   users(): Promise<Array<{ name: string; role: 'viewer' | 'operator' | 'admin' }>>;
   /** Made (its password needed), or what is given changed. */
-  setUser(user: { name: string; password?: string; role?: 'viewer' | 'operator' | 'admin' }): Promise<null>;
+  setUser(user: UserChange): Promise<null>;
   removeUser(name: string): Promise<null>;
-  /** What makes the site reachable from off site, tokens left out. */
+  /** What makes the site reachable from off site, tokens left out (its fields: docs/HOSTING.md). */
   remoteAccess(): Promise<Record<string, unknown>>;
   /** The whole setting; a DDNS or tunnel token left out stays. */
   setRemoteAccess(setting: Record<string, unknown>): Promise<null>;
@@ -1379,8 +1764,9 @@ export declare class Endpoint {
    * `snapshotDirs`. It holds neither the site's backups nor logs. Voice's recordings that are
    * on this machine's disk are in it unless `voiceRecordings` is false: they can be large.
    */
-  snapshot(dir: string, opts?: { voiceRecordings?: boolean }): Promise<Record<string, unknown>>;
-  audit(opts?: { after?: number; n?: number }): Promise<unknown[]>;
+  snapshot(dir: string, opts?: SnapshotOptions): Promise<Snapshot>;
+  /** The audit's records, newest first (docs/MEDIA-API.md, `/api/v1/audit`). */
+  audit(opts?: AuditOptions): Promise<Array<Record<string, unknown>>>;
 
   /** Where phones find Voice (`voice` or `messaging` option); `{ enabled: false }` without. */
   voiceInfo(): Promise<VoiceInfo>;
@@ -1394,6 +1780,15 @@ export declare class Endpoint {
    * endpoint, `conflict` while the site's Voice settings can't be read.
    */
   setFeatures(change: FeaturesChange): Promise<VoiceFeatures>;
+  /**
+   * Web pages of these origins (`https://app.example.com`, a port with it where there is one)
+   * may use Voice from now on, in place of those listed until now (`[]`: Voice's own pages
+   * alone): for an application whose addresses change while it runs. Not kept: Voice's next
+   * start takes the environment's `IDN_VOICE_ORIGINS` again, so call it after each start.
+   * Audited as `voice.origins`. Refused: `bad_request` when one of them isn't an origin
+   * (nothing changed), `not_running` when Voice doesn't run on this endpoint.
+   */
+  setVoiceOrigins(origins: string[]): Promise<void>;
   /**
    * Answers a `voice.data` notice (`body.request`), once. `status` is the application's own
    * word (1 to 32 of a-z, 0-9, _); `payload` at most `data_max_bytes` (16384 bytes of UTF-8).
@@ -1418,8 +1813,10 @@ export declare class Endpoint {
   voiceSessions(): Promise<VoiceSession[]>;
 
   /**
-   * Hands an `/idn/link` WebSocket upgrade (with `voice`, `/voice/ws` too) from the
-   * application's HTTP server to this endpoint. X-Forwarded-For gets the peer added;
+   * Hands an `/idn/link` WebSocket upgrade (with `voice`, `/voice/ws` too), or a screen
+   * session's (`/api/screen/{session}/ws`, startScreen()'s `ws`), from the application's HTTP
+   * server to this endpoint. Any other path is answered 404, and an endpoint that doesn't run
+   * 503 (`not_running`). X-Forwarded-For gets the peer added;
    * X-Forwarded-Proto is `https` when the request came over this server's own TLS, else
    * as received.
    */
@@ -1428,7 +1825,8 @@ export declare class Endpoint {
   /**
    * Hands a plain HTTP request for `/voice/…` from the application's HTTP server to this
    * endpoint's loopback port and its answer back, with the same forwarded headers as
-   * handleUpgrade(). The path is `req.originalUrl` when set, else `req.url`: the whole
+   * handleUpgrade(). Call it before any body parser (`express.json()`): the request's body goes
+   * to the endpoint as it comes, and one that was read already is answered 500. The path is `req.originalUrl` when set, else `req.url`: the whole
    * path, `/voice` included.
    */
   handleRequest(req: IncomingMessage, res: ServerResponse): void;
@@ -1467,8 +1865,10 @@ export declare class Endpoint {
 /**
  * Puts a snapshot back into a closed endpoint's state folder (sidecar §SC.4.2): `replace`
  * empties the folder first (the site's backups in `backups/` stay), else it must be empty.
- * The database gets a new stream id and every unused enrolment token is voided. Resolves to
- * the number of files copied.
+ * The database gets a new stream id and every unused enrolment token is voided. The
+ * snapshot's named API keys are switched off (make new ones), and its login tokens at the
+ * next start (people sign in again): those revoked since it was made would work again.
+ * Resolves to the number of files copied.
  *
  * Rejects, the folder left as it is, while an endpoint on that folder runs, in this
  * process or another, whatever its store (close() it first).
@@ -1480,11 +1880,12 @@ export declare class Endpoint {
  * start can't be told from the folder, so don't restore a snapshot into it (its files
  * come back from the database at the next start).
  */
-export declare function restoreSnapshot(from: string, dataDir: string, opts?: { replace?: boolean }): Promise<number>;
+export declare function restoreSnapshot(from: string, dataDir: string, opts?: RestoreSnapshotOptions): Promise<number>;
 /**
  * Marks an endpoint's store in Postgres restored, once its database was put back from a
- * backup and before the endpoint starts again: at that start the stream gets a new id and
- * every unused enrolment token is voided. `store` is the endpoint's own `store` option (its
+ * backup and before the endpoint starts again: at that start the stream gets a new id,
+ * every unused enrolment token is voided, and the backup's named API keys and login tokens
+ * are switched off, as after restoreSnapshot(). `store` is the endpoint's own `store` option (its
  * URL and schema are what count; nothing is made). Rejects while an endpoint runs on that
  * schema, in this process or another (close it first), and for a schema without the
  * store's tables. Marking twice is marking once.

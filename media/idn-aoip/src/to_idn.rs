@@ -26,6 +26,11 @@ pub fn rx_catch_up() -> u64 {
     50 * block()
 }
 
+/// How long the reader sleeps while the IDN source has no receiver: it woke a thousand
+/// times a second for nobody. A receiver that comes gets its first block up to this much
+/// later, once.
+const NOBODY: Duration = Duration::from_millis(20);
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Step {
     Resync,
@@ -47,14 +52,25 @@ pub fn plan(limit: u64, pos: Option<u64>) -> Step {
 /// the output's hands and those its receivers still hold).
 const POOL_BLOCKS: usize = 32;
 
-/// One block of `rx` channels read from the receive rings at media time `at`, each into a
+/// `blocks` blocks as (how many are sent, the samples of each): one after another, or with
+/// nobody to send them to in one piece, which the source's place in the site's list, its
+/// meters and the peak still need.
+fn pieces(blocks: u64, nobody: bool) -> (u64, u64) {
+    if nobody && blocks > 0 {
+        (1, blocks * block())
+    } else {
+        (blocks, block())
+    }
+}
+
+/// `len` samples of `rx` channels read from the receive rings at media time `at`, each into a
 /// buffer of `pool`'s (it goes back to the pool when the output has sent it: no buffer is
 /// made per block; shared sound buffers).
-fn read_block(rings: &Rings, rx: usize, at: u64, pool: &SamplePool) -> Vec<Samples> {
+fn read_block(rings: &Rings, rx: usize, at: u64, len: u64, pool: &SamplePool) -> Vec<Samples> {
     (0..rx)
         .map(|c| {
             // (Every sample written: the read fills the whole buffer.)
-            let mut v = pool.take(block() as usize);
+            let mut v = pool.take(len as usize);
             rings.read(c, at as usize, &mut v);
             pool.share(v)
         })
@@ -69,10 +85,18 @@ pub struct Counts {
     pub peak: std::sync::atomic::AtomicU32,
 }
 
+/// The latency blocks are stamped with, `was` until now, with receive flows that play at
+/// `flows`: the largest there has been. (Smaller again when a flow went, the stamps jumped
+/// ahead, and the sound still flowing clicked at every receiver, for a flow of its own that
+/// had gone.)
+fn stamped(was: u64, flows: impl Iterator<Item = u64>) -> u64 {
+    flows.fold(was, u64::max)
+}
+
 /// The reading thread, until `stop`: `rx` channels, the device's `latency` (samples).
-/// Blocks are stamped with the largest latency the receive flows in `flows` play at
-/// (a flow plays at the larger of its transmitter's and the device's), the device's
-/// while there are none.
+/// Blocks are stamped with the largest latency the receive flows in `flows` have played at
+/// since it started (a flow plays at the larger of its transmitter's and the device's), at
+/// least the device's.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     rings: &'static Rings,
@@ -87,7 +111,7 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("idn-aoip-in".into())
         .spawn(move || {
-            idn_common::rt::audio_this_thread();
+            idn_common::rt::audio_this_thread_from_callback();
             let mut pos: Option<u64> = None;
             let mut stamp_latency = latency;
             let mut looked: Option<std::time::Instant> = None;
@@ -98,11 +122,13 @@ pub fn spawn(
                 if looked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
                     && let Ok(f) = flows.try_lock()
                 {
-                    stamp_latency = f.values().map(|r| r.latency).max().unwrap_or(latency);
+                    stamp_latency = stamped(stamp_latency, f.values().map(|r| r.latency));
                     looked = Some(std::time::Instant::now());
                 }
-                // Until its next block is final.
+                // Until its next block is final; longer while nobody receives.
+                let nobody = out.receivers() == 0;
                 let wait = match (clock.now(), pos) {
+                    _ if nobody => NOBODY,
                     (Some(now), Some(p)) => {
                         let due = p + block() + rx_margin();
                         Duration::from_nanos(
@@ -115,6 +141,12 @@ pub fn spawn(
                 std::thread::sleep(wait);
                 let Some(now) = clock.now() else { continue };
                 let limit = now.saturating_sub(rx_margin());
+                // The first receiver came while this slept: on from the clock (what was
+                // slept through would reach it late, all at once).
+                if nobody && pos.is_some() && out.receivers() > 0 {
+                    pos = Some(limit);
+                    continue;
+                }
                 let blocks = match plan(limit, pos) {
                     Step::Resync => {
                         if pos.is_some() {
@@ -126,8 +158,9 @@ pub fn spawn(
                     Step::Read(n) => n,
                 };
                 let mut p = pos.unwrap_or(limit);
-                for _ in 0..blocks {
-                    let channels = read_block(rings, rx, p, &pool);
+                let (times, len) = pieces(blocks, nobody);
+                for _ in 0..times {
+                    let channels = read_block(rings, rx, p, len, &pool);
                     let peak = channels
                         .iter()
                         .flat_map(|c| c.iter())
@@ -145,8 +178,8 @@ pub fn spawn(
                             ..Default::default()
                         },
                     );
-                    counts.blocks.fetch_add(1, Ordering::Relaxed);
-                    p += block();
+                    counts.blocks.fetch_add(len / block(), Ordering::Relaxed);
+                    p += len;
                 }
                 pos = Some(p);
             }
@@ -169,27 +202,61 @@ mod tests {
         assert_eq!(plan(limit, Some(limit + rx_catch_up() + 1)), Step::Resync);
     }
 
+    /// The stamps' latency grows with a flow that plays later, and stays when it goes.
+    #[test]
+    fn the_stamps_latency_only_grows() {
+        let mut l = 48;
+        for (flows, want) in [
+            (vec![], 48),
+            (vec![48, 240], 240),
+            (vec![48], 240),
+            (vec![], 240),
+            (vec![480], 480),
+        ] {
+            l = stamped(l, flows.into_iter());
+            assert_eq!(l, want);
+        }
+    }
+
+    /// With no receiver what was slept through is read in one piece, the same samples as
+    /// block by block, and always within what the reader catches up.
+    #[test]
+    fn with_nobody_receiving_blocks_are_read_in_one_piece() {
+        assert_eq!(pieces(3, false), (3, block()));
+        assert_eq!(pieces(20, true), (1, 20 * block()));
+        assert_eq!(pieces(0, true).0, 0);
+        let slept = NOBODY.as_millis() as u64 * block();
+        assert!(2 * slept <= rx_catch_up(), "a sleep and one more");
+        let rings = Rings::create(1, 0, 48_000, 96).unwrap();
+        let pool = SamplePool::new(POOL_BLOCKS);
+        let whole = read_block(&rings, 1, 10_000, 3 * block(), &pool);
+        let apart: Vec<f32> = (0..3)
+            .flat_map(|k| read_block(&rings, 1, 10_000 + k * block(), block(), &pool)[0].to_vec())
+            .collect();
+        assert_eq!(whole[0].to_vec(), apart);
+    }
+
     /// A block read, sent and let go: the next block is read into the same buffers, not
     /// new ones.
     #[test]
     fn blocks_are_read_into_the_pools_buffers_again() {
         let rings = Rings::create(2, 0, 48_000, 96).unwrap();
         let pool = SamplePool::new(POOL_BLOCKS * 2);
-        let first = read_block(&rings, 2, 10_000, &pool);
+        let first = read_block(&rings, 2, 10_000, block(), &pool);
         assert_eq!(first.len(), 2);
         assert!(first.iter().all(|c| c.len() == block() as usize));
         let at: Vec<*const f32> = first.iter().map(|c| c.as_ptr()).collect();
         // Still held (the output hasn't sent it): the next block has buffers of its own.
-        let held = read_block(&rings, 2, 10_000 + block(), &pool);
+        let held = read_block(&rings, 2, 10_000 + block(), block(), &pool);
         assert!(held.iter().all(|c| !at.contains(&c.as_ptr())));
         drop(first);
         assert_eq!(pool.spare(), 2);
-        let again = read_block(&rings, 2, 10_000 + 2 * block(), &pool);
+        let again = read_block(&rings, 2, 10_000 + 2 * block(), block(), &pool);
         assert!(again.iter().all(|c| at.contains(&c.as_ptr())));
         // A buffer used again holds an earlier block's sound: the read writes over all of
         // it (nothing written to the rings there yet: silence).
         pool.give_back(vec![1.0; block() as usize]);
-        let over = read_block(&rings, 1, 10_000 + 3 * block(), &pool);
+        let over = read_block(&rings, 1, 10_000 + 3 * block(), block(), &pool);
         assert!(over[0].iter().all(|&x| x == 0.0));
     }
 }

@@ -20,11 +20,13 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod chroma_choice;
+mod ending;
 mod frame_clock;
 mod hdr_sender;
 mod inputs;
 mod mixes;
 mod mixing;
+mod preview;
 mod program_sound;
 mod slides;
 mod tallies;
@@ -33,10 +35,13 @@ mod triggering;
 mod usage;
 mod views;
 use chroma_choice::*;
+pub(crate) use ending::Alive;
+pub use ending::EngineEnd;
 use frame_clock::*;
 use inputs::*;
 use mixes::*;
 use mixing::*;
+use preview::*;
 use program_sound::*;
 use slides::*;
 use tallies::*;
@@ -58,9 +63,9 @@ use api_program::layer_visible;
 mod impls;
 mod support;
 mod types;
-// (For the GPU tests; the engine calls it inside support.)
 pub(crate) use api_inputs::UID_OF_LABEL;
-#[cfg(all(feature = "gpu", test))]
+// (For `prepare` and the GPU tests; the engine calls it inside support.)
+#[cfg(feature = "gpu")]
 pub(crate) use support::gpu_from;
 #[cfg(feature = "gpu")]
 use support::make_gpu;
@@ -112,19 +117,26 @@ pub struct SwitcherConfig {
     /// How long an input no longer in use keeps receiving before it disconnects (§S.3):
     /// a scene taken off preview and put back soon doesn't reconnect its cameras.
     pub idle_after: Duration,
-    /// Encryption with IDN sources and receivers (the machine's Node's, usually).
+    /// Encryption with IDN sources and receivers (the machine's Node's, usually). The
+    /// switcher service sets it from its Node ([`crate::service::ServiceConfig::node`]).
+    /// [`SecureConfig::refusing`](idn_open_protocol::secure::SecureConfig::refusing) while
+    /// that Node hasn't answered: the outputs take no receiver until
+    /// [`Switcher::attach_node`] (the state's `waiting_for_node`), and the inputs go on as
+    /// with none.
     pub secure: Option<idn_open_protocol::secure::SecureConfig>,
     /// Announce on mDNS (default on; off in tests).
     pub mdns: Option<bool>,
     /// Find sources (and announce) through this Discovery Server.
     pub discovery_server: Option<String>,
-    /// A decoder for compressed video (NDI|HX, `codec/1`), from `idn-ffmpeg`.
+    /// A decoder for compressed video (NDI|HX, `codec/1`), from `idn-ffmpeg`. The switcher
+    /// service sets it, over what is given here, and `out_codec` too.
     pub codec: Option<idn_open_protocol::codec::CodecInput>,
     /// The program's and mixes' compressed video for IDN receivers, when one format is
     /// forced (the machine's video settings, §N.13); `None`: SpeedHQ, as always.
     pub out_codec: Option<idn_open_protocol::codec::CodecOutput>,
     /// The machine's IDN Node: the switcher then offers itself as a 2-channel routable
-    /// receiver named like the program (R.14), for [`AudioSource::Routed`].
+    /// receiver named like the program (R.14), for [`AudioSource::Routed`]. With the switcher
+    /// service: its own ([`crate::service::ServiceConfig::node`]), else this one.
     pub node: Option<Arc<idn_open_protocol::node::Node>>,
     /// Composite on the GPU when there is one (§S.9, stage 3: 2160p60); off, or without
     /// one, on the CPU. Default on.
@@ -132,7 +144,8 @@ pub struct SwitcherConfig {
     /// A wgpu device and queue to composite on instead of opening one (feature `gpu`). Set
     /// it to keep a single wgpu device in the process when the host already has one; the
     /// device must meet the compositor's limits (see [`crate::gpu::Gpu::with_device`]).
-    /// `None` opens the best GPU, as `gpu` alone does.
+    /// `None` opens the best GPU, as `gpu` alone does. [`crate::prepare_gpu_on`] compiles the
+    /// switcher's shaders on such a device ahead of the first start.
     #[cfg(feature = "gpu")]
     pub gpu_device: Option<(wgpu::Device, wgpu::Queue)>,
     /// The program in HDR (roadmap R.24 stage 1): `Pq` or `Hlg`, BT.2100, 16-bit with its
@@ -146,8 +159,13 @@ pub struct SwitcherConfig {
     pub data_access: crate::data::Access,
     /// The rate the switcher's sound runs at: 44.1, 48 or 96 kHz (`idn-node.md` §N.40;
     /// another is taken as [`DEFAULT_RATE`]). Its streams still go out at 48 kHz
-    /// (converted by their encoders). Default [`DEFAULT_RATE`].
+    /// (converted by their encoders). Default [`DEFAULT_RATE`]. The switcher service doesn't
+    /// use this one: [`crate::service::ServiceConfig::rate`].
     pub rate: u32,
+    /// The memory each input's held pictures (its picture delay) may take at most, MiB, 64 to
+    /// 65536. `None`: `IDN_SWITCHER_HELD_MB`, else 2048 (2 s of 2160p60 in 4:2:0 is
+    /// 1.5 GiB).
+    pub held_mb: Option<u32>,
     /// How often the program output's encrypted multicast members without a session of
     /// their own are counted, while it goes out 4:2:0 (§S.2a: one such member makes it go
     /// out 4:2:2). Each count walks the output's receivers. Default 1 s.
@@ -165,6 +183,10 @@ pub struct SwitcherConfig {
     /// on program and preview comes back if the next start comes within this; after any
     /// other start the program is black. Default 60 s.
     pub restart_within: Duration,
+    /// For the switcher service: how long its [`stop`](crate::service::Service::stop) waits
+    /// for the engine to have ended, on top of the time its recordings and streams get to
+    /// finish. Default 10 s.
+    pub stop_wait: Duration,
     /// For the switcher service: a cue's web request or OSC message may go to this machine
     /// itself (`idn-switcher --local-cue-web`: a presentation program on the same PC). Off
     /// by default: any API client that may change the show could otherwise send requests to
@@ -259,6 +281,8 @@ struct MixState {
     /// centre-cropped to its shape: a vertical version of the program ("also make a
     /// vertical version"). Its own buses are not set.
     follow: bool,
+    /// Its frames dropped since it was made: the one before was still being sent.
+    dropped: Arc<AtomicU64>,
 }
 
 /// One program frame's hand-off to an ISO tap: the input's picture, its sound since the
@@ -523,6 +547,8 @@ struct SlotPictures {
     /// frame clock looks at it every frame).
     held: Mutex<std::collections::VecDeque<inputs::Held>>,
     holding: AtomicBool,
+    /// The memory they may take at most, bytes ([`SwitcherConfig::held_mb`]).
+    held_most: usize,
     /// How long the picture shown last was held, ms: its hold, or less when the most
     /// held sent it on early (the state's `delay.reached_ms`).
     reached_ms: std::sync::atomic::AtomicU32,
@@ -628,6 +654,8 @@ type StingerHook = Arc<dyn Fn(u32) + Send + Sync>;
 /// - `monitor.monitor_out` before `monitor.monitor_card` (the frame clock), before an
 ///   input's `sound.meter` (the meters) and before an input's `sound.monitor_lane` (the
 ///   monitor following a change of what it hears);
+/// - `sound.card_change` before `sound.card` and before `state` (the sound's source
+///   changed);
 /// - `sound.tracks` before an input's `sound.track_lanes` (the frame's sound);
 /// - `routing.node` before `routing.late` (the Node reached after the start);
 /// - `titling.fonts` before `titling.timers` (a title drawn with a timer in it);
@@ -677,6 +705,8 @@ struct Shared {
     monitor: MonitorParts,
     /// The frame clock's own: its runs, what the last frame used, and the timings.
     clock: ClockParts,
+    /// (Last: the outputs and the GPU go before it.)
+    alive: Alive,
 }
 
 /// The program, the preview and the mixes' outputs (`Shared::outs`).
@@ -684,9 +714,16 @@ struct OutputParts {
     program_out: Arc<Output>,
     /// An HDR program's sender (its pictures made HDR off the frame clock); `None`: SDR.
     program_hdr: Option<hdr_sender::HdrSender>,
-    preview_out: Option<Output>,
-    /// The announcement every output is made on (the mixes' too, added later).
-    publisher: Publisher,
+    /// (Behind an Arc: its pictures are sent on a thread of their own.)
+    preview_out: Option<Arc<Output>>,
+    /// The preview's pictures dropped since the start: the one before was still being made.
+    preview_dropped: AtomicU64,
+    /// The announcement every output is made on (the mixes' too, added later). Held from
+    /// making an output until it is in its list: [`start::secure_outputs`] misses none.
+    publisher: Mutex<Publisher>,
+    /// The outputs take no receiver: the Node hasn't answered yet
+    /// ([`SwitcherConfig::secure`]).
+    waiting: AtomicBool,
     /// Each mix's output, by the mix's id (§S.15).
     /// (Behind Arcs: the frame clock takes a list and sends without the lock, which
     /// displays and the API wait on.)
@@ -835,6 +872,10 @@ struct SoundParts {
     /// The sound card, while it is the sound.
     #[cfg(feature = "card")]
     card: Mutex<Option<crate::card::CardIn>>,
+    /// Held while the sound's source changes (one at a time), a card opening included;
+    /// `card` is free meanwhile.
+    #[cfg(feature = "card")]
+    card_change: Mutex<()>,
 }
 
 /// Sound routed in from desks and the Node (`Shared::routing`).
@@ -966,7 +1007,6 @@ struct Worst {
 /// The switcher; stops when dropped.
 pub struct Switcher {
     shared: Arc<Shared>,
-    _publisher: Publisher,
     clock: Option<std::thread::JoinHandle<()>>,
     triggers: Option<std::thread::JoinHandle<()>>,
     /// Takes desks' feeds (§S.26), with a Node.
@@ -975,9 +1015,24 @@ pub struct Switcher {
     titles: Option<std::thread::JoinHandle<()>>,
     data: Option<std::thread::JoinHandle<()>>,
     title_files: Option<std::thread::JoinHandle<()>>,
+    /// (Last: everything above goes before it.)
+    _alive: Alive,
 }
 
 impl Switcher {
+    /// Tells when this engine has ended: its threads returned, its outputs off the network,
+    /// its GPU let go. Taken before the last `Arc` of the switcher is dropped, for a program
+    /// that starts another or frees what this one uses: another thread may hold an `Arc` for
+    /// a moment more, and the end then comes there.
+    pub fn end(&self) -> EngineEnd {
+        self.shared.alive.end()
+    }
+
+    /// Kept by what runs with the engine and is part of its end.
+    pub(crate) fn alive(&self) -> Alive {
+        self.shared.alive.clone()
+    }
+
     /// The GPU compositor's GPU (its wgpu device), when there is one: for what plays into
     /// the switcher to keep its pictures there (file players, §E.27).
     #[cfg(feature = "gpu")]
@@ -1048,6 +1103,17 @@ impl Shared {
         self.cfg.rate
     }
 
+    /// Whether its outputs take no receiver because the IDN Node hasn't answered yet
+    /// ([`SwitcherConfig::secure`]).
+    fn waits_for_node(&self) -> bool {
+        self.outs.waiting.load(Ordering::Relaxed)
+    }
+
+    /// The encryption set at the start: none when it was to wait for the IDN Node's.
+    fn given_secure(&self) -> Option<idn_open_protocol::secure::SecureConfig> {
+        self.cfg.secure.clone().filter(|s| !s.is_refusing())
+    }
+
     /// The encryption and the Discovery Server for a connection opened now: as set at the
     /// start, else from a Node reached since.
     fn site(
@@ -1059,7 +1125,7 @@ impl Shared {
         let late = self.routing.late.lock_ok().clone();
         let (secure, discovery) = late.map_or((None, None), |l| (Some(l.secure), l.discovery));
         (
-            self.cfg.secure.clone().or(secure),
+            self.given_secure().or(secure),
             self.cfg.discovery_server.clone().or(discovery),
         )
     }

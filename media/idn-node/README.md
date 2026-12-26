@@ -74,7 +74,7 @@ membership) stays.
 ```
 idn-node status                  # name, site, enrolment, connected programs
 idn-node set server=192.168.1.10 # join the site on that Discovery Server
-idn-node set passphrase=-        # the site passphrase, read from standard input
+idn-node set passphrase=-        # the site passphrase (at least 8 characters), read from standard input
 idn-node code                    # the pairing code while the server's operator approves
 idn-node set name=BOOTH-PC require=true interface=192.168.1.20
 idn-node set lan-password=-      # turn on the API on the network (https, port 29201)
@@ -87,7 +87,8 @@ IPC request `panel_token`), so other programs and web pages on the machine can't
 it.
 
 Programs find the Node by themselves: the tools use it when neither `--passphrase` nor
-`--trust-dir` is given (`--no-node` to opt out); the OBS plugin has "Use the IDN Node", on
+`--trust-dir` is given (`--no-node` to opt out); one that sends sound or pictures waits
+until the Node answers, never sending unencrypted because the Node started later; the OBS plugin has "Use the IDN Node", on
 by default. In your own program:
 
 ```rust
@@ -250,6 +251,11 @@ to every site it joins; one a site gave it (its Site Manager's, or its token's a
 is that site's only: kept with that site, and not offered to another. With neither, it goes
 by its computer's name, which never takes the place of the name a site has for it, and which
 is not written in `node.toml`.
+
+Change the Node's own settings with `idn-node set` or the local API. A hand edit of
+`node.toml` (the Node stopped) is undone at the next change of site: after the first start
+the file is made again from `own.toml`, beside it, at each join, switch and leave, so edit
+that one too. (The modules' tables, `[mqtt]`, `[files]`, …, are in `node.toml` alone.)
 
 Setup from an installer, as root / administrator, each answering with an exit code and
 one line (docs/WINDOWS-COMPONENTS.md section 12):

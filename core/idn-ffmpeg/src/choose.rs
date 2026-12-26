@@ -5,6 +5,8 @@
 
 use super::*;
 use crate::encode::{open_encoder, test_config, test_picture};
+use idn_common::sync::LockOk as _;
+use std::sync::Mutex;
 
 impl Ffmpeg {
     /// Finds what this machine encodes in hardware and decodes, on [`DEFAULT_DEVICE`]
@@ -201,6 +203,16 @@ impl Ffmpeg {
         }
     }
 
+    /// Notes whether an encoder opened on [`device_for`](Self::device_for)`(b)`: one that
+    /// keeps failing there gets a new device.
+    pub(crate) fn opened_on(&self, b: Backend, ok: bool) {
+        match b {
+            Backend::Vulkan => self.vulkan.opened(ok),
+            Backend::NvencCuda => self.cuda.opened(ok),
+            _ => {}
+        }
+    }
+
     /// The same machine's FFmpeg with `b` as `c`'s encoder (it must work here: one of
     /// [`encoders`](Self::encoders) or [`gpu_alternatives`](Self::gpu_alternatives)).
     pub fn with_encoder(&self, c: Codec, b: Backend) -> Self {
@@ -277,7 +289,7 @@ impl Ffmpeg {
     }
 
     /// An H.264 encoder for `cfg` (site links, browser viewing, remote support, which
-    /// need H.264 whatever the machine has; idn-remote.md X.12.6), opened as every
+    /// need H.264 whatever the machine has; idn-node.md §N.13), opened as every
     /// encoder is ([`crate::encode::open_video_encoder`]): the GPU's, else the CPU's; on a
     /// machine set to the CPU (§N.13) the CPU's first. Which one it is.
     pub fn h264(&self, cfg: &EncoderConfig) -> io::Result<(Box<dyn VideoEncoder>, Backend)> {
@@ -374,22 +386,35 @@ pub(crate) fn gpu_name() -> Option<String> {
 }
 
 /// A GPU device for encoders: the probe's, kept; or made when first asked for (an
-/// alternative encoder's, used only if the preferred one is set aside); or none.
+/// alternative encoder's, used only if the preferred one is set aside); or none. Made again
+/// after [`REMAKE_AFTER`] encoders in a row wouldn't open on it (its driver was reset).
 pub(crate) struct LazyDevice {
-    cell: std::sync::OnceLock<Option<Arc<ffi::BufferRef>>>,
+    kept: Mutex<Kept>,
+    /// An encoder that works here uses it.
+    used: bool,
     make: Box<dyn Fn() -> Option<Arc<ffi::BufferRef>> + Send + Sync>,
+}
+
+/// How many encoders in a row wouldn't open on a device before it is made again.
+const REMAKE_AFTER: u32 = 3;
+
+#[derive(Default)]
+struct Kept {
+    /// The device, once made (`None` in it: it couldn't be).
+    device: Option<Option<Arc<ffi::BufferRef>>>,
+    /// Encoders that wouldn't open on it, since one did.
+    failed: u32,
 }
 
 impl LazyDevice {
     // (Used off Linux only: no VA-API device there.)
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn none() -> Arc<Self> {
-        let d = LazyDevice {
-            cell: std::sync::OnceLock::new(),
+        Arc::new(LazyDevice {
+            kept: Mutex::default(),
+            used: false,
             make: Box::new(|| None),
-        };
-        let _ = d.cell.set(None);
-        Arc::new(d)
+        })
     }
 
     /// After the probe: `probed` kept if an encoder chosen uses `b`, dropped and made again
@@ -403,20 +428,33 @@ impl LazyDevice {
         alternatives: &[(Codec, Backend)],
         make: impl Fn() -> Option<Arc<ffi::BufferRef>> + Send + Sync + 'static,
     ) -> Arc<Self> {
-        let d = LazyDevice {
-            cell: std::sync::OnceLock::new(),
+        let chosen = encoders.iter().any(|e| e.1 == b);
+        Arc::new(LazyDevice {
+            kept: Mutex::new(Kept {
+                device: chosen.then_some(probed),
+                failed: 0,
+            }),
+            used: chosen || alternatives.iter().any(|e| e.1 == b),
             make: Box::new(make),
-        };
-        if encoders.iter().any(|e| e.1 == b) {
-            let _ = d.cell.set(probed);
-        } else if !alternatives.iter().any(|e| e.1 == b) {
-            let _ = d.cell.set(None);
-        }
-        Arc::new(d)
+        })
     }
 
     pub(crate) fn get(&self) -> Option<Arc<ffi::BufferRef>> {
-        self.cell.get_or_init(|| (self.make)()).clone()
+        if !self.used {
+            return None;
+        }
+        let mut kept = self.kept.lock_ok();
+        kept.device.get_or_insert_with(|| (self.make)()).clone()
+    }
+
+    /// Whether an encoder just opened on it. (Those open keep their own hold of a device let
+    /// go of here.)
+    fn opened(&self, ok: bool) {
+        let mut kept = self.kept.lock_ok();
+        kept.failed = if ok { 0 } else { kept.failed + 1 };
+        if kept.failed >= REMAKE_AFTER {
+            *kept = Kept::default();
+        }
     }
 }
 
@@ -426,7 +464,6 @@ impl LazyDevice {
 fn stderr_quiet<T>(f: impl FnOnce() -> T) -> T {
     #[cfg(target_os = "linux")]
     {
-        use idn_common::sync::LockOk as _;
         use std::os::fd::AsRawFd;
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = ONE.lock_ok();
@@ -453,4 +490,43 @@ fn stderr_quiet<T>(f: impl FnOnce() -> T) -> T {
     }
     #[cfg(not(target_os = "linux"))]
     f()
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A device that encoders keep failing on is made again; one that no encoder here uses
+    /// never is made.
+    #[test]
+    fn a_device_that_fails_is_made_again() {
+        let made = Arc::new(AtomicU32::new(0));
+        let device = |alternatives: &[(Codec, Backend)]| {
+            let n = made.clone();
+            LazyDevice::after_probe(None, Backend::Vulkan, &[], alternatives, move || {
+                n.fetch_add(1, Ordering::Relaxed);
+                None
+            })
+        };
+        let count = || made.load(Ordering::Relaxed);
+        let unused = device(&[]);
+        assert!(unused.get().is_none());
+        assert_eq!(count(), 0);
+        let d = device(&[(Codec::H264, Backend::Vulkan)]);
+        for (ok, n) in [
+            (false, 1),
+            (false, 1),
+            (true, 1),
+            (false, 1),
+            (false, 1),
+            (false, 1),
+        ] {
+            let _ = d.get();
+            assert_eq!(count(), n);
+            d.opened(ok);
+        }
+        let _ = d.get();
+        assert_eq!(count(), 2);
+    }
 }

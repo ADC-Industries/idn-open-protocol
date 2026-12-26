@@ -11,7 +11,7 @@ fn services_off_of_no_service_are_dropped_on_load() {
         "name = \"PC\"\nservices_off = [\"routers\", \"mixer\"]\n[routers]\nlist = \"Lobby=\"\n",
     )
     .unwrap();
-    let s = Settings::load(&p);
+    let s = Settings::load(&p).unwrap();
     assert!(
         !s.services_off.0.contains("routers"),
         "{:?}",
@@ -211,7 +211,7 @@ fn damaged_settings_are_set_aside_not_saved_over() {
     let dir = idn_common::testing::TempDir::new("idn-node-damaged");
     let p = dir.join(SETTINGS_FILE);
     std::fs::write(&p, "name = \"PC\"\n[video\n").unwrap();
-    assert_eq!(Settings::load(&p).name, Settings::defaults().name);
+    assert_eq!(Settings::load(&p).unwrap().name, Settings::defaults().name);
     assert!(!p.exists());
     assert!(std::fs::read_dir(dir.path()).unwrap().flatten().any(|e| {
         e.file_name()
@@ -352,6 +352,8 @@ fn settings_round_trip_and_stay_private() {
             domain: 3,
             priority1: Some(120),
             protocol: idn_open_protocol::ptp::Protocol::V1,
+            leaders: vec![[0x1d, 0x4e, 0, 0, 0, 0, 0, 1], [2; 8]],
+            leaders_unread: None,
         },
         sites: SitesSetting {
             auto_switch: false,
@@ -377,7 +379,7 @@ fn settings_round_trip_and_stay_private() {
         site_lock: true,
     };
     s.save(&p).unwrap();
-    assert_eq!(Settings::load(&p), s);
+    assert_eq!(Settings::load(&p).unwrap(), s);
     assert!(!p.with_extension("xml").exists(), "only node.toml");
     // The document is checked as the Node reads it, and written back unchanged it
     // changes nothing.
@@ -412,14 +414,14 @@ fn a_server_set_by_hand_gets_a_slot_at_the_start() {
         (now.site.as_deref(), now.server.as_deref(), now.psk),
         (Some("site-1"), Some("10.255.255.1:5959"), Some([7; 32]))
     );
-    let saved = Settings::load(&dir.join(SETTINGS_FILE));
+    let saved = Settings::load(&dir.join(SETTINGS_FILE)).unwrap();
     assert_eq!(
         (saved.site.as_deref(), saved.server.as_deref()),
         (Some("site-1"), Some("10.255.255.1:5959"))
     );
     assert_eq!(core.record("site-1").server, "10.255.255.1:5959");
     // The machine's own: its settings without the site (nor its passphrase).
-    let own = Settings::load(&dir.join(sites::OWN));
+    let own = Settings::load(&dir.join(sites::OWN)).unwrap();
     assert_eq!(
         (own.server, own.site, own.psk, own.require),
         (None, None, None, true)
@@ -455,7 +457,8 @@ fn a_sites_service_switches_are_each_kept() {
         ("service_off", "speaker"),
         ("service_on", "mixer"),
     ] {
-        core.keep_pushed(&Element::new("idn_node_set").with_attr(k, id));
+        core.keep_pushed(&Element::new("idn_node_set").with_attr(k, id))
+            .unwrap();
     }
     let pushed = |core: &NodeCore| core.record(&slot).pushed;
     let want: BTreeMap<String, String> = [
@@ -467,7 +470,7 @@ fn a_sites_service_switches_are_each_kept() {
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .collect();
     assert_eq!(pushed(&core), want);
-    let composed = core.compose(&core.settings(), Some(&slot));
+    let composed = core.compose(&core.settings(), Some(&slot)).unwrap();
     assert_eq!(
         (
             composed.audio.mic,
@@ -485,6 +488,76 @@ fn a_sites_service_switches_are_each_kept() {
     let left: Vec<String> = pushed(&core).into_keys().collect();
     assert_eq!(left, ["service:mixer", "service:speaker"]);
     assert!(core.settings().audio.mic);
+}
+
+/// The machine's own settings made again while the Node runs (`own.toml` gone) are without
+/// what the active site set: its lock and the values it pushed.
+#[test]
+fn own_settings_made_again_are_without_the_sites() {
+    use idn_common::sync::LockOk as _;
+    let dir = idn_common::testing::TempDir::new("idn-node-own-again");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let slot = core.new_slot().unwrap();
+    {
+        let mut s = core.settings.lock_ok();
+        s.site = Some(slot);
+        s.site_lock = true;
+        s.panel_site_only = true;
+        s.audio_rate = Some(96_000);
+        s.keep_awake = !Settings::defaults().keep_awake;
+    }
+    core.keep_pushed(&Element::new("idn_node_set").with_attr("audio_rate", "96000"))
+        .unwrap();
+    std::fs::remove_file(dir.join(sites::OWN)).unwrap();
+    let own = core.own_settings().unwrap();
+    assert!(!own.site_lock && !own.panel_site_only && own.site.is_none());
+    assert_eq!(own.audio_rate, Settings::defaults().audio_rate);
+    assert_ne!(own.keep_awake, Settings::defaults().keep_awake, "its own");
+}
+
+/// Settings a site pushed that can't be kept in its record are answered as such.
+#[test]
+fn pushed_settings_that_arent_kept_are_said() {
+    use idn_common::sync::LockOk as _;
+    let dir = idn_common::testing::TempDir::new("idn-node-pushed-unkept");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let slot = core.new_slot().unwrap();
+    core.settings.lock_ok().site = Some(slot.clone());
+    let record = core.slot_dir(&slot).join("site.xml");
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    let m = Element::new("idn_node_set").with_attr("audio_rate", "96000");
+    let e = core.keep_pushed(&m).unwrap_err();
+    assert!(e.to_string().contains("were applied"), "{e}");
+    std::fs::remove_dir(&record).unwrap();
+}
+
+/// A change that comes as the Node stops is refused and saves nothing: another Node may
+/// run in the folder by then.
+#[test]
+fn a_change_after_the_end_is_refused() {
+    let dir = idn_common::testing::TempDir::new("idn-node-set-after-end");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    core.shutdown();
+    let before = std::fs::read(dir.join(SETTINGS_FILE)).unwrap();
+    let change = Change {
+        require: Some(!core.settings().require),
+        ..Default::default()
+    };
+    assert!(core.set(change).is_err());
+    assert_eq!(std::fs::read(dir.join(SETTINGS_FILE)).unwrap(), before);
+    core.restart_clock();
+    core.rebuild_member();
+    assert!(core.enrollment().is_none());
 }
 
 /// Settings sent over the link of a site switched away from (the message still on its
@@ -560,6 +633,71 @@ fn a_locked_machine_refuses_a_token_join_first() {
     let e = crate::link::sites::SiteStore::may_join(&*core, &[7; 32]).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(e.to_string().contains("locked"), "{e}");
+}
+
+/// A machine reached over the link alone (a token join, no server set) is held by its site's
+/// lock as one on the LAN is, and is its own again once the site revoked it: told over the
+/// link, or by the revocation list; over a restart too. (Its lock counted for nothing.)
+#[test]
+fn a_link_only_machine_is_locked_until_its_site_revokes_it() {
+    use crate::link::sites::{Joined, LinkSite, SiteStore};
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    for by_list in [false, true] {
+        let dir = idn_common::testing::TempDir::new("idn-node-link-locked");
+        let core = NodeCore::start(dir.path()).unwrap();
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let (cert, info) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+        core.join_by_token(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["wss://sm.example/link".into()],
+            name: "PC".into(),
+            name_given: true,
+            site_name: None,
+            tags: Default::default(),
+        })
+        .unwrap();
+        assert!(core.settings().server.is_none() && !core.site_locked());
+        core.set(Change {
+            site_lock: Some(true),
+            from_site: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(core.site_locked());
+        let rename = || {
+            core.set(Change {
+                name: Some("Mine".into()),
+                ..Default::default()
+            })
+        };
+        assert!(rename().is_err());
+        assert_eq!(core.leave_site().unwrap_err().code, Code::SiteLocked);
+        assert_eq!(core.may_join_by_token().unwrap_err().code, Code::SiteLocked);
+        let site = core.active_checked().unwrap().expect("the site");
+        // Said of another certificate (one from before a new join): nothing.
+        SiteStore::revoked(
+            &*core,
+            &LinkSite {
+                cert: vec![1],
+                ..site.clone()
+            },
+        );
+        assert!(core.site_locked());
+        if by_list {
+            core.keep_crl(&site.slot, &ca.crl(1, &[info.serial]).unwrap());
+        } else {
+            SiteStore::revoked(&*core, &site);
+        }
+        assert!(!core.site_locked());
+        assert!(core.may_join_by_token().is_ok());
+        core.shutdown();
+        drop(core);
+        let core = NodeCore::start(dir.path()).unwrap();
+        assert!(core.settings().site_lock && !core.site_locked());
+        core.leave_site().unwrap();
+    }
 }
 
 /// A Node with no name of its own takes the one its site gave it at a token join; one set on
@@ -686,7 +824,7 @@ fn a_name_from_a_site_is_that_sites_only() {
     drop(core);
     let core = NodeCore::start(dir.path()).unwrap();
     assert_eq!(named(core.machine_name()), set("Booth"));
-    assert!(!core.own_settings().name_set);
+    assert!(!core.own_settings().unwrap().name_set);
     core.switch_site(&slot_a, false).unwrap();
     assert_eq!(named(core.machine_name()), set("Stage"));
     // Its own settings lost: made again without the site's name.
@@ -695,7 +833,7 @@ fn a_name_from_a_site_is_that_sites_only() {
     std::fs::remove_file(dir.join(sites::OWN)).unwrap();
     let core = NodeCore::start(dir.path()).unwrap();
     assert_eq!(named(core.machine_name()), set("Stage"));
-    let own = core.own_settings();
+    let own = core.own_settings().unwrap();
     assert_eq!((own.name, own.name_set), (host, false));
     // A person's: every site's that gave it none since.
     core.set(Change {
@@ -752,11 +890,247 @@ fn a_waiting_token_join_ends_with_another_choice() {
         ..Default::default()
     })
     .unwrap();
-    ended();
+    assert!(ended(), "another site set by its address");
+    core.set(Change {
+        name: Some("Front".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!ended(), "a change that keeps the site");
     assert!(core.join_code("12").is_err());
     assert!(!ended(), "no code");
     core.join_code("482 913").unwrap();
     assert!(ended(), "a join by code");
+}
+
+/// A site joined by token, for the tests of settings and sites that can't be read: its slot.
+fn joined_by_token(core: &NodeCore) -> String {
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+    core.join_by_token(&crate::link::sites::Joined {
+        ca: ca.cert_der(),
+        cert,
+        crl: Vec::new(),
+        urls: vec!["wss://sm.example/link".into()],
+        name: "PC".into(),
+        name_given: false,
+        site_name: None,
+        tags: Default::default(),
+    })
+    .unwrap()
+}
+
+/// Started while its settings can't be read (a folder where the file is): the Node isn't
+/// taken for a new machine. It joins no site, says which one is active isn't known, refuses
+/// every change and touches none of its files; once the settings read, they are in force
+/// without a restart, the site too.
+#[test]
+fn a_start_without_readable_settings_is_not_a_new_machine() {
+    use crate::link::sites::SiteStore;
+    let dir = idn_common::testing::TempDir::new("idn-node-settings-unread");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let slot = joined_by_token(&core);
+    core.set(Change {
+        name: Some("Booth".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let site = core.active_checked().unwrap().expect("the site");
+    core.shutdown();
+    drop(core);
+    let p = dir.join(SETTINGS_FILE);
+    let bytes = std::fs::read(&p).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    std::fs::create_dir(&p).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let s = core.settings();
+    assert!(!s.auto_site && !s.link_requests && s.site.is_none());
+    assert!(core.settings_unread().is_some());
+    assert!(core.active_checked().is_err(), "not known, never none");
+    core.try_site("10.255.255.1:5959".into(), "Other".into());
+    assert!(core.trial_site().is_none());
+    let change = || Change {
+        name: Some("Other".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        Refusal::from(core.set(change()).unwrap_err()).code,
+        Code::Busy
+    );
+    assert_eq!(core.leave_site().unwrap_err().code, Code::Busy);
+    assert_eq!(core.switch_site(&slot, false).unwrap_err().code, Code::Busy);
+    assert_eq!(core.forget_site(&slot).unwrap_err().code, Code::Busy);
+    assert_eq!(core.may_join_by_token().unwrap_err().code, Code::Busy);
+    core.take_up_settings();
+    assert!(core.settings_unread().is_some() && p.is_dir());
+    assert!(core.slot_joined(&slot), "its site's files are left alone");
+    // Readable again: taken up at the next look, and the link's parts told.
+    let told = Arc::new(AtomicBool::new(false));
+    let tell = told.clone();
+    core.set_on_settings_read(Arc::new(move || tell.store(true, Ordering::Relaxed)));
+    std::fs::remove_dir(&p).unwrap();
+    std::fs::write(&p, &bytes).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while core.settings_unread().is_some() && Instant::now() < end {
+        core.take_up_settings();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let s = core.settings();
+    assert_eq!(
+        (s.site.as_deref(), s.name.as_str()),
+        (Some(slot.as_str()), "Booth")
+    );
+    assert_eq!(core.active_checked().unwrap().as_ref(), Some(&site));
+    let end = Instant::now() + Duration::from_secs(20);
+    while !told.load(Ordering::Relaxed) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(told.load(Ordering::Relaxed));
+    core.set(change()).unwrap();
+    assert_eq!(
+        Settings::load(&p).unwrap().site.as_deref(),
+        Some(slot.as_str())
+    );
+}
+
+/// The settings gone (removed, or set aside as damaged) while sites are remembered: which was
+/// active isn't known, never "no site", also once the settings are saved anew and after
+/// another start; a switch to it settles that. A machine that remembers none has none.
+#[test]
+fn settings_that_are_gone_dont_mean_no_site() {
+    use crate::link::sites::SiteStore;
+    let dir = idn_common::testing::TempDir::new("idn-node-settings-gone");
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert_eq!(core.active_checked().unwrap(), None, "a new machine");
+    let (slot, other) = (joined_by_token(&core), joined_by_token(&core));
+    assert_ne!(slot, other);
+    let named = |name: &str| Change {
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    core.set(named("Booth")).unwrap();
+    core.shutdown();
+    drop(core);
+    let p = dir.join(SETTINGS_FILE);
+    std::fs::write(&p, "site = \"site-1\"\n[video\n").unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert!(core.settings_unread().is_none(), "damaged: set aside");
+    assert!(core.settings_lost().is_some_and(|w| w.contains(".bad-")));
+    assert!(core.settings().site.is_none());
+    assert_eq!(core.settings().name, "Booth", "its own settings");
+    assert!(core.active_checked().is_err());
+    // Saved anew: still not known.
+    core.set(named("Stage")).unwrap();
+    assert!(p.is_file() && core.active_checked().is_err());
+    core.shutdown();
+    drop(core);
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert!(core.settings_lost().is_some() && core.active_checked().is_err());
+    core.switch_site(&slot, false).unwrap();
+    assert!(core.settings_lost().is_none());
+    assert_eq!(core.active_checked().unwrap().unwrap().slot, slot);
+    // Left by choice: none.
+    core.leave_site().unwrap();
+    assert_eq!(core.active_checked().unwrap(), None);
+    // Gone, not damaged; and leaving settles it too.
+    core.shutdown();
+    drop(core);
+    std::fs::remove_file(&p).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert!(core.settings_lost().is_some() && core.active_checked().is_err());
+    core.leave_site().unwrap();
+    assert!(core.settings_lost().is_none());
+    assert_eq!(core.active_checked().unwrap(), None);
+}
+
+/// Damaged settings on a machine that remembers one site: its own settings and that site are
+/// in force again and saved, and what was lost is said.
+#[test]
+fn damaged_settings_give_way_to_the_machines_own_and_its_one_site() {
+    use crate::link::sites::SiteStore;
+    let dir = idn_common::testing::TempDir::new("idn-node-settings-own");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let slot = joined_by_token(&core);
+    core.set(Change {
+        name: Some("Booth".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    core.shutdown();
+    drop(core);
+    let p = dir.join(SETTINGS_FILE);
+    std::fs::write(&p, "name = \"Booth\"\n[video\n").unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let s = core.settings();
+    assert_eq!(
+        (s.site.as_deref(), s.name.as_str()),
+        (Some(slot.as_str()), "Booth")
+    );
+    assert_eq!(core.active_checked().unwrap().unwrap().slot, slot);
+    assert!(core.settings_lost().is_some());
+    let saved = Settings::load(&p).unwrap();
+    assert_eq!(saved.site.as_deref(), Some(slot.as_str()));
+    core.shutdown();
+    drop(core);
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert!(core.settings_lost().is_none(), "nothing wrong now");
+}
+
+/// The machine's own settings can't be read now: a change here is refused and they stay as
+/// they are (they were taken for the defaults, and those saved by the next change).
+#[test]
+fn own_settings_that_cant_be_read_are_not_the_defaults() {
+    let dir = idn_common::testing::TempDir::new("idn-node-own-unread");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let p = dir.join(sites::OWN);
+    let bytes = std::fs::read(&p).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    std::fs::create_dir(&p).unwrap();
+    let named = || Change {
+        name: Some("Booth".into()),
+        ..Default::default()
+    };
+    assert!(core.own_settings().is_err());
+    assert_eq!(
+        Refusal::from(core.set(named()).unwrap_err()).code,
+        Code::Busy
+    );
+    assert!(p.is_dir() && core.settings().name != "Booth");
+    std::fs::remove_dir(&p).unwrap();
+    std::fs::write(&p, &bytes).unwrap();
+    core.set(named()).unwrap();
+    assert_eq!(core.own_settings().unwrap().name, "Booth");
+}
+
+/// The active site's record damaged: its addresses are gone until the machine reaches it
+/// again, and it is still that site for the link (its outbox stays its own). The site's
+/// certificate damaged: not known which site it is, never none.
+#[test]
+fn a_damaged_site_is_not_no_site() {
+    use crate::link::sites::SiteStore;
+    let dir = idn_common::testing::TempDir::new("idn-node-site-damaged");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let slot = joined_by_token(&core);
+    let whole = core.active_checked().unwrap().expect("the site");
+    let d = core.slot_dir(&slot);
+    std::fs::write(d.join("site.xml"), b"<idn_site name=\"Chur").unwrap();
+    let site = core.active_checked().unwrap().expect("still the site");
+    assert_eq!((site.slot, site.ca), (whole.slot, whole.ca));
+    core.let_go_unjoined(Some(&slot));
+    core.sweep_slots();
+    assert!(d.is_dir());
+    let ca = d.join("ca.crt");
+    let bytes = std::fs::read(&ca).unwrap();
+    std::fs::write(&ca, b"not a certificate").unwrap();
+    assert!(core.active_checked().is_err());
+    assert_eq!(
+        std::fs::read(&ca).unwrap(),
+        b"not a certificate",
+        "left there"
+    );
+    std::fs::write(&ca, &bytes).unwrap();
+    assert!(core.active_checked().unwrap().is_some());
 }
 
 /// The active site's certificate, or its link's addresses, not readable now is an error for
@@ -813,7 +1187,7 @@ fn a_name_is_in_the_document_only_when_set() {
     .unwrap();
     for f in [p.clone(), dir.join(sites::OWN)] {
         assert!(!read_document(&f).contains_key("name"), "{}", f.display());
-        assert!(!Settings::load(&f).name_set);
+        assert!(!Settings::load(&f).unwrap().name_set);
     }
     // The computer's own name, set as a document sets it.
     let part: toml::Table = [("name".to_owned(), toml::Value::String(host.clone()))]
@@ -824,10 +1198,93 @@ fn a_name_is_in_the_document_only_when_set() {
     core.shutdown();
     drop(core);
     for f in [p, dir.join(sites::OWN)] {
-        let s = Settings::load(&f);
+        let s = Settings::load(&f).unwrap();
         assert_eq!((s.name.as_str(), s.name_set), (host.as_str(), true));
     }
     assert!(NodeCore::start(dir.path()).unwrap().settings().name_set);
+}
+
+/// A machine that joined by a token and has the link alone sends its alerts there: one the
+/// Site Manager doesn't take (an older one) waits, and goes once the link is a new one.
+#[test]
+fn alerts_go_over_the_link_of_a_machine_with_no_trust_connection() {
+    use crate::link::sites::{Joined, LinkNow, SiteStore as _};
+    use idn_link::wire;
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("idn-node-link-alerts");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+    // The link as its client gives it, and a Site Manager that takes alerts or doesn't.
+    let (up, takes) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let asked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let (u, active) = (up.clone(), Arc::new(Mutex::new(String::new())));
+    let sl = active.clone();
+    core.set_link_state(Arc::new(move || {
+        Some(LinkNow {
+            slot: sl.lock_ok().clone(),
+            connected: u.load(Ordering::Relaxed),
+            transport: None,
+            error: None,
+        })
+    }));
+    let (t, a) = (takes.clone(), asked.clone());
+    core.set_site_ask(Arc::new(move |slot: &str, kind: &str, payload: Vec<u8>| {
+        assert_eq!(kind, "idn.link.alert");
+        let m = idn_open_protocol::xml::parse(std::str::from_utf8(&payload).unwrap()).unwrap();
+        a.lock_ok().push((slot.to_owned(), m.text.clone()));
+        let st = if t.load(Ordering::Relaxed) {
+            wire::ST_OK
+        } else {
+            wire::ST_UNKNOWN
+        };
+        Ok::<_, io::Error>((st, Vec::new()))
+    }));
+    let slot = core
+        .join_by_token(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["wss://sm.example/link".into()],
+            name: "PC".into(),
+            name_given: true,
+            site_name: Some("Church".into()),
+            tags: Default::default(),
+        })
+        .unwrap();
+    *active.lock_ok() = slot.clone();
+    // (The Node may have events of its own to tell: this one is looked for by its text.)
+    let mine = |all: &[(String, String)]| all.iter().filter(|x| x.1 == "Cam 3 lost").count();
+    core.alerts.lock_ok().clear();
+    queue_alert(
+        &core.alerts,
+        Alert {
+            text: "Cam 3 lost".into(),
+            ..Default::default()
+        },
+    );
+    up.store(true, Ordering::Relaxed);
+    let wait = |what: &str, f: &dyn Fn() -> bool| {
+        idn_common::testing::wait_for(what, Duration::from_secs(20), f)
+    };
+    wait("offered", &|| mine(&asked.lock_ok()) == 1);
+    // Not taken: kept, and not offered again on this link soon.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(mine(&asked.lock_ok()), 1);
+    assert!(!core.alerts.lock_ok().is_empty());
+    // (Down for longer than the site loop's looks are apart.)
+    up.store(false, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(2500));
+    takes.store(true, Ordering::Relaxed);
+    up.store(true, Ordering::Relaxed);
+    wait("offered again", &|| mine(&asked.lock_ok()) == 2);
+    wait("taken", &|| core.alerts.lock_ok().is_empty());
+    let asked = asked.lock_ok();
+    assert_eq!(mine(&asked), 2);
+    assert!(asked.iter().all(|x| x.0 == slot));
 }
 
 /// A site joined by token (§N.43.1) is listed as reached over the link, with the link's
@@ -1014,6 +1471,72 @@ fn a_message_of_a_membership_replaced_is_not_applied() {
     assert_eq!(core.update_element().attr("available"), Some("9.0.1"));
 }
 
+/// A program of another account than the Node's is told apart from the Node's own user, whom
+/// a Node in an application must let name their own folders.
+#[cfg(unix)]
+#[test]
+fn a_program_of_another_account_is_told_apart() {
+    use crate::asker::Asker;
+    use idn_open_protocol::diag::Owner;
+    // SAFETY: no arguments.
+    let me = unsafe { libc::geteuid() };
+    assert!(crate::ipc::is_this_account(&Owner::Uid(me)));
+    assert!(!crate::ipc::is_this_account(&Owner::Uid(me ^ 1)));
+    assert_eq!(Asker::of(true, None), Asker::Own);
+    let other = Owner::Uid(me ^ 1);
+    assert_eq!(
+        Asker::of(false, Some(other.clone())),
+        Asker::Other(Some(other))
+    );
+}
+
+/// Another site the machine's: the remote sessions of the one left end with its membership,
+/// also between sites with no link in use; the same site's membership anew leaves them.
+#[test]
+fn a_site_left_stops_seeing_the_screen() {
+    use crate::link::client::{LinkClient, LinkConfig};
+    use crate::link::remote::{LogStation, Remote};
+    use crate::link::sites::Joined;
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("idn-node-left-remote");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let join = || {
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+        core.join_by_token(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["wss://sm.example/link".into()],
+            name: "PC".into(),
+            name_given: true,
+            site_name: None,
+            tags: Default::default(),
+        })
+        .unwrap()
+    };
+    let first = join();
+    let link = idn_common::testing::TempDir::new("idn-node-left-remote-link");
+    let node = LinkClient::start(LinkConfig {
+        state_dir: link.to_path_buf(),
+        name: "remote".into(),
+        version: "test".into(),
+        sites: None,
+        settings: None,
+        carrier: None,
+    })
+    .unwrap();
+    let remote = Remote::new(node.clone(), true, Arc::new(LogStation::default()));
+    *core.remote_support.lock_ok() = Some(Arc::downgrade(&remote));
+    let ended = remote.session_for_tests("s1");
+    core.rebuild_member();
+    assert!(!ended.load(Ordering::Relaxed), "the same site");
+    let second = join();
+    assert_ne!(first, second);
+    assert!(ended.load(Ordering::Relaxed));
+    node.stop();
+}
+
 /// A site that removed this machine and let it in again by a token: one `site_revoked` with
 /// `over: true`, the site and its address in it; joined with nothing taken back before,
 /// none.
@@ -1132,7 +1655,7 @@ fn the_settings_document_keeps_what_isnt_the_nodes() {
          [outbox]\nmax_mb = 64\n[video]\nthreads = 4\n[clock]\ndomain = 3\n",
     )
     .unwrap();
-    let mut s = Settings::load(&p);
+    let mut s = Settings::load(&p).unwrap();
     assert_eq!(s.name, "BOOTH");
     assert_eq!(s.video.threads, Some(4));
     assert_eq!(s.clock.domain, 3);
@@ -1154,7 +1677,7 @@ fn the_settings_document_keeps_what_isnt_the_nodes() {
         doc.get("audio").is_none(),
         "a table at its defaults is left out"
     );
-    let again = Settings::load(&p);
+    let again = Settings::load(&p).unwrap();
     assert_eq!(again, s);
     // The modules read their part of the same document.
     let m: idn_link::config::Settings =
@@ -1163,7 +1686,7 @@ fn the_settings_document_keeps_what_isnt_the_nodes() {
     assert!(m.health.unwrap().enabled);
     // A stray node.xml is never read.
     std::fs::write(dir.join("node.xml"), "<idn_node name=\"OLD\"/>").unwrap();
-    assert_eq!(Settings::load(&p).name, "BOOTH");
+    assert_eq!(Settings::load(&p).unwrap().name, "BOOTH");
     // Bad values: refused by the check, left out (the defaults kept) by the Node's read.
     let bad: toml::Table = toml::from_str("[video]\nthreads = 999\n").unwrap();
     assert!(Settings::check_document(&bad).is_err());
@@ -1176,9 +1699,63 @@ fn the_settings_document_keeps_what_isnt_the_nodes() {
     let bad: toml::Table = toml::from_str("require = \"maybe\"\n").unwrap();
     assert!(Settings::check_document(&bad).is_err());
     std::fs::write(&p, "require = \"maybe\"\n[video]\nthreads = 999\n").unwrap();
-    let lenient = Settings::load(&p);
+    let lenient = Settings::load(&p).unwrap();
     assert!(!lenient.require);
     assert_eq!(lenient.video.threads, None);
+}
+
+/// Who may lead the clock or change the audio device, written by hand so that it can't be
+/// read: nobody, not anyone; said, kept in the file through a save, and over once it is set.
+#[test]
+fn an_unreadable_list_allows_nobody() {
+    let dir = idn_common::testing::TempDir::new("idn-node-bad-lists");
+    let p = dir.join(SETTINGS_FILE);
+    for (leader, controllers, locked) in [
+        ("\"1d4e\"", "\"10.0.0.4, desk\"", "\"maybe\""),
+        ("[\"1d-4e-00-00-00-00-00-01\"]", "[\"10.0.0.4\"]", "[true]"),
+        ("true", "7", "7"),
+    ] {
+        let text = format!(
+            "[clock]\nleader = {leader}\n[netaudio]\non = true\ncontrollers = {controllers}\n\
+             locked = {locked}\n"
+        );
+        std::fs::write(&p, &text).unwrap();
+        assert!(Settings::check_document(&toml::from_str(&text).unwrap()).is_err());
+        for _ in 0..2 {
+            let mut s = Settings::load(&p).unwrap();
+            assert!(s.clock.leaders_unread.is_some(), "{leader}");
+            assert!(s.netaudio.controllers_unread.is_some(), "{controllers}");
+            assert!(
+                s.netaudio.locked && s.netaudio.locked_unread.is_some(),
+                "{locked}"
+            );
+            let named: Vec<_> = s.not_taken().into_iter().map(|(k, _)| k).collect();
+            assert_eq!(
+                named,
+                ["clock.leader", "netaudio.locked", "netaudio.controllers"]
+            );
+            s.keep_awake = !s.keep_awake;
+            s.save(&p).unwrap();
+        }
+    }
+    let now = Settings::load(&p).unwrap();
+    let c = Change {
+        clock_leader: Some(Vec::new()),
+        netaudio: vec![
+            ("controllers".into(), "10.0.0.4".into()),
+            ("locked".into(), "off".into()),
+        ],
+        ..Default::default()
+    };
+    let mut s = now.clone();
+    apply_to(&mut s, &Prepared::new(c, &now).unwrap()).unwrap();
+    assert!(s.not_taken().is_empty() && !s.netaudio.takes_no_changes());
+    s.save(&p).unwrap();
+    assert_eq!(Settings::load(&p).unwrap().clock, ClockSettings::default());
+    // A document that takes the bad value out does the same.
+    let doc = toml::from_str("[clock]\nleader = \"\"\n").unwrap();
+    let c = setting::changes_from_document(&now, &doc).unwrap();
+    assert_eq!(c[0].clock_leader, Some(Vec::new()));
 }
 
 /// A document's Node keys as changes (§N.45): only what differs, each key given; what a
@@ -1290,7 +1867,7 @@ fn the_node_takes_its_part_of_a_document() {
     assert!(taken);
     assert_eq!(core.settings().sites.max, 4);
     drop(core);
-    let again = Settings::load(&dir.join(SETTINGS_FILE));
+    let again = Settings::load(&dir.join(SETTINGS_FILE)).unwrap();
     assert_eq!(
         (again.video.threads, again.sites.max, again.keep_awake),
         (Some(6), 4, false)
@@ -1486,7 +2063,9 @@ fn the_certificate_of_the_site_manager_run_beside_it_makes_its_site_active() {
     use idn_open_protocol::node::folders::{OwnFolder, handed_over};
     let programs = idn_common::testing::TempDir::new("idn-node-own-sm-programs");
     let desk = |sub: &str| OwnFolder::recordings("desk", programs.join(sub));
-    core.cloud().told(vec![desk("one"), desk("two")]).unwrap();
+    core.cloud()
+        .told(vec![desk("one"), desk("two")], &crate::asker::Asker::Own)
+        .unwrap();
     core.hand_over_folders();
     let handed = handed_over(sm.path()).unwrap().expect("handed over");
     let names: Vec<&str> = handed.iter().map(|f| f.name.as_str()).collect();
@@ -1685,6 +2264,147 @@ fn a_waiting_link_is_told_without_its_code_to_the_nodes_own_programs() {
     assert_eq!(asked(&status(9_103)).unwrap().attr("code"), Some("123456"));
 }
 
+/// A blocked program is blocked also while programs need no approval; the others are
+/// allowed then, with a rule or without.
+#[test]
+fn a_block_holds_while_programs_need_no_approval() {
+    let dir = idn_common::testing::TempDir::new("idn-node-block-alone");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    let rule = |path: &str, allow| ProgramRule {
+        path: path.into(),
+        allow,
+        app: "T".into(),
+    };
+    s.programs = vec![rule("/opt/x/blocked", false), rule("/opt/x/allowed", true)];
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert_eq!(core.approval("/opt/x/blocked"), Approval::Blocked);
+    assert_eq!(core.approval("/opt/x/allowed"), Approval::Allowed);
+    assert_eq!(core.approval("/opt/x/new"), Approval::Allowed);
+    assert_eq!(core.approval(""), Approval::Allowed);
+}
+
+/// While programs need approval, the Node's own tools get no API session, answer no link and
+/// leave no site for a caller that isn't an administrator (a program waiting for approval ran
+/// them to do it); for one that is, they do.
+#[test]
+fn the_nodes_own_tools_are_an_administrators_while_programs_need_approval() {
+    let dir = idn_common::testing::TempDir::new("idn-node-own-tools");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.approve_programs = true;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let Some(programs) = idn_common::paths::programs_dir() else {
+        idn_common::testing::skip("programs", "IDN's programs have no folder here");
+        return;
+    };
+    let own = programs.join("idn-session").to_string_lossy().into_owned();
+    for (cid, admin) in [(9_201, false), (9_202, true)] {
+        let c = Client {
+            app: "T".into(),
+            pid: 1,
+            user: String::new(),
+            admin,
+            uid: None,
+            owner: None,
+            exe: own.clone(),
+            since: SystemTime::now(),
+            regs: BTreeMap::new(),
+            out: None,
+            services: None,
+        };
+        core.clients.lock_ok().insert(cid, c);
+    }
+    for request in ["panel_token", "pair_answer", "site_leave"] {
+        let code = |cid| {
+            let r = core.handle(cid, &Element::new(request).with_attr("id", "1"));
+            r.attr("code").map(str::to_owned)
+        };
+        let refused = Some(Code::NotAllowed.as_str().to_owned());
+        assert_eq!(code(9_201), refused, "{request}");
+        // (It may still fail for want of a panel, a link asking or a site.)
+        assert_ne!(code(9_202), refused, "{request}");
+        assert_ne!(
+            code(9_202).as_deref(),
+            Some(Code::NeedsApproval.as_str()),
+            "{request}"
+        );
+    }
+}
+
+/// A remembered site that revoked this machine isn't made active again, chosen from the list
+/// or by its server's address: the site active stays.
+#[test]
+fn a_site_that_revoked_the_machine_is_not_switched_to() {
+    let dir = idn_common::testing::TempDir::new("idn-node-switch-revoked");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let gone = joined_by_token(&core);
+    let here = joined_by_token(&core);
+    assert_ne!(gone, here);
+    let active = || core.settings().site.clone();
+    assert_eq!(active().as_deref(), Some(here.as_str()));
+    let mut r = core.record(&gone);
+    r.server = "192.0.2.10:9000".into();
+    r.revoked = true;
+    core.save_record(&gone, &r);
+    let no = core.switch_site(&gone, false).unwrap_err();
+    assert_eq!(no.code, Code::CodeRevoked, "{}", no.text);
+    assert_eq!(active().as_deref(), Some(here.as_str()));
+    let e = core
+        .set(Change {
+            server: Some(Some("192.0.2.10:9000".into())),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(idn_common::code::code_of(&e), Code::CodeRevoked, "{e}");
+    assert_eq!(active().as_deref(), Some(here.as_str()));
+    // Not revoked, it is switched to.
+    r.revoked = false;
+    core.save_record(&gone, &r);
+    core.switch_site(&gone, false).unwrap();
+    assert_eq!(active().as_deref(), Some(gone.as_str()));
+}
+
+/// A site joined by token that revoked this machine over the link is still shown as
+/// revoked after the Node starts again: the certificate went with the revocation, and the
+/// record says it.
+#[test]
+fn a_link_site_that_revoked_the_machine_stays_revoked_over_a_restart() {
+    use idn_open_protocol::trust::TrustState;
+    let dir = idn_common::testing::TempDir::new("idn-node-link-revoked-restart");
+    let slot = {
+        let core = NodeCore::start(dir.path()).unwrap();
+        let slot = joined_by_token(&core);
+        // The link's answer, a moment after the join by token: noted in the record at
+        // once (the wait after such a join is for the certificate before it; held to
+        // it, a machine revoked within the minute read as joined after a restart).
+        use crate::link::sites::SiteStore as _;
+        let site = core.active_checked().unwrap().expect("the link's site");
+        core.revoked(&site);
+        let e = core.enrollment().expect("a membership");
+        assert_eq!(e.state(), TrustState::Revoked);
+        assert!(core.record(&slot).revoked, "noted with the answer");
+        // (A round of the site loop leaves it so.)
+        core.settle_site();
+        assert!(core.record(&slot).revoked);
+        slot
+    };
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert_eq!(core.settings().site.as_deref(), Some(slot.as_str()));
+    assert!(core.record(&slot).revoked, "kept over the restart");
+    core.settle_site();
+    assert_eq!(core.trust_now().state, "revoked");
+    let said = core.report();
+    assert_eq!(said.attr("state"), Some("revoked"), "{}", said.to_xml());
+    // Not revoked, it says what it did before.
+    let mut r = core.record(&slot);
+    r.revoked = false;
+    core.save_record(&slot, &r);
+    assert_ne!(core.trust_now().state, "revoked");
+}
+
 /// A relayed pairing's ticket (§N.42.3) is answered to the program that asked: its file
 /// run by its account (a reconnect too), not another account's run of the same file; by
 /// its connection when the system didn't say the file or the account.
@@ -1770,4 +2490,37 @@ fn the_status_lists_the_sql_queries_once_the_modules_run() {
         (Some("orders"), Some("unavailable"), None)
     );
     assert!(!status.to_xml().contains("reader"));
+}
+
+/// The Node's stop ends a long request of its library, before its threads are waited for,
+/// and leaves the folder free.
+#[test]
+fn the_stop_ends_the_librarys_long_request() {
+    let dir = idn_common::testing::TempDir::new("idn-node-stop-library");
+    let core = NodeCore::start(dir.path()).unwrap();
+    // (Its bytes take minutes to read, and no room on the disk.)
+    let big = dir.join("Big.mp4");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(1 << 38)
+        .unwrap();
+    let import = std::thread::spawn({
+        let (index, big) = (core.media.index().unwrap(), big.clone());
+        move || index.import(&big, "", true).map(|e| e.path)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!import.is_finished());
+    core.stop_library();
+    let e = import.join().unwrap().unwrap_err();
+    assert!(
+        e.to_string().contains(idn_common::code::LIBRARY_CLOSING),
+        "{e}"
+    );
+    core.shutdown();
+    let media = core.media.dir();
+    assert!(core.media.index().is_none());
+    idn_library::server::LibraryServer::open(&media, "Booth")
+        .unwrap()
+        .close()
+        .unwrap();
 }

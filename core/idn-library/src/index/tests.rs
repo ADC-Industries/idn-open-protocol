@@ -1595,3 +1595,121 @@ fn a_free_name_beside_a_file_that_is_there() {
         assert_eq!(free_place(&d, name), d.join(next));
     }
 }
+
+/// A look given up as the library closes says nothing: half of one would have every item not
+/// reached yet gone.
+#[test]
+fn a_look_given_up_says_nothing() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let d = dir("look-stop");
+    std::fs::write(d.join("a.mp4"), b"some bytes").unwrap();
+    assert!(
+        look_until(
+            &d,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &Arc::new(AtomicBool::new(true))
+        )
+        .is_none()
+    );
+    let l = look_until(
+        &d,
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        &Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(l.found.len(), 1);
+}
+
+/// The trash emptied of what is past its days: a file deleted since stays, one deleted before
+/// goes with its folder there.
+#[test]
+fn only_what_is_past_its_days_leaves_the_trash() {
+    let d = dir("purge");
+    std::fs::write(d.join("old.mp4"), b"oooo").unwrap();
+    std::fs::write(d.join("young.mp4"), b"yyyyy").unwrap();
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    let id = |ix: &Index, path: &str| ix.by_path(path).unwrap().id.clone();
+    let (old, young) = (id(&ix, "old.mp4"), id(&ix, "young.mp4"));
+    ix.set_trash_days(3).unwrap();
+    ix.delete(&old, "me").unwrap();
+    ix.delete(&young, "me").unwrap();
+    let now = idn_common::epoch::secs();
+    ix.trash.get_mut(&old).unwrap().at = now - 3 * 86_400 - 60;
+    ix.trash.get_mut(&young).unwrap().at = now - 3 * 86_400 + 3600;
+    let at = |ix: &Index, id: &str, path: &str| ix.trashed_at(path, id);
+    ix.purge_trash();
+    assert_eq!(ix.trash().len(), 1);
+    assert!(!at(&ix, &old, "old.mp4").exists());
+    let kept = at(&ix, &young, "young.mp4").join("young.mp4");
+    assert_eq!(std::fs::read(kept).unwrap(), b"yyyyy");
+    assert_eq!(ix.restore(&young).unwrap().path, "young.mp4");
+}
+
+/// The feed keeps the last 1000 changes: whoever is further behind is told that some were
+/// missed.
+#[test]
+fn the_feed_keeps_the_last_changes() {
+    let d = dir("feed");
+    let mut ix = Index::open(&d);
+    let id = "00000000000000a1";
+    ix.put(Entry::new(id.into(), "a.mp4".into(), 1, 1));
+    let from = ix.seq();
+    for _ in 0..1001 {
+        ix.note_changed(id);
+    }
+    let (all, next, missed) = ix.changes(from);
+    assert_eq!((all.len(), next, missed), (1000, from + 1001, true));
+    assert_eq!(all[0].seq, from + 2);
+    let (rest, _, missed) = ix.changes(from + 1);
+    assert_eq!((rest.len(), missed), (1000, false));
+}
+
+/// A folder that holds the library, or is in it, can't be indexed in place.
+#[test]
+fn a_folder_around_the_library_is_not_indexed() {
+    let base = dir("around");
+    let lib = base.join("library");
+    std::fs::create_dir_all(lib.join("In")).unwrap();
+    let mut ix = Index::open(&lib);
+    for at in [&*base, lib.as_path(), &*lib.join("In")] {
+        let why = ix.add_root("NAS", at).unwrap_err();
+        assert!(why.contains("can't hold the library"), "{why}");
+    }
+    assert!(ix.roots().is_empty());
+}
+
+/// Marks and holders are bounded, and a request refused leaves no holder behind.
+#[test]
+fn marks_have_limits_and_a_refused_one_leaves_no_holder() {
+    let d = dir("mark-limits");
+    let mut ix = Index::open(&d);
+    let ids: Vec<String> = (0..=MAX_MARKS).map(|n| format!("{n:016x}")).collect();
+    for id in &ids {
+        ix.put(Entry::new(id.clone(), format!("{id}.mp4"), 1, 1));
+    }
+    let one = &ids[..1];
+    assert!(ix.mark("show", "set", &ids).is_err());
+    assert!(ix.mark("show", "add", &ids).is_err());
+    assert!(ix.mark("show", "other", one).is_err());
+    assert!(
+        ix.mark(&"x".repeat(MAX_HOLDER_NAME + 1), "add", one)
+            .is_err()
+    );
+    assert!(ix.mark("", "add", one).is_err());
+    assert!(ix.marks.is_empty());
+    assert_eq!(ix.mark("show", "set", &ids[..MAX_MARKS]), Ok(MAX_MARKS));
+    assert!(ix.mark("show", "add", &ids[MAX_MARKS..]).is_err());
+    assert_eq!(ix.mark("show", "add", one), Ok(MAX_MARKS));
+
+    for n in 1..MAX_HOLDERS {
+        ix.mark(&format!("h{n}"), "add", one).unwrap();
+    }
+    assert!(ix.mark("one more", "add", one).is_err());
+    assert_eq!(ix.mark("one more", "remove", one), Ok(0));
+    assert_eq!(ix.marks.len(), MAX_HOLDERS);
+    assert_eq!(ix.mark("h1", "remove", one), Ok(0));
+    assert_eq!(ix.mark("one more", "add", one), Ok(1));
+}

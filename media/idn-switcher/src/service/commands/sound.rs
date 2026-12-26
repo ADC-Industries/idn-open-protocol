@@ -96,6 +96,9 @@ impl Service {
             _ => None,
         };
         let card = v.get("card").map(|c| c.as_str().map(str::to_owned));
+        // (Not while the saved one is tried again, which this one then replaces.)
+        let sets_card = card.is_some();
+        let _opening = sets_card.then(|| self.monitor_opening.lock_ok());
         c.sw.monitor(
             v["preview"].as_bool(),
             solo,
@@ -103,6 +106,9 @@ impl Service {
             v["mute"].as_bool(),
             card,
         )?;
+        if sets_card {
+            *self.monitor_card.lock_ok() = None;
+        }
         self.save_monitor();
         Ok(json!({}))
     }

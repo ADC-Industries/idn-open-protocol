@@ -17,21 +17,10 @@ fn scheduled_backups_are_made_kept_and_pruned() {
     std::fs::create_dir(&out).unwrap();
     let h = host::start(
         Config {
-            dir: dir.clone(),
-            passphrase: None,
             discovery_port: 0,
             api_port: Some(0),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
-            link: None,
+            ..Config::new(dir.clone())
         },
         |_| {},
     )
@@ -153,25 +142,15 @@ fn a_backup_holds_a_copy_of_the_open_store() {
     let (dir, back) = (base.join("sm"), base.join("back"));
     let h = host::start(
         Config {
-            dir: dir.clone(),
-            passphrase: None,
             discovery_port: 0,
             api_port: Some(0),
             announce: false,
-            open_new_site: None,
-            password: None,
-            restored: false,
-            host: None,
-            node: None,
-            voice: false,
-            messaging: None,
-            programs_dir: None,
-            log_name: None,
             link: Some(host::LinkComponent {
                 http: "127.0.0.1:0".parse().unwrap(),
                 api_key: "test-key-0123456789abcdef0123456789".into(),
                 server: idn_site_manager::link::server::Config::default(),
             }),
+            ..Config::new(dir.clone())
         },
         |_| {},
     )

@@ -1,48 +1,33 @@
 //! The archive's bucket in a storage location ([`idn_storage`]): a folder, an S3-compatible
 //! store, a share, a Google Drive, whatever kind it is, the files plain files under their
 //! keys. The location is opened when it is first needed and again once it was changed; how it
-//! does goes to its health, which every feature that uses it shares, and so is its speed
-//! limit ([`Pace`]).
+//! does goes to its health, which every feature that uses it shares ([`Kept`]), and so is
+//! its speed limit.
 
 use super::Bucket;
-use idn_common::sync::LockOk as _;
-use idn_rclone::place::{Entry, Place, PutAs, Trouble, reworded, sign_in_refused, told, trouble};
-use idn_storage::speed::Busy;
-use idn_storage::{Opened, Storage};
+use idn_rclone::place::{Entry, Place, PutAs};
+use idn_storage::kept::Here;
+use idn_storage::{Kept, Storage};
 use serde_json::{Value, json};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// How long a call waits for another that is opening the location (a kind reached through
 /// rclone may take a while to start): after that it says so.
 const OPEN_WAIT: Duration = Duration::from_secs(5);
-/// How often a wait looks whether it was stopped.
-const STEP: Duration = Duration::from_millis(200);
 
 /// A folder of a storage location as the archive's bucket.
 pub(crate) struct LocationBucket {
     storage: Arc<Storage>,
     id: String,
-    folder: String,
     /// What the archive is called among the location's users.
     feature: String,
     /// Which one of that name (another library's, or this one's before it was set anew).
     which: String,
-    now: Mutex<Option<Arc<Now>>>,
-    /// Held by the one that opens the location.
-    opening: Mutex<()>,
-    /// Stopped for good: nothing is opened again.
-    halted: Arc<AtomicBool>,
-}
-
-/// The location as opened, and whether it was asked for since then and since its last
-/// failure.
-struct Now {
-    opened: Opened,
-    reached: AtomicBool,
+    kept: Kept,
 }
 
 impl LocationBucket {
@@ -56,14 +41,11 @@ impl LocationBucket {
     ) -> LocationBucket {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         LocationBucket {
+            kept: Kept::new(storage.clone(), id, folder, &feature, Some(OPEN_WAIT)),
             storage,
             id: id.to_owned(),
-            folder: folder.to_owned(),
             feature,
             which: NEXT.fetch_add(1, Ordering::Relaxed).to_string(),
-            now: Mutex::new(None),
-            opening: Mutex::new(()),
-            halted: Arc::default(),
         }
     }
 
@@ -73,168 +55,41 @@ impl LocationBucket {
             .set_use_of(&self.feature, &self.which, Some(&self.id));
     }
 
-    /// Whether the machine has the location: one of a site's comes once the Site Manager has
-    /// heard that it is used here.
+    /// Whether the machine has the location ([`Kept::is_here`]).
     pub(crate) fn is_here(&self) -> bool {
-        self.storage.locations().listed(&self.id).is_some()
+        self.kept.is_here()
     }
 
     /// A removal owed there failed with `e` ([`Storage::removal_failed`]).
     pub(crate) fn removal_failed(&self, e: &io::Error) {
-        self.storage.removal_failed(&self.feature, &self.id, e);
+        self.kept.removal_failed(e);
     }
 
-    /// The one opened already, unless the location was changed since.
-    fn kept(&self) -> Option<Arc<Now>> {
-        let now = self.now.lock_ok();
-        now.as_ref().filter(|n| !n.opened.stale()).cloned()
-    }
-
-    /// The location, opened as it is set now.
-    fn place(&self) -> io::Result<Arc<Now>> {
-        if self.halted.load(Ordering::SeqCst) {
-            return Err(told(
-                Trouble::NotReached,
-                "the library's archive was stopped",
-            ));
-        }
-        if let Some(n) = self.kept() {
-            return Ok(n);
-        }
-        let began = Instant::now();
-        let _turn = loop {
-            match self.opening.try_lock() {
-                Ok(t) => break t,
-                Err(TryLockError::Poisoned(p)) => break p.into_inner(),
-                Err(TryLockError::WouldBlock) if began.elapsed() < OPEN_WAIT => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(TryLockError::WouldBlock) => {
-                    return Err(told(Trouble::NotReached, "the location is being opened"));
-                }
-            }
-        };
-        // (Opened by the one waited for.)
-        if let Some(n) = self.kept() {
-            return Ok(n);
-        }
-        // (The one before lets go first: its rclone isn't kept for nothing.)
-        *self.now.lock_ok() = None;
-        if !self.is_here() {
-            return Err(told(
-                Trouble::NotReached,
-                format!(
-                    "the storage location {} isn't on this machine yet: waited for",
-                    self.id
-                ),
-            ));
-        }
-        let opened = self
-            .storage
-            .open(&self.id, &self.folder, self.halted.clone())?;
-        let n = Arc::new(Now {
-            opened,
-            reached: AtomicBool::new(false),
-        });
-        *self.now.lock_ok() = Some(n.clone());
-        Ok(n)
-    }
-
-    /// `call` made of the location, how it went told to its health. A failure `own` says is
-    /// no fault of the location's isn't told. The error says what it was, without the
-    /// sign-in.
-    fn with<T>(
-        &self,
-        own: impl Fn(&io::Error) -> bool,
-        call: impl FnOnce(&Now) -> io::Result<T>,
-    ) -> io::Result<T> {
-        self.with_as(own, true, call)
-    }
-
-    /// [`LocationBucket::with`]; `asks`: whether a refusal that doesn't say why is asked
-    /// about ([`why_refused`]). A removal isn't: the place has asked for the object itself.
-    fn with_as<T>(
-        &self,
-        own: impl Fn(&io::Error) -> bool,
-        asks: bool,
-        call: impl FnOnce(&Now) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let now = self.place().inspect_err(|e| self.failed(e))?;
-        match call(&now) {
-            Ok(v) => {
-                self.storage.report_ok(&self.id);
-                Ok(v)
-            }
-            Err(e) => {
-                let e = if asks { why_refused(&now, e) } else { e };
-                now.reached.store(false, Ordering::SeqCst);
-                // (Changed meanwhile: that says nothing of the location as it is now.)
-                if !own(&e) && !now.opened.stale() {
-                    self.failed(&e);
-                }
-                let text = now.opened.location().remote.hide(&e.to_string());
-                Err(reworded(e, text))
-            }
-        }
-    }
-
-    /// [`LocationBucket::with`], where a path that is none is no fault of the location's.
-    fn ask<T>(&self, call: impl FnOnce(&Now) -> io::Result<T>) -> io::Result<T> {
-        self.with(|e| trouble(e) == Trouble::BadPath, call)
-    }
-
-    fn failed(&self, e: &io::Error) {
-        // (Ended by the archive's own stop, not by the location.)
-        if !self.halted.load(Ordering::SeqCst) {
-            self.storage.report_failed(&self.id, e);
-        }
-    }
-}
-
-/// `e`, or where a store refused a question about one file without saying why (its answer has
-/// no body to say it in), its refusal of the sign-in when that is why: the store is asked for,
-/// which it answers with a reason. (A restore begins with such a question, and failed at once
-/// after a key was replaced.)
-fn why_refused(now: &Now, e: io::Error) -> io::Error {
-    // (A store may also answer a key it doesn't know with the code it gives for a call the
-    // key isn't allowed: an archive job was ended by it, and stayed undone after the key was
-    // put right. So that code is asked about too.)
-    let unclear = idn_s3::refusal(&e).is_some_and(|r| {
-        r.status == 403 && !r.key_refused && r.code.as_deref().is_none_or(|c| c == "AccessDenied")
-    });
-    if !unclear {
-        return e;
-    }
-    match now.opened.reach("") {
-        Err(why) if sign_in_refused(&why) => why,
-        // (Refused there as well, in the same words: the key is what the store refuses.)
-        Err(why) if idn_s3::refusal(&why).is_some_and(|r| matches!(r.status, 401 | 403)) => {
-            let mut r = idn_s3::refusal(&e).cloned().expect("a refusal");
-            r.key_refused = true;
-            io::Error::new(io::ErrorKind::PermissionDenied, r)
-        }
-        _ => e,
+    /// `call` made of the location ([`Kept::ask`]).
+    fn ask<T>(&self, call: impl FnOnce(&Here) -> io::Result<T>) -> io::Result<T> {
+        let here = self.kept.place()?;
+        self.kept.ask(&here, |_| false, call)
     }
 }
 
 impl Place for LocationBucket {
     fn reach(&self, folder: &str) -> io::Result<()> {
-        self.ask(|n| n.opened.reach(folder))
+        self.ask(|n| n.reach(folder))
     }
 
     fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
-        self.ask(|n| n.opened.files(dir, each))
+        self.ask(|n| n.files(dir, each))
     }
 
     fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
-        self.ask(|n| n.opened.folders(dir))
+        self.ask(|n| n.folders(dir))
     }
 
     fn size(&self, path: &str) -> io::Result<Option<u64>> {
-        self.ask(|n| n.opened.size(path))
+        self.ask(|n| n.size(path))
     }
 
-    /// (The caller keeps to the limit: [`Pace`].)
+    /// (With no limit: [`Bucket::send`] keeps to it.)
     fn put(
         &self,
         path: &str,
@@ -242,26 +97,20 @@ impl Place for LocationBucket {
         with: PutAs<'_>,
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
-        self.ask(|n| n.opened.put(path, from, with, moved))
+        self.ask(|n| n.put(path, from, with, moved))
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.ask(|n| n.opened.rename(from, to))
+        self.ask(|n| n.rename(from, to))
     }
 
-    /// (A store with an object lock refuses a removal and works all the same; one that
-    /// refuses the sign-in doesn't.)
     fn remove(&self, path: &str) -> io::Result<()> {
-        self.with_as(
-            |e| matches!(trouble(e), Trouble::BadPath | Trouble::Refused) && !sign_in_refused(e),
-            false,
-            |n| n.opened.remove(path),
-        )
-        .inspect_err(|e| self.removal_failed(e))
+        let here = self.kept.place()?;
+        self.kept.remove(&here, path)
     }
 
     fn remove_all(&self, dir: &str) -> io::Result<()> {
-        self.ask(|n| n.opened.remove_all(dir))
+        self.ask(|n| n.remove_all(dir))
     }
 
     fn read(
@@ -269,15 +118,15 @@ impl Place for LocationBucket {
         path: &str,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<Option<u64>> {
-        self.ask(|n| n.opened.read(path, sink))
+        self.ask(|n| n.read(path, sink))
     }
 
     fn keeps_times(&self) -> bool {
-        self.kept().is_some_and(|n| n.opened.keeps_times())
+        self.kept.opened().is_some_and(|n| n.keeps_times())
     }
 
     fn read_range(&self, path: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
-        self.ask(|n| n.opened.read_range(path, start, len))
+        self.ask(|n| n.read_range(path, start, len))
     }
 
     fn fetch(
@@ -286,7 +135,7 @@ impl Place for LocationBucket {
         to: &Path,
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<bool> {
-        self.ask(|n| n.opened.fetch(path, to, moved))
+        self.ask(|n| n.fetch(path, to, moved))
     }
 }
 
@@ -294,24 +143,15 @@ impl Bucket for LocationBucket {
     /// The location opened (its rclone started, for a kind that needs one) and asked for,
     /// the first time and after a failure.
     fn start(&self) -> io::Result<()> {
-        if self
-            .kept()
-            .is_some_and(|n| n.reached.load(Ordering::SeqCst))
-        {
+        if self.kept.opened().is_some_and(|n| n.is_reached()) {
             return Ok(());
         }
-        self.ask(|n| {
-            n.opened.reach("")?;
-            n.reached.store(true, Ordering::SeqCst);
-            Ok(())
-        })
+        self.ask(|n| n.reach_once())
     }
 
     fn halt(&self) {
-        self.halted.store(true, Ordering::SeqCst);
+        self.kept.halt();
         self.storage.set_use_of(&self.feature, &self.which, None);
-        let now = self.now.lock_ok().take();
-        drop(now);
     }
 
     /// The state of the location's health (`ok`, `failing`, …); `not_here`: the machine
@@ -323,81 +163,32 @@ impl Bucket for LocationBucket {
         json!(self.storage.health(&self.id).state.as_str())
     }
 
-    fn owe(&self, up: bool, bytes: u64) -> Duration {
-        let Some(n) = self.kept() else {
-            return Duration::ZERO;
-        };
-        if up {
-            n.opened.limiter().owe(bytes)
-        } else {
-            n.opened.limiter_down().owe(bytes)
-        }
+    fn send(
+        &self,
+        path: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        go_on: &dyn Fn() -> bool,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        self.ask(|n| n.send(path, from, with, go_on, moved))
     }
 
-    fn busy(&self, up: bool) -> Option<Busy> {
-        let n = self.kept()?;
-        if up {
-            n.opened.sending()
-        } else {
-            n.opened.fetching()
-        }
-    }
-}
-
-/// A job's file on its way to or from the bucket, kept within its location's limit (which
-/// every use of the location on this machine shares) and waiting while transfers are paused.
-pub(crate) struct Pace<'a> {
-    bucket: &'a dyn Bucket,
-    up: bool,
-    /// The bytes accounted for.
-    done: u64,
-    _busy: Option<Busy>,
-}
-
-impl<'a> Pace<'a> {
-    /// A file being sent.
-    pub(crate) fn sending(bucket: &'a dyn Bucket) -> Pace<'a> {
-        Pace {
-            bucket,
-            up: true,
-            done: 0,
-            _busy: bucket.busy(true),
-        }
-    }
-
-    /// A file being fetched to `to`: what an earlier try left of it (`NAME.part`) isn't
-    /// fetched again.
-    pub(crate) fn fetching(bucket: &'a dyn Bucket, to: &Path) -> Pace<'a> {
-        let mut part = to.as_os_str().to_owned();
-        part.push(".part");
-        Pace {
-            bucket,
-            up: false,
-            done: std::fs::metadata(Path::new(&part)).map_or(0, |m| m.len()),
-            _busy: bucket.busy(false),
-        }
-    }
-
-    /// `done` bytes of it moved: what the limit asks for waited, unless `go_on` says no
-    /// (asked meanwhile too). Whether it goes on.
-    pub(crate) fn keep(&mut self, done: u64, go_on: &dyn Fn() -> bool) -> bool {
-        let mut wait = self.bucket.owe(self.up, done.saturating_sub(self.done));
-        self.done = done;
-        while go_on() {
-            if wait.is_zero() {
-                return true;
-            }
-            let step = wait.min(STEP);
-            std::thread::sleep(step);
-            wait -= step;
-        }
-        false
+    fn bring(
+        &self,
+        path: &str,
+        to: &Path,
+        go_on: &dyn Fn() -> bool,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<bool> {
+        self.ask(|n| n.bring(path, to, go_on, moved))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use idn_rclone::place::{Trouble, sign_in_refused, told};
     use idn_storage::{Location, SITE_MANAGER, Scope, State};
 
     /// The folder `at` of this machine as the location `loc-archive` of `storage`.
@@ -629,41 +420,5 @@ mod tests {
             });
             assert_eq!(super::super::unreachable(&e), waited_for, "{e}");
         }
-    }
-
-    /// A file on its way keeps to what its bucket asks for, what an earlier try fetched left
-    /// out, and stops when told to while it waits.
-    #[test]
-    fn a_file_on_its_way_keeps_to_the_limit() {
-        let base = idn_common::testing::TempDir::new("lib-archive-pace");
-        let dest = base.join("dest");
-        std::fs::create_dir_all(&dest).unwrap();
-        let storage = Storage::at(&base.join("state"));
-        listed(&storage, &dest, None);
-        let l = storage.locations().get("loc-archive").unwrap();
-        storage
-            .locations()
-            .put(Location {
-                limit: "100K".into(),
-                ..l
-            })
-            .unwrap();
-        let b = bucket(&storage);
-        b.start().unwrap();
-        // 50 KiB at 100 KiB a second.
-        let began = Instant::now();
-        assert!(Pace::sending(&b).keep(50 << 10, &|| true));
-        assert!(began.elapsed() >= Duration::from_millis(200));
-        // Gone on from 10 MiB fetched before: only what is new counts.
-        let to = base.join("back.bin");
-        let part = std::fs::File::create(base.join("back.bin.part")).unwrap();
-        part.set_len(10 << 20).unwrap();
-        let began = Instant::now();
-        assert!(Pace::fetching(&b, &to).keep(10 << 20, &|| true));
-        assert!(began.elapsed() < Duration::from_secs(20));
-        // Told to stop: a wait of minutes ends at once.
-        let began = Instant::now();
-        assert!(!Pace::sending(&b).keep(100 << 20, &|| began.elapsed() < STEP));
-        assert!(began.elapsed() < Duration::from_secs(20));
     }
 }

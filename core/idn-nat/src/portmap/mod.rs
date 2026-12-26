@@ -34,6 +34,13 @@ pub const RENEW_MARGIN: Duration = Duration::from_secs(5);
 /// The soonest a renewal comes, whatever the lease (one shorter than the margin).
 const RENEW_FLOOR: Duration = Duration::from_secs(1);
 
+/// What the router granted, by PCP or NAT-PMP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Granted {
+    pub external: SocketAddrV4,
+    pub lease: Duration,
+}
+
 /// How a mapping was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Via {
@@ -467,36 +474,28 @@ pub(crate) async fn exchange<T>(
 ) -> io::Result<T> {
     let sock = tokio::net::UdpSocket::bind(bind).await?;
     sock.connect(server).await?;
-    let start = tokio::time::Instant::now();
-    let deadline = start + within;
-    let mut next = resend
-        .iter()
-        .map(|d| start + *d)
-        .collect::<std::collections::VecDeque<_>>();
-    let mut buf = [0u8; 1100];
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("no answer from {server}"),
-            ));
-        }
-        if next.front().is_some_and(|at| *at <= now) {
-            next.pop_front();
-            sock.send(request).await?;
-            continue;
-        }
-        let until = next.front().copied().unwrap_or(deadline).min(deadline);
-        tokio::select! {
-            r = sock.recv(&mut buf) => {
-                let n = r?;
-                if let Some(t) = take(&buf[..n]) {
-                    return Ok(t);
-                }
+    let sock = &sock;
+    let send = || async move { sock.send(request).await.map(drop) };
+    let answer = async {
+        let mut buf = [0u8; 1100];
+        loop {
+            let n = sock.recv(&mut buf).await?;
+            if let Some(t) = take(&buf[..n]) {
+                return io::Result::Ok(t);
             }
-            _ = tokio::time::sleep_until(until) => {}
         }
+    };
+    crate::ask::ask(server, resend, within, send, answer)
+        .await
+        .map_err(refused_when_reset)
+}
+
+/// Windows tells an ICMP "port unreachable" as a connection reset: the same refusal as
+/// elsewhere, so a router without PCP and NAT-PMP is told apart there too.
+fn refused_when_reset(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::ConnectionReset => io::Error::new(io::ErrorKind::ConnectionRefused, e),
+        _ => e,
     }
 }
 
@@ -514,6 +513,15 @@ pub(crate) const ROUTER_WITHIN: Duration = Duration::from_millis(2500);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reset_is_a_refusal() {
+        let kind = |k: io::ErrorKind| refused_when_reset(k.into()).kind();
+        let refused = io::ErrorKind::ConnectionRefused;
+        assert_eq!(kind(io::ErrorKind::ConnectionReset), refused);
+        assert_eq!(kind(refused), refused);
+        assert_eq!(kind(io::ErrorKind::TimedOut), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn the_default_route_is_found() {

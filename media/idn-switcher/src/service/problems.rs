@@ -12,9 +12,19 @@
 //!   `by` `pictures` or `memory`, the hold asked for and reached), the same with `over`.
 //! - Pictures: `gpu_read_failed` (a problem only): an input's pictures, kept on the GPU,
 //!   can't be read back from there; the last one read stays.
+//! - Stream inputs: `stream_input_lost` (one that was received stopped coming for
+//!   [`STREAM_IN_DOWN`]), the same with `over`; a problem of level `info` for one never
+//!   received yet.
+//! - Compositing: `gpu_failed` (a problem only): the GPU failed, the switcher composes on
+//!   the CPU until it starts again.
 //! - PTZ: `camera_unreachable`, and the same with `over` once it answers.
 //! - Sound: `desk_link_lost` (a desk whose feed is taken stopped answering), `desk_link`
-//!   (back).
+//!   (back). `sound_card_lost` (a problem only): the program's or the monitor's sound card
+//!   is away, and tried again.
+//! - The saved program: `program_not_restored` (a problem only): its transition, a stinger
+//!   or its sound waits for what isn't here; something else stands in for it.
+//! - Setups: `setup_half_loaded` (a problem only): the switcher ended while it loaded one,
+//!   so what is here is part of two; until one is loaded or saved.
 //! - Settings: `setting_not_restored` (a problem only): an input's saved filters or other
 //!   setting couldn't be given back (a LUT file that can't be read); kept as saved and
 //!   tried again.
@@ -23,6 +33,8 @@
 //!   once a Node is there.
 //! - The switcher's own files: `state_not_saved` (a problem only): one couldn't be written
 //!   (a full disk), so a restart brings back what was saved before; until it is saved.
+//! - The service's threads: `thread_failed` (`part`: which): one stopped on an error and is
+//!   started again, the same with `over` once it did its work.
 //! - The engine: `overloaded` (`part` `compositor`: frames late; `encoder`: pictures
 //!   skipped), the same with `over`.
 //! - Streams and recordings (streams.rs): `stream_auth_expired`, `stream_failed`,
@@ -45,6 +57,9 @@ pub const LATE_PER_ROUND: u64 = 3;
 pub use idn_web::problems::CALM_AFTER;
 /// A frame rate this far (as a share) from the program's is a mismatch.
 pub const FPS_TOLERANCE: f64 = 0.15;
+
+/// A stream input not received for this long is lost.
+pub const STREAM_IN_DOWN: Duration = Duration::from_secs(5);
 
 /// One event: its name, level, text and fields.
 pub type Ev = (&'static str, &'static str, String, Value);
@@ -353,7 +368,7 @@ pub fn problems(st: &Value) -> Vec<Value> {
                 "lost",
                 "warning",
                 &format!("{name} lost: {why}"),
-                json!({"input": id, "reason": why,
+                json!({"input": id, "label": name, "reason": why,
                        "cause": idn_web::problems::loss_cause(why),
                        "attempts": i["attempts"]}),
             ));
@@ -361,6 +376,7 @@ pub fn problems(st: &Value) -> Vec<Value> {
         if let Some(f) = format_mismatch(i, st) {
             let mut f = f;
             f["input"] = json!(id);
+            f["label"] = json!(name);
             out.push(problem(
                 "format_mismatch",
                 if f["rate"] == true { "warning" } else { "info" },
@@ -382,7 +398,7 @@ pub fn problems(st: &Value) -> Vec<Value> {
                     "{}: its pictures can't be read back from the GPU, the last one stays: {e}",
                     label(i)
                 ),
-                json!({"input": i["id"], "error": e}),
+                json!({"input": i["id"], "label": label(i), "error": e}),
             ));
         }
         if let Some(e) = camera_error(i) {
@@ -390,7 +406,7 @@ pub fn problems(st: &Value) -> Vec<Value> {
                 "camera_unreachable",
                 "warning",
                 &format!("{}'s camera doesn't answer: {e}", label(i)),
-                json!({"input": i["id"], "error": e}),
+                json!({"input": i["id"], "label": label(i), "error": e}),
             ));
         }
     }
@@ -424,6 +440,38 @@ pub fn problems(st: &Value) -> Vec<Value> {
             json!({"input": id, "path": failed["path"], "error": error}),
         ));
     }
+    if let Some(e) = st["compositor"]
+        .as_str()
+        .and_then(|c| c.strip_prefix("CPU (the GPU failed"))
+    {
+        let error = e.trim_start_matches(" earlier").trim_start_matches(": ");
+        let error = error.strip_suffix(')').unwrap_or(error);
+        out.push(problem(
+            "gpu_failed",
+            "warning",
+            &format!(
+                "the GPU failed: the switcher composes on the CPU until it starts again ({error})"
+            ),
+            json!({"error": error}),
+        ));
+    }
+    // A sound card lost while it runs (each is opened again by its own thread).
+    for (part, status, card) in [
+        (
+            "program",
+            &st["audio"]["card"],
+            &st["audio"]["source"]["card"],
+        ),
+        (
+            "monitor",
+            &st["monitor"]["card_status"],
+            &st["monitor"]["card"],
+        ),
+    ] {
+        if let Some(e) = status["error"].as_str().filter(|e| e.starts_with("lost")) {
+            out.push(card_lost(part, card, e));
+        }
+    }
     for f in st["feeds"].as_array().into_iter().flatten() {
         if f["linked"] == false {
             out.push(problem(
@@ -437,6 +485,20 @@ pub fn problems(st: &Value) -> Vec<Value> {
     out
 }
 
+/// The `program`'s or the `monitor`'s sound `card` away (`""` or null: the default one).
+fn card_lost(part: &str, card: &Value, error: &str) -> Value {
+    let name = card.as_str().filter(|c| !c.is_empty());
+    problem(
+        "sound_card_lost",
+        "warning",
+        &format!(
+            "the {part}'s sound card {}: {error}",
+            name.unwrap_or("(the default one)")
+        ),
+        json!({"part": part, "card": card, "error": error}),
+    )
+}
+
 impl Service {
     /// What is wrong now (§S.37): in the state `s` (the inputs, cameras, feeds, streams),
     /// the saved settings and inputs not given back, the files not saved, the sources gone,
@@ -445,7 +507,22 @@ impl Service {
         let mut out = problems(s);
         out.extend(self.unapplied_problems(s));
         out.extend(self.unrestored_problems());
+        out.extend(self.waiting_parts());
+        if let Some(w) = &*self.monitor_card.lock_ok() {
+            out.push(card_lost("monitor", &json!(w.card), &w.error));
+        }
+        if let Some(setup) = &*self.half_loaded.lock_ok() {
+            out.push(problem(
+                "setup_half_loaded",
+                "warning",
+                &format!(
+                    "the switcher ended while it loaded the setup {setup}: what is here is part of that one and part of the one before; load one again"
+                ),
+                json!({"setup": setup}),
+            ));
+        }
         out.extend(self.store.problems());
+        out.extend(self.failed_threads());
         out.extend(self.watcher.lock_ok().problems());
         out.extend(stream_problems(s));
         out.extend(watched_problems(s, &self.streams.watch.lock_ok()));
@@ -512,16 +589,26 @@ fn refused_or_stopped(d: &Value) -> Option<Value> {
             "stream_auth_expired",
             "error",
             &format!("{name}: the platform refused the stream's key or login"),
-            json!({"destination": d["id"], "error": d["error"]}),
+            of_stream(d, json!({"error": d["error"]})),
         )),
         (_, Some("failed")) => Some(problem(
             "stream_failed",
             "error",
             &format!("{name}: {}", d["error"].as_str().unwrap_or("failed")),
-            json!({"destination": d["id"], "error": d["error"]}),
+            of_stream(d, json!({"error": d["error"]})),
         )),
         _ => None,
     }
+}
+
+/// A problem's fields `f` with the stream or recording `d` of the state it is about:
+/// `destination`, its id there, and `saved`, the saved destination it was started from.
+fn of_stream(d: &Value, mut f: Value) -> Value {
+    f["destination"] = d["id"].clone();
+    if d["saved"].is_string() {
+        f["saved"] = d["saved"].clone();
+    }
+    f
 }
 
 /// What the health watch found of a state's streams and recordings (`watch`, by id) that
@@ -538,7 +625,7 @@ fn watched_problems(st: &Value, watch: &BTreeMap<u64, Watched>) -> Vec<Value> {
                 "stream_trouble",
                 w.alerted,
                 &format!("{name}: {}", w.why),
-                json!({"destination": d["id"], "health": w.alerted, "why": w.why}),
+                of_stream(d, json!({"health": w.alerted, "why": w.why})),
             ));
         }
         if w.disk_is_low() {
@@ -547,9 +634,12 @@ fn watched_problems(st: &Value, watch: &BTreeMap<u64, Watched>) -> Vec<Value> {
                 "disk_low",
                 w.disk,
                 &disk_text(name, w.free),
-                json!({"destination": d["id"], "path": d["target"],
+                of_stream(
+                    d,
+                    json!({"path": d["target"],
                        "free_gb": (w.free as f64 / 1e8).round() / 10.0,
                        "free_bytes": w.free}),
+                ),
             ));
         }
     }
@@ -570,6 +660,16 @@ pub(super) fn state_not_saved(file: &str, error: &str) -> Value {
         &format!("{file} couldn't be saved: {error}"),
         json!({"file": file, "error": error}),
     )
+}
+
+/// One of them that couldn't be read, so isn't written over, and why (which says when it
+/// comes back, for one read only at the start). The same problem as [`state_not_saved`].
+pub(super) fn state_not_read(file: &str, error: &str) -> Value {
+    let mut p = state_not_saved(file, error);
+    p["text"] = json!(format!(
+        "{file} couldn't be read, so it isn't written: {error}"
+    ));
+    p
 }
 
 /// How long a stream's or recording's trouble lasts before it is an alert (a reconnect of a
@@ -680,6 +780,20 @@ pub struct Watcher {
     calm_since: Option<Instant>,
     /// Inputs gone or renamed now, for the problems: id → the problem.
     pub sources: BTreeMap<u64, Value>,
+    /// The stream inputs, by id.
+    streams_in: BTreeMap<u64, StreamInSeen>,
+}
+
+/// A stream input as the watch knows it.
+#[derive(Default)]
+struct StreamInSeen {
+    /// It was received since it is here.
+    received: bool,
+    /// Not received since, and as its program says it.
+    down: Option<(Instant, String)>,
+    label: String,
+    /// Down for [`STREAM_IN_DOWN`].
+    lost: bool,
 }
 
 impl Watcher {
@@ -772,6 +886,51 @@ impl Watcher {
         out
     }
 
+    /// The stream inputs of `media` (the state's, by input): one that isn't received for
+    /// [`STREAM_IN_DOWN`] is lost, an event if it was received before (one that listens for
+    /// its first caller isn't), and again once it is. (The link to its program stays up all
+    /// the while: nothing else said so, and the last picture stayed.)
+    pub fn stream_inputs(&mut self, st: &Value, media: &Value, now: Instant) -> Vec<Ev> {
+        let mut out = Vec::new();
+        let label_of = |id: u64| {
+            let mut all = st["inputs"].as_array().into_iter().flatten();
+            all.find(|i| i["id"].as_u64() == Some(id)).map(label)
+        };
+        let of = |id: &u64| &media[id.to_string()]["stream"];
+        self.streams_in.retain(|id, _| of(id).is_object());
+        for (id, m) in media.as_object().into_iter().flatten() {
+            let (Ok(id), Some(state)) = (id.parse::<u64>(), m["stream"]["state"].as_str()) else {
+                continue;
+            };
+            let seen = self.streams_in.entry(id).or_default();
+            if let Some(l) = label_of(id) {
+                seen.label = l;
+            }
+            let name = &seen.label;
+            if state == "receiving" {
+                seen.down = None;
+                if std::mem::take(&mut seen.lost) && seen.received {
+                    let f = json!({"input": id, "label": name, "over": true});
+                    let text = format!("{name}: its stream is received again");
+                    out.push(("stream_input_lost", "ok", text, f));
+                }
+                seen.received = true;
+                continue;
+            }
+            let down = seen.down.get_or_insert_with(|| (now, String::new()));
+            state.clone_into(&mut down.1);
+            if !seen.lost && now.duration_since(down.0) >= STREAM_IN_DOWN {
+                seen.lost = true;
+                if seen.received {
+                    let f = json!({"input": id, "label": name, "state": state});
+                    let text = format!("{name}: its stream isn't received ({state})");
+                    out.push(("stream_input_lost", "warning", text, f));
+                }
+            }
+        }
+        out
+    }
+
     /// The engine's load (each round, about a second): `late_frames` growing by
     /// [`LATE_PER_ROUND`] or more, or `skipping` (an encoder skipping pictures) starts an
     /// overload; [`CALM_AFTER`] without either ends it.
@@ -828,6 +987,26 @@ impl Watcher {
     /// What is wrong now of what it watches: the sources gone or renamed, the overload.
     fn problems(&self) -> Vec<Value> {
         let mut out: Vec<Value> = self.sources.values().cloned().collect();
+        for (id, seen) in self.streams_in.iter().filter(|(_, s)| s.lost) {
+            let state = seen.down.as_ref().map_or("", |d| d.1.as_str());
+            let name = &seen.label;
+            let (level, text) = match seen.received {
+                true => (
+                    "warning",
+                    format!("{name}: its stream isn't received ({state})"),
+                ),
+                false => (
+                    "info",
+                    format!("{name}: its stream wasn't received yet ({state})"),
+                ),
+            };
+            out.push(problem(
+                "stream_input_lost",
+                level,
+                &text,
+                json!({"input": id, "label": name, "state": state}),
+            ));
+        }
         if let Some((since, part)) = self.overloaded {
             out.push(problem(
                 "overloaded",
@@ -859,7 +1038,7 @@ mod tests {
             {"id": 1, "name": "Web", "state": "live", "error": "", "reason": null},
             {"id": 2, "name": "Away", "state": "retrying", "error": "timed out", "reason": null},
             {"id": 3, "name": "Key", "state": "retrying", "error": "HTTP 403",
-             "reason": "auth_expired"},
+             "reason": "auth_expired", "saved": "d1"},
             {"id": 4, "name": "File", "state": "failed", "error": "disk full", "reason": null},
         ]});
         assert_eq!(
@@ -867,7 +1046,7 @@ mod tests {
             [
                 json!({"problem": "stream_auth_expired", "level": "error",
                     "text": "Key: the platform refused the stream's key or login",
-                    "destination": 3, "error": "HTTP 403"}),
+                    "destination": 3, "error": "HTTP 403", "saved": "d1"}),
                 json!({"problem": "stream_failed", "level": "error", "text": "File: disk full",
                     "destination": 4, "error": "disk full"}),
             ]
@@ -903,6 +1082,58 @@ mod tests {
         );
     }
 
+    /// A stream input that stops coming is one event and a problem, and one event more when
+    /// it is back; one never received yet is a problem to know of only.
+    #[test]
+    fn a_stream_input_that_stops_is_said() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let st = json!({"inputs": [{"id": 4, "label": "Roof"}, {"id": 5, "label": "Guest"}]});
+        let media = |roof: &str| {
+            json!({"4": {"stream": {"state": roof}}, "5": {"stream": {"state": "connecting"}},
+                "6": {"path": "a.mp4", "state": "playing"}})
+        };
+        let mut w = Watcher::default();
+        assert!(w.stream_inputs(&st, &media("receiving"), at(0)).is_empty());
+        assert!(w.stream_inputs(&st, &media("waiting"), at(1)).is_empty());
+        assert!(w.stream_inputs(&st, &media("receiving"), at(3)).is_empty());
+        assert!(w.problems().is_empty());
+        assert!(w.stream_inputs(&st, &media("waiting"), at(4)).is_empty());
+        let e = w.stream_inputs(&st, &media("no answer"), at(9));
+        assert_eq!(names(&e), ["stream_input_lost"]);
+        assert_eq!(
+            e[0].3,
+            json!({"input": 4, "label": "Roof", "state": "no answer"})
+        );
+        assert!(w.stream_inputs(&st, &media("no answer"), at(20)).is_empty());
+        let levels: Vec<Value> = w.problems().iter().map(|p| p["level"].clone()).collect();
+        assert_eq!(levels, ["warning", "info"]);
+        let e = w.stream_inputs(&st, &media("receiving"), at(21));
+        assert_eq!((names(&e), e[0].1), (vec!["stream_input_lost"], "ok"));
+        assert_eq!(w.problems().len(), 1);
+        w.stream_inputs(&json!({}), &json!({}), at(22));
+        assert!(w.problems().is_empty());
+    }
+
+    /// The GPU's failure and a sound card away are problems, by what the state says of them.
+    #[test]
+    fn a_failed_gpu_and_a_lost_card_are_problems() {
+        let p = problems(&json!({
+            "compositor": "CPU (the GPU failed: device lost)",
+            "audio": {"source": {"card": "Desk", "first": 1},
+                "card": {"error": "lost: opening it again"}},
+            "monitor": {"card": "", "card_status": {"device": "x"}},
+        }));
+        let all: Vec<&Value> = p.iter().map(|p| &p["problem"]).collect();
+        assert_eq!(all, ["gpu_failed", "sound_card_lost"]);
+        assert_eq!(p[0]["error"], "device lost");
+        assert_eq!(
+            (&p[1]["part"], &p[1]["card"]),
+            (&json!("program"), &json!("Desk"))
+        );
+        assert!(problems(&json!({"compositor": "CPU (no GPU here)"})).is_empty());
+    }
+
     /// A file not saved, with its name and why.
     #[test]
     fn a_file_not_saved_says_which() {
@@ -911,6 +1142,12 @@ mod tests {
             json!({"problem": "state_not_saved", "level": "error",
                 "text": "clock.json couldn't be saved: no space",
                 "file": "clock.json", "error": "no space"})
+        );
+        let unread = state_not_read("clock.json", "denied");
+        assert_eq!(unread["problem"], "state_not_saved");
+        assert_eq!(
+            unread["text"],
+            "clock.json couldn't be read, so it isn't written: denied"
         );
     }
 

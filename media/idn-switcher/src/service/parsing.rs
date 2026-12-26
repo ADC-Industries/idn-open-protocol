@@ -36,6 +36,16 @@ pub(super) const STREAM_ADD_FIELDS: &[&str] = &[
     "floor_mbps",
 ];
 
+/// Refuses a `stream_add` body with both a `url` and a `file`: the file was passed over, and
+/// nothing was recorded, unsaid.
+pub(super) fn one_target(v: &Value) -> Result<(), String> {
+    let given = |k: &str| v[k].as_str().is_some_and(|s| !s.trim().is_empty());
+    if given("url") && given("file") {
+        return Err("give url or file, not both (to record what is streamed: record)".into());
+    }
+    Ok(())
+}
+
 /// The sizes a stream or recording may have, each way: smaller ones not every encoder
 /// takes.
 const STREAM_SIDE: std::ops::RangeInclusive<usize> = 64..=8192;
@@ -192,8 +202,14 @@ pub(super) fn health(d: &idn_ffmpeg::gateway::DestinationStatus) -> (&'static st
         State::Live if d.lag_ms > 1500 => (
             "warning",
             format!(
-                "{:.1} s behind (the connection can't keep up)",
-                d.lag_ms as f64 / 1000.0
+                "{:.1} s behind (the {} can't keep up)",
+                d.lag_ms as f64 / 1000.0,
+                // (A recording's target is a file's path, a stream's an address.)
+                if d.target.contains("://") {
+                    "connection"
+                } else {
+                    "disk"
+                }
             ),
         ),
         _ => ("ok", String::new()),

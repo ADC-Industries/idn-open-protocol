@@ -45,7 +45,7 @@ async function signedIn(t, ep, credential) {
   return ws;
 }
 
-const base = (ep) => `http://127.0.0.1:${ep.linkAddress.port}`;
+const base = (ep) => `http://127.0.0.1:${ep.info().linkPort}`;
 
 test('Voice at /voice on the link port only with the option', { timeout: 60000 }, async (t) => {
   const dirOn = tempDir(t);
@@ -122,6 +122,23 @@ test('voice and messaging as options and while it runs', { timeout: 60000 }, asy
   let ep = await start({ messaging: true });
   assert.equal(ep.info().voice, true);
   assert.deepEqual((await ep.voiceInfo()).features, { voice: false, messaging: true, data: true });
+  // Pages of another origin: only those listed, until the list is another.
+  const fromPage = async () => {
+    const r = await fetch(`${base(ep)}/voice/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-idn-voice': '1', origin: 'https://app.example.com' },
+      body: JSON.stringify({ user: 'nobody', password: 'wrong' }),
+    });
+    return (await r.json()).error;
+  };
+  assert.match(await fromPage(), /another site/);
+  assert.equal(await ep.setVoiceOrigins(['https://app.example.com']), undefined);
+  assert.match(await fromPage(), /wrong name or password/);
+  await assert.rejects(ep.setVoiceOrigins(['https://b.example.com', 'app']), code('bad_request'));
+  await assert.rejects(ep.setVoiceOrigins('https://b.example.com'), code('bad_request'));
+  assert.match(await fromPage(), /wrong name or password/);
+  await ep.setVoiceOrigins([]);
+  assert.match(await fromPage(), /another site/);
   // One left out stays; both off, Voice runs on.
   assert.deepEqual(await ep.setFeatures({ voice: true }), { voice: true, messaging: true, data: true });
   assert.deepEqual(await ep.setFeatures({ messaging: false }), { voice: true, messaging: false, data: true });
@@ -155,6 +172,7 @@ test('voice and messaging as options and while it runs', { timeout: 60000 }, asy
   assert.equal(ep.info().voice, false);
   assert.deepEqual(await ep.voiceInfo(), { enabled: false });
   await assert.rejects(ep.setFeatures({ voice: true }), code('not_running'));
+  await assert.rejects(ep.setVoiceOrigins([]), code('not_running'));
   await assert.rejects(ep.answerData(1, 'ok'), code('not_running'));
   await assert.rejects(ep.sendData(['person:U1'], 'orders', 'x'), code('not_running'));
   await assert.rejects(ep.voiceSessions(), code('not_running'));
@@ -249,7 +267,7 @@ test('two endpoints with Voice in one process stay apart', { timeout: 60000 }, a
   const dirB = tempDir(t);
   const a = await open(t, dirA, 'tenant-a.example.com', true);
   const b = await open(t, dirB, 'tenant-b.example.com', true);
-  assert.notEqual(a.linkAddress.port, b.linkAddress.port);
+  assert.notEqual(a.info().linkPort, b.info().linkPort);
   assert.equal((await fetch(`${base(a)}/voice/api/me`)).status, 200);
   assert.equal((await fetch(`${base(b)}/voice/api/me`)).status, 200);
 

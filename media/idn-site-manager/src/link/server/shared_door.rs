@@ -19,6 +19,9 @@ pub const DOOR_HANDSHAKES_MOST: usize = 4096;
 /// How long a clean stop waits for the router to delete the door's mapping.
 const STOP_UNMAP_WITHIN: Duration = Duration::from_secs(1);
 
+/// How long a clean stop waits for the door's connections to have ended.
+const STOP_CLOSE_WITHIN: Duration = Duration::from_secs(2);
+
 /// What a shared door is opened with besides its address and its off-site settings.
 #[derive(Debug, Clone)]
 pub struct DoorOptions {
@@ -110,7 +113,7 @@ impl SharedDoor {
             handshakes_per_site: opts.handshakes_per_site,
             ..transport::door_limits()
         };
-        let door = Arc::new(idn_nat::door::Door::bind(addr, limits)?);
+        let door = Arc::new(idn_nat::door::Door::bind_soon(addr, limits)?);
         let at = door.local_addr()?;
         let port = machine_links::Port::new(
             door,
@@ -165,10 +168,13 @@ impl SharedDoor {
         self.port.close();
     }
 
-    /// Stops cleanly: the router's mapping deleted (1 s at most), then closed.
+    /// Stops cleanly: the router's mapping deleted (1 s at most), then closed, its
+    /// connections ended (2 s at most): the port can be opened again once the door and the
+    /// services on it are dropped.
     pub async fn shutdown(&self) {
         self.port.stop();
         self.port.release_port_mapping(STOP_UNMAP_WITHIN).await;
+        self.port.door().closed(STOP_CLOSE_WITHIN).await;
         self.close();
     }
 
@@ -256,6 +262,7 @@ impl SiteManager {
             turned_away: sidecar::DoorTurnedAway {
                 busy: away.busy,
                 unknown_site: away.unknown_site,
+                refused: away.refused,
             },
         })
     }

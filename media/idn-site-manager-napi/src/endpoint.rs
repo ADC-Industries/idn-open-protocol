@@ -3,7 +3,7 @@
 //! CA and a loopback port for the machines' WebSocket link.
 
 use crate::stream::{NativeStream, StreamOptions};
-use crate::{js_err, js_fault};
+use crate::{guarded, js_err, js_fault};
 use axum::body::Body;
 use idn_common::code::{Code, code_of, said_as};
 use idn_common::sync::LockOk as _;
@@ -95,11 +95,12 @@ pub struct EndpointOptions {
     /// The inbox's limits and the dead letters, tokens and downlink retries: an object
     /// with any of `max_items`, `max_mb`, `dead_max_per_machine`, `dead_max_days`,
     /// `downlink_retry_s`, `downlink_tries`, `tokens_kept_days`, `voice_notices` (Voice
-    /// notices kept for a slow reader of the stream); what is left out keeps its default. Taken as any value so that a bad key is refused with a message of its
-    /// own.
+    /// notices kept for a slow reader of the stream), `requests_max`, `values_max`; what is
+    /// left out keeps its default. Taken as any value so that a bad key is refused with a
+    /// message of its own.
     pub inbox: Option<serde_json::Value>,
-    /// The large files' limits: an object with any of `max_gb`, `store_max_gb`, `rate`
-    /// (bytes per second; none: no cap) and `fetches`; what is left out keeps its default.
+    /// The large files' limits: an object with any of `max_gb`, `store_max_gb`,
+    /// `machine_share`, `rate` (bytes per second; none: no cap) and `fetches`; what is left out keeps its default.
     pub files: Option<serde_json::Value>,
     /// The machine links' limits (`link` is the loopback address): an object with any of
     /// `per_address`, `ipv6_block`, `sample_s`, `test_mb`, `test_ms`, `test_busy_kbps`,
@@ -238,7 +239,13 @@ impl Inner {
         // (The handle not held while it runs: a close meanwhile lets the runtime go.)
         let task = self.handle()?.spawn(f);
         task.await.map_err(|e| {
-            js_err(Code::NotRunning.why(format!("the endpoint stopped meanwhile ({e})")))
+            // (A panic was said to come from an endpoint that stopped: the application gave
+            // up on one that still ran. The log has its words, which may quote anything.)
+            if e.is_panic() {
+                js_fault("the endpoint failed on this call (its log says where)")
+            } else {
+                js_err(Code::NotRunning.why("the endpoint stopped meanwhile"))
+            }
         })?
     }
 
@@ -394,24 +401,8 @@ pub struct NativeEndpoint {
 }
 
 impl NativeEndpoint {
-    /// `f` on the caller's thread, within the endpoint's runtime (what the engine spawns
-    /// lives there).
-    fn on_engine<T>(
-        &self,
-        f: impl FnOnce(&SiteManager) -> Result<T, idn_common::code::Refusal>,
-    ) -> napi::Result<T> {
-        let sm = self.inner.sm()?;
-        let rt = self.inner.handle()?;
-        let _in = rt.enter();
-        f(&sm).map_err(js_err)
-    }
-}
-
-#[napi]
-impl NativeEndpoint {
-    /// Checks the options and makes the endpoint's runtime; nothing runs until `start()`.
-    #[napi(constructor)]
-    pub fn new(o: EndpointOptions) -> napi::Result<Self> {
+    /// The endpoint of the options `o`, each checked.
+    fn checked(o: EndpointOptions) -> napi::Result<Self> {
         crate::install_logger();
         if o.data_dir.trim().is_empty() {
             return Err(js_err("dataDir is needed (the endpoint's state folder)"));
@@ -575,6 +566,29 @@ impl NativeEndpoint {
         })
     }
 
+    /// `f` on the caller's thread, within the endpoint's runtime (what the engine spawns
+    /// lives there).
+    fn on_engine<T>(
+        &self,
+        f: impl FnOnce(&SiteManager) -> Result<T, idn_common::code::Refusal>,
+    ) -> napi::Result<T> {
+        guarded(|| {
+            let sm = self.inner.sm()?;
+            let rt = self.inner.handle()?;
+            let _in = rt.enter();
+            f(&sm).map_err(js_err)
+        })
+    }
+}
+
+#[napi]
+impl NativeEndpoint {
+    /// Checks the options and makes the endpoint's runtime; nothing runs until `start()`.
+    #[napi(constructor)]
+    pub fn new(o: EndpointOptions) -> napi::Result<Self> {
+        guarded(|| Self::checked(o))
+    }
+
     /// Opens the state folder (making the site CA on the first start), starts the engine
     /// and the link's loopback port. Resolves to `info()`. Closed meanwhile: the engine
     /// just started is stopped again, cleanly, and it rejects.
@@ -588,6 +602,7 @@ impl NativeEndpoint {
         {
             return Err(match p {
                 CLOSING | CLOSED => not_running(p),
+                FAILED => not_running(p),
                 _ => js_err(Code::Conflict.why("start() once per endpoint")),
             });
         }
@@ -676,31 +691,28 @@ impl NativeEndpoint {
 
     /// Where the link is served, the site CA, the state folder, and whether it runs.
     #[napi]
-    pub fn info(&self) -> serde_json::Value {
-        info(&self.inner)
+    pub fn info(&self) -> napi::Result<serde_json::Value> {
+        guarded(|| Ok(info(&self.inner)))
     }
 
     /// A request to the engine's API, in process (the sidecar's routes, sidecar §SC.2 and
     /// idn-site-manager.md §SM.11; with `voice`, Voice's under `/voice/api/…` too):
-    /// `method`, `path` (with its query), and a JSON `body`, or `text` sent as plain text
-    /// (a module's TOML). Resolves to `{status, body}` whatever the status; `body` is the
+    /// `method`, `path` (with its query), and a `body` of JSON text as `JSON.stringify` wrote
+    /// it, or `text` sent as plain text (a module's TOML). Resolves to `{status, body}` whatever the status; `body` is the
     /// answer's JSON (null when empty).
     #[napi]
     pub async fn request(
         &self,
         method: String,
         path: String,
-        body: Option<serde_json::Value>,
+        body: Option<String>,
         text: Option<String>,
     ) -> napi::Result<serde_json::Value> {
         let (api, key) = self.inner.api()?;
         let (body, ctype) = match (body, text) {
             (_, Some(t)) => (Body::from(t), Some("text/plain; charset=utf-8")),
-            (Some(serde_json::Value::Null) | None, None) => (Body::empty(), None),
-            (Some(v), None) => (
-                Body::from(serde_json::to_vec(&v).map_err(js_fault)?),
-                Some("application/json"),
-            ),
+            (None, None) => (Body::empty(), None),
+            (Some(json), None) => (Body::from(json), Some("application/json")),
         };
         self.inner
             .on_runtime(async move { call(api, &key, &method, &path, body, ctype).await })
@@ -724,6 +736,26 @@ impl NativeEndpoint {
                 .map_err(js_fault)?
                 .map_err(js_err)?;
                 serde_json::to_value(now).map_err(js_fault)
+            })
+            .await
+    }
+
+    /// The other origins whose pages may use Voice, in place of those listed until now, as the
+    /// application (audited as `voice.origins`); until Voice stops. `bad_request`: one of them
+    /// isn't an origin, nothing changed; `not_running` while no Voice runs here.
+    #[napi]
+    pub async fn set_voice_origins(&self, origins: Vec<String>) -> napi::Result<()> {
+        let sm = self.inner.sm()?;
+        self.inner
+            .on_runtime(async move {
+                // (Off the runtime's workers: the audit's file.)
+                tokio::task::spawn_blocking(move || {
+                    let by = idn_site_manager::link::http::LINK_KEY_CALLER;
+                    sm.set_voice_origins(&origins, by)
+                })
+                .await
+                .map_err(js_fault)?
+                .map_err(js_err)
             })
             .await
     }
@@ -764,20 +796,20 @@ impl NativeEndpoint {
     }
 
     /// `request` for the application itself, of its storage locations (`/api/storage…`): not
-    /// held to `storageFolders` and `storageRawRclone`.
+    /// held to `storageFolders` and `storageRawRclone`. `body`: JSON text.
     #[napi]
     pub async fn storage_request(
         &self,
         method: String,
         path: String,
-        body: serde_json::Value,
+        body: String,
     ) -> napi::Result<serde_json::Value> {
         if path != "/api/storage" && !path.starts_with("/api/storage/") {
             return Err(js_err(format!("{path:?}: not the storage locations'")));
         }
         let (api, key) = self.inner.api()?;
         let api = api.layer(axum::Extension(idn_site_manager::link::http::HostCall));
-        let body = Body::from(serde_json::to_vec(&body).map_err(js_fault)?);
+        let body = Body::from(body);
         self.inner
             .on_runtime(async move {
                 call(api, &key, &method, &path, body, Some("application/json")).await
@@ -788,7 +820,8 @@ impl NativeEndpoint {
     /// A request as bytes both ways (a recording's download, a body that isn't JSON):
     /// `method`, `path` (with its query), the `body`'s bytes, and `headers` of the
     /// caller's (the key's `Authorization` is the endpoint's own). Resolves to
-    /// `{status, headers, body}` whatever the status, `body` the answer's bytes.
+    /// `{status, headers, body}` whatever the status, `body` the answer's bytes (at most
+    /// [`ANSWER_MOST`]; a longer one is refused `too_large`).
     #[napi]
     pub async fn request_raw(
         &self,
@@ -864,16 +897,18 @@ impl NativeEndpoint {
         stream: Option<String>,
         window: Option<u32>,
     ) -> napi::Result<NativeStream> {
-        let sm = self.inner.sm()?;
-        Ok(NativeStream::open(
-            self.inner.clone(),
-            sm,
-            StreamOptions {
-                events_after: events_after.and_then(|n| u64::try_from(n).ok()),
-                stream,
-                window: window.map(|w| w as usize),
-            },
-        ))
+        guarded(|| {
+            let sm = self.inner.sm()?;
+            Ok(NativeStream::open(
+                self.inner.clone(),
+                sm,
+                StreamOptions {
+                    events_after: events_after.and_then(|n| u64::try_from(n).ok()),
+                    stream,
+                    window: window.map(|w| w as usize),
+                },
+            ))
+        })
     }
 
     /// Stops cleanly (the sidecar's SIGTERM, §SC.7): no new links or streams, the store's
@@ -1005,10 +1040,16 @@ async fn stop_engine(inner: &Inner, running: Running) -> Vec<&'static str> {
             Ok(late)
         })
         .await;
-    let late = stopped.unwrap_or_else(|e| {
-        inner.log(&format!("idn endpoint: closing: {e}"));
-        Vec::new()
-    });
+    let late = match stopped {
+        Ok(late) => late,
+        // The engine's own stop failed part way: nothing says how far it came, so neither
+        // its work nor the folder's last changes are called finished. (It was answered as
+        // a clean close.)
+        Err(_) => {
+            inner.log("idn endpoint: closing: the engine's stop failed part way");
+            return vec!["engine", FILES];
+        }
+    };
     for what in late.iter().filter(|w| **w != FILES) {
         inner.log(&format!(
             "idn endpoint: closing: the {what} didn't stop within {} s: cut",
@@ -1077,13 +1118,20 @@ async fn start_engine(
         idn_site_manager::link::http::RouterOptions {
             voice,
             voice_routes: None,
-            trust,
+            trust: trust.clone(),
         },
     );
     let link_routes = api
         .clone()
         .layer(axum::middleware::from_fn_with_state(voice, only_link));
-    let (stop_http, served) = idn_site_manager::link::http::serve(listener, link_routes);
+    let (stop_http, served) = idn_site_manager::link::http::serve_with(
+        listener,
+        link_routes,
+        idn_site_manager::link::http::HttpLimits {
+            trust,
+            ..idn_site_manager::link::http::HttpLimits::from_env()
+        },
+    );
     let served_name = name.clone();
     let served = tokio::spawn(async move {
         if let Ok(Err(e)) = served.await {
@@ -1115,23 +1163,29 @@ async fn start_engine(
     ))
 }
 
-/// The loopback port serves the machines' link (and `/healthz`) only, and with `voice`
-/// Voice at `/voice`: the API is the application's, in process, never on a port.
+/// The loopback port serves the machines' link (and `/healthz`), a screen session's
+/// pictures (`/api/screen/{session}/ws`, opened with the one-time ticket `startScreen()`
+/// gave), and with `voice` Voice at `/voice`: the rest of the API is the application's, in
+/// process, never on a port.
 async fn only_link(
     axum::extract::State(voice): axum::extract::State<bool>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let path = req.uri().path();
-    if path == idn_link::transport::WS_PATH || path == "/healthz" || (voice && is_voice(path)) {
+    if path == idn_link::transport::WS_PATH
+        || path == "/healthz"
+        || is_screen(path)
+        || (voice && is_voice(path))
+    {
         return next.run(req).await;
     }
     idn_web::axum::err(
         axum::http::StatusCode::NOT_FOUND,
         if voice {
-            "only /idn/link, /healthz and /voice are served here"
+            "only /idn/link, /healthz, a screen's WebSocket and /voice are served here"
         } else {
-            "only /idn/link and /healthz are served here"
+            "only /idn/link, /healthz and a screen's WebSocket are served here"
         },
     )
 }
@@ -1140,6 +1194,26 @@ async fn only_link(
 fn is_voice(path: &str) -> bool {
     path.strip_prefix("/voice")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether `path` is a screen session's WebSocket (`/api/screen/{session}/ws`), and nothing
+/// else of the API: the session one part of the path, letters and digits.
+fn is_screen(path: &str) -> bool {
+    path.strip_prefix("/api/screen/")
+        .and_then(|rest| rest.strip_suffix("/ws"))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// The longest answer read whole for JavaScript: larger than any the API gives but a kept
+/// file (a machine's logs are the largest).
+const ANSWER_MOST: usize = 256 << 20;
+
+/// An answer over [`ANSWER_MOST`].
+fn answer_too_large() -> napi::Error {
+    js_err(Code::TooLarge.why(format!(
+        "the answer is over {} MiB: ask for it in parts (a Range header, where the route takes one)",
+        ANSWER_MOST >> 20
+    )))
 }
 
 /// What `requestRaw()` resolves to (index.d.ts `RawAnswer`).
@@ -1243,9 +1317,22 @@ async fn call_raw(
             })
             .or_insert(value);
     }
-    // Larger than any answer the API gives (a machine's logs are the largest).
-    let bytes = axum::body::to_bytes(resp.into_body(), 256 << 20)
+    // (One that says it is too long isn't read at all.)
+    let says = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if says.is_some_and(|n| n > ANSWER_MOST as u64) {
+        return Err(answer_too_large());
+    }
+    let bytes = axum::body::to_bytes(resp.into_body(), ANSWER_MOST)
         .await
-        .map_err(js_fault)?;
+        .map_err(|e| {
+            if e.to_string().contains("length limit") {
+                answer_too_large()
+            } else {
+                js_fault(e)
+            }
+        })?;
     Ok((status, answered, bytes.to_vec()))
 }

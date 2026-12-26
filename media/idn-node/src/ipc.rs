@@ -296,23 +296,28 @@ fn exe_of(pid: u32) -> Option<String> {
     }
 }
 
-/// Who is on the other end of pipe `pipe` (a server handle whose client has written):
-/// its token's user and default owner SIDs, asked by impersonating it for a moment (the
-/// connection's own account, not a process id's, which may have been reused).
+/// Who is on the other end of a pipe ([`pipe_client`]).
 #[cfg(windows)]
-pub fn pipe_client_sids(pipe: usize) -> Option<Vec<String>> {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, PSID, RevertToSelf, TOKEN_QUERY, TokenOwner, TokenUser,
-    };
+pub struct PipeClient {
+    /// Its token's user and default owner SIDs.
+    pub sids: Vec<String>,
+    /// It runs elevated (an administrator's with UAC's consent, or SYSTEM).
+    pub elevated: bool,
+}
+
+/// Who is on the other end of pipe `pipe` (a server handle whose client has written), asked
+/// by impersonating it for a moment (the connection's own account, not a process id's, which
+/// may have been reused). `None`: it lets nobody ask.
+#[cfg(windows)]
+pub fn pipe_client(pipe: usize) -> Option<PipeClient> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY, TokenOwner, TokenUser};
     use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
     // SAFETY: the pipe handle is live (its connection is being served); the thread acts as
     // the client only between the impersonation and RevertToSelf, which always runs, with
     // nothing in between but opening its token (checked as the Node: `OpenAsSelf`); the
-    // token information is read into our own 8-aligned buffer, whose first field is the
-    // SID pointer into it; each handle and text is closed or freed.
+    // token is live until it is closed.
     unsafe {
         if ImpersonateNamedPipeClient(pipe as HANDLE) == 0 {
             return None;
@@ -326,46 +331,112 @@ pub fn pipe_client_sids(pipe: usize) -> Option<Vec<String>> {
         if !opened {
             return None;
         }
-        let sid_of = |class| -> Option<String> {
-            let mut buf = vec![0u64; 64];
-            let mut len = 0u32;
-            if GetTokenInformation(tok, class, buf.as_mut_ptr().cast(), 512, &mut len) == 0 {
-                return None;
-            }
-            let sid = *(buf.as_ptr() as *const PSID);
-            if sid.is_null() {
-                return None;
-            }
-            let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
-            if ConvertSidToStringSidW(sid, &mut text) == 0 || text.is_null() {
-                return None;
-            }
-            let n = (0..).take_while(|&i| *text.add(i) != 0).count();
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
-            LocalFree(text.cast());
-            Some(s)
-        };
         let mut sids: Vec<String> = [TokenUser, TokenOwner]
             .into_iter()
-            .filter_map(sid_of)
+            .filter_map(|class| token_sid(tok, class))
             .collect();
+        let elevated = token_elevated(tok);
         CloseHandle(tok);
         sids.dedup();
-        (!sids.is_empty()).then_some(sids)
+        (!sids.is_empty()).then_some(PipeClient { sids, elevated })
     }
+}
+
+/// The SID token `tok` has as `class` (`TokenUser`, `TokenOwner`), as text.
+///
+/// # Safety
+/// `tok` is a live token opened for `TOKEN_QUERY`.
+#[cfg(windows)]
+unsafe fn token_sid(
+    tok: windows_sys::Win32::Foundation::HANDLE,
+    class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+) -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, PSID};
+    let mut buf = vec![0u64; 64];
+    let mut len = 0u32;
+    // SAFETY: the information is read into our own 8-aligned buffer, whose first field is
+    // the SID pointer into it; the text is freed once copied.
+    unsafe {
+        if GetTokenInformation(tok, class, buf.as_mut_ptr().cast(), 512, &mut len) == 0 {
+            return None;
+        }
+        let sid = *(buf.as_ptr() as *const PSID);
+        if sid.is_null() {
+            return None;
+        }
+        let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut text) == 0 || text.is_null() {
+            return None;
+        }
+        let n = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+        LocalFree(text.cast());
+        Some(s)
+    }
+}
+
+/// Whether token `tok` is an elevated one.
+///
+/// # Safety
+/// `tok` is a live token opened for `TOKEN_QUERY`.
+#[cfg(windows)]
+unsafe fn token_elevated(tok: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TokenElevation};
+    let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len = 0u32;
+    // SAFETY: the information's buffer and size are ours.
+    let ok = unsafe {
+        GetTokenInformation(
+            tok,
+            TokenElevation,
+            (&mut e as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    ok != 0 && e.TokenIsElevated != 0
+}
+
+/// Whether `owner` is the account this process runs as.
+#[cfg(windows)]
+pub fn is_this_account(owner: &idn_open_protocol::diag::Owner) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{TOKEN_QUERY, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    static OWN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let own = OWN.get_or_init(|| {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        // SAFETY: this process's own token, closed after it was asked.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+                return None;
+            }
+            let sid = token_sid(tok, TokenUser);
+            CloseHandle(tok);
+            sid
+        }
+    });
+    matches!((owner, own), (idn_open_protocol::diag::Owner::Sids(s), Some(o)) if s.contains(o))
+}
+
+/// Whether `owner` is the account this process runs as.
+#[cfg(unix)]
+pub fn is_this_account(owner: &idn_open_protocol::diag::Owner) -> bool {
+    // SAFETY: geteuid takes nothing and can't fail.
+    *owner == idn_open_protocol::diag::Owner::Uid(unsafe { libc::geteuid() })
 }
 
 /// Whether process `pid` runs elevated (an administrator's with UAC's consent, or SYSTEM).
 #[cfg(windows)]
 pub fn elevated(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-    };
+    use windows_sys::Win32::Security::TOKEN_QUERY;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    // SAFETY: each handle is checked and closed; the information's buffer and size are ours.
+    // SAFETY: each handle is checked and closed.
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if p.is_null() {
@@ -377,17 +448,9 @@ pub fn elevated(pid: u32) -> bool {
         if !opened {
             return false;
         }
-        let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut len = 0u32;
-        let ok = GetTokenInformation(
-            tok,
-            TokenElevation,
-            (&mut e as *mut TOKEN_ELEVATION).cast(),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        ) != 0;
+        let is = token_elevated(tok);
         CloseHandle(tok);
-        ok && e.TokenIsElevated != 0
+        is
     }
 }
 
@@ -428,7 +491,8 @@ pub async fn accept(mut l: Listener, core: Arc<NodeCore>) -> io::Result<()> {
             pid: (pid != 0).then_some(pid),
             user: "interactive user".into(),
             exe: (pid != 0).then(|| exe_of(pid)).flatten(),
-            admin: pid != 0 && elevated(pid),
+            // (Asked of the connection once it has written: `pipe_client`.)
+            admin: false,
             uid: None,
             pipe: Some(connected.as_raw_handle() as usize),
         };

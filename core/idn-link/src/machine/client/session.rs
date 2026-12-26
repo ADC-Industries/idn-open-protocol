@@ -206,10 +206,19 @@ impl LinkClient {
             return ("the active site changed".to_owned(), None);
         }
         match r {
-            Ok((wire::ST_OK, cfg)) => self.apply_config(&cfg, creds, site, true),
+            // (Settings that aren't taken don't end the link; the site is looked at again
+            // below.)
+            Ok((wire::ST_OK, cfg)) => {
+                let _ = self.apply_config(&cfg, creds, site, true);
+            }
             Ok((_, why)) => {
                 link.close("refused");
                 let no = Refusal::read(&why, Code::NotAllowed);
+                // (Its certificate told the answer comes from the site itself.)
+                if no.code == Code::CodeRevoked {
+                    let (me, site) = (self.clone(), site.clone());
+                    let _ = tokio::task::spawn_blocking(move || me.site_revoked(&site)).await;
+                }
                 return (format!("refused: {no}"), None);
             }
             Err(e) => {
@@ -366,12 +375,15 @@ impl LinkClient {
             let mut failed = None;
             for ((seq, it), st) in batch.iter().zip(statuses) {
                 match st {
-                    wire::ST_OK => {}
+                    wire::ST_OK => self.0.files.offer_kept(it),
                     // (A file offered that the Site Manager has whole already: the copy
                     // kept for it goes.)
                     wire::ST_DUPLICATE => self.0.files.offer_settled(it),
+                    // No room for a file offered: put aside with its copy, and offered
+                    // again later; what comes after it goes on.
+                    wire::ST_LATER if self.0.files.offer_later(it) => {}
                     // The Site Manager couldn't store it now: the rest again later.
-                    wire::ST_ERROR => {
+                    wire::ST_ERROR | wire::ST_LATER => {
                         failed = Some(err(format!("the Site Manager couldn't store {}", it.kind)));
                         break;
                     }
@@ -438,8 +450,12 @@ impl LinkClient {
                     // Manager's loss figure up (idn-link.md §L.4.9).
                     wire::OP_PING => (wire::ST_OK, me.ping_answer()),
                     wire::OP_CONFIG => {
-                        me.apply_config(&it.payload, &creds, &site, false);
-                        (wire::ST_OK, Vec::new())
+                        // (One not taken is said: it was answered OK, and the last site's
+                        // Site Manager showed its settings as this machine's.)
+                        match me.apply_config(&it.payload, &creds, &site, false) {
+                            Ok(()) => (wire::ST_OK, Vec::new()),
+                            Err(no) => wire::refused(wire::ST_REFUSED, no),
+                        }
                     }
                     wire::OP_LINK if it.kind == punch::OFFER => me.offered(&it.payload),
                     wire::OP_REQUEST => me.command(it, &site.slot).await,

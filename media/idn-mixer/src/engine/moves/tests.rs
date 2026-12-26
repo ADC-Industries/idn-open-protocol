@@ -1,9 +1,8 @@
 use super::*;
 use crate::engine::{ConsoleConfig, OfflineConfig};
 use crate::record::Transport;
-use idn_common::pcm::Pcm;
+use crate::testkit::{self, ended, rms, sine};
 use idn_common::testing::{TempDir, wait_for};
-use idn_common::wav::WavWriter;
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -135,33 +134,11 @@ fn a_recordings_moves_are_written() {
     );
 }
 
-fn sine(freq: f32, amp: f32, n: usize, rate: u32) -> Vec<f32> {
-    (0..n)
-        .map(|k| amp * (std::f32::consts::TAU * freq * k as f32 / rate as f32).sin())
-        .collect()
-}
-
 /// A recording of two tracks (inputs 1 and 2), 3 s, in `root`: its folder.
 fn recording(root: &Path, name: &str, rate: u32) -> PathBuf {
-    let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
     let n = 3 * rate as usize;
-    let tracks = [sine(440.0, 0.25, n, rate), sine(880.0, 0.1, n, rate)];
-    for (file, t) in ["01 Pastor.wav", "02 Keys.wav"].iter().zip(&tracks) {
-        let mut w = WavWriter::create(&dir.join(file), Pcm::F32, 1, rate).unwrap();
-        w.write(t).unwrap();
-        w.sync().unwrap();
-    }
-    let session = json!({"rate": rate, "started": "2026-01-01 10:00:00", "tracks": [
-        {"channel": 1, "name": "Pastor", "input": 1, "file": "01 Pastor.wav"},
-        {"channel": 2, "name": "Keys", "input": 2, "file": "02 Keys.wav"},
-    ]});
-    std::fs::write(dir.join("session.json"), session.to_string()).unwrap();
-    dir
-}
-
-fn rms(x: &[f32]) -> f32 {
-    (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    let (one, two) = (sine(440.0, 0.25, n, rate), sine(880.0, 0.1, n, rate));
+    testkit::recording(root, name, rate, [&one, &two])
 }
 
 /// Channel 1's stem of an export of 0–2 s, waited for.
@@ -169,15 +146,7 @@ fn stem_of(c: &Console) -> Vec<f32> {
     let id = c
         .render(&json!({"from": 0, "to": 2, "what": "stems"}))
         .unwrap();
-    let end = Instant::now() + Duration::from_secs(60);
-    let last = loop {
-        let s = c.render_state();
-        if s["last"]["id"] == id["id"] {
-            break s["last"].clone();
-        }
-        assert!(Instant::now() < end, "the export did not end: {s}");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let last = ended(c, &id);
     assert_eq!(last["ok"], true, "{last}");
     let file = last["files"]
         .as_array()
@@ -276,7 +245,9 @@ fn the_desk_saved_during_an_export_is_its_own() {
     })
     .unwrap();
     let fader = || c.settings().channels[0].fader;
-    let x = ExportMoves::start(&c.shared, &dir, 2 * u64::from(rate), None).unwrap();
+    let x = ExportMoves::start(&c.shared, &dir, 2 * u64::from(rate), None)
+        .unwrap()
+        .unwrap();
     assert_eq!(fader(), -60.0, "as the moves have it");
     save_desk(&c.shared, &mut SavedDesk::default());
     let saved: Settings =
@@ -290,6 +261,56 @@ fn the_desk_saved_during_an_export_is_its_own() {
     );
     drop(x);
     assert_eq!(fader(), 0.0, "given back");
+}
+
+/// An export of a recording whose moves, their base or the open mix version can't be read
+/// fails with the reason (it was made without them and told as done); as recorded without
+/// moves it is made.
+#[test]
+fn an_export_whose_mix_cant_be_read_fails() {
+    let root = TempDir::new("mixer-moves-export-unread");
+    let rate = 48_000u32;
+    let dir = recording(root.path(), "Service", rate);
+    let state = root.path().join("state");
+    let c = Console::start_offline(OfflineConfig {
+        recording: dir.clone(),
+        state_dir: Some(state),
+        exports: Some(root.path().join("exports")),
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let export = || {
+        c.render(&json!({"what": "main"})).unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let s = c.render_state();
+            if s["running"].is_null() && s["queued"] == json!([]) {
+                break s["last"].clone();
+            }
+            assert!(Instant::now() < end, "{s}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(export()["ok"], true);
+    // (A folder in a file's place: there, and not readable as one.)
+    let unread = |file: &std::path::Path| {
+        std::fs::create_dir_all(file).unwrap();
+        let last = export();
+        let said = last["error"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(last["ok"], false, "{last}");
+        assert!(said.starts_with("the recording's mix: "), "{said}");
+        std::fs::remove_dir(file).unwrap();
+        said
+    };
+    unread(&dir.join(mv::FILE));
+    c.mix_open(Some("mine"), None).unwrap();
+    let kept = places(&c.shared, &dir)
+        .dir(Store::Local)
+        .join(NamedFiles::Mix.file("mine").unwrap());
+    let said = unread(&kept);
+    assert!(said.contains("mix version mine"), "{said}");
+    assert_eq!(export()["ok"], true);
 }
 
 /// A mix version over the recorded moves: channel 1's fader held at −6 dB from 0.5 s to
@@ -398,6 +419,155 @@ fn a_mix_version_plays_over_the_recorded_moves() {
     assert!(NamedFiles::Mix.names(&dir).is_empty());
 }
 
+/// After a touch, the moves of the controls not touched are played on while the
+/// recording's moves are read again, however long that takes; then the touch's too.
+#[test]
+fn moves_are_played_on_while_they_are_read_again() {
+    let root = TempDir::new("mixer-moves-reread");
+    let rate = 48_000u32;
+    let dir = recording(root.path(), "Service", rate);
+    let lines = [
+        json!({"at": 0, "rate": rate, "base": "desk.json"}),
+        json!({"at": 2 * rate, "set": {"channels": {"0": {"fader": -60.0}}}}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(dir.join(mv::FILE), text).unwrap();
+    let c = testkit::offline(root.path(), &dir, None);
+    wait_for("the moves loaded", LONG, || c.moves_state()["count"] == 1);
+    c.soundcheck_transport(Transport::Play).unwrap();
+    wait_for("the soundcheck playing", LONG, || {
+        c.state()["soundcheck"]["playing"] == true
+    });
+    c.moves_record(true).unwrap();
+    c.set_fader(2, -10.0).unwrap();
+    // (A read of the moves asks for the edit list open: held here, it doesn't end.)
+    let open = crate::engine::edit::held(&c.shared);
+    c.moves_record(false).unwrap();
+    assert_eq!(fader_moves(&dir, 1).len(), 1);
+    c.soundcheck_transport(Transport::Pause).unwrap();
+    // (The playback has seen by then that they changed.)
+    std::thread::sleep(Duration::from_millis(200));
+    let fader = |ch: usize| c.settings().channels[ch].fader;
+    c.soundcheck_transport(Transport::Locate(2.5)).unwrap();
+    wait_for("channel 1's move played", LONG, || fader(0) == -60.0);
+    c.soundcheck_transport(Transport::Locate(0.0)).unwrap();
+    wait_for("and taken back", LONG, || fader(0) == 0.0);
+    assert_eq!(c.moves_state()["count"], 1, "the read hasn't ended");
+    drop(open);
+    wait_for("the touch loaded", LONG, || c.moves_state()["count"] == 2);
+    c.soundcheck_transport(Transport::Locate(2.5)).unwrap();
+    wait_for("both played", LONG, || {
+        (fader(0), fader(1)) == (-60.0, -10.0)
+    });
+}
+
+/// What the recording in `dir` got since `l` was read, added to it. Whether it changed.
+fn read_more(sh: &Shared, dir: &Path, l: &mut Option<Loaded>) -> Result<bool, String> {
+    let brought = read_on(sh, dir, l.as_ref().and_then(|l| l.tail.as_ref()))?;
+    Ok(bring(l, brought))
+}
+
+/// The moves of a recording being made are read on as its file grows: only what was
+/// added, half a line once its rest is there, under the open mix version too; all of it
+/// again when the file got shorter, the version was written, or a move falls before one
+/// of its releases.
+#[test]
+fn a_growing_recordings_moves_are_read_on() {
+    let root = TempDir::new("mixer-moves-read-on");
+    // (Its samples at half the desk's rate.)
+    let rate = 48_000u32;
+    let dir = recording(root.path(), "Service", rate);
+    let path = dir.join(mv::FILE);
+    let head = json!({"at": 0, "rate": rate / 2, "base": "desk.json"});
+    let line = |at: u32, db: f64| {
+        let l = json!({"at": at, "set": {"channels": {"0": {"fader": db}}}});
+        format!("{l}\n")
+    };
+    std::fs::write(&path, format!("{head}\n{}", line(10, -1.0))).unwrap();
+    idn_library::recording::mark_growing(&dir).unwrap();
+    let c = testkit::offline(root.path(), &dir, None);
+    let sh = &c.shared;
+    let desk_rate = u64::from(sh.rate);
+    let at = |at: u64| at * desk_rate / u64::from(rate / 2);
+    let fader = |l: &Option<Loaded>, t: u64| {
+        let p = &l.as_ref().unwrap().player;
+        (p.len(), p.at(t)["channels"][0]["fader"].as_f64().unwrap())
+    };
+    let write = |t: &str| {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, t.as_bytes()).unwrap();
+    };
+    // Without its base there, it is loaded whole each time.
+    let mut l = load_playing(sh, &dir).unwrap();
+    assert!(l.as_ref().unwrap().tail.is_none());
+    let base = mv::value_of(&Settings::new(2)).unwrap();
+    std::fs::write(dir.join("desk.json"), base.to_string()).unwrap();
+    assert!(read_more(sh, &dir, &mut l).unwrap());
+    assert!(l.as_ref().unwrap().tail.is_some());
+    // (Its base gone: a whole load would no longer read it on.)
+    std::fs::remove_file(dir.join("desk.json")).unwrap();
+    assert!(!read_more(sh, &dir, &mut l).unwrap(), "nothing new");
+    let next = line(20, -2.0);
+    write(&next[..9]);
+    assert!(!read_more(sh, &dir, &mut l).unwrap(), "half a line");
+    assert_eq!(fader(&l, at(20)), (1, -1.0));
+    write(&next[9..]);
+    write(&line(30, -3.0));
+    assert!(read_more(sh, &dir, &mut l).unwrap());
+    assert_eq!(fader(&l, at(20)), (3, -2.0));
+    assert_eq!(fader(&l, at(30)), (3, -3.0));
+    assert!(l.as_ref().unwrap().tail.is_some(), "only what was added");
+    // Shorter: another file, loaded whole.
+    std::fs::write(dir.join("desk.json"), base.to_string()).unwrap();
+    std::fs::write(&path, format!("{head}\n{}", line(5, -9.0))).unwrap();
+    assert!(read_more(sh, &dir, &mut l).unwrap());
+    assert_eq!(fader(&l, at(30)), (1, -9.0));
+    assert!(l.as_ref().unwrap().tail.is_some());
+    // The open version written: loaded whole, the version over the moves.
+    let set = |at_s: f64, set: Value, release: &[&str]| {
+        let change = MoveChange {
+            at: None,
+            at_s: Some(at_s),
+            set,
+            release: release.iter().map(|r| (*r).to_owned()).collect(),
+        };
+        c.moves_set("Service", &[change], None, Some(mv::DEFAULT_VERSION))
+            .unwrap();
+    };
+    set(1.0, json!({"channels": {"0": {"fader": -6.0}}}), &[]);
+    write(&line(40, -4.0));
+    assert!(read_more(sh, &dir, &mut l).unwrap());
+    assert_eq!(fader(&l, at(40)), (3, -4.0));
+    assert_eq!(fader(&l, 2 * desk_rate), (3, -6.0));
+    // Read on under it: what it holds is left out, the rest added.
+    std::fs::remove_file(dir.join("desk.json")).unwrap();
+    write(&line(30_000, -7.0));
+    assert!(!read_more(sh, &dir, &mut l).unwrap(), "held");
+    let mute = json!({"at": 30_100, "set": {"channels": {"0": {"mute": true}}}});
+    write(&format!("{mute}\n"));
+    assert!(read_more(sh, &dir, &mut l).unwrap());
+    assert_eq!(fader(&l, 2 * desk_rate), (4, -6.0));
+    assert!(l.as_ref().unwrap().tail.is_some(), "only what was added");
+    // Given back at 3 s: a move before that changes the value given back.
+    std::fs::write(dir.join("desk.json"), base.to_string()).unwrap();
+    set(3.0, Value::Null, &["channels.0.fader"]);
+    assert!(read_more(sh, &dir, &mut l).unwrap());
+    assert_eq!(fader(&l, 3 * desk_rate).1, -7.0);
+    write(&line(35_000, -8.0));
+    assert!(read_more(sh, &dir, &mut l).unwrap());
+    assert_eq!(fader(&l, 2 * desk_rate).1, -6.0);
+    assert_eq!(fader(&l, 3 * desk_rate).1, -8.0);
+    // One after it is only added.
+    std::fs::remove_file(dir.join("desk.json")).unwrap();
+    write(&line(80_000, -9.0));
+    assert!(read_more(sh, &dir, &mut l).unwrap());
+    assert_eq!(fader(&l, 4 * desk_rate).1, -9.0);
+    assert!(l.as_ref().unwrap().tail.is_some(), "only what was added");
+}
+
 /// A recording started while a touch is under way has its moves written with it: the
 /// touch ends first, and a touch's end leaves the recording's writer alone.
 #[test]
@@ -442,7 +612,7 @@ fn a_touch_waits_for_a_recordings_start_and_is_refused_by_it() {
     .unwrap();
     let capturing = || c.shared.moves.capturing.load(Ordering::Acquire);
     std::thread::scope(|s| {
-        let starting = crate::engine::recording::STARTING.lock_ok();
+        let starting = c.shared.starting.lock_ok();
         let touch = s.spawn(|| c.moves_record(true));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!capturing(), "started during a recording's start");

@@ -8,9 +8,9 @@
 //! machines' own WebSocket addresses carry the `Host` without a name server.
 
 use crate::common;
-use common::{dir, free_tcp, wait};
+use common::{dir, free_tcp, link_config, wait};
 
-use idn_node::link::client::{LinkClient, LinkConfig};
+use idn_node::link::client::LinkClient;
 use idn_site_manager::link::server::{Config, Listen, SidecarOptions, SiteManager};
 use idn_site_manager::link::tenants::{TenantOptions, Tenants};
 use idn_web::TrustedProxies;
@@ -119,15 +119,7 @@ fn dechunk(mut s: &str) -> String {
 }
 
 fn node(d: &Path, name: &str) -> LinkClient {
-    LinkClient::start(LinkConfig {
-        state_dir: d.join(name),
-        name: name.into(),
-        version: "test".into(),
-        sites: None,
-        settings: None,
-        carrier: None,
-    })
-    .unwrap()
+    LinkClient::start(link_config(d.join(name), name)).unwrap()
 }
 
 fn token(sm: &SiteManager) -> String {

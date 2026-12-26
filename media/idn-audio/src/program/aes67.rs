@@ -2,7 +2,7 @@
 
 use super::{finish, level};
 use crate::aes67::{
-    Aes67Receiver, Aes67Sender, RecvConfig, SapListener, Sdp, SendConfig, local_address,
+    Aes67Receiver, Aes67Sender, Announced, RecvConfig, SapListener, Sdp, SendConfig, local_address,
 };
 use idn_open_protocol::api::{AudioOptions, Output, OutputConfig, Publisher, PublisherConfig};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
@@ -17,7 +17,8 @@ pub(super) fn aes67(mut args: idn_open_protocol::cli::Args) {
         .next()
         .unwrap_or_else(|| args.fail("aes67: list, recv or send"));
     let mut opts = options(&mut args);
-    let (_node, iface, secure) = machine(&mut opts);
+    // (`recv` sends what it receives as an IDN source.)
+    let (_node, iface, secure) = machine(&mut opts, cmd == "recv");
     idn_open_protocol::shutdown::install();
     let start = Instant::now();
     let done = |seconds: u64| seconds > 0 && start.elapsed() >= Duration::from_secs(seconds);
@@ -120,9 +121,10 @@ fn fail(m: String) -> ! {
 
 /// The machine's IDN Node (returned to be held while the command runs) and what it
 /// gives: the interface (set in `opts` where not given), the address on it and the site
-/// identity.
+/// identity. A command that `sends` an IDN source waits for the Node.
 fn machine(
     opts: &mut Options,
+    sends: bool,
 ) -> (
     Option<idn_open_protocol::node::Node>,
     Ipv4Addr,
@@ -131,7 +133,10 @@ fn machine(
     // The machine's IDN Node: its site identity (a site's sources only talk to members),
     // its interface, and the site clock (PTP) the streams are timed by.
     let node = (!opts.no_node)
-        .then(|| idn_open_protocol::node::Node::connect("idn-audio aes67").ok())
+        .then(|| match sends {
+            true => idn_open_protocol::cli::node_to_send("idn-audio aes67"),
+            false => idn_open_protocol::node::Node::connect("idn-audio aes67").ok(),
+        })
         .flatten();
     if node.is_some() {
         std::thread::sleep(Duration::from_millis(300)); // its <clock> arrives as it connects
@@ -220,7 +225,7 @@ fn recv(
     let what = what.unwrap_or_else(|| args.fail("aes67 recv: a stream's name or an SDP file"));
     // By name: the listener stays, so a stream announced again with another clock
     // (its grandmaster changed) is followed.
-    let (sdp, listener) = find_stream(&what, iface);
+    let (sdp, mut heard) = find_stream(&what, iface);
     let name = name.unwrap_or_else(|| sdp.name.clone());
     let p = Publisher::new(PublisherConfig {
         secure: secure.clone(),
@@ -233,7 +238,7 @@ fn recv(
     let mut sdp = sdp;
     let rx = loop {
         let rx = start_receiver(&sdp, interface, jitter, low_latency, &out);
-        let changed = watch_receiver(&rx, &listener, &sdp, &out, start, done, seconds);
+        let changed = watch_receiver(&rx, &mut heard, &sdp, &out, start, done, seconds);
         match changed {
             Some(n) => {
                 println!(
@@ -249,9 +254,11 @@ fn recv(
     finish(rx, out);
 }
 
-/// The stream `what` names: its SDP file, else its announcement (with the listener,
-/// kept to follow it).
-fn find_stream(what: &str, iface: Ipv4Addr) -> (Sdp, Option<SapListener>) {
+/// A stream found by its name: the listener, kept to follow it, and its announcement.
+type Heard = (SapListener, Announced);
+
+/// The stream `what` names: its SDP file, else its announcement.
+fn find_stream(what: &str, iface: Ipv4Addr) -> (Sdp, Option<Heard>) {
     match std::fs::read_to_string(what) {
         Ok(text) => (
             Sdp::parse(&text).unwrap_or_else(|e| fail(format!("{what}: {e}"))),
@@ -265,7 +272,7 @@ fn find_stream(what: &str, iface: Ipv4Addr) -> (Sdp, Option<SapListener>) {
             let until = Instant::now() + Duration::from_secs(35);
             loop {
                 if let Some(a) = l.newest(what) {
-                    break (a.sdp, Some(l));
+                    break (a.sdp.clone(), Some((l, a)));
                 }
                 if Instant::now() > until {
                     fail(format!(
@@ -321,10 +328,11 @@ fn start_receiver(
 }
 
 /// The receiver watched until done, its clock followed and a line every 10 s: the
-/// stream's new description when it is announced again with other media.
+/// stream's new description when it is announced again with other media (`heard` is then
+/// that announcement).
 fn watch_receiver(
     rx: &Aes67Receiver,
-    listener: &Option<SapListener>,
+    heard: &mut Option<Heard>,
     sdp: &Sdp,
     out: &Output,
     start: Instant,
@@ -354,13 +362,18 @@ fn watch_receiver(
             // receiver starts over on it; it went on with the old one, silent
             // (This stream's own announcements: another of the same name
             // isn't followed.)
-            if let Some(a) = listener.as_ref().and_then(|l| l.newest_of(sdp))
+            // (From the address that announced it: another's copy of it isn't either.)
+            let last = heard.as_ref().and_then(|(l, was)| l.newest_of(was));
+            if let (Some(a), Some((_, was))) = (&last, heard.as_mut()) {
+                *was = a.clone();
+            }
+            if let Some(a) = &last
                 && media_of(&a.sdp) != media_of(sdp)
             {
-                changed = Some(a.sdp);
+                changed = Some(a.sdp.clone());
                 break;
             }
-            if let Some(a) = listener.as_ref().and_then(|l| l.newest_of(sdp))
+            if let Some(a) = &last
                 && a.sdp.ptp != clock
             {
                 println!(

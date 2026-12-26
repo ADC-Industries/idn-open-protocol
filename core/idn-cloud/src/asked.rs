@@ -53,6 +53,9 @@ pub struct Asked {
     pub to: String,
     /// Bytes left free on the disk here (`None`: [`crate::Timing::keep_free`]).
     pub keep_free: Option<u64>,
+    /// Every file here of the copy's size is read whole, whatever is known of its content
+    /// ([`crate::restore::Known::check_files`]).
+    pub check_files: bool,
 }
 
 /// Whether `s` is a day written `YYYY-MM-DD`.
@@ -81,7 +84,8 @@ pub fn items(v: &Value) -> Result<Vec<String>, String> {
 impl Asked {
     /// `{"do": "look" | "start" | "stop", "job", "machine"?, "mode"? (a start's: "merge" |
     /// "replace"), "as_of"? (a day; `null` or "": as it is now), "from"? (another machine's
-    /// folder in the destination), "to"? (a full path), "keep_free"? (bytes)}`.
+    /// folder in the destination), "to"? (a full path), "keep_free"? (bytes),
+    /// "check_files"? (true: every file here read whole)}`.
     pub fn parse(v: &Value) -> Result<Asked, String> {
         let text = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
         let act = match text("do").as_str() {
@@ -114,6 +118,12 @@ impl Asked {
                     .ok_or("keep_free: bytes left free on the disk here")?,
             ),
         };
+        let check_files = match &v["check_files"] {
+            Value::Null => false,
+            b => b
+                .as_bool()
+                .ok_or("check_files: true or false (every file here read whole)")?,
+        };
         Ok(Asked {
             act,
             job,
@@ -122,6 +132,7 @@ impl Asked {
             from,
             to: text("to"),
             keep_free,
+            check_files,
         })
     }
 
@@ -140,6 +151,9 @@ impl Asked {
         }
         if let Some(n) = self.keep_free {
             v["keep_free"] = json!(n);
+        }
+        if self.check_files {
+            v["check_files"] = json!(true);
         }
         v
     }
@@ -193,7 +207,7 @@ mod tests {
         }
         // Another machine's copy, into a folder said, sent on as asked.
         let a = Asked::parse(&json!({"do": "look", "job": "settings-desk",
-            "from": "Old PC (aa11bb)", "to": "/srv/desk", "keep_free": 5}))
+            "from": "Old PC (aa11bb)", "to": "/srv/desk", "keep_free": 5, "check_files": true}))
         .unwrap();
         assert_eq!(Asked::parse(&a.to_json()), Ok(a));
         let e = refused(json!({"do": "look", "job": "library", "from": "../x"}));

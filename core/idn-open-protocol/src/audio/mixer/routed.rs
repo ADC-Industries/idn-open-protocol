@@ -1,7 +1,7 @@
 //! The lanes of a routable receiver, one per transmitter ([`RoutedLanes`]): what every
 //! program that plays routed sound does with a router's blocks, once.
 
-use super::{Lane, site_stamp};
+use super::{Lane, LaneStats, site_stamp};
 use crate::node::routing::{AudioReceiver, RoutedBlock};
 use idn_common::sync::LockOk as _;
 use std::collections::BTreeMap;
@@ -19,10 +19,13 @@ pub enum Follow {
 
 /// The lanes routed sound plays on, by transmitter. Kept in a mutex by its receiver (the
 /// router's callback pushes; a status or a change of device looks in): a receiver that
-/// must decide something together with a block does it under the same lock.
+/// must decide something together with a block does it under the same lock. Whoever only
+/// reports takes the lanes out ([`handles`](Self::handles)) or asks
+/// [`stats_of`](Self::stats_of), and formats, prints or logs with the mutex let go: every
+/// route's sound waits for it.
 #[derive(Default)]
 pub struct RoutedLanes {
-    lanes: BTreeMap<String, Lane>,
+    lanes: BTreeMap<String, Arc<Lane>>,
 }
 
 impl RoutedLanes {
@@ -30,7 +33,27 @@ impl RoutedLanes {
     /// the Site Manager's ([`AudioReceiver::lanes_from`]).
     pub fn report_to(lanes: &Arc<Mutex<RoutedLanes>>, rx: &AudioReceiver) {
         let lanes = lanes.clone();
-        rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
+        rx.lanes_from(move |tx| {
+            // (A statement of its own: the figures are read with the lanes let go.)
+            let lane = lanes.lock_ok().lanes.get(tx).cloned();
+            lane.map(|l| l.stats())
+        });
+    }
+
+    /// Each lane's figures with its transmitter, by name, read with the lanes let go:
+    /// `lanes` is held only while they are taken out.
+    pub fn stats_of(lanes: &Mutex<RoutedLanes>) -> Vec<(String, LaneStats)> {
+        let held = lanes.lock_ok().handles();
+        held.into_iter().map(|(tx, l)| (tx, l.stats())).collect()
+    }
+
+    /// The lanes themselves with their transmitters, by name, to look at with the mutex
+    /// let go. Not to be kept: a lane lives as long as its last handle.
+    pub fn handles(&self) -> Vec<(String, Arc<Lane>)> {
+        self.lanes
+            .iter()
+            .map(|(tx, l)| (tx.clone(), l.clone()))
+            .collect()
     }
 
     /// Plays a routed block on its transmitter's lane: the lane made by `make` when there
@@ -54,7 +77,7 @@ impl RoutedLanes {
                 let Some(lane) = make() else {
                     return false;
                 };
-                self.lanes.entry(b.tx.to_owned()).or_insert(lane)
+                self.lanes.entry(b.tx.to_owned()).or_insert(Arc::new(lane))
             }
         };
         match follow {
@@ -80,17 +103,21 @@ impl RoutedLanes {
 
     /// A transmitter's lane, once it has one.
     pub fn get(&self, tx: &str) -> Option<&Lane> {
-        self.lanes.get(tx)
+        self.lanes.get(tx).map(|l| &**l)
     }
 
     /// The lanes with their transmitters, by name.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Lane)> {
-        self.lanes.iter().map(|(tx, l)| (tx.as_str(), l))
+        self.lanes.iter().map(|(tx, l)| (tx.as_str(), &**l))
     }
 
     /// The largest latency target of the lanes, ms (0: no lane).
     pub fn target_ms(&self) -> u32 {
-        self.lanes.values().map(Lane::target_ms).max().unwrap_or(0)
+        self.lanes
+            .values()
+            .map(|l| l.target_ms())
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -289,6 +316,48 @@ mod tests {
         assert!(l.play(&b, Follow::Site(None), || panic!("made again")));
         l.gone(TX);
         assert!(l.iter().next().is_none());
+    }
+
+    /// A status reads the lanes' figures with the lanes let go: while it waits for one
+    /// lane's (a push has them), the other routes' blocks still get in; and a lane whose
+    /// push is under way answers at once.
+    #[test]
+    fn a_status_never_holds_the_lanes() {
+        let mixer = Mixer::new(48_000, 2, "test");
+        let a = audio(None);
+        let lanes = Arc::new(Mutex::new(RoutedLanes::default()));
+        lanes
+            .lock_ok()
+            .play(&block(&a, None, Path::Wired), Follow::Held(60), || {
+                Some(mixer.lane(&LaneConfig::default()))
+            });
+        let (_, lane) = lanes.lock_ok().handles().remove(0);
+        let ask = || {
+            let (lanes, (said, answer)) = (lanes.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || said.send(RoutedLanes::stats_of(&lanes)));
+            answer
+        };
+        let wait = std::time::Duration::from_secs(10);
+        // A push under way.
+        let pushing = lane.inner.lock_ok();
+        let got = ask().recv_timeout(wait).expect("answered during a push");
+        drop(pushing);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].0.as_str(), got[0].1.blocks_in), (TX, 1));
+        assert_eq!(got[0].1.device, lane.stats().device);
+        assert!(!got[0].1.device.is_empty());
+        // The figures themselves held: the status waits, the lanes are free.
+        let figures = lane.stats.lock_ok();
+        let answer = ask();
+        assert!(
+            answer
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err()
+        );
+        let free = lanes.try_lock_ok().is_some();
+        drop(figures);
+        assert!(free, "the lanes held while the status waits");
+        assert_eq!(answer.recv_timeout(wait).expect("answered").len(), 1);
     }
 
     /// The samples and where they lie in the lane are those of the calls the programs made

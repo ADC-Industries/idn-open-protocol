@@ -132,6 +132,7 @@ impl Endpoints {
         };
         for (out, labels) in relabel {
             out.set_audio_origin(&origin(&labels));
+            out.set_audio_labels(labels);
         }
         let mut made = Vec::new();
         for (e, outs, labels) in make {

@@ -20,6 +20,8 @@ pub use router::{
 pub use sync::{SyncMember, group_floors, sync_members};
 
 use crate::xml::Element;
+use idn_common::code::{Code, Refusal};
+use idn_common::fsutil::{Unread, read_or_busy};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -442,24 +444,50 @@ pub struct RouteTable {
     by_receiver: BTreeMap<String, BTreeMap<u16, (String, u16)>>,
     /// Receivers' latencies set by the site (§A.12), kept with or without routes.
     latency: BTreeMap<String, u32>,
+    /// Its file couldn't be read: what it keeps isn't known here.
+    unread: Unread,
 }
 
 impl RouteTable {
-    /// The table in `path`, or an empty one.
+    /// The table in `path`, or an empty one. While the file can't be read the table is
+    /// empty and never saved, until [`read_again`](Self::read_again) takes the file up.
     pub fn load(path: &Path) -> RouteTable {
+        let (mut t, unread) = Unread::start(RouteTable::read(path));
+        t.unread = unread;
+        t
+    }
+
+    /// Before a change: a file that couldn't be read is tried again and taken up. Whether
+    /// it was now; `Err` ([`Code::Busy`]): it still can't be read, so nothing is changed.
+    pub fn read_again(&mut self, path: &Path) -> Result<bool, Refusal> {
+        let t = self.unread.again(|| RouteTable::read(path))?;
+        Ok(self.take_up(t))
+    }
+
+    /// [`read_again`](Self::read_again) at a tick: a few seconds apart.
+    pub fn look_again(&mut self, path: &Path) -> bool {
+        let t = self.unread.look(|| RouteTable::read(path));
+        self.take_up(t)
+    }
+
+    fn take_up(&mut self, t: Option<RouteTable>) -> bool {
+        let Some(t) = t else { return false };
+        *self = t;
+        true
+    }
+
+    /// The table in `path`; `None` when there is none (or it was damaged and set aside).
+    fn read(path: &Path) -> Result<Option<RouteTable>, Refusal> {
+        let doc = read_or_busy(
+            path,
+            |why| crate::log::log(&format!("routes: {why}")),
+            |b| crate::xml::parse(std::str::from_utf8(b).ok()?),
+        )?;
+        Ok(doc.map(|d| RouteTable::from_element(&d)))
+    }
+
+    fn from_element(doc: &Element) -> RouteTable {
         let mut t = RouteTable::default();
-        // (Unreadable or unparsable: set aside and said, not saved over by the next
-        // route change.)
-        let doc = match idn_common::fsutil::load_saved(path, |b| {
-            crate::xml::parse(std::str::from_utf8(b).ok()?)
-        }) {
-            Ok(Some(d)) => d,
-            Ok(None) => return t,
-            Err(why) => {
-                crate::log::log(&format!("routes: {why}"));
-                return t;
-            }
-        };
         for rx in doc.children_named("routes") {
             let Some(name) = rx.attr("receiver").filter(|n| !n.is_empty()) else {
                 continue;
@@ -482,8 +510,12 @@ impl RouteTable {
         t
     }
 
-    /// Writes the table to `path` (readable by the Node's account only).
+    /// Writes the table to `path` (readable by the Node's account only); refused while the
+    /// file there couldn't be read.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        if self.unread.is() {
+            return Err(Code::Busy.io("the routes kept can't be read now: not written over"));
+        }
         let mut doc = Element::new("idn_routes");
         for name in self.receivers() {
             doc = doc.with_child(routes_element(

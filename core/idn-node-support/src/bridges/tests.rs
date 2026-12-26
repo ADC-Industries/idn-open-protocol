@@ -22,7 +22,10 @@ fn option_like_values_are_refused() {
     let mut l = SiteLinkSetting::default();
     assert!(l.set("groups", "--port").is_err());
     assert!(l.set("groups", "-x, Choir").is_err());
-    assert!(l.set("groups", "Choir, Band-2").is_ok(), "a dash inside is fine");
+    assert!(
+        l.set("groups", "Choir, Band-2").is_ok(),
+        "a dash inside is fine"
+    );
 }
 
 #[test]
@@ -786,6 +789,8 @@ fn every_netaudio() -> NetAudioSetting {
             ("desk_block", "128"),
             ("desk_outputs", "8"),
             ("read_only", "on"),
+            ("locked", "on"),
+            ("controllers", "10.0.0.4,10.0.0.5"),
         ],
     )
 }
@@ -888,6 +893,8 @@ fn old_netaudio(n: &NetAudioSetting) -> Element {
         .with_attr("desk_block", &num(n.desk_block))
         .with_attr("desk_outputs", &num(n.desk_outputs.map(u32::from)))
         .with_attr("read_only", if n.read_only { "true" } else { "false" })
+        .with_attr("locked", if n.locked { "true" } else { "false" })
+        .with_attr("controllers", &n.controllers_text())
 }
 
 /// Each section whose values' texts now come from its accessors writes the same element,

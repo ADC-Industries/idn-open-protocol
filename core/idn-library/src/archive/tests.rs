@@ -1,6 +1,8 @@
 use super::jobs::Job;
+use super::moves::NOT_WRITTEN;
 use super::*;
 use crate::index::Index;
+use crate::listened::ListenedPick;
 use crate::server::Caller;
 use crate::{META_DIR, kinds};
 use idn_open_protocol::channel::{Peer, Reply};
@@ -21,6 +23,8 @@ struct Mem {
     refuse_puts: Mutex<Option<String>>,
     /// Down as soon as the next put is done (its object there, nothing said after).
     down_after_put: AtomicBool,
+    /// Done once, as the next put's object is there.
+    after_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Fetches wait while it is set; how many were begun.
     hold_fetches: AtomicBool,
     fetches: AtomicU64,
@@ -113,6 +117,10 @@ impl Place for Mem {
         self.types
             .lock_ok()
             .insert(key.to_owned(), with.content_type.to_owned());
+        let then = self.after_put.lock_ok().take();
+        if let Some(then) = then {
+            then();
+        }
         if self.down_after_put.swap(false, Ordering::Relaxed) {
             self.down.store(true, Ordering::Relaxed);
         }
@@ -534,7 +542,7 @@ fn an_archived_item_plays_and_fetches_from_the_bucket() {
 
     // A fetch: a copy fetched first, then served (and checked) as a file.
     let p = s
-        .file_for(&peer(), &format!("{}{id}", crate::FILE_PREFIX))
+        .file_for(&peer(), &format!("{}{id}", crate::FILE_PREFIX), None)
         .unwrap()
         .unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), bytes);
@@ -651,13 +659,13 @@ fn the_rule_archives_only_what_it_may() {
     let rec_id = s.id_of("Recordings/Sunday 1").unwrap();
 
     // The rule off: nothing.
-    assert!(s.archive_rule_now().is_empty());
+    assert!(s.archive_rule_now().unwrap().is_empty());
     let on = ArchiveSettings {
         after_days: 30,
         ..settings()
     };
     s.set_archive_bucket(on, mem.clone()).unwrap();
-    let queued = s.archive_rule_now();
+    let queued = s.archive_rule_now().unwrap();
     s.archive_stop();
     assert_eq!(queued, vec![id.clone()]);
     let _ = (&small, &new);
@@ -810,6 +818,24 @@ fn a_bucket_down_is_said_and_waited_for() {
     assert!(s.archive_status()["last_error"].is_null());
 }
 
+/// Settings of an archive that are refused show in its status, until an archive is set.
+#[test]
+fn a_refused_setting_is_the_status_last_error() {
+    let base = idn_common::testing::TempDir::new("idn-library-archive-refused");
+    let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
+    assert!(s.archive_status()["last_error"].is_null());
+    s.archive_refused("no such folder");
+    let st = s.archive_status();
+    let why = st["last_error"].as_str().unwrap();
+    assert!(
+        why.contains("no such folder") && st["location"].is_null(),
+        "{st}"
+    );
+    let mem = Arc::new(Mem::default());
+    s.set_archive_bucket(settings(), mem).unwrap();
+    assert!(s.archive_status()["last_error"].is_null());
+}
+
 /// Protected: not deleted (nor in use, nor with its attachments), replaced or merged away
 /// until unprotected; archived all the same. Unprotected by an administrator or by who
 /// protected it.
@@ -851,12 +877,14 @@ fn a_protected_item_is_kept_until_unprotected() {
     let ask = |who: &Caller| request(&s, who, kinds::UNPROTECT, &json!({ "id": id }));
     let viewer = Caller {
         machine: "BOOTH".into(),
+        fingerprint: String::new(),
         user: "ann".into(),
         role: "viewer".into(),
     };
     assert!(ask(&viewer).unwrap().is_err());
     let other_op = Caller {
         machine: "FOH".into(),
+        fingerprint: String::new(),
         user: String::new(),
         role: "operator".into(),
     };
@@ -874,39 +902,58 @@ fn the_listened_log_says_who_played_what() {
     let mem = Arc::new(Mem::default());
     let (base, s, id, _) = library("lib-archive-listened", &mem, 3000, None);
     let other = add(&base, &s, "other.mp4", 3000, None);
-    s.note_played(&peer(), &id, "link");
-    assert!(
-        s.listened(None, 0, u64::MAX, 0, 10)["entries"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    s.note_played(&peer(), &Value::Null, &id, "link");
+    let read = |id: Option<&str>, to: u64, after: u64, limit: usize| {
+        s.listened(&ListenedPick {
+            id: id.map(str::to_owned),
+            to,
+            after,
+            limit,
+            ..ListenedPick::default()
+        })
+    };
+    let off = read(None, u64::MAX, 0, 10);
+    assert!(off.is_empty() && !off.on);
     assert!(s.set_listened(true, 0).is_err());
     s.set_listened(true, 365).unwrap();
-    s.note_played(&peer(), &id, "link");
-    s.note_played(&peer(), &other, "link");
-    s.file_for(&peer(), &format!("{}{id}", crate::FILE_PREFIX))
+    s.note_played(&peer(), &Value::Null, &id, "link");
+    s.note_played(&peer(), &Value::Null, &other, "link");
+    s.file_for(&peer(), &format!("{}{id}", crate::FILE_PREFIX), None)
         .unwrap()
         .unwrap();
-    let all = s.listened(None, 0, u64::MAX, 0, 2);
-    assert_eq!(all["entries"].as_array().unwrap().len(), 2);
-    assert_eq!(all["entries"][0]["machine"], "BOOTH");
-    assert_eq!(all["entries"][0]["how"], "link");
-    let next = all["next"].as_u64().unwrap();
-    let rest = s.listened(None, 0, u64::MAX, next, 2);
-    assert_eq!(rest["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(rest["entries"][0]["how"], "fetch");
-    assert!(rest["next"].is_null());
-    let mine = s.listened(Some(&id), 0, u64::MAX, 0, 10);
-    assert_eq!(mine["entries"].as_array().unwrap().len(), 2);
-    assert!(
-        s.listened(None, 0, 1, 0, 10)["entries"]
+    let all = read(None, u64::MAX, 0, 2);
+    assert!(all.on);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all.entries[0].machine, "BOOTH");
+    assert_eq!(all.entries[0].how, "link");
+    let rest = read(None, u64::MAX, all.next.unwrap(), 2);
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest.entries[0].how, "fetch");
+    assert_eq!(rest.next, None);
+    assert_eq!(read(Some(&id), u64::MAX, 0, 10).len(), 2);
+    assert!(read(None, 1, 0, 10).is_empty());
+    // Asked over the site: the same page as JSON; a field of another kind is refused.
+    let admin = Caller::local(&Value::Null);
+    let ask = |v: Value| request(&s, &admin, kinds::LISTENED, &v).unwrap();
+    let v = ask(json!({"id": id, "limit": 1})).unwrap();
+    assert_eq!(v["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(v["next"], v["entries"][0]["seq"]);
+    assert_eq!(
+        ask(json!({"user": "nobody"})).unwrap()["entries"],
+        json!([])
+    );
+    assert_eq!(
+        ask(Value::Null).unwrap()["entries"]
             .as_array()
             .unwrap()
-            .is_empty()
+            .len(),
+        3
     );
+    assert!(ask(json!({"from": "yesterday"})).is_err());
+    assert!(ask(json!({"since": 1})).is_err());
     let op = Caller {
         machine: "BOOTH".into(),
+        fingerprint: String::new(),
         user: String::new(),
         role: "operator".into(),
     };
@@ -1215,14 +1262,17 @@ fn an_open_brings_an_archived_item_back() {
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
     let key = key_of(&s, &id);
     let fetch = format!("{}{id}", crate::FILE_PREFIX);
-    let e = s.file_for(&peer(), &fetch).unwrap_err();
+    let e = s.file_for(&peer(), &fetch, None).unwrap_err();
     assert!(e.starts_with(RESTORING), "{e}");
     let (done, total) = restoring_progress(&e).unwrap();
     assert!(done <= total && total == 5000, "{e}");
     until_restored(&s, &id);
-    let p = s.file_for(&peer(), &fetch).unwrap().unwrap();
+    let p = s.file_for(&peer(), &fetch, None).unwrap().unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), bytes);
-    assert!(!mem.has(&key), "the object deleted");
+    // (Deleted once the item is back: a moment after it is no longer archived.)
+    idn_common::testing::wait_for("the object deleted", Duration::from_secs(10), || {
+        !mem.has(&key)
+    });
 }
 
 /// Bigger than is brought back by itself: refused with `archived` (the application asks
@@ -1238,7 +1288,7 @@ fn an_open_of_a_big_archived_item_is_refused() {
     s.set_archive_bucket(max, mem.clone()).unwrap();
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
     let e = s
-        .file_for(&peer(), &format!("{}{id}", crate::FILE_PREFIX))
+        .file_for(&peer(), &format!("{}{id}", crate::FILE_PREFIX), None)
         .unwrap_err();
     assert!(
         e.starts_with(ARCHIVED) && e.contains("restore it first"),
@@ -1259,12 +1309,12 @@ fn an_open_while_the_bucket_is_down_says_so() {
     mem.down.store(true, Ordering::Relaxed);
     let fetch = format!("{}{id}", crate::FILE_PREFIX);
     let until = Instant::now() + Duration::from_secs(10);
-    let mut e = s.file_for(&peer(), &fetch).unwrap_err();
+    let mut e = s.file_for(&peer(), &fetch, None).unwrap_err();
     // (Answered restoring until its first try found the bucket down.)
     while !e.starts_with(BUCKET_UNREACHABLE) && Instant::now() < until {
         assert!(e.starts_with(RESTORING), "{e}");
         std::thread::sleep(Duration::from_millis(50));
-        e = s.file_for(&peer(), &fetch).unwrap_err();
+        e = s.file_for(&peer(), &fetch, None).unwrap_err();
     }
     assert!(e.starts_with(BUCKET_UNREACHABLE), "{e}");
     assert!(s.is_archived(&id));
@@ -1274,7 +1324,7 @@ fn an_open_while_the_bucket_is_down_says_so() {
         ..settings()
     };
     s.set_archive_bucket(off, mem.clone()).unwrap();
-    let e = s.file_for(&peer(), &fetch).unwrap_err();
+    let e = s.file_for(&peer(), &fetch, None).unwrap_err();
     assert!(e.starts_with(BUCKET_UNREACHABLE), "{e}");
     s.archive_stop();
 }
@@ -1350,17 +1400,20 @@ fn an_archived_recording_keeps_its_small_files_and_comes_back_on_open() {
     // A side file fetched as it is; a track fetched brings the recording back.
     let fetch = |f: &str| format!("{}{id}/{f}", crate::FILE_PREFIX);
     assert!(
-        s.file_for(&peer(), &fetch("01 Vox.peaks"))
+        s.file_for(&peer(), &fetch("01 Vox.peaks"), None)
             .unwrap()
             .is_some()
     );
-    let e = s.file_for(&peer(), &fetch("01 Vox.wav")).unwrap_err();
+    let e = s.file_for(&peer(), &fetch("01 Vox.wav"), None).unwrap_err();
     assert!(e.starts_with(RESTORING), "{e}");
     until_restored(&s, &id);
     assert_eq!(std::fs::read(dir.join("01 Vox.wav")).unwrap(), vox);
     assert!(dir.join("02 Keys part 2.wav").exists());
     assert!(mem.objects.lock_ok().is_empty(), "the objects deleted");
-    let p = s.file_for(&peer(), &fetch("01 Vox.wav")).unwrap().unwrap();
+    let p = s
+        .file_for(&peer(), &fetch("01 Vox.wav"), None)
+        .unwrap()
+        .unwrap();
     assert_eq!(std::fs::read(p).unwrap(), vox);
     assert_eq!(s.recording(&id).unwrap()["archived"], false);
 }
@@ -1467,7 +1520,7 @@ fn the_rule_archives_recordings_by_their_own_days() {
     };
     // Items only: the recording left.
     s.set_archive_bucket(rule(30, 0), mem.clone()).unwrap();
-    let queued = s.archive_rule_now();
+    let queued = s.archive_rule_now().unwrap();
     s.archive_stop();
     assert!(
         !queued.contains(&id) && queued.contains(&clip),
@@ -1475,7 +1528,7 @@ fn the_rule_archives_recordings_by_their_own_days() {
     );
     // Recordings only: the recording, not the item.
     s.set_archive_bucket(rule(0, 30), mem.clone()).unwrap();
-    let queued = s.archive_rule_now();
+    let queued = s.archive_rule_now().unwrap();
     s.archive_stop();
     assert_eq!(queued, vec![id.clone()]);
 }
@@ -1538,7 +1591,7 @@ fn the_object_of_an_item_taken_from_a_copy_is_never_deleted() {
     let key = key_of(&first, &id);
 
     let (_b, second) = new_machine("lib-archive-copy-second", &mem);
-    assert_eq!(second.expect_back(&copy, &[]).archived, 1);
+    assert_eq!(second.expect_back(&copy, &[]).unwrap().archived, 1);
     let src = second.archived_source(&id).unwrap();
     assert_eq!(src.read(100, 50).unwrap(), &bytes[100..150]);
     second.restore_one(&id, &go).unwrap();
@@ -1557,11 +1610,11 @@ fn the_object_of_an_item_taken_from_a_copy_is_never_deleted() {
     // Another machine, restored from a copy of one restored from a copy; its trash runs
     // out.
     let (_c, between) = new_machine("lib-archive-copy-between", &mem);
-    assert_eq!(between.expect_back(&copy, &[]).archived, 1);
+    assert_eq!(between.expect_back(&copy, &[]).unwrap().archived, 1);
     let again = copy_of(&between);
     assert_eq!(again["items"][0]["archived"]["from_copy"], true);
     let (_d, third) = new_machine("lib-archive-copy-third", &mem);
-    assert_eq!(third.expect_back(&again, &[]).archived, 1);
+    assert_eq!(third.expect_back(&again, &[]).unwrap().archived, 1);
     third.delete(&id, "test", None).unwrap();
     third.index.lock_ok().trash.get_mut(&id).unwrap().at = 1;
     third.delete_due();
@@ -1585,7 +1638,10 @@ fn two_jobs_for_the_same_item_have_different_keys() {
     let (_a, first, id, bytes) = library("lib-archive-both-first", &mem, 3000, None);
     first.archive_one(&id, &go).unwrap();
     let (_b, second) = new_machine("lib-archive-both-second", &mem);
-    assert_eq!(second.expect_back(&copy_of(&first), &[]).archived, 1);
+    assert_eq!(
+        second.expect_back(&copy_of(&first), &[]).unwrap().archived,
+        1
+    );
     second.restore_one(&id, &go).unwrap();
     first.restore_one(&id, &go).unwrap();
     assert!(mem.objects.lock_ok().is_empty());
@@ -1667,7 +1723,7 @@ fn an_archived_recording_of_a_copy_comes_back_as_itself() {
         .map(|(f, _)| format!("Recordings/Sunday/{f}"))
         .map(|p| (p.clone(), p))
         .collect();
-    let r = second.expect_back(&copy, &pairs);
+    let r = second.expect_back(&copy, &pairs).unwrap();
     assert_eq!((r.expected, r.archived, r.skipped), (1, 0, 0));
     assert_eq!(r.times.len(), small.len(), "each small file's time told");
     let to = second.dir().join("Recordings/Sunday");
@@ -1735,7 +1791,7 @@ fn an_archived_recording_takes_the_place_of_its_small_files() {
     let mem = Arc::new(Mem::default());
     let (_d, copy, id, s, other) = with_no_sound("lib-archive-place", &mem);
     s.set_info(&other, "Mine", &["mine".into()]).unwrap();
-    let r = s.expect_back(&copy, &[]);
+    let r = s.expect_back(&copy, &[]).unwrap();
     assert_eq!((r.put_right, r.expected), (1, 0));
     assert!(r.left.is_empty(), "{:?}", r.left);
     s.rescan();
@@ -1753,7 +1809,7 @@ fn an_archived_recording_takes_the_place_of_its_small_files() {
     }
     assert!(s.archived_track(&id, "01 Vox.wav").is_ok());
     // Asked again: nothing to put right.
-    let r = s.expect_back(&copy, &[]);
+    let r = s.expect_back(&copy, &[]).unwrap();
     assert_eq!((r.put_right, r.left.len()), (0, 0));
     // Brought back, it has its sound.
     s.restore_one(&id, &AtomicBool::new(false)).unwrap();
@@ -1768,12 +1824,12 @@ fn what_held_the_small_files_holds_the_archived_recording() {
     let set = "5123456789abcdef";
     let sets = json!({"items": [], "top_sets": [set],
         "sets": [{"id": set, "name": "Sunday", "rev": 1, "items": [other]}]});
-    assert_eq!(s.take_sets(&sets, false), 1);
+    assert_eq!(s.take_sets(&sets, false).unwrap(), 1);
     s.index
         .lock_ok()
         .mark("a program", "add", std::slice::from_ref(&other))
         .unwrap();
-    assert_eq!(s.expect_back(&copy, &[]).put_right, 1);
+    assert_eq!(s.expect_back(&copy, &[]).unwrap().put_right, 1);
     let ix = s.index.lock_ok();
     assert_eq!(ix.sets()[set].items, std::slice::from_ref(&id));
     assert_eq!(ix.holders(&id), ["a program"]);
@@ -1788,7 +1844,7 @@ fn a_recording_with_its_own_sound_keeps_its_place() {
     let own = s.dir().join("Recordings/Sunday/03 Own.wav");
     std::fs::write(&own, b"its own sound").unwrap();
     s.rescan();
-    let r = s.expect_back(&copy, &[]);
+    let r = s.expect_back(&copy, &[]).unwrap();
     assert_eq!((r.put_right, r.left.len()), (0, 1));
     assert!(r.left[0].starts_with("Recordings/Sunday: "), "{:?}", r.left);
     assert!(r.left[0].contains("sound of its own"), "{:?}", r.left);
@@ -1805,14 +1861,14 @@ fn a_recording_that_may_be_another_keeps_its_place() {
     let (_d, copy, _, s, other) = with_no_sound("lib-archive-place-other", &mem);
     let dir = s.dir().join("Recordings/Sunday");
     crate::recording::mark_growing(&dir).unwrap();
-    let r = s.expect_back(&copy, &[]);
+    let r = s.expect_back(&copy, &[]).unwrap();
     assert_eq!((r.put_right, r.left.len()), (0, 1));
     assert!(r.left[0].contains("in use"), "{:?}", r.left);
     std::fs::remove_file(dir.join(crate::recording::LOCK)).unwrap();
     let manifest = dir.join(crate::recording::SESSION);
     let text = std::fs::read_to_string(&manifest).unwrap();
     std::fs::write(&manifest, text.replace("10:30:00", "18:00:00")).unwrap();
-    let r = s.expect_back(&copy, &[]);
+    let r = s.expect_back(&copy, &[]).unwrap();
     assert_eq!((r.put_right, r.left.len()), (0, 1));
     assert!(r.left[0].contains("may be another"), "{:?}", r.left);
     assert_eq!(s.id_of("Recordings/Sunday"), Some(other));
@@ -2343,18 +2399,29 @@ fn unwritable(s: &LibraryServer) -> impl FnOnce() + use<> {
 }
 
 /// Archived while the index can't be written: the job fails, the file stays and the item is
-/// one with its file here, now and after a restart. What was sent is deleted once the index
-/// is written, not before.
+/// one with its file here, now and after a restart. Nothing is sent when it can't be written
+/// before; what was sent when it can't after is deleted once it is written, not before.
 #[test]
 fn nothing_is_archived_while_the_index_cant_be_written() {
     let mem = Arc::new(Mem::default());
     let (_base, s, id, bytes) = library("lib-archive-unsaved", &mem, 3000, None);
+    let not_written = || {
+        let e = s.archive_one(&id, &AtomicBool::new(false)).unwrap_err();
+        assert!(matches!(&e, JobError::Fail(w) if w == NOT_WRITTEN), "{e}");
+    };
     let writable = unwritable(&s);
-    let e = s.archive_one(&id, &AtomicBool::new(false)).unwrap_err();
-    assert!(
-        matches!(&e, JobError::Fail(w) if w.contains("index couldn't be written")),
-        "{e}"
-    );
+    not_written();
+    assert!(mem.objects.lock_ok().is_empty(), "nothing sent");
+    writable();
+    assert!(s.saved_whether(&s.index.lock_ok()));
+    let writable = Arc::new(Mutex::new(None));
+    let (lib, w) = (Arc::downgrade(&s), writable.clone());
+    *mem.after_put.lock_ok() = Some(Box::new(move || {
+        let undo: Box<dyn FnOnce() + Send> = Box::new(unwritable(&lib.upgrade().unwrap()));
+        *w.lock_ok() = Some(undo);
+    }));
+    not_written();
+    let writable = writable.lock_ok().take().unwrap();
     let file = s.dir().join("Sunday/clip.mp4");
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
     assert!(!s.is_archived(&id));
@@ -2391,4 +2458,66 @@ fn a_restores_object_stays_until_the_index_is_written() {
     assert!(s.saved_whether(&s.index.lock_ok()));
     s.delete_due();
     assert!(!mem.has(&key));
+}
+
+/// A program that ends with an item's object sent and the item not marked yet: the object is
+/// deleted after the next start, the item's file stays.
+#[test]
+fn an_object_sent_and_never_recorded_is_deleted_after_a_restart() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-cut-between", &mem, 3000, None);
+    mem.down_after_put.store(true, Ordering::Relaxed);
+    let r = s.archive_one(&id, &AtomicBool::new(false));
+    assert!(matches!(r, Err(JobError::Wait(_))));
+    mem.down.store(false, Ordering::Relaxed);
+    // (Its job still sends it: not touched.)
+    s.delete_due();
+    assert_eq!(mem.objects.lock_ok().len(), 1);
+    let dir = s.dir().to_owned();
+    s.close().unwrap();
+
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    until_deleted(&s);
+    assert!(mem.objects.lock_ok().is_empty());
+    assert!(!s.is_archived(&id));
+    assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(), bytes);
+    // Archived after all: noted no more.
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(s.archive_status()["delete_waiting"], 0);
+    assert!(mem.has(&key_of(&s, &id)));
+}
+
+/// An object noted while it was sent is left when it may be the only copy: its item isn't
+/// known here, or its file isn't to be seen; and one of an archived recording is that
+/// recording's.
+#[test]
+fn an_object_that_may_be_the_only_copy_is_never_deleted() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-archive-only-copy", &mem, 3000, None);
+    let place = settings().place();
+    let file = s.path_of(&id).unwrap();
+    crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let take = s.id_of("Recordings/Sunday").unwrap();
+    s.archive_one(&take, &AtomicBool::new(false)).unwrap();
+    let sound = mem.objects.lock_ok().keys().next().unwrap().clone();
+    assert!(sound.starts_with(&format!("{}/", key_of(&s, &take))));
+    std::fs::rename(&file, file.with_extension("aside")).unwrap();
+    {
+        let mut ix = s.index.lock_ok();
+        ix.note_unneeded(sound.clone(), Some(place.clone()));
+        ix.note_sending("Lib/unknown.mp4".into(), place.clone(), "0123456789abcdef");
+        ix.note_sending("Lib/unseen.mp4".into(), place.clone(), &id);
+    }
+    for k in ["Lib/unknown.mp4", "Lib/unseen.mp4"] {
+        mem.objects.lock_ok().insert(k.into(), b"bytes".to_vec());
+    }
+    s.delete_due();
+    assert!(mem.has(&sound) && mem.has("Lib/unknown.mp4") && mem.has("Lib/unseen.mp4"));
+    // The item's file is seen again: its object goes.
+    std::fs::rename(file.with_extension("aside"), &file).unwrap();
+    s.rescan();
+    until_deleted(&s);
+    assert!(mem.has(&sound) && mem.has("Lib/unknown.mp4") && !mem.has("Lib/unseen.mp4"));
 }

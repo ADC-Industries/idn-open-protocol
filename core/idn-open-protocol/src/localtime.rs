@@ -102,6 +102,25 @@ impl LocalTime {
             self.year, self.month, self.day, self.hour, self.minute
         )
     }
+
+    /// The day: `2026-10-29`.
+    pub fn date(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+
+    /// The day and the time to the second, for people: `2026-10-29 14:05:09`.
+    pub fn text(&self) -> String {
+        let (h, m, s) = (self.hour, self.minute, self.second);
+        format!("{} {h:02}:{m:02}:{s:02}", self.date())
+    }
+
+    /// In a file's name, to the second, in the order of time: `20261029-140509`.
+    pub fn file_stamp(&self) -> String {
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
 }
 
 #[cfg(test)]
@@ -112,5 +131,22 @@ mod tests {
         assert!(t.year >= 2024 && (1..=12).contains(&t.month) && (1..=31).contains(&t.day));
         assert!(t.hour < 24 && t.minute < 60 && t.weekday < 7);
         assert_eq!(t.stamp().len(), 16);
+    }
+
+    #[test]
+    fn as_text() {
+        let t = super::LocalTime {
+            year: 2026,
+            month: 1,
+            day: 9,
+            hour: 4,
+            minute: 5,
+            second: 6,
+            weekday: 5,
+        };
+        assert_eq!(t.stamp(), "2026-01-09 04.05");
+        assert_eq!(t.date(), "2026-01-09");
+        assert_eq!(t.text(), "2026-01-09 04:05:06");
+        assert_eq!(t.file_stamp(), "20260109-040506");
     }
 }

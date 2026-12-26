@@ -383,6 +383,7 @@ fn join(addr: &SocketAddr) -> Role {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use idn_common::testing::test_port;
     use std::sync::atomic::AtomicUsize;
 
     fn until(what: &str, ok: impl Fn() -> bool) {
@@ -393,18 +394,12 @@ mod tests {
         }
     }
 
-    /// A port nobody listens on.
-    fn free_port() -> u16 {
-        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        l.local_addr().unwrap().port()
-    }
-
     /// Three programs of one machine: each hears what the others have under way, a
     /// change within moments; counters of one program see each other at once; when the
     /// one listening ends, the rest meet again.
     #[test]
     fn programs_of_a_machine_hear_each_others_transfers() {
-        let port = free_port();
+        let port = test_port();
         let changes = Arc::new(AtomicUsize::new(0));
         let program = || {
             let m = Machine::on(port);
@@ -451,7 +446,7 @@ mod tests {
     /// counts for another location isn't told of a change either.
     #[test]
     fn each_location_is_counted_by_itself() {
-        let port = free_port();
+        let port = test_port();
         let (a, b) = (Machine::on(port), Machine::on(port));
         let told = Arc::new(AtomicUsize::new(0));
         let n = told.clone();
@@ -482,7 +477,7 @@ mod tests {
     /// Who is told of a change may let go of its counter there and then.
     #[test]
     fn a_counter_can_be_dropped_by_the_one_that_is_told() {
-        let m = Machine::on(free_port());
+        let m = Machine::on(test_port());
         let held: Arc<Mutex<Option<Counted>>> = Arc::default();
         let (mine, told) = (held.clone(), Arc::new(AtomicUsize::new(0)));
         let first = m.count(

@@ -1,8 +1,59 @@
 //! A slow path, and media too much for it, for the carriers' tests.
 
 use crate::frame::{Frame, kind};
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::time::{Duration, Instant};
+
+/// Whether a datagram is a QUIC v1 Retry (never coalesced, so it is the datagram's first
+/// packet; the type bits of a long header are not header-protected, and its fixed bit may be off).
+pub(crate) fn is_retry(d: &[u8]) -> bool {
+    d.len() >= 5 && d[0] & 0xb0 == 0xb0 && d[1..5] == [0, 0, 0, 1]
+}
+
+/// Relays whose clients never finish a handshake: each passes a client's packets to the
+/// server at `port` from its own port of `from` until `end`, and drops the answers, as with
+/// first packets from a forged address; with `retries` it passes the Retry packets, as a
+/// host does that proves its address and then stops. Returns the ports the clients dial.
+pub(crate) fn stalling_relays(
+    port: u16,
+    from: Ipv4Addr,
+    retries: bool,
+    n: usize,
+    end: Instant,
+) -> Vec<u16> {
+    let mut pairs: Vec<(UdpSocket, UdpSocket, Option<std::net::SocketAddr>)> = (0..n)
+        .map(|_| {
+            let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let back = UdpSocket::bind((from, 0)).unwrap();
+            back.connect(("127.0.0.1", port)).unwrap();
+            front.set_nonblocking(true).unwrap();
+            back.set_nonblocking(true).unwrap();
+            (front, back, None)
+        })
+        .collect();
+    let ports = pairs
+        .iter()
+        .map(|(front, ..)| front.local_addr().unwrap().port())
+        .collect();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 65536];
+        while Instant::now() < end {
+            for (front, back, client) in &mut pairs {
+                while let Ok((n, c)) = front.recv_from(&mut buf) {
+                    *client = Some(c);
+                    let _ = back.send(&buf[..n]);
+                }
+                while let Ok(n) = back.recv(&mut buf) {
+                    if let (true, Some(c)) = (retries && is_retry(&buf[..n]), *client) {
+                        let _ = front.send_to(&buf[..n], c);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    ports
+}
 
 /// A relay to the server on `port` that passes `bits_per_s` towards it at most, like a
 /// slow upload: packets wait their turn, those that would wait over 150 ms are lost.

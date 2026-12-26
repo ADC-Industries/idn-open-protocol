@@ -430,11 +430,15 @@ pub(crate) const ADDRESS_WHOLE: &str = "address_whole";
 /// that answers a masked address whole.
 pub const ADMIN_COMMANDS: &[&str] = &crate::service::ADMIN_NAMES;
 
-/// Whether a cue's switcher action may run `command`: not the show's own (`cue_*`,
-/// `show_*`), Planning Center's, nor an administrator's ([`ADMIN_COMMANDS`]: a show is
-/// saved data, and loading one must not change where the switcher connects, nor firing one
-/// bring out a stream key). The command table says which.
+/// Whether a cue's switcher action may run `command`: one there is, not the show's own
+/// (`cue_*`, `show_*`), Planning Center's, nor an administrator's ([`ADMIN_COMMANDS`]: a
+/// show is saved data, and loading one must not change where the switcher connects, nor
+/// firing one bring out a stream key). The command table says which.
 pub fn cue_may_run(command: &str) -> Result<(), String> {
+    // (One there isn't was taken, and failed only as its cue fired.)
+    if !crate::service::is_command(command) {
+        return Err(format!("no command {command:?}"));
+    }
     if crate::service::barred_from_cues(command) {
         return Err(format!(
             "a cue can't run {command} (the show's own or an administrator's command)"
@@ -540,7 +544,7 @@ fn web(
         )),
         // (Only a cue's web request has an address check: this machine's refused.)
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
-            "{url}: is this machine: allow local cue web targets with idn-switcher --local-cue-web"
+            "{url}: is this machine: not allowed here (`local_cue_web`)"
         )),
         Err(e) => Err(format!("{url}: {e}")),
     }
@@ -560,9 +564,7 @@ fn osc_action(to: &str, path: &str, args: &[Value], local: bool) -> Result<(), S
         return Err(if addrs.is_empty() {
             format!("OSC to {to}: no address")
         } else {
-            format!(
-                "OSC to {to}: is this machine: allow local cue targets with idn-switcher --local-cue-web"
-            )
+            format!("OSC to {to}: is this machine: not allowed here (`local_cue_web`)")
         });
     };
     send_osc_to(to, addr, path, args)

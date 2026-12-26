@@ -25,8 +25,9 @@ fn hidden(dir: &Path, prefix: &str) -> PathBuf {
     dir.with_file_name(format!("{prefix}{name}"))
 }
 
-/// Moves the recording in `from` to `to` (which must not exist; its parent is made).
-pub fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
+/// Moves the recording in `from` to `to` (which must not exist; its parent is made). Refused
+/// when a copy would leave less than `keep` bytes free on the new place's disk.
+pub fn move_dir(from: &Path, to: &Path, keep: u64) -> io::Result<()> {
     if to.exists() {
         return Err(taken(to));
     }
@@ -37,6 +38,11 @@ pub fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
         return Ok(());
     }
     // (Another file system, or a rename refused: copied.)
+    if let Some(p) = to.parent() {
+        let files = idn_library::recording::files(from);
+        let size: u64 = files.iter().map(|(_, n)| n).sum();
+        room(p, size.saturating_add(keep))?;
+    }
     let arriving = Arriving::take(to)?;
     let dir = arriving.dir.clone();
     let copied = match copy_checked(from, &dir) {
@@ -58,6 +64,24 @@ pub fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
             from.display()
         ))
     })
+}
+
+/// Refused when the disk that holds the folder `at` plainly has no room for `needed` bytes
+/// (known at once, and not after hours of writing). A disk that doesn't say is taken to
+/// have it.
+pub(crate) fn room(at: &Path, needed: u64) -> io::Result<()> {
+    match idn_open_protocol::diag::short_of_room(at, needed, 0) {
+        Some(free) => Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "not enough room in {}: {} MB needed at least, {} MB free",
+                at.display(),
+                needed.div_ceil(1_000_000),
+                free / 1_000_000
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Deletes the recording's folder `dir`: out of every list at once (one rename), then
@@ -250,11 +274,22 @@ mod tests {
         assert_eq!(std::fs::read(to.join("01 Vox.wav")).unwrap().len(), 1000);
         assert_eq!(std::fs::read(to.join("sub").join("x.json")).unwrap(), b"{}");
         std::fs::remove_dir_all(&to).unwrap();
-        move_dir(&from, &to).unwrap();
+        move_dir(&from, &to, 0).unwrap();
         assert!(!from.exists() && to.join("01 Vox.wav").is_file());
         std::fs::create_dir_all(&from).unwrap();
-        assert!(move_dir(&to, &from).is_err(), "the name is taken");
+        assert!(move_dir(&to, &from, 0).is_err(), "the name is taken");
         assert!(to.is_dir(), "left where it was");
+    }
+
+    /// Refused only when the disk says it has less than is needed.
+    #[test]
+    fn room_is_refused_only_when_plainly_short() {
+        let d = idn_common::testing::TempDir::new("mixer-move-room");
+        assert!(room(&d, 0).is_ok());
+        let e = room(&d, u64::MAX).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        assert!(e.to_string().contains("not enough room"), "{e}");
+        assert!(room(&d.join("not there"), u64::MAX).is_ok(), "not known");
     }
 
     /// A copy cut short (its desk gone) is no recording in the new place: it is not

@@ -456,6 +456,52 @@ pub trait AudioDecoder: Send {
     fn decode(&mut self, frame: &[u8]) -> io::Result<Vec<Vec<f32>>>;
 }
 
+/// AAC packets to sound, the one way for every program that hears a source's AAC: a decoder
+/// opened for each AudioSpecificConfig. After a packet it refuses (or panics at) it is let
+/// go, and another opened for the next.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct AacIn {
+    open: Option<(Vec<u8>, Box<dyn AudioDecoder>)>,
+}
+
+/// Why [`AacIn::decode`] gave no sound for a packet.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum AacError {
+    /// No decoder opened for its configuration.
+    Open(io::Error),
+    /// The decoder refused the packet.
+    Decode(io::Error),
+}
+
+impl AacIn {
+    /// Whether a decoder is open for `config`.
+    pub fn is_open_for(&self, config: &[u8]) -> bool {
+        self.open.as_ref().is_some_and(|(c, _)| c == config)
+    }
+
+    /// One raw frame's sound, planar (empty while the decoder holds it back); `open` opens a
+    /// decoder for `config` where none is.
+    pub fn decode(
+        &mut self,
+        config: &[u8],
+        frame: &[u8],
+        open: impl FnOnce(&[u8]) -> io::Result<Box<dyn AudioDecoder>>,
+    ) -> Result<Vec<Vec<f32>>, AacError> {
+        let (config, mut decoder) = match self.open.take() {
+            Some((c, d)) if c == config => (c, d),
+            _ => (config.to_vec(), open(config).map_err(AacError::Open)?),
+        };
+        let sound =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder.decode(frame)))
+                .unwrap_or_else(|_| Err(io::Error::other("decoder failed (internal error)")))
+                .map_err(AacError::Decode)?;
+        self.open = Some((config, decoder));
+        Ok(sound)
+    }
+}
+
 /// Whether an output sends compressed video to inputs that only allow it (§E.18.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CodecPolicy {
@@ -565,6 +611,9 @@ pub fn join_running(
     }
 }
 
+/// [`CodecOutput::max_encoders`] unless set.
+pub const DEFAULT_MAX_ENCODERS: usize = 6;
+
 /// An output's compressed video (§E.18.1).
 #[derive(Clone)]
 pub struct CodecOutput {
@@ -580,6 +629,11 @@ pub struct CodecOutput {
     /// The policy chosen for this output (one format forced, §N.13): the site's
     /// `codec.policy` doesn't change it.
     pub fixed: bool,
+    /// Encoders at once, one for each codec, size and picture rate its receivers ask for
+    /// (default [`DEFAULT_MAX_ENCODERS`]). Past it a receiver joins the running one nearest
+    /// to what it asked, no larger, else gets SpeedHQ: each receiver could start one of its
+    /// own.
+    pub max_encoders: usize,
 }
 
 impl CodecOutput {
@@ -592,6 +646,7 @@ impl CodecOutput {
             mbps_1080p: 8.0,
             ndi: None,
             fixed: false,
+            max_encoders: DEFAULT_MAX_ENCODERS,
         }
     }
 
@@ -757,6 +812,50 @@ pub fn choose_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gives one sample a packet; refuses `bad`, panics at `panic`.
+    struct Fussy;
+
+    impl AudioDecoder for Fussy {
+        fn decode(&mut self, frame: &[u8]) -> io::Result<Vec<Vec<f32>>> {
+            match frame {
+                b"bad" => Err(io::Error::other("refused")),
+                b"panic" => panic!("a test's decoder"),
+                _ => Ok(vec![vec![0.5]]),
+            }
+        }
+    }
+
+    /// A decoder is kept while it decodes; one that refused a packet or panicked, or one for
+    /// another configuration, is never asked again.
+    #[test]
+    fn an_aac_decoder_that_failed_is_opened_again() {
+        let mut opened = 0;
+        let mut aac = AacIn::default();
+        let mut give = |aac: &mut AacIn, config: &[u8], frame: &[u8]| {
+            let r = aac.decode(config, frame, |_| {
+                opened += 1;
+                Ok(Box::new(Fussy))
+            });
+            (r, opened)
+        };
+        assert!(matches!(give(&mut aac, b"1", b"x"), (Ok(_), 1)));
+        assert!(matches!(give(&mut aac, b"1", b"x"), (Ok(_), 1)));
+        assert!(aac.is_open_for(b"1") && !aac.is_open_for(b"2"));
+        assert!(matches!(
+            give(&mut aac, b"1", b"bad"),
+            (Err(AacError::Decode(_)), 1)
+        ));
+        assert!(!aac.is_open_for(b"1"));
+        assert!(matches!(
+            give(&mut aac, b"1", b"panic"),
+            (Err(AacError::Decode(_)), 2)
+        ));
+        assert!(matches!(give(&mut aac, b"1", b"x"), (Ok(_), 3)));
+        assert!(matches!(give(&mut aac, b"2", b"x"), (Ok(_), 4)));
+        let r = aac.decode(b"3", b"x", |_| Err(io::Error::other("none here")));
+        assert!(matches!(r, Err(AacError::Open(_))));
+    }
 
     /// One damaged keyframe leaves the decoder on the GPU; a video the GPU can't decode
     /// fails at every keyframe, and the third in a row moves it to software.

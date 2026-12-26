@@ -71,20 +71,37 @@ impl Service {
         self.streams.iso_add(c.sw, &v)
     }
 
-    /// A stream paused or not: {"id", "paused"}.
+    /// Where recordings go.
+    pub(super) fn cmd_recordings_place(&self, c: &Call<'_>) -> Result<Value, String> {
+        self.cmd_recordings(c.v)
+    }
+
+    /// A recording paused or not: {"id", "paused"}.
     pub(super) fn cmd_stream_pause(&self, c: &Call<'_>) -> Result<Value, String> {
-        let v = c.v;
-        self.streams.pause(
-            v["id"].as_u64().ok_or("id: a number")?,
-            v["paused"].as_bool().unwrap_or(true),
-        );
+        let paused = match &c.v["paused"] {
+            Value::Null => true,
+            v => v.as_bool().ok_or("paused: true or false")?,
+        };
+        let (id, target) = self.stream_in(c)?;
+        if rules::is_stream_target(&target) {
+            return Err(format!("{id} is a stream: only a recording is paused"));
+        }
+        self.streams.pause(id, paused);
         Ok(json!({}))
     }
 
-    /// A stream removed: {"id"}.
+    /// A stream or recording removed: {"id"}.
     pub(super) fn cmd_stream_remove(&self, c: &Call<'_>) -> Result<Value, String> {
-        self.streams
-            .remove(c.v["id"].as_u64().ok_or("id: a number")?);
+        let (id, _) = self.stream_in(c)?;
+        self.streams.remove(id);
         Ok(json!({}))
+    }
+
+    /// The stream or recording the body's `id` names, and its address or file. (One that
+    /// isn't there was answered as done.)
+    fn stream_in(&self, c: &Call<'_>) -> Result<(u64, String), String> {
+        let id = c.v["id"].as_u64().ok_or("id: a number")?;
+        let target = self.streams.target_of(id);
+        Ok((id, target.ok_or_else(|| format!("no stream {id}"))?))
     }
 }

@@ -265,7 +265,11 @@ pub async fn resolve_within(
 
 /// When a request is sent again while no answer has come: 0, 0.5, 1.5 s (RFC 8489's
 /// doubling from 500 ms), then nothing more within `timeout`.
-pub const RESEND_MS: [u64; 3] = [0, 500, 1500];
+pub const RESEND: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(500),
+    Duration::from_millis(1500),
+];
 
 /// Asks `server` from `sock` what `sock`'s address looks like there; waits at most
 /// `timeout`. Datagrams that aren't the answer (from another address, another
@@ -277,40 +281,35 @@ pub async fn query(
 ) -> io::Result<SocketAddr> {
     let tx = new_txid();
     let req = request(&tx);
-    let start = tokio::time::Instant::now();
-    let mut buf = vec![0u8; MAX_MESSAGE + 1];
-    let mut resend = RESEND_MS.iter();
-    let mut next = resend.next().map(|ms| start + Duration::from_millis(*ms));
-    let deadline = start + timeout;
+    let req = &req;
+    // (A send that fails is sent again at its next turn.)
+    let send = || async move {
+        let _ = sock.send_to(req, server).await;
+        Ok(())
+    };
     let mut last_bad = None;
-    loop {
-        if let Some(at) = next
-            && tokio::time::Instant::now() >= at
-        {
-            let _ = sock.send_to(&req, server).await;
-            next = resend.next().map(|ms| start + Duration::from_millis(*ms));
+    let answer = async {
+        let mut buf = vec![0u8; MAX_MESSAGE + 1];
+        loop {
+            match sock.recv_from(&mut buf).await {
+                Ok((n, from)) if from == server => match parse_response(&buf[..n], &tx) {
+                    Ok(a) => return Ok(a),
+                    Err(Bad::NotOurs) => {}
+                    Err(e) => last_bad = Some(e),
+                },
+                Ok(_) => {}
+                Err(e) if idn_common::backoff::retry_at_once(&e) => {}
+                Err(e) => return Err(e),
+            }
         }
-        let until = next.map_or(deadline, |n| n.min(deadline));
-        match tokio::time::timeout_at(until, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, from))) if from == server => match parse_response(&buf[..n], &tx) {
-                Ok(a) => return Ok(a),
-                Err(Bad::NotOurs) => {}
-                Err(e) => last_bad = Some(e),
-            },
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) if idn_common::backoff::retry_at_once(&e) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {}
+    };
+    let r = crate::ask::ask(server, &RESEND, timeout, send, answer).await;
+    r.map_err(|e| match last_bad {
+        Some(b) if e.kind() == io::ErrorKind::TimedOut => {
+            io::Error::other(format!("STUN {server}: {b}"))
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(match last_bad {
-                Some(b) => io::Error::other(format!("STUN {server}: {b}")),
-                None => {
-                    io::Error::new(io::ErrorKind::TimedOut, format!("STUN {server}: no answer"))
-                }
-            });
-        }
-    }
+        _ => io::Error::new(e.kind(), format!("STUN: {e}")),
+    })
 }
 
 #[cfg(test)]

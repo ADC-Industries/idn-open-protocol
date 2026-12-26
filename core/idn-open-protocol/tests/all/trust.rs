@@ -80,12 +80,17 @@ fn a_join_by_code_waits_for_this_device_to_confirm_the_code() {
 
 #[test]
 fn join_approve_deny_revoke_and_persist() {
-    let site = site("trust-join", Some("St Mark"));
+    let site = site("trust-join", Some("St Mark's AV team"));
     let (authority, server) = (&site.authority, &site.server);
     let ca = authority.ca_fingerprint();
 
     // 1. The passphrase joins by itself (hybrid).
-    let a = device(server, &site.dir.join("a"), "A (App)", Some("St Mark"));
+    let a = device(
+        server,
+        &site.dir.join("a"),
+        "A (App)",
+        Some("St Mark's AV team"),
+    );
     wait_connected(&a);
     assert!(
         wait_event(
@@ -129,7 +134,12 @@ fn join_approve_deny_revoke_and_persist() {
     ));
 
     // 3. A wrong passphrase is not approved automatically: it waits for approval.
-    let c = device(server, &site.dir.join("c"), "C (App)", Some("wrong"));
+    let c = device(
+        server,
+        &site.dir.join("c"),
+        "C (App)",
+        Some("wrong passphrase"),
+    );
     let Some(AuthorityEvent::JoinRequested(rc)) = wait_event(
         authority,
         8,
@@ -224,7 +234,7 @@ fn restoring_an_older_backup_keeps_devices_enrolled_and_revocations_working() {
     let open = || {
         let a = Authority::open(AuthorityConfig {
             state_dir: adir.clone(),
-            passphrase: Some("hall".into()),
+            passphrase: Some("hall passphrase".into()),
         })
         .unwrap();
         let end = Instant::now() + Duration::from_secs(5);
@@ -237,7 +247,7 @@ fn restoring_an_older_backup_keeps_devices_enrolled_and_revocations_working() {
         }
     };
     let (a, ds) = open();
-    let x = device(&server, &t.join("x"), "X (App)", Some("hall"));
+    let x = device(&server, &t.join("x"), "X (App)", Some("hall passphrase"));
     wait_connected(&x);
     // The backup: X only.
     std::fs::create_dir_all(&backup).unwrap();
@@ -246,17 +256,21 @@ fn restoring_an_older_backup_keeps_devices_enrolled_and_revocations_working() {
         std::fs::copy(&f, backup.join(f.file_name().unwrap())).unwrap();
     }
     let ydir = t.join("y");
-    let y = device(&server, &ydir, "Y (App)", Some("hall"));
+    let y = device(&server, &ydir, "Y (App)", Some("hall passphrase"));
     wait_connected(&y);
-    // Some revocations after the backup move the CRL number on.
-    for name in ["Z1", "Z2"] {
+    // Some revocations after the backup move the CRL number on. (Both joined first: a
+    // revocation ends the joins by passphrase.)
+    let joined = ["Z1", "Z2"].map(|name| {
         let z = device(
             &server,
             &t.join(name),
             &format!("{name} (App)"),
-            Some("hall"),
+            Some("hall passphrase"),
         );
         wait_connected(&z);
+        z
+    });
+    for z in joined {
         a.revoke(&z.fingerprint()).unwrap();
         assert_eq!(
             wait_state(&z, 5, |s| *s == TrustState::Revoked),
@@ -273,7 +287,7 @@ fn restoring_an_older_backup_keeps_devices_enrolled_and_revocations_working() {
     let (a, _ds) = open();
     // Y starts again (sessions of the old authority instance live on in this process).
     drop(y);
-    let y = device(&server, &ydir, "Y (App)", Some("hall"));
+    let y = device(&server, &ydir, "Y (App)", Some("hall passphrase"));
     wait_connected(&y);
     assert!(ydir.join("device.crt").exists());
     // (The authority records the enrolment a moment after the device has it: under load
@@ -302,7 +316,7 @@ fn a_server_without_authority_is_detected() {
         &format!("127.0.0.1:{}", ds.port()),
         &t,
         "X (App)",
-        Some("pw"),
+        Some("pw passphrase"),
     );
     assert_eq!(
         wait_state(&e, 6, |s| *s == TrustState::NoAuthority),
@@ -372,7 +386,7 @@ mod sessions {
         use idn_common::sync::LockOk as _;
         // Secure QUIC: not while another test simulates UDP blocked.
         let _g = (!link).then(|| crate::secure::SQUIC.lock_ok());
-        let site = site(&format!("trust-{tag}"), Some("hall"));
+        let site = site(&format!("trust-{tag}"), Some("hall passphrase"));
         let (e_out, e_in) = (
             site.member(&format!("{tag}out (App)")),
             site.member(&format!("{tag}in (App)")),
@@ -448,7 +462,7 @@ mod sessions {
 
     #[test]
     fn a_session_upgrades_to_site_trust_once_the_device_is_approved() {
-        let site = site("trust-s3", Some("hall"));
+        let site = site("trust-s3", Some("hall passphrase"));
         let e_out = site.member("out3 (App)");
         let port = free_port();
         let (_out, stop, _p) = output(port, Some(SecureConfig::with_site(e_out)));
@@ -485,12 +499,12 @@ mod sessions {
     fn devices_outside_the_site_get_nothing_from_enrolled_ones() {
         // A device in a site takes no unauthenticated IDN
         // connection, neither over the link's mode open nor in plain text.
-        let site = site("trust-s2", Some("hall"));
+        let site = site("trust-s2", Some("hall passphrase"));
         let e_out = site.member("out2 (App)");
         let port = free_port();
         let (_out, stop, _p) = output(port, Some(SecureConfig::with_site(e_out)));
         // Knows the passphrase but has no site certificate; and one with no encryption.
-        for secure in [Some(SecureConfig::new("hall").unwrap()), None] {
+        for secure in [Some(SecureConfig::new("hall passphrase").unwrap()), None] {
             let input = Input::open(InputConfig {
                 secure,
                 ..InputConfig::new(&format!("127.0.0.1:{port}"))
@@ -527,7 +541,7 @@ mod sessions {
     /// (`Output::recv_messages`): a mixer takes a cue's scene only from one (§M.21).
     #[test]
     fn a_receivers_message_says_whether_it_came_from_the_site() {
-        let site = site("trust-msg", Some("hall"));
+        let site = site("trust-msg", Some("hall passphrase"));
         let (e_out, e_in) = (site.member("msgout (App)"), site.member("msgin (App)"));
         let wait_for = |out: &Output| {
             let end = Instant::now() + Duration::from_secs(6);
@@ -570,7 +584,7 @@ mod sessions {
     #[test]
     fn control_from_a_device_of_the_site_is_taken() {
         use idn_open_protocol::remote::Control;
-        let site = site("trust-ctl", Some("hall"));
+        let site = site("trust-ctl", Some("hall passphrase"));
         let (e_out, e_in) = (site.member("ctlout (App)"), site.member("ctlin (App)"));
         let port = free_port();
         let (out, stop, _p) = output(port, Some(SecureConfig::with_site(e_out)));
@@ -699,7 +713,7 @@ mod sessions {
                 .version(true)
                 .contains("pair/1")
         );
-        let site = site("trust-prsite", Some("hall"));
+        let site = site("trust-prsite", Some("hall passphrase"));
         let member = site.member("prmember (App)");
         link(&member, &a, "A");
         assert!(
@@ -709,6 +723,71 @@ mod sessions {
         );
     }
 
+    /// Removing the link between two computers ends their running session, whichever of the
+    /// two removes it. The source takes encrypted sessions only, so nothing comes after
+    /// (it would else go on unauthenticated, as with any computer).
+    fn unlinking_ends_a_running_session(tag: &str, transports: Option<Vec<Transport>>) {
+        use idn_open_protocol::trust::pair::Linked;
+        let nowhere = format!("127.0.0.1:{}", free_port());
+        let t = TempDir::new(tag);
+        for sender_unlinks in [true, false] {
+            let dev = |name: &str| {
+                let name = format!("{name}-{sender_unlinks}");
+                device(&nowhere, &t.join(&name), &format!("{name} (App)"), None)
+            };
+            let (a, b) = (dev("source"), dev("receiver"));
+            for (e, to) in [(&a, &b), (&b, &a)] {
+                e.set_pairs(vec![Linked {
+                    fp: to.fingerprint(),
+                    name: "other".into(),
+                    since: 0,
+                    once: false,
+                }]);
+            }
+            let port = free_port();
+            let mut strict = SecureConfig::with_site(a.clone());
+            strict.require = true;
+            let (_out, stop, _p) = output(port, Some(strict));
+            let mut cfg = InputConfig {
+                receiver_name: "linked".into(),
+                secure: Some(SecureConfig::with_site(b.clone())),
+                ..InputConfig::new(&format!("127.0.0.1:{port}"))
+            };
+            let over_link = transports.is_none();
+            if let Some(t) = &transports {
+                cfg.transports = t.clone();
+            }
+            let input = Input::open(cfg).unwrap();
+            assert!(videos(&input, 3) > 5);
+            let st = input.stats();
+            assert!(st.linked, "{st:?}");
+            assert_eq!(st.link_mode.is_some(), over_link, "{st:?}");
+            let who = if sender_unlinks { &a } else { &b };
+            who.set_pairs(Vec::new());
+            // What was on its way is still shown; then nothing more.
+            videos(&input, 2);
+            assert_eq!(
+                videos(&input, 3),
+                0,
+                "pictures after the link was removed (by the sender: {sender_unlinks})"
+            );
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn unlinking_ends_a_running_session_over_the_idn_link() {
+        unlinking_ends_a_running_session("trust-unlink", None);
+    }
+
+    #[test]
+    fn unlinking_ends_a_running_session_over_tcp() {
+        use idn_common::sync::LockOk as _;
+        // Secure QUIC: not while another test simulates UDP blocked.
+        let _g = crate::secure::SQUIC.lock_ok();
+        unlinking_ends_a_running_session("trust-unlink-tcp", Some(vec![Transport::Quic]));
+    }
+
     /// Remote control for games (R.25 stage 2): relative mouse, a gamepad and a latency
     /// probe from a device of the site wake `Output::wait_control`, and the probe's answer
     /// comes back to the receiver as metadata.
@@ -716,7 +795,7 @@ mod sessions {
     fn game_control_is_taken_and_a_probe_answered() {
         use idn_open_protocol::input::InputEvent;
         use idn_open_protocol::remote::{Control, probe_answer, probe_of};
-        let site = site("trust-game", Some("hall"));
+        let site = site("trust-game", Some("hall passphrase"));
         let (e_out, e_in) = (site.member("gameout (App)"), site.member("gamein (App)"));
         let port = free_port();
         let (out, stop, _p) = output(port, Some(SecureConfig::with_site(e_out)));
@@ -768,7 +847,7 @@ mod sessions {
         use idn_open_protocol::control;
         use idn_open_protocol::frame::{Frame, Limits, kind, read_frame};
         use std::io::Write;
-        let site = site("trust-s5", Some("hall"));
+        let site = site("trust-s5", Some("hall passphrase"));
         let e_out = site.member("out5 (App)");
         let port = free_port();
         let sc = SecureConfig::with_site(e_out.clone());
@@ -837,7 +916,7 @@ mod sessions {
     /// the receiver says so instead of "broken pipe".
     #[test]
     fn a_receiver_revoked_while_offline_is_told_why() {
-        let site = site("trust-s6", Some("hall"));
+        let site = site("trust-s6", Some("hall passphrase"));
         let e_out = site.member("out6 (App)");
         let e_in = site.member("in6 (App)");
         let fp = e_in.fingerprint();
@@ -864,7 +943,7 @@ mod sessions {
             dir.join("device.crt").exists(),
             "the receiver kept its certificate"
         );
-        let offline = device("127.0.0.1:9", &dir, "in6 (App)", Some("hall"));
+        let offline = device("127.0.0.1:9", &dir, "in6 (App)", Some("hall passphrase"));
         std::thread::sleep(Duration::from_millis(500));
         let input = Input::open(InputConfig {
             secure: Some(SecureConfig::with_site(offline)),
@@ -893,7 +972,7 @@ mod sessions {
     #[test]
     fn a_revoked_machines_output_is_refused_by_members() {
         // A revoked machine reached members as an unknown device.
-        let site = site("trust-s4", Some("hall"));
+        let site = site("trust-s4", Some("hall passphrase"));
         let (e_out, e_in) = (site.member("out4 (App)"), site.member("in4 (App)"));
         let port = free_port();
         let (_out, stop, _p) = output(port, Some(SecureConfig::with_site(e_out.clone())));
@@ -946,7 +1025,7 @@ fn a_dropped_enrollment_withdraws_its_pending_join() {
 /// minute a key: a second check says nothing).
 #[test]
 fn an_api_keys_use_reaches_the_site() {
-    let site = site("trust-keys", Some("St Luke"));
+    let site = site("trust-keys", Some("St Luke's AV team"));
     let authority = &site.authority;
     let dev = site.member("Booth (App)");
     let (tok, _) = authority

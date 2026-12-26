@@ -15,6 +15,8 @@ type NoEnds = BTreeMap<String, ((u64, u64), Instant)>;
 pub(super) struct HashWaits {
     checking: bool,
     failed: std::collections::BTreeSet<String>,
+    /// The paths of the recordings still being written: read once they are whole.
+    growing: std::collections::BTreeSet<String>,
 }
 
 impl HashWaits {
@@ -27,7 +29,8 @@ impl HashWaits {
     /// wrong one at a time, a file is given a new id before the item it is has been taken
     /// from another.)
     pub(super) fn has(&self, e: &Entry) -> bool {
-        e.to_hash() && !self.failed.contains(&e.id) && !(self.checking && e.sha256.is_some())
+        self.growing.contains(&e.path)
+            || e.to_hash() && !self.failed.contains(&e.id) && !(self.checking && e.sha256.is_some())
     }
 }
 
@@ -45,9 +48,12 @@ impl LibraryServer {
     /// Which items wait for their files to be read whole now. (Taken before the facts and
     /// the index are held.)
     pub(super) fn hash_waits(&self) -> HashWaits {
+        let growing = self.index.lock_ok().growing.clone();
+        let failed = self.work.hash_failed.lock_ok().keys().cloned().collect();
         HashWaits {
             checking: self.checking(),
-            failed: self.work.hash_failed.lock_ok().keys().cloned().collect(),
+            failed,
+            growing,
         }
     }
 
@@ -72,7 +78,7 @@ impl LibraryServer {
             .retain(|_, at| at.elapsed() < HASH_RETRY);
         let waits = self.hash_waits();
         let ix = self.index.lock_ok();
-        let e = ix.next_unhashed(|e| waits.has(e))?;
+        let e = ix.next_unhashed(|e| waits.has(e) && !waits.growing.contains(&e.path))?;
         Some(ToHash {
             id: e.id.clone(),
             path: e.path.clone(),
@@ -86,20 +92,31 @@ impl LibraryServer {
 /// while a file is read.
 pub(super) fn run(lib: Weak<LibraryServer>, stop: Arc<AtomicBool>) {
     let mut no_ends = NoEnds::new();
+    let mut pass = Pass::default();
     while !stop.load(Ordering::Relaxed) {
         let Some(s) = lib.upgrade() else { return };
-        let ends = s.ends_due(&mut no_ends);
-        if !ends.is_empty() {
-            s.work.hashing.store(true, Ordering::Relaxed);
+        // (Its disk away: no file is there to read, and none is noted as unreadable.)
+        if s.away() {
             drop(s);
-            read_ends(&lib, &stop, ends, &mut no_ends);
+            std::thread::sleep(Duration::from_millis(500));
             continue;
         }
-        if let Some(next) = s.hash_due() {
-            s.work.hashing.store(true, Ordering::Relaxed);
-            drop(s);
-            hash(&lib, &stop, next);
-            continue;
+        let changes = s.work.changes();
+        if pass.due(changes) {
+            let ends = s.ends_due(&mut no_ends);
+            if !ends.is_empty() {
+                s.work.hashing.store(true, Ordering::Relaxed);
+                drop(s);
+                read_ends(&lib, &stop, ends, &mut no_ends);
+                continue;
+            }
+            if let Some(next) = s.hash_due() {
+                s.work.hashing.store(true, Ordering::Relaxed);
+                drop(s);
+                hash(&lib, &stop, next);
+                continue;
+            }
+            pass.done(changes);
         }
         // All read: what that changed written now.
         if s.work.hashing.swap(false, Ordering::Relaxed)
@@ -191,23 +208,11 @@ fn hash(lib: &Weak<LibraryServer>, stop: &AtomicBool, next: ToHash) {
     s.touched(&ix);
 }
 
-/// Waits for the thread `w` to end, `wait` at the longest: whether it did.
-pub(super) fn join_within(w: std::thread::JoinHandle<()>, wait: Duration) -> bool {
-    let end = Instant::now() + wait;
-    while !w.is_finished() {
-        if Instant::now() >= end {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let _ = w.join();
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use idn_common::testing::{TempDir, wait_for};
+    use idn_common::worker::join_within;
 
     const SOON: Duration = Duration::from_secs(20);
 
@@ -261,6 +266,7 @@ mod tests {
         let mut w = HashWaits {
             checking: false,
             failed: Default::default(),
+            growing: Default::default(),
         };
         let (new, moved) = (item("a", None, true), item("b", Some("00"), true));
         assert!(w.has(&new) && w.has(&moved));
@@ -308,18 +314,30 @@ mod tests {
         assert!(!read("a.mp4"), "checked");
     }
 
-    /// A thread that doesn't end is not waited for longer than said.
+    /// The library's threads are waited for together, no longer than said: one that hangs
+    /// is named and left, and those after it that have ended aren't.
     #[test]
     fn a_thread_that_hangs_is_left() {
-        let go = Arc::new(AtomicBool::new(false));
-        let g = go.clone();
-        let w = std::thread::spawn(move || {
-            while !g.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        assert!(!join_within(w, Duration::from_millis(50)));
-        go.store(true, Ordering::Relaxed);
-        assert!(join_within(std::thread::spawn(|| {}), SOON));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let slot = |t| Mutex::new(Some(t));
+        let hangs = slot(std::thread::spawn(move || {
+            let _ = wait.recv();
+        }));
+        let ended = std::thread::spawn(|| {});
+        wait_for("a thread's end", SOON, || ended.is_finished());
+        let (ended, none) = (slot(ended), Mutex::new(None));
+        let at = Instant::now();
+        let left = join_all_within(
+            [("one", &hangs), ("two", &ended), ("three", &none)],
+            Duration::from_millis(50),
+        );
+        assert_eq!(left, ["one"]);
+        assert!(at.elapsed() >= Duration::from_millis(50) && at.elapsed() < SOON);
+        // (Taken out: a second close waits for none of them.)
+        assert!(hangs.lock_ok().is_none() && ended.lock_ok().is_none());
+        drop(go);
+        // Ended in time: none is left.
+        let soon = slot(std::thread::spawn(|| {}));
+        assert!(join_all_within([("one", &soon)], SOON).is_empty());
     }
 }

@@ -74,6 +74,10 @@ impl Entry {
         }
         if let Some(p) = &self.protected {
             v["protected"] = json!({"by": p.by, "at": p.at});
+            if let Some((key, user)) = &p.who {
+                v["protected"]["key"] = json!(key);
+                v["protected"]["user"] = json!(user);
+            }
         }
         if self.unsettled {
             v["unsettled"] = json!(true);
@@ -141,6 +145,11 @@ impl Entry {
             protected: v["protected"].as_object().map(|p| Protected {
                 by: p.get("by").and_then(Value::as_str).unwrap_or("").to_owned(),
                 at: p.get("at").and_then(Value::as_u64).unwrap_or(0),
+                who: p
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .zip(p.get("user").and_then(Value::as_str))
+                    .map(|(k, u)| (k.to_owned(), u.to_owned())),
             }),
             unsettled: v["unsettled"] == true,
             sha_here: v["sha_here"] == true,
@@ -690,8 +699,12 @@ impl Set {
 
 impl Root {
     pub(crate) fn to_json(&self) -> Value {
-        json!({"path": self.path.to_string_lossy(), "write": self.write,
-            "all_files": self.all_files, "shared_index": self.shared_index})
+        let mut v = json!({"path": self.path.to_string_lossy(), "write": self.write,
+            "all_files": self.all_files, "shared_index": self.shared_index});
+        if let Some(m) = &self.mount {
+            v["mount"] = json!(m.to_string_lossy());
+        }
+        v
     }
 
     /// As kept: an object, or (before the switches) the path alone.
@@ -707,6 +720,7 @@ impl Root {
             write: v["write"] == true,
             all_files: v["all_files"] == true,
             shared_index: v["shared_index"] == true,
+            mount: v["mount"].as_str().map(PathBuf::from),
         })
     }
 }

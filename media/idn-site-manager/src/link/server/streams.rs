@@ -14,11 +14,15 @@ use super::*;
 use idn_common::code::{Code, Refusal};
 use idn_link::stream::{self, Counter, LinkStream};
 use idn_link::transport::{Recv, Send};
+use std::collections::HashSet;
 
 /// How long a TCP target may take to accept.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// One audit record per machine, service and outcome in this long.
 const AUDIT_EVERY: Duration = Duration::from_secs(60);
+/// The service named in what is noted of a machine's streams to services there are none of:
+/// the name is the machine's own text.
+const NO_SERVICE: &str = "(unknown)";
 /// How long a relayed stream's target machine may take to answer: less than the opener
 /// waits ([`stream::OPEN_TIMEOUT`]), so the opener hears the reason rather than giving up.
 const RELAY_OPEN_TIMEOUT: Duration = stream::OPEN_TIMEOUT.saturating_sub(Duration::from_secs(10));
@@ -158,8 +162,35 @@ pub(crate) struct State {
     handlers: Mutex<HashMap<String, (stream::Class, Handler)>>,
     /// Services relayed to a machine by the hosting program ([`SiteManager::relay_streams`]).
     relays: Mutex<HashMap<String, Target>>,
+    /// Relays' target machines written by name: the fingerprint each name was first found to
+    /// be, when the relay was set where it can be, kept in the site's store ([`NAMES_ROW`])
+    /// until a relay by that name is set again. (Names are the machines' own: another one
+    /// taking the name stopped the relay, or got its streams.)
+    named: Mutex<HashMap<String, String>>,
+    /// Those of [`named`](Self::named) from an earlier run that no relay was set by since: a
+    /// hosting program sets its relays anew at each start, which doesn't move them.
+    from_before: Mutex<HashSet<String>>,
+    /// One save of [`named`](Self::named) at a time.
+    naming: Mutex<()>,
     open: Mutex<HashMap<String, Counter>>,
     audited: Mutex<HashMap<(String, String, &'static str), std::time::Instant>>,
+}
+
+/// The row of the site's store with the relays' machines by name ([`State::named`]).
+const NAMES_ROW: &str = "relay-machines.json";
+
+impl State {
+    /// Nothing served or open, and the relays' machines by name as `store` has them.
+    pub(super) fn load(store: &Store, cfg: &Config) -> io::Result<State> {
+        let named: HashMap<String, String> =
+            crate::site_state::load(store, &cfg.data_dir, NAMES_ROW, cfg.log_name.as_deref())?
+                .unwrap_or_default();
+        Ok(State {
+            from_before: Mutex::new(named.keys().cloned().collect()),
+            named: Mutex::new(named),
+            ..Default::default()
+        })
+    }
 }
 
 impl SiteManager {
@@ -192,28 +223,111 @@ impl SiteManager {
     /// while running; `None`: no longer. A service of that name in
     /// [`LinkLimits::services`] comes first; one served in-process ([`serve_streams`](Self::serve_streams))
     /// is used only while no relay is set.
+    ///
+    /// A machine given by name stays the one the name is now, whatever machine takes the
+    /// name later, also after a restart: the first relay set by that name since the start
+    /// keeps the machine it was. Set once more, it is the machine of that name then.
     pub fn relay_streams(&self, name: &str, to: Option<(&str, &str)>) -> io::Result<()> {
         if !wire::valid_kind(name) || name.starts_with("idn.") {
             return Err(idn_common::err::invalid_input(
                 "service: lower-case letters, digits, '.', '-', '_'; not idn.",
             ));
         }
-        let mut relays = self.0.streams.relays.lock_ok();
+        let streams = &self.0.streams;
         match to {
             Some((machine, service)) => {
-                relays.insert(
+                if !streams.from_before.lock_ok().remove(machine) {
+                    // (The machine its name is now.)
+                    self.name_let_go(machine);
+                }
+                streams.relays.lock_ok().insert(
                     name.to_owned(),
                     Target::Machine {
                         machine: machine.to_owned(),
                         service: service.to_owned(),
                     },
                 );
+                self.pin_name(machine);
             }
             None => {
-                relays.remove(name);
+                let was = streams.relays.lock_ok().remove(name);
+                if let Some(Target::Machine { machine, .. }) = was
+                    && !self.relayed_to(&machine)
+                {
+                    self.name_let_go(&machine);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether a relay goes to `machine`, as written.
+    fn relayed_to(&self, machine: &str) -> bool {
+        let to = |t: &Target| matches!(t, Target::Machine { machine: m, .. } if m == machine);
+        self.0.cfg.link.services.iter().any(|s| to(&s.target))
+            || self.0.streams.relays.lock_ok().values().any(to)
+    }
+
+    /// The machines of the relays in [`LinkLimits::services`] written by name, found at the
+    /// start.
+    pub(super) fn pin_services(&self) {
+        for s in &self.0.cfg.link.services {
+            if let Target::Machine { machine, .. } = &s.target {
+                self.pin_name(machine);
+            }
+        }
+    }
+
+    /// The machine a relay's `name` is now kept as the relay's, when it is one machine's.
+    /// (Found at the first stream only, another machine could take the name before it.)
+    fn pin_name(&self, name: &str) {
+        if self.0.streams.named.lock_ok().contains_key(name) {
+            return;
+        }
+        // (Not to be read now: found at the first stream.)
+        let Ok(all) = self.machines() else {
+            return;
+        };
+        if all.iter().any(|m| m.fingerprint == name) {
+            return;
+        }
+        let mut same = all.iter().filter(|m| !m.revoked && m.name == name);
+        if let (Some(m), None) = (same.next(), same.next()) {
+            self.keep_name(name, &m.fingerprint);
+            self.save_names();
+        }
+    }
+
+    /// `name` is machine `fp` for the relays from now on, unless it is one already; whether
+    /// that is new (to be saved, [`save_names`](Self::save_names)).
+    fn keep_name(&self, name: &str, fp: &str) -> bool {
+        let mut named = self.0.streams.named.lock_ok();
+        if named.contains_key(name) {
+            return false;
+        }
+        named.insert(name.to_owned(), fp.to_owned());
+        true
+    }
+
+    /// The relays' `name` is no machine's any more.
+    fn name_let_go(&self, name: &str) {
+        self.0.streams.from_before.lock_ok().remove(name);
+        if self.0.streams.named.lock_ok().remove(name).is_some() {
+            self.save_names();
+        }
+    }
+
+    /// The relays' machines by name written to the site's store (a commit).
+    fn save_names(&self) {
+        let _one = self.0.streams.naming.lock_ok();
+        // (By name: the row reads the same whatever the map's order.)
+        let named: BTreeMap<String, String> = {
+            let named = self.0.streams.named.lock_ok();
+            named.iter().map(|(n, f)| (n.clone(), f.clone())).collect()
+        };
+        if let Err(e) = crate::site_state::save(&self.0.store, NAMES_ROW, &named) {
+            self.log(&format!("site manager: the relays' machines: {e}"));
+        }
     }
 
     /// Opens a machine's service (its Node's `[[service]]` or its host's handler,
@@ -306,6 +420,20 @@ impl SiteManager {
             .map_or(0, Counter::now)
     }
 
+    /// The application's stream to machine `fp`'s `service` ended before its two ends did,
+    /// and why: logged, and audited as `user`'s.
+    pub(crate) fn stream_cut(&self, fp: &str, service: &str, user: &str, why: &str) {
+        self.log(&format!(
+            "site manager: stream {service} to {fp} ended: {why}"
+        ));
+        self.audit(
+            user,
+            fp,
+            "stream.ended",
+            serde_json::json!({"service": service, "reason": why}),
+        );
+    }
+
     /// Logs a stream opened (`why` `None`) or refused, and audits it at most once a minute
     /// per machine, service and outcome.
     fn stream_noted(&self, fp: &str, service: &str, user: &str, way: &str, why: Option<&str>) {
@@ -350,6 +478,11 @@ impl SiteManager {
     /// refused over the cap or for its tags, unknown otherwise.
     pub(super) async fn machine_stream(&self, fp: &str, it: Item, s: Send, r: Recv) {
         let service = it.kind.clone();
+        if !wire::valid_kind(&service) {
+            let why = Code::BadRequest.why("a service's name: letters, digits, '.', '-', '_'");
+            self.unknown_noted(fp, &why.text);
+            return stream::refuse(s, wire::ST_REFUSED, why).await;
+        }
         let payload: serde_json::Value =
             serde_json::from_slice(&it.payload).unwrap_or_else(|_| serde_json::json!({}));
         let Some(m) = self.machine(fp) else {
@@ -467,7 +600,9 @@ impl SiteManager {
                     let (st, why) = if svc_known(&self.0.cfg.link.services, &service) {
                         (wire::ST_ERROR, Code::NotRunning.why("not served now"))
                     } else {
-                        (wire::ST_UNKNOWN, Code::NotFound.why("no such service"))
+                        let why = Code::NotFound.why("no such service");
+                        self.unknown_noted(fp, &why.text);
+                        return stream::refuse(s, wire::ST_UNKNOWN, why).await;
                     };
                     return self.stream_refused(fp, &service, s, st, why).await;
                 };
@@ -487,6 +622,16 @@ impl SiteManager {
         }
     }
 
+    /// A machine's stream to a service there is none of, noted once a minute whatever names it
+    /// asks for. (Each new name was a line of the log and of the audit.)
+    fn unknown_noted(&self, fp: &str, why: &str) {
+        let key = (fp.to_owned(), NO_SERVICE.to_owned(), "stream.refused");
+        let noted = self.0.streams.audited.lock_ok().get(&key).copied();
+        if noted.is_none_or(|t| t.elapsed() >= AUDIT_EVERY) {
+            self.stream_noted(fp, NO_SERVICE, "link", "from the machine", Some(why));
+        }
+    }
+
     /// Refuses a machine's stream with `status` and why, noted.
     async fn stream_refused(&self, fp: &str, service: &str, s: Send, status: u8, why: Refusal) {
         self.stream_noted(fp, service, "link", "from the machine", Some(&why.text));
@@ -496,24 +641,38 @@ impl SiteManager {
     /// A relay's target machine, by fingerprint (exactly) or by name: its fingerprint while
     /// it is linked, else why not. A name resolves only when exactly one machine record that
     /// isn't revoked (online or not) has it: names are the machines' own, so two with the
-    /// same one are refused rather than guessed between.
+    /// same one are refused rather than guessed between. The machine a name was first found
+    /// to be stays the relay's ([`State::named`]), whatever other machine takes the name.
     fn machine_named(&self, name: &str) -> Result<String, Refusal> {
         if self.0.online.lock_ok().contains_key(name) {
             return Ok(name.to_owned());
         }
+        let named = self.0.streams.named.lock_ok().get(name).cloned();
         let all = self
             .machines()
             .map_err(|e| Refusal::from(e).said(|e| format!("{name}: {e}")))?;
         if all.iter().any(|m| m.fingerprint == name) {
             return Err(Code::MachineOffline.why(format_args!("{name}: not linked now")));
         }
-        let mut same = all.into_iter().filter(|m| !m.revoked && m.name == name);
+        let mut same = all.into_iter().filter(|m| match &named {
+            Some(fp) => !m.revoked && m.fingerprint == *fp,
+            None => !m.revoked && m.name == name,
+        });
         match (same.next(), same.next()) {
+            (None, _) if named.is_some() => Err(Code::NotFound.why(format_args!(
+                "{name}: the machine it was is gone from the site; set the relay again, by the \
+                 new machine's fingerprint"
+            ))),
             (None, _) => Err(Code::NotFound.why(format_args!("{name}: no such machine"))),
             (Some(_), Some(_)) => Err(Code::Conflict.why(format_args!(
                 "{name}: more than one machine has this name: use its fingerprint"
             ))),
             (Some(m), None) => {
+                if self.keep_name(name, &m.fingerprint) {
+                    // (Off the runtime's workers: a commit.)
+                    let me = self.clone();
+                    self.0.rt.spawn_blocking(move || me.save_names());
+                }
                 if self.0.online.lock_ok().contains_key(&m.fingerprint) {
                     Ok(m.fingerprint)
                 } else {
@@ -563,6 +722,120 @@ mod tests {
             assert!(parse_services(bad).is_err(), "{bad}");
         }
         assert!(parse_services("").unwrap().is_empty());
+    }
+
+    async fn site(d: &idn_common::testing::TempDir) -> SiteManager {
+        // (A Site Manager stopped just before lets its store go a moment after its stop.)
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let started = SiteManager::start(Config {
+                data_dir: d.path().to_owned(),
+                off_site: OffSite {
+                    stun: Vec::new(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await;
+            match started {
+                Err(e)
+                    if e.to_string().contains("already open")
+                        && std::time::Instant::now() < until =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => return other.unwrap(),
+            }
+        }
+    }
+
+    /// A relay by name goes on to the machine the name first was: another machine taking the
+    /// name neither stops it nor gets its streams, also once the first is revoked; set again,
+    /// it is the machine of that name now. The name taken is told, once, and its end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relays_name_stays_its_machines() {
+        let d = idn_common::testing::TempDir::new("idn-sm-relay-name");
+        let sm = site(&d).await;
+        let (one, two) = ("a1".repeat(32), "b2".repeat(32));
+        let known = |fp: &str, name: &str| {
+            sm.record_at_link(fp, &serde_json::json!({ "name": name }))
+                .unwrap();
+        };
+        known(&one, "STAGE");
+        known(&two, "BOOTH");
+        // (Neither is linked: found, and offline.)
+        let code = || sm.machine_named("STAGE").unwrap_err().code;
+        assert_eq!(code(), Code::MachineOffline);
+        sm.follow_name(&two, "STAGE");
+        sm.follow_name(&two, "stage 2");
+        let told: Vec<_> = sm
+            .journal_after(0, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e["event"] == "name_taken")
+            .collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0]["other"] == one.as_str() && told[1]["over"] == true);
+        sm.follow_name(&two, "STAGE");
+        assert_eq!(code(), Code::MachineOffline, "not two of one name");
+        sm.machine_revoked(&one);
+        assert_eq!(code(), Code::NotFound, "never the other machine");
+        sm.relay_streams("remote.preview", Some(("STAGE", "remote.preview")))
+            .unwrap();
+        assert_eq!(code(), Code::MachineOffline, "the one of that name now");
+        sm.shutdown().await;
+    }
+
+    /// The machine a relay's name is stays its after a restart too, found when the relay is
+    /// set, not at its first stream: another machine that took the name gets nothing, also
+    /// once the first is revoked, until the relay is set once more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relays_name_outlives_a_restart() {
+        let d = idn_common::testing::TempDir::new("idn-sm-relay-name-kept");
+        let (one, two) = ("a1".repeat(32), "b2".repeat(32));
+        let relay = |sm: &SiteManager| {
+            sm.relay_streams("remote.preview", Some(("STAGE", "remote.preview")))
+                .unwrap();
+        };
+        let sm = site(&d).await;
+        for (fp, name) in [(&one, "STAGE"), (&two, "BOOTH")] {
+            sm.record_at_link(fp, &serde_json::json!({ "name": name }))
+                .unwrap();
+        }
+        relay(&sm);
+        // No stream yet, and the name is taken.
+        sm.follow_name(&two, "STAGE");
+        sm.shutdown().await;
+        drop(sm);
+        let sm = site(&d).await;
+        relay(&sm);
+        let code = || sm.machine_named("STAGE").unwrap_err().code;
+        assert_eq!(
+            code(),
+            Code::MachineOffline,
+            "the first, not two of one name"
+        );
+        sm.machine_revoked(&one);
+        assert_eq!(code(), Code::NotFound, "never the other machine");
+        relay(&sm);
+        assert_eq!(code(), Code::MachineOffline, "the one of that name now");
+        sm.shutdown().await;
+    }
+
+    /// Streams to services there are none of are one line a minute, whatever their names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unknown_services_are_one_line() {
+        let d = idn_common::testing::TempDir::new("idn-sm-streams-unknown");
+        let sm = site(&d).await;
+        for _ in 0..100 {
+            sm.unknown_noted(&"ab".repeat(32), "no such service");
+        }
+        let me = sm.clone();
+        let log = tokio::task::spawn_blocking(move || me.audit_log(0, 500));
+        let log = log.await.unwrap().unwrap();
+        let refused = log.iter().filter(|(_, l)| l["action"] == "stream.refused");
+        assert_eq!(refused.count(), 1);
+        sm.shutdown().await;
     }
 
     #[test]

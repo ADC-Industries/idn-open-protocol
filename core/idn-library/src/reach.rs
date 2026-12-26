@@ -72,12 +72,63 @@ pub struct Library {
     /// The library machine's fingerprint and name.
     pub(super) host: String,
     pub(super) name: String,
-    /// The administrator's site token changes to the folders and settings carry
-    /// ([`set_admin_token`](Self::set_admin_token)).
+    /// The site token every request carries ([`set_admin_token`](Self::set_admin_token)).
     pub(super) admin_token: std::sync::Mutex<Option<String>>,
     /// How many times an upload cut part way is pushed again
     /// ([`set_upload_retries`](Self::set_upload_retries)).
     pub(super) upload_retries: AtomicU32,
+}
+
+/// How long an answer to request `kind` is waited for. Longer for what may copy whole files
+/// to another disk within the request, and for the whole catalog. (Given up on after 10 s, a
+/// big file's move was an error here and done all the same.)
+fn answer_wait(kind: &str) -> Duration {
+    match kind {
+        kinds::CATALOG
+        | kinds::MOVE
+        | kinds::DELETE
+        | kinds::RESTORE
+        | kinds::MERGE
+        | kinds::SET_ENTRY_DELETE => Duration::from_secs(300),
+        _ => Duration::from_secs(10),
+    }
+}
+
+/// The library's refusal `text` as an error with its code: a channel's answer carries the
+/// text alone, so the code is told by how that begins; `bad_request` when nothing does.
+pub(super) fn refusal(text: impl Into<String>) -> io::Error {
+    use idn_common::code::Code;
+    let text = text.into();
+    let begins = |with: &[&str]| with.iter().any(|w| text.starts_with(w));
+    let code = if begins(&[index::CHANGED_ELSEWHERE]) || text.contains(recording::CHANGED_SINCE) {
+        Code::Conflict
+    } else if begins(&[ARCHIVED]) {
+        Code::Archived
+    } else if begins(&[RESTORING, COMING, recording::GROWING, play::GROWING]) {
+        Code::Busy
+    } else if begins(&[BUCKET_UNREACHABLE]) {
+        Code::OutsideFailed
+    } else if begins(&[
+        index::PROTECTED,
+        "only the site's administrators",
+        "only an administrator",
+    ]) {
+        Code::NotAllowed
+    } else if begins(&["in use by ", "to delete an item in use"]) {
+        Code::InUse
+    } else if begins(&["no room"]) {
+        Code::NoRoom
+    } else if begins(&["too many"]) {
+        Code::TooMany
+    } else if begins(&["no such "]) {
+        Code::NotFound
+    } else if begins(&[server::NO_LINKS, server::NO_DOWNLOADS, server::NO_THUMBS]) {
+        Code::Unsupported
+    } else {
+        // (The texts that say their own code: the disk away, a viewer, FFmpeg missing.)
+        Code::of_answer(400, &text)
+    };
+    code.io_as(io::ErrorKind::Other, text)
 }
 
 impl Library {
@@ -151,7 +202,7 @@ impl Library {
                     upload_retries: AtomicU32::new(UPLOAD_RETRIES),
                 })
             }
-            Reply::Error(e) => Err(io::Error::other(e)),
+            Reply::Error(e) => Err(refusal(e)),
             _ => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no media library answers there",
@@ -296,17 +347,18 @@ impl Library {
         Self::answered(self.heard(kind, payload)?)
     }
 
-    /// A request's answer, whatever it says; an error only when none came.
+    /// A request's answer, whatever it says; an error only when none came in time
+    /// ([`answer_wait`]).
     pub(super) fn heard(&self, kind: &str, payload: &[u8]) -> io::Result<Reply> {
         self.way
-            .request(&self.host, kind, payload, Duration::from_secs(10))
+            .request(&self.host, kind, payload, answer_wait(kind))
     }
 
     /// What an answer gives, or why it says no.
     pub(super) fn answered(reply: Reply) -> io::Result<Vec<u8>> {
         match reply {
             Reply::Ok(b) => Ok(b),
-            Reply::Error(e) => Err(io::Error::other(e)),
+            Reply::Error(e) => Err(refusal(e)),
             Reply::Refused => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "the library refused",
@@ -320,6 +372,12 @@ impl Library {
 
     /// Any request of the library by its kind (`idn.library.…`), `ask` its JSON: the
     /// answer's JSON. For the requests with no call of their own here, and for tools.
+    ///
+    /// As every call here: a refusal is an error with its code
+    /// ([`code_of`](idn_common::code::code_of)) and the library's own text. One of the kind
+    /// `TimedOut` says no answer came in 10 s (5 minutes for what copies files or lists
+    /// everything): a change may have been made all the same, so read the item again before
+    /// asking anew.
     pub fn request(&self, kind: &str, ask: &Value) -> io::Result<Value> {
         self.ask_json(kind, ask.to_string().as_bytes())
     }
@@ -352,18 +410,8 @@ impl Library {
         payload: Value,
         timeout: Duration,
     ) -> io::Result<Value> {
-        match self.way.request(
-            &self.host,
-            kind,
-            &self.with_token(payload.to_string().as_bytes()),
-            timeout,
-        )? {
-            Reply::Ok(b) => serde_json::from_slice(&b).map_err(io::Error::other),
-            Reply::Error(e) => Err(io::Error::other(e)),
-            _ => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "that machine has no library now",
-            )),
-        }
+        let payload = self.with_token(payload.to_string().as_bytes()).into_owned();
+        let reply = self.way.request(&self.host, kind, &payload, timeout)?;
+        serde_json::from_slice(&Self::answered(reply)?).map_err(io::Error::other)
     }
 }

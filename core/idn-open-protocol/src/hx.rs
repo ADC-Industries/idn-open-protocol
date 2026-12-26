@@ -129,6 +129,34 @@ pub fn adts_header(asc: &[u8], frame_len: usize) -> Option<[u8; 7]> {
 mod tests {
     use super::*;
 
+    /// §7.1.1: the compressed packet's header, each field at its offset.
+    #[test]
+    fn a_packet_has_the_spec_s_bytes() {
+        #[rustfmt::skip]
+        let want = [
+            44, 0, 0, 0, // 0: version, the header's size
+            b'H', b'E', b'V', b'C', // 4
+            8, 7, 6, 5, 4, 3, 2, 1, // 8: pts
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // 16: dts
+            0x3e, 0x01, 0, 0, 0, 0, 0, 0, // 24: counter
+            1, 0, 0, 0, // 32: flags: a keyframe
+            3, 0, 0, 0, // 36: the data's size
+            2, 0, 0, 0, // 40: the extra data's
+            0xd1, 0xd2, 0xd3, 0xe1, 0xe2,
+        ];
+        let p = CompressedPacket {
+            fourcc: *b"HEVC",
+            pts: 0x0102_0304_0506_0708,
+            dts: 0x1112_1314_1516_1718,
+            counter: 318,
+            flags: 1,
+            data: &[0xd1, 0xd2, 0xd3],
+            extra: &[0xe1, 0xe2],
+        };
+        assert_eq!(p.encode(), want);
+        assert_eq!(CompressedPacket::parse(&want), Ok(p));
+    }
+
     #[test]
     fn packet_roundtrip_and_length_check() {
         let p = CompressedPacket {
@@ -285,19 +313,22 @@ fn nal_kind(n: &[u8], hevc: bool) -> Option<(bool, bool)> {
     })
 }
 
+/// Whether an access unit has parameter sets in-band, wherever in it they are.
+pub fn has_parameter_sets(data: &[u8], hevc: bool) -> bool {
+    nal_units(data)
+        .iter()
+        .any(|n| nal_kind(n, hevc).is_some_and(|(_, p)| p))
+}
+
 /// A keyframe's access unit with its parameter sets in-band: `data` unchanged if it has
 /// any, else `params` inserted after the access unit delimiter (or at the start). NDI
 /// Studio Monitor shows black video when keyframes carry them only as extra data
 /// (§7.1.1).
 pub fn with_parameter_sets(data: &[u8], params: &[u8], hevc: bool) -> Vec<u8> {
-    let nals = nal_units(data);
-    if params.is_empty()
-        || nals
-            .iter()
-            .any(|n| nal_kind(n, hevc).is_some_and(|(_, p)| p))
-    {
+    if params.is_empty() || has_parameter_sets(data, hevc) {
         return data.to_vec();
     }
+    let nals = nal_units(data);
     let mut out = Vec::with_capacity(data.len() + params.len());
     let mut rest = data;
     if let Some(first) = nals

@@ -36,8 +36,11 @@ With the YubiKey plugged in:
   PIN (factory 12345678, 8+). Three wrong PINs lock it (the admin PIN unlocks); three
   wrong admin PINs and the OpenPGP part must be reset (its key is then gone).
 - `idn-release card-keygen`: a new signing key on the YubiKey (one there is replaced). It
-  prints the public key for the carriers' registrations. Register the spare's too, and
-  keep it locked away.
+  names the YubiKey before it asks, and prints the public key for the carriers'
+  registrations. Register the spare's too, and keep it locked away.
+
+With more than one plugged in, say which: `--card IDENT`, as `card-status` names it. An
+option a command doesn't know is refused.
 
 ## Each release
 

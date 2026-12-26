@@ -53,10 +53,15 @@ fn dyndns2_query(
     q
 }
 
-/// A dyndns2 answer read: a line per name, the worst counts.
+/// A dyndns2 answer read: a line per name, the worst counts. Its words count only in an answer
+/// that says it worked (2xx): an error page is no answer to the update, and one whose line
+/// began with such a word stopped the updater for good.
 fn dyndns2_answer(status: u16, body: &[u8]) -> Outcome {
     if status == 401 || status == 403 {
         return Outcome::Stop("the provider refused the user or password (badauth)".into());
+    }
+    if !(200..300).contains(&status) {
+        return Outcome::Fail(format!("HTTP {status}"));
     }
     let text = String::from_utf8_lossy(body);
     let mut out: Option<Outcome> = None;
@@ -81,12 +86,7 @@ fn dyndns2_answer(status: u16, body: &[u8]) -> Outcome {
             None => o,
         });
     }
-    match out {
-        Some(o) if (200..300).contains(&status) || o.rank() >= 2 => o,
-        _ if !(200..300).contains(&status) => Outcome::Fail(format!("HTTP {status}")),
-        Some(o) => o,
-        None => Outcome::Fail("an empty answer".into()),
-    }
+    out.unwrap_or_else(|| Outcome::Fail("an empty answer".into()))
 }
 
 /// One dyndns2 update.
@@ -151,7 +151,9 @@ mod tests {
         assert!(matches!(dyndns2_answer(200, b"<html>"), Outcome::Fail(_)));
         assert!(matches!(dyndns2_answer(200, b""), Outcome::Fail(_)));
         assert!(matches!(dyndns2_answer(502, b"good"), Outcome::Fail(_)));
-        assert!(matches!(dyndns2_answer(500, b"abuse"), Outcome::Stop(_)));
+        for page in [&b"abuse"[..], b"911", b"badauth"] {
+            assert!(matches!(dyndns2_answer(500, page), Outcome::Fail(_)));
+        }
     }
 
     #[test]

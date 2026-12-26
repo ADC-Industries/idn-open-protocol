@@ -58,6 +58,9 @@ pub const ST_REFUSED: u8 = 3;
 pub const ST_DUPLICATE: u8 = 4;
 /// No answer in time (a request to an application that is away).
 pub const ST_TIMEOUT: u8 = 5;
+/// No room for it now (a large file offered, §L.9.2): the sender keeps it, and its copy of the
+/// file, and offers it again later.
+pub const ST_LATER: u8 = 6;
 
 /// The longest type, bytes.
 pub const MAX_TYPE: usize = 128;
@@ -240,6 +243,36 @@ mod tests {
         let (st, p) = read_answer(&mut b).await.unwrap();
         assert_eq!(st, ST_ERROR);
         assert_eq!(Refusal::read(&p, Code::Internal), why);
+    }
+
+    /// The numbers and layouts the specification gives (idn-link.md §L.6, §L.9 and
+    /// idn-extensions.md §E.12.4), byte for byte: both ends writing and reading another
+    /// number alike would still pass a round trip.
+    #[tokio::test]
+    async fn the_specified_bytes_are_the_ones_sent() {
+        let ops = [
+            OP_MESSAGE, OP_REQUEST, OP_JOIN, OP_LINK, OP_FETCH, OP_STREAM,
+        ];
+        assert_eq!(ops, [1, 2, 11, 14, 15, 16]);
+        assert_eq!([ST_OK, ST_ERROR, ST_UNKNOWN, ST_REFUSED], [0, 1, 2, 3]);
+        // An answer: status, length (4, LE), payload.
+        let (mut a, mut b) = tokio::io::duplex(1 << 10);
+        write_answer(&mut a, ST_REFUSED, b"no").await.unwrap();
+        let mut sent = Vec::new();
+        b.read_to_end(&mut sent).await.unwrap();
+        assert_eq!(sent, [3, 2, 0, 0, 0, b'n', b'o']);
+        // An item: the op first; after the id and the time (24 bytes) the type's length (2,
+        // LE), the type, the payload's length (4, LE), the payload.
+        let (mut a, mut b) = tokio::io::duplex(1 << 10);
+        let it = Item::new(OP_REQUEST, "a.b", vec![0xAB; 0x0102]);
+        write_item(&mut a, &it).await.unwrap();
+        drop(a);
+        let mut sent = Vec::new();
+        b.read_to_end(&mut sent).await.unwrap();
+        assert_eq!(sent[0], 2);
+        let tail = &sent[1 + 24..];
+        assert_eq!(tail[..9], [3, 0, b'a', b'.', b'b', 0x02, 0x01, 0, 0]);
+        assert_eq!(tail[9..], [0xAB; 0x0102]);
     }
 
     #[tokio::test]

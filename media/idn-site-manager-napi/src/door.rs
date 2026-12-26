@@ -38,6 +38,11 @@ struct Open {
 /// The process's door, while open.
 static DOOR: Mutex<Option<Open>> = Mutex::new(None);
 
+/// Held by `openDoor()` and `closeDoor()` for as long as they run: a door opened while the
+/// one before still closes waits for it. (The port was still bound, and the open refused
+/// `in_use`, though no door was open.)
+static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The door's runtime, made the first time one is opened and kept for the process.
 fn runtime() -> napi::Result<&'static tokio::runtime::Runtime> {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -122,6 +127,7 @@ pub async fn open_door(
         opts.handshakes_per_site = n as usize;
     }
     let rt = runtime()?;
+    let _one = CHANGING.lock().await;
     // Under the slot's lock from the check to the door kept: two calls at once open one.
     // (Opening is quick: the socket bound, its tasks started.)
     let mut slot = DOOR.lock_ok();
@@ -145,6 +151,7 @@ pub async fn open_door(
 /// while an endpoint uses it (close them first); resolves at once when none is open.
 #[napi]
 pub async fn close_door() -> napi::Result<()> {
+    let _one = CHANGING.lock().await;
     let door = {
         let mut slot = DOOR.lock_ok();
         match slot.as_ref() {

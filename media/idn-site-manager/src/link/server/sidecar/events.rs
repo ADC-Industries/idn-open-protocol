@@ -53,6 +53,18 @@ impl SiteManager {
         Some(rx)
     }
 
+    /// The last message of a stream that is told to end: `closing`, its `cause` for a program
+    /// (`taken_over`: another stream began, so opening one again would end that one;
+    /// `stopping`: the Site Manager stops) and the same in words.
+    pub fn stream_closing(&self) -> serde_json::Value {
+        let (cause, reason) = if self.stopping() {
+            ("stopping", "the Site Manager is stopping")
+        } else {
+            ("taken_over", "another stream took over")
+        };
+        serde_json::json!({ "msg": "closing", "cause": cause, "reason": reason })
+    }
+
     /// A stream ended (its slot freed, unless another took it already).
     pub fn stream_ended(&self) {
         let mut s = self.0.sidecar.stream.lock_ok();
@@ -64,7 +76,7 @@ impl SiteManager {
     /// An inbox item as the stream sends it: its sequence (to acknowledge it by) and id
     /// (to tell repeats), the machine, its tags when the item arrived, the item's type,
     /// its format version (an SQL module envelope's `version`), the machine's and the
-    /// arrival times, the retry's number for a dead letter sent again, and the payload:
+    /// arrival times, how many times a dead letter was sent again (`retry`), and the payload:
     /// JSON as it is, anything else (a file) in base64.
     pub fn stream_item(&self, seq: u64, fp: &str, at: i64, it: &Item) -> serde_json::Value {
         let m = self.machine(fp);

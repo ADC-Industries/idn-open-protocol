@@ -10,7 +10,7 @@
 use crate::refused::{Code, Refusal};
 use idn_common::err::{invalid_input, other};
 use idn_common::sync::LockOk as _;
-use idn_storage::{LiveRule, Location, Order, State, Storage, THIS_MACHINE};
+use idn_storage::{Allowed, LiveRule, Location, Order, State, Storage, THIS_MACHINE};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io;
@@ -195,29 +195,23 @@ impl NodeStorage {
         Ok(answer)
     }
 
-    /// One of this machine's own changed ([`Location::changed`]): `{"location"}`.
+    /// One of this machine's own changed ([`Location::changed`]): `{"location"}`. To another
+    /// place while a feature uses it: refused unless `moved` is true (its files were moved
+    /// there, or may be left behind). (What is in the old place was not found any more.)
     pub fn change(&self, id: &str, v: &Value, in_site: bool) -> io::Result<Value> {
         if in_site {
             return Err(the_sites());
         }
-        let l = self.here.locations().change(id, v)?;
+        let l = self.here.change(id, v, &Allowed::ANY, &[])?;
         Ok(json!({"location": l.public_json()}))
     }
 
     /// One of this machine's own removed, in a site too; refused while a feature uses it.
     pub fn remove(&self, id: &str) -> io::Result<Value> {
-        let listed = self.here.locations().listed(id);
-        if listed.is_some_and(|l| l.site.is_some()) {
+        if self.here.locations().known(id)?.site.is_some() {
             return Err(the_sites());
         }
-        self.here.remove(id, &[]).map_err(|e| {
-            // (Known by its id: what is left to refuse is a feature that uses it.)
-            if e.kind() == io::ErrorKind::InvalidInput {
-                Code::InUse.io(e.to_string())
-            } else {
-                e
-            }
-        })?;
+        self.here.remove(id, &[])?;
         Ok(json!({"ok": true}))
     }
 
@@ -431,6 +425,18 @@ mod tests {
         n.forget_site();
         assert_eq!(n.locations().locations().list()[0].name, "Disk 2");
         n.locations().set_use("media library", Some(id));
+        // In use: to another place only when that is said to be meant; a name is no place.
+        let other = d.join("other disk");
+        std::fs::create_dir(&other).unwrap();
+        let to = |moved: Value| json!({"remote": {"path": other}, "moved": moved});
+        for no in [Value::Null, json!(false)] {
+            let e = n.change(id, &to(no), false).unwrap_err();
+            assert_eq!(idn_common::code::code_of(&e), Code::InUse, "{e}");
+        }
+        assert!(n.change(id, &to(json!("yes")), false).is_err());
+        assert!(n.test(id).unwrap()["ok"] == true);
+        n.change(id, &json!({"name": "Disk 3"}), false).unwrap();
+        n.change(id, &to(json!(true)), false).unwrap();
         assert!(n.remove(id).is_err());
         n.locations().set_use("media library", None);
         n.remove(id).unwrap();

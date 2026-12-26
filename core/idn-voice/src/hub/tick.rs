@@ -10,7 +10,7 @@ impl Hub {
     /// Every quarter second: half-duplex limits, the longest talk, unanswered calls. (What is
     /// past its expiry or its retention is the clean-up's, on a thread of its own.)
     pub fn tick(&self) {
-        self.follow_users();
+        self.guarded("the host's users", || self.follow_users());
         let mut st = self.st.lock_ok();
         let now = Instant::now();
         let silence = Duration::from_secs(st.settings.talk_silence_s as u64);
@@ -100,16 +100,19 @@ impl Hub {
         for &id in &gone {
             self.drop_session_locked(&mut st, id);
         }
+        self.sos_follow_locked(&mut st);
         self.sos_realert_locked(&mut st);
         self.enrols.lock_ok().prune();
         Self::send_members(&mut st);
         if std::mem::take(&mut st.presence_dirty) {
             self.send_presence(&st);
         }
-        drop(st);
+        // (Under the same lock as their end: a packet that came in between found no talk,
+        // and was lost.)
         for (id, target, n) in roll {
-            let _ = self.talk_start(id, target, n);
+            let _ = self.talk_start_locked(&mut st, id, target, n, None);
         }
+        drop(st);
         self.tell_data_host();
     }
 }

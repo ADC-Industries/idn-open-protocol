@@ -286,9 +286,24 @@ pub fn main() {
         eprintln!("idn-captions: stopped");
         return;
     }
+    // (What is said goes out as text: only with the Node's encryption.)
     let node = use_node
-        .then(|| idn_open_protocol::node::Node::connect("idn-captions").ok())
+        .then(|| {
+            let said = |why: &str| {
+                eprintln!(
+                    "{}",
+                    idn_open_protocol::cli::waiting_for_node("idn-captions", why)
+                )
+            };
+            let stopped = || stop.load(Ordering::SeqCst);
+            idn_open_protocol::cli::node_to_send_with("idn-captions", said, stopped)
+        })
         .flatten();
+    if stop.load(Ordering::SeqCst) {
+        drop(engine);
+        eprintln!("idn-captions: stopped");
+        return;
+    }
     let publisher = Publisher::new(PublisherConfig {
         secure: node.as_ref().map(|n| n.secure_config()),
         ..Default::default()

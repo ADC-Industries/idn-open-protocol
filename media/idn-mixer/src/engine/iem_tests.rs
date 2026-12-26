@@ -66,26 +66,73 @@ fn feed(c: &Arc<Console>, first: usize, chans: usize, amp: f32) -> Feeder {
 
 /// A phone on this machine.
 struct Phone {
+    c: Arc<Console>,
     sock: UdpSocket,
     desk: SocketAddr,
     client: u64,
+    /// Its session's key, once it asked the desk's API ([`Phone::join`]), and its packets'
+    /// count: one with the phone it moves to ([`Phone::moved`]).
+    key: std::cell::RefCell<Option<wire::Key>>,
+    count: std::rc::Rc<std::cell::Cell<u64>>,
 }
 
 impl Phone {
-    fn new(c: &Console, client: u64) -> Phone {
+    fn new(c: &Arc<Console>, client: u64) -> Phone {
         let port = c.iem_description()["unicast"]["port"].as_u64().unwrap() as u16;
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         Phone {
+            c: c.clone(),
             sock,
             desk: ([127, 0, 0, 1], port).into(),
             client,
+            key: Default::default(),
+            count: Default::default(),
         }
     }
 
-    fn send(&self, p: &Packet) {
-        self.sock.send_to(&p.to_bytes(), self.desk).unwrap();
+    /// The same phone at another address.
+    fn moved(&self) -> Phone {
+        Phone {
+            key: self.key.clone(),
+            count: self.count.clone(),
+            ..Phone::new(&self.c, self.client)
+        }
+    }
+
+    /// The desk's API asked for the session's key, as the holder of `token` (none: this
+    /// machine).
+    fn join(&self, token: &str) -> Result<(), String> {
+        let mut who = idn_web::Who::host("local");
+        if !token.is_empty() {
+            let check = self.c.shared.iem.tokens.as_ref().ok_or("no site")?;
+            let claims = check.check(token).map_err(|e| e.to_string())?;
+            who = idn_web::Who::host(&claims.sub);
+            who.name.clone_from(&claims.name);
+            who.scope = claims.scope.clone();
+            who.token = Some(claims);
+        }
+        let d = self.c.iem_join(&who, &format!("{:016x}", self.client))?;
+        let key = d["session"]["key"].as_str().unwrap();
+        *self.key.borrow_mut() = Some(wire::Key::from_hex(key).unwrap());
+        Ok(())
+    }
+
+    fn key(&self) -> wire::Key {
+        self.key.borrow().clone().expect("joined")
+    }
+
+    fn next_count(&self) -> u64 {
+        self.count.set(self.count.get() + 1);
+        self.count.get()
+    }
+
+    /// Sends `p`; its bytes.
+    fn send(&self, p: &Packet) -> Vec<u8> {
+        let b = p.sealed(&self.key());
+        self.sock.send_to(&b, self.desk).unwrap();
+        b
     }
 
     /// The next REPLY within 2 s (audio skipped).
@@ -102,21 +149,29 @@ impl Phone {
                 && let Some(Packet::Reply(r)) = wire::parse(&buf[..n])
             {
                 assert_eq!(r.client, self.client);
+                assert!(self.key().holds(&buf[..n]), "{r:?}");
                 return Some(r);
             }
         }
         None
     }
 
-    fn subscribe(&self, flags: u8, token: &str) -> wire::Reply {
-        // (Paced: the desk takes five requests a second from one address.)
-        std::thread::sleep(Duration::from_millis(220));
+    /// A SUBSCRIBE under the key it has; its bytes.
+    fn ask(&self, flags: u8) -> Vec<u8> {
         self.send(&Packet::Subscribe(wire::Subscribe {
             flow: 0,
             client: self.client,
             flags,
-            token: token.into(),
-        }));
+            count: self.next_count(),
+        }))
+    }
+
+    /// Joined with `token`, and subscribed.
+    fn subscribe(&self, flags: u8, token: &str) -> wire::Reply {
+        self.join(token).unwrap();
+        // (Paced: the desk takes five requests a second from one phone.)
+        std::thread::sleep(Duration::from_millis(220));
+        self.ask(flags);
         self.reply()
     }
 
@@ -124,6 +179,7 @@ impl Phone {
         self.send(&Packet::Keepalive {
             flow: 0,
             client: self.client,
+            count: self.next_count(),
         });
         self.reply()
     }
@@ -137,6 +193,7 @@ impl Phone {
             if let Ok((n, _)) = self.sock.recv_from(&mut buf)
                 && let Some(Packet::Audio(a)) = wire::parse(&buf[..n])
             {
+                assert!(self.key().holds(&buf[..n]), "the session's own tag");
                 out.push(a);
             }
         }
@@ -337,15 +394,15 @@ fn phones_need_a_token_and_a_place() {
     });
     let (a, b, x) = (Phone::new(&c, 1), Phone::new(&c, 2), Phone::new(&c, 3));
     let uni = wire::WANT_UNICAST;
-    assert_eq!(a.subscribe(uni, "").status, Status::TokenNeeded);
     assert_eq!(
-        a.subscribe(uni, "idn1.no.good").status,
-        Status::TokenRefused
+        Phone::new(&c, 9).subscribe(uni, "").status,
+        Status::TokenNeeded
     );
+    assert!(a.join("idn1.no.good").is_err());
     let other_engine = tok("alice", "switcher", "iem:drums");
-    assert_eq!(a.subscribe(uni, &other_engine).status, Status::TokenRefused);
+    assert!(a.join(&other_engine).is_err());
     let bus = tok("streamer", "desk", "bus:aux:1");
-    assert_eq!(a.subscribe(uni, &bus).status, Status::NotAllowed);
+    assert!(a.join(&bus).is_err());
     let alice = tok("alice", "desk", "iem:drums");
     assert_eq!(a.subscribe(uni, &alice).status, Status::Ok);
     assert_eq!(
@@ -385,16 +442,11 @@ fn phones_need_a_token_and_a_place() {
     assert_eq!(b.keepalive().status, Status::Unknown);
     assert_eq!(a.keepalive().status, Status::Ok);
     assert_eq!(c.state()["iem"]["phones"].as_array().unwrap().len(), 1);
-    // Bounded: a sixth request within a second from one address waits.
+    // Bounded: a sixth request within a second from one phone waits.
     std::thread::sleep(Duration::from_millis(1100));
     let mut last = Status::Ok;
     for _ in 0..6 {
-        x.send(&Packet::Subscribe(wire::Subscribe {
-            flow: 0,
-            client: 3,
-            flags: wire::WANT_MULTICAST,
-            token: control.clone(),
-        }));
+        x.ask(wire::WANT_MULTICAST);
         last = x.reply().status;
     }
     assert_eq!(last, Status::Busy);
@@ -413,17 +465,13 @@ fn phones_need_a_token_and_a_place() {
         log.iter()
             .any(|l| l["user"] == "bob" && l["action"] == "iem_session_end")
     );
-    // A session moves to another address only for its own user: another token knowing
-    // the client id is refused, and the same user (a phone that roamed) moves it.
+    // A session moves to another address only with its key: another user knowing the
+    // client id is given none, and the same phone (it roamed) moves it.
     assert_eq!(a.keepalive().status, Status::Ok);
-    std::thread::sleep(Duration::from_millis(1100));
     let thief = Phone::new(&c, 1);
-    assert_eq!(
-        thief.subscribe(uni, &tok("bob", "desk", "read")).status,
-        Status::NotAllowed
-    );
+    assert!(thief.join(&tok("bob", "desk", "read")).is_err());
     assert_eq!(a.keepalive().status, Status::Ok, "still alice's");
-    let roamed = Phone::new(&c, 1);
+    let roamed = a.moved();
     assert_eq!(roamed.subscribe(uni, &alice).status, Status::Ok);
     assert_eq!(a.keepalive().status, Status::Unknown, "moved");
     assert_eq!(roamed.keepalive().status, Status::Ok);
@@ -440,8 +488,7 @@ fn phones_need_a_token_and_a_place() {
 }
 
 /// Every refusal of a subscribe is in the audit (idn-iem.md §I.5), those before the caller
-/// is known too: a bad request, no token, a token on a desk in no site (
-/// none of these was).
+/// is known too: a bad request, no token, no key (none of these was).
 #[test]
 fn refusals_before_the_caller_is_known_are_audited() {
     let c = console("IEM refusals test", |cfg| {
@@ -454,12 +501,17 @@ fn refusals_before_the_caller_is_known_are_audited() {
         a.subscribe(wire::WANT_UNICAST, "").status,
         Status::TokenNeeded
     );
-    assert_eq!(
-        a.subscribe(wire::WANT_UNICAST, "idn1.no.good").status,
-        Status::TokenRefused
-    );
+    let b = Phone::new(&c, 2);
+    *b.key.borrow_mut() = Some(wire::Key::new([1; 32]));
+    b.ask(wire::WANT_UNICAST);
+    wait_for("the refusals in the audit", || {
+        c.audit()
+            .newest(100)
+            .iter()
+            .any(|l| l["error"].as_str().is_some_and(|e| e.contains("no key")))
+    });
     let log = c.audit().newest(100);
-    for why in ["what it wants", "a site token", "no site tokens"] {
+    for why in ["what it wants", "a site token", "no key"] {
         assert!(
             log.iter().any(|l| l["action"] == "iem_subscribe"
                 && l["ok"] == false
@@ -467,6 +519,93 @@ fn refusals_before_the_caller_is_known_are_audited() {
             "{why}: {log:?}"
         );
     }
+}
+
+/// What others on the network can send does nothing to a phone's session: a packet without
+/// its key (no tag, another phone's key) and one of its own sent again, from its address or
+/// another. (A SUBSCRIBE caught on the way moved the session to who sent it again, and any
+/// BYE from its address ended it.)
+#[test]
+fn others_packets_do_nothing_to_a_session() {
+    let c = console("IEM forged packets test", |_| {});
+    let (a, b) = (Phone::new(&c, 21), Phone::new(&c, 22));
+    let uni = wire::WANT_UNICAST;
+    a.join("").unwrap();
+    let caught = a.ask(uni);
+    assert_eq!(a.reply().status, Status::Ok);
+    assert_eq!(b.subscribe(uni, "").status, Status::Ok);
+    let phones = || c.state()["iem"]["phones"].clone();
+    let before = phones();
+    assert_eq!(before.as_array().unwrap().len(), 2);
+    let bye = Packet::Bye {
+        flow: 0,
+        client: 21,
+        count: 1000,
+    };
+    a.sock.send_to(&bye.to_bytes(), a.desk).unwrap();
+    a.sock.send_to(&bye.sealed(&b.key()), a.desk).unwrap();
+    let elsewhere = UdpSocket::bind("127.0.0.1:0").unwrap();
+    elsewhere.send_to(&caught, a.desk).unwrap();
+    // (Its own keepalive after them: the desk has read them all.)
+    let end = Instant::now() + Duration::from_secs(2);
+    let mut buf = [0u8; 2048];
+    a.send(&Packet::Keepalive {
+        flow: 0,
+        client: 21,
+        count: a.next_count(),
+    });
+    let ok = loop {
+        assert!(Instant::now() < end, "no answer to its own");
+        if let Ok((n, _)) = a.sock.recv_from(&mut buf)
+            && a.key().holds(&buf[..n])
+            && let Some(Packet::Reply(r)) = wire::parse(&buf[..n])
+        {
+            break r;
+        }
+        // (The forged ones are answered without a tag, the flow's number not said.)
+    };
+    assert_eq!(ok.status, Status::Ok);
+    let mut now = phones();
+    for list in [&before, &now] {
+        assert!(
+            list.as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["address"] == a.sock.local_addr().unwrap().to_string()),
+            "{list}"
+        );
+    }
+    assert_eq!(now.as_array().unwrap().len(), 2);
+    // Its own BYE ends it.
+    a.send(&Packet::Bye {
+        flow: 0,
+        client: 21,
+        count: a.next_count(),
+    });
+    wait_for("the session's end", || {
+        now = phones();
+        now.as_array().unwrap().len() == 1
+    });
+}
+
+/// The session's keys are in the answer to the phone that asks for them alone: not in the
+/// flow's description as anyone may read it, nor in the state.
+#[test]
+fn the_keys_are_told_to_their_phone_alone() {
+    let c = console("IEM keys test", |_| {});
+    let who = idn_web::Who::host("local");
+    let d = c.iem_join(&who, "2a").unwrap();
+    let key = d["session"]["key"].as_str().unwrap().to_owned();
+    let flow_key = d["session"]["flow_key"].as_str().unwrap().to_owned();
+    assert_eq!((key.len(), flow_key.len()), (64, 64));
+    assert_ne!(key, flow_key);
+    assert_eq!(d["session"]["client"], format!("{:016x}", 42));
+    assert_eq!(d["wire_version"], 3);
+    for text in [c.iem_description().to_string(), c.state().to_string()] {
+        assert!(!text.contains(&key) && !text.contains(&flow_key));
+    }
+    assert!(c.iem_join(&who, "0").is_err());
+    assert!(c.iem_join(&who, "phone").is_err());
 }
 
 /// A snapshot holds the IEM mixes and marks only when saved with `include_iem`; its
@@ -767,12 +906,11 @@ fn a_phone_whose_token_is_withdrawn_is_dropped() {
     phone.audio(Duration::from_millis(200));
     assert!(phone.audio(Duration::from_millis(800)).is_empty());
     // Its next keepalive is refused the same way (not "subscribe again"), and a subscribe
-    // with its old token too.
+    // with the key it has too; the API takes its old token no more.
     assert_eq!(phone.keepalive().status, Status::TokenRefused);
-    assert_eq!(
-        phone.subscribe(wire::WANT_UNICAST, &old).status,
-        Status::TokenRefused
-    );
+    phone.ask(wire::WANT_UNICAST);
+    assert_eq!(phone.reply().status, Status::TokenRefused);
+    assert!(phone.join(&old).is_err());
     assert!(!phone_listed(&c, user));
     // A fresh token, issued since: the phone listens again.
     let fresh = tok(user, "iem:drums", now, 600);
@@ -1038,6 +1176,71 @@ fn next_of_type(ws: &mut TestWs, kind: &str) -> Value {
         }
     }
     panic!("no {kind} message");
+}
+
+/// Every client that sees the whole desk is given the same state, made once while nothing
+/// changes, with the clock of now in it; after a change it is made again, with the change.
+#[test]
+fn clients_share_one_made_state() {
+    use idn_web::Who;
+    use idn_web::engine::Engine as _;
+    let c = console("Shared state test", |_| {});
+    let made = || c.shared.state_text.lock_ok().as_ref().map(|(_, at, _)| *at);
+    // (Tried again where this machine took longer than a tick between two looks.)
+    let shared = (0..50).any(|_| {
+        c.state_text(&Who::host("a"));
+        let first = made();
+        c.state_text(&Who::host("b"));
+        made() == first
+    });
+    assert!(shared, "made for each client");
+    let seen = || format!("{:?}", c.state_text(&Who::host("a"))).contains("Renamed");
+    assert!(!seen());
+    c.channel(1, &json!({"name": "Renamed"})).unwrap();
+    assert!(seen(), "the change at once");
+}
+
+/// A client that asks for `state_patch` gets the whole state once, then what changed: a
+/// fader's move, and the figures that run on while nothing else changes. Asking again gives
+/// the whole again; a client that doesn't ask gets it whole each time.
+#[test]
+fn a_client_may_have_only_what_changes_of_the_state() {
+    let c = console("State patch test", |_| {});
+    let (port, stop) = events_server(&c, |_| idn_web::Who::host(""));
+    let send =
+        |ws: &mut TestWs, v: Value| ws.send(tungstenite::Message::text(v.to_string())).unwrap();
+    let mut whole = events_client(port, Duration::from_millis(20));
+    let mut ws = events_client(port, Duration::from_millis(20));
+    let _ = next_of_type(&mut whole, "state");
+    let _ = next_of_type(&mut ws, "state");
+    let ask = json!({"subscribe": ["state_patch"]});
+    send(&mut ws, ask.clone());
+    assert_eq!(next_of_type(&mut ws, "subscribe")["ok"], true);
+    let first = next_of_type(&mut ws, "state");
+    let mut has = first["version"].clone();
+    c.channel(1, &json!({"fader": -7.0})).unwrap();
+    let (mut moved, mut ran) = (false, false);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !(moved && ran) && Instant::now() < end {
+        let m = next_of_type(&mut ws, "state_patch");
+        assert_eq!(m["from"], has, "each from the one before");
+        has = m["version"].clone();
+        for op in m["patch"].as_array().unwrap() {
+            moved |= op["path"] == "/settings/channels/0/fader" && op["value"] == -7.0;
+            ran |= op["path"] == "/samples_run";
+        }
+        assert!(m.to_string().len() < first.to_string().len() / 2);
+    }
+    assert!(moved && ran, "fader {moved}, clock {ran}");
+    send(&mut ws, ask);
+    let again = next_of_type(&mut ws, "state");
+    assert_eq!(again["state"]["settings"]["channels"][0]["fader"], -7.0);
+    // The other client: whole states only.
+    let end = Instant::now() + Duration::from_secs(5);
+    while next_of_type(&mut whole, "state")["state"]["settings"]["channels"][0]["fader"] != -7.0 {
+        assert!(Instant::now() < end);
+    }
+    stop.store(true, Ordering::Relaxed);
 }
 
 /// A phone sending a message every 15 ms (each makes its channel look between ticks)

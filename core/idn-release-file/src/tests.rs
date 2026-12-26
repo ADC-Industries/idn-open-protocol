@@ -547,3 +547,96 @@ fn uploads_a_crash_left_are_swept() {
     assert!(stays.iter().all(|n| store.dir().join(n).exists()));
     assert_eq!(std::fs::read_dir(store.dir()).unwrap().count(), 3);
 }
+
+/// A release and a key file put together here byte by byte, as the format says, are read;
+/// and one made is these bytes too. (Made and read by one build only, a changed format
+/// would go unseen, and the machines and keys out there refuse it.)
+#[test]
+fn a_release_from_before_still_opens() {
+    use idn_common::hex::{hex, unhex};
+    let dir = TempDir::new("release-fixed");
+    // RFC 8032's first test key, and SHA-256's "abc".
+    let seed = unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap();
+    const PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let public: [u8; 32] = unhex(PUBLIC).unwrap().try_into().unwrap();
+    let key = Ed25519KeyPair::from_seed_and_public_key(&seed, &public).unwrap();
+    let sign = |manifest: &[u8]| {
+        let signed = [&b"IDNRELEASE/1\n"[..], manifest].concat();
+        let digest = ring::digest::digest(&ring::digest::SHA256, &signed);
+        key.sign(digest.as_ref()).as_ref().to_vec()
+    };
+    let whole = |manifest: &[u8]| {
+        let len = (manifest.len() as u32).to_be_bytes();
+        [
+            &b"IDNRELEASE/1\n"[..],
+            &len,
+            manifest,
+            &sign(manifest),
+            b"abc",
+        ]
+        .concat()
+    };
+    let manifest = format!(
+        r#"{{"version":"0.3.0","notes":"What is new","created":1700000000,"key":"{PUBLIC}","product":"example-player","track":"beta","packages":[{{"platform":"linux-x86_64","name":"idn.tar.gz","size":3,"sha256":"{ABC}"}}]}}"#
+    );
+    let file = dir.join("before.idnrelease");
+    std::fs::write(&file, whole(manifest.as_bytes())).unwrap();
+    let r = Release::open(&file, &[public]).unwrap();
+    let want = Manifest {
+        version: "0.3.0".into(),
+        notes: "What is new".into(),
+        created: 1_700_000_000,
+        key: PUBLIC.into(),
+        product: P.into(),
+        packages: vec![Package {
+            platform: "linux-x86_64".into(),
+            name: "idn.tar.gz".into(),
+            size: 3,
+            sha256: ABC.into(),
+        }],
+        track: "beta".into(),
+    };
+    assert_eq!(r.manifest, want);
+    r.check_packages().unwrap();
+    assert_eq!(r.read_package("linux-x86_64", 0, 100).unwrap(), b"abc");
+    // The key in a file with no passphrase (PKCS#8, version 2), and the head of one with
+    // (its public key is read without the passphrase).
+    let plain = [
+        &unhex("3051020101300506032b657004220420").unwrap()[..],
+        &seed,
+        &unhex("812100").unwrap(),
+        &public,
+    ]
+    .concat();
+    let (key_file, sealed) = (dir.join("plain.key"), dir.join("sealed.key"));
+    std::fs::write(&key_file, plain).unwrap();
+    assert_eq!(key_file_info(&key_file).unwrap(), (false, public));
+    let head = [&b"IDNRELEASEKEY/1\n"[..], &public, &[0u8; 76]].concat();
+    std::fs::write(&sealed, head).unwrap();
+    assert_eq!(key_file_info(&sealed).unwrap(), (true, public));
+    // One made with that key: the same layout, names and signature.
+    let package = dir.join("idn.tar.gz");
+    std::fs::write(&package, b"abc").unwrap();
+    let out = dir.join("now.idnrelease");
+    let packages = [("linux-x86_64".to_owned(), package)];
+    let m = make(
+        &key_file,
+        None,
+        "example-player@beta",
+        "0.3.0",
+        "What is new",
+        &packages,
+        &out,
+    )
+    .unwrap();
+    assert_eq!(m.key, hex(&public));
+    let made = std::fs::read(&out).unwrap();
+    let len = u32::from_be_bytes(made[13..17].try_into().unwrap()) as usize;
+    let manifest_made = &made[17..17 + len];
+    assert_eq!(made, whole(manifest_made));
+    let mut v: Value = serde_json::from_slice(manifest_made).unwrap();
+    v["created"] = 1_700_000_000.into();
+    let before: Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(v, before);
+}

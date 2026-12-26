@@ -34,12 +34,24 @@ pub struct NetAudioSetting {
     /// IDN's routes to the device play on the others (R.33). `None`: all of them.
     pub desk_outputs: Option<u16>,
     /// The Site Manager may only read the network's devices, not change them
-    /// (idn-aoip-controller.md K.5; changes are on unless this is set).
+    /// (idn-aoip-controller.md K.5; changes are on unless this is set). It doesn't lock
+    /// this device: `locked` and `controllers` do.
     pub read_only: bool,
+    /// No controller may change this device: it is read, and sends its sound, as before.
+    pub locked: bool,
+    /// `locked` as the settings file has it, where that can't be read: `locked` is on until it
+    /// is set again ([`Self::read_kept`]).
+    pub locked_unread: Option<String>,
+    /// The controllers that may, by address, when it isn't locked; empty: any. This
+    /// machine's own programs always may then.
+    pub controllers: Vec<Ipv4Addr>,
+    /// `controllers` as the settings file has it, where that can't be read: no controller may
+    /// change the device until it is set again ([`Self::read_kept`]).
+    pub controllers_unread: Option<String>,
 }
 
 /// The setting names (`netaudio.KEY`).
-pub const NETAUDIO_KEYS: [&str; 11] = [
+pub const NETAUDIO_KEYS: [&str; 13] = [
     "on",
     "device",
     "channels",
@@ -51,6 +63,8 @@ pub const NETAUDIO_KEYS: [&str; 11] = [
     "desk_block",
     "desk_outputs",
     "read_only",
+    "locked",
+    "controllers",
 ];
 
 /// `HOST-IDN`, kept to the characters and length such devices' names take (as the device
@@ -96,6 +110,24 @@ impl NetAudioSetting {
             "on" => self.on = switch("on")?,
             "desk" => self.desk = switch("desk")?,
             "read_only" => self.read_only = switch("read_only")?,
+            "locked" => {
+                self.locked = switch("locked")?;
+                self.locked_unread = None;
+            }
+            "controllers" => {
+                self.controllers = v
+                    .split([',', ' '])
+                    .filter(|a| !a.is_empty())
+                    .map(|a| {
+                        a.parse::<Ipv4Addr>().map_err(|_| {
+                            format!(
+                                "netaudio.controllers {a:?}: IPv4 addresses, separated by commas"
+                            )
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                self.controllers_unread = None;
+            }
             "device" => {
                 if !v.is_empty()
                     && (v.len() > 31
@@ -202,8 +234,57 @@ impl NetAudioSetting {
         num_text(self.desk_outputs.map(u32::from))
     }
 
+    /// The controllers as `controllers` is written (none: empty).
+    pub fn controllers_text(&self) -> String {
+        if let Some(raw) = &self.controllers_unread {
+            return raw.clone();
+        }
+        self.controllers
+            .iter()
+            .map(Ipv4Addr::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The lock as `locked` is written.
+    pub fn locked_text(&self) -> &str {
+        match &self.locked_unread {
+            Some(raw) => raw,
+            None if self.locked => "true",
+            None => "false",
+        }
+    }
+
+    /// The settings that say who may change the device ([`Self::read_kept`]).
+    pub const KEPT: [&str; 2] = ["locked", "controllers"];
+
+    /// One of [`Self::KEPT`] from the settings file: one that can't be read is kept as it is
+    /// and lets no controller change the device, rather than any.
+    pub fn read_kept(&mut self, key: &str, text: &str) {
+        if self.set(key, text).is_ok() {
+            return;
+        }
+        let raw = Some(text.to_owned());
+        match key {
+            "locked" => {
+                self.locked = true;
+                self.locked_unread = raw;
+            }
+            "controllers" => {
+                self.controllers.clear();
+                self.controllers_unread = raw;
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether nobody may change the device, this machine's own programs included.
+    pub fn takes_no_changes(&self) -> bool {
+        self.locked || self.controllers_unread.is_some()
+    }
+
     /// `<netaudio on device channels latency receivers_latency interface desk desk_name
-    /// desk_block desk_outputs/>`.
+    /// desk_block desk_outputs read_only locked controllers/>`.
     pub fn to_element(&self) -> Element {
         Element::new("netaudio")
             .with_attr("on", if self.on { "true" } else { "false" })
@@ -217,14 +298,21 @@ impl NetAudioSetting {
             .with_attr("desk_block", &self.desk_block_text())
             .with_attr("desk_outputs", &self.desk_outputs_text())
             .with_attr("read_only", if self.read_only { "true" } else { "false" })
+            .with_attr("locked", self.locked_text())
+            .with_attr("controllers", &self.controllers_text())
     }
 
-    /// The setting of a `<netaudio>` element (bad values are left unset).
+    /// The setting of a `<netaudio>` element (bad values are left unset, but for
+    /// [`Self::KEPT`]: [`Self::read_kept`]).
     pub fn from_element(e: &Element) -> NetAudioSetting {
         let mut s = NetAudioSetting::default();
         for k in NETAUDIO_KEYS {
-            if let Some(v) = e.attr(k) {
-                let _ = s.set(k, v);
+            match e.attr(k) {
+                Some(v) if Self::KEPT.contains(&k) => s.read_kept(k, v),
+                Some(v) => {
+                    let _ = s.set(k, v);
+                }
+                None => {}
             }
         }
         s
@@ -260,6 +348,11 @@ impl NetAudioSetting {
         }
         if let Some(a) = self.interface {
             c.extend(["--interface".into(), a.to_string()]);
+        }
+        if self.takes_no_changes() {
+            c.push("--locked".into());
+        } else if !self.controllers.is_empty() {
+            c.extend(["--controllers".into(), self.controllers_text()]);
         }
         Some(c)
     }
@@ -311,6 +404,46 @@ impl NetAudioSetting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Locked, or changed from some addresses only: off until set, told to the device's
+    /// program, the lock before the list.
+    #[test]
+    fn who_may_change_the_device() {
+        let mut s = NetAudioSetting::default();
+        s.set("on", "on").unwrap();
+        let ends = |s: &NetAudioSetting, end: &str| {
+            let c = s.command("BOX", 48_000).unwrap().join(" ");
+            assert!(c.ends_with(end), "{c}");
+        };
+        ends(&s, "--rate 48000");
+        assert!(!s.takes_no_changes());
+        s.set("controllers", "10.0.0.4, 10.0.0.5").unwrap();
+        ends(&s, "--rate 48000 --controllers 10.0.0.4,10.0.0.5");
+        assert!(!s.takes_no_changes());
+        assert!(s.set("controllers", "10.0.0.4, desk").is_err());
+        assert_eq!(s.controllers.len(), 2, "as it was");
+        s.set("locked", "on").unwrap();
+        ends(&s, "--rate 48000 --locked");
+        assert!(s.takes_no_changes());
+        assert_eq!(NetAudioSetting::from_element(&s.to_element()), s);
+        s.set("locked", "").unwrap();
+        // One in the settings file that can't be read: nobody, and kept as it is there.
+        s.read_kept("controllers", "10.0.0.4, desk");
+        ends(&s, "--rate 48000 --locked");
+        assert!(s.takes_no_changes());
+        assert_eq!(s.controllers_text(), "10.0.0.4, desk");
+        assert_eq!(NetAudioSetting::from_element(&s.to_element()), s);
+        s.set("controllers", "").unwrap();
+        assert!(!s.takes_no_changes());
+        s.read_kept("locked", "maybe");
+        ends(&s, "--rate 48000 --locked");
+        assert!(s.takes_no_changes());
+        assert_eq!(s.locked_text(), "maybe");
+        assert_eq!(NetAudioSetting::from_element(&s.to_element()), s);
+        s.set("locked", "off").unwrap();
+        assert!(!s.takes_no_changes());
+        ends(&s, "--rate 48000");
+    }
 
     #[test]
     fn the_device_and_its_desk_as_the_node_runs_them() {

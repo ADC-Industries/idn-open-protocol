@@ -7,7 +7,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 /// The program's transition, stingers, sound and captions' settings.
-const PROGRAM_FILE: &str = "program.json";
+pub(super) const PROGRAM_FILE: &str = "program.json";
 /// What was on program and preview as the switcher restarted itself: read once.
 const ON_AIR_FILE: &str = "on-air.json";
 /// The settings are looked at no more often than this (the state changes with each frame
@@ -123,25 +123,60 @@ impl Service {
 
     /// Keeps `program.json` up to date as the state changes, and gives the waiting parts
     /// back once they can be (their input came, the Node is there).
-    pub(super) fn keep_program_saved(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("program-save".into())
-            .spawn(move || {
-                let mut version = 0;
-                while let Some(api) = weak.upgrade() {
-                    api.place_waiting();
-                    api.save_program();
-                    // (Waited without the service held, as the mixes' thread.)
-                    drop(api);
-                    std::thread::sleep(LOOK_EVERY);
-                    let Some(v) = wait_change_weak(&weak, version, Duration::from_secs(5)) else {
-                        return;
-                    };
-                    version = v;
-                }
+    pub(super) fn keep_program_saved(self: &Arc<Self>) -> std::io::Result<()> {
+        let what = "the saving of the switcher's program";
+        let mut version = 0;
+        self.keep_thread("program-save", "program", what, move |service, rounds| {
+            while let Some(api) = service.upgrade() {
+                api.place_waiting();
+                api.save_program();
+                rounds.done();
+                // (Waited without the service held, as the mixes' thread.)
+                drop(api);
+                std::thread::sleep(LOOK_EVERY);
+                let Some(v) = wait_change_weak(service, version, Duration::from_secs(5)) else {
+                    return;
+                };
+                version = v;
+            }
+        })
+    }
+
+    /// The saved parts that wait for their place, as problems (§S.37): what the program has
+    /// instead isn't what was saved.
+    pub(super) fn waiting_parts(&self) -> Vec<Value> {
+        let waiting = self.kept_program.waiting.lock_ok().clone();
+        let parts = waiting.iter().map(|(part, saved)| match part {
+            Part::Transition => (
+                json!({"part": "transition"}),
+                "its luma wipe's pattern isn't here: a mix until it is".to_owned(),
+            ),
+            Part::Stinger(n) => (
+                json!({"part": "stinger", "number": n}),
+                format!("stinger {n}'s clip isn't here: none until it is"),
+            ),
+            Part::Sound if saved.get("card").is_some() => (
+                json!({"part": "sound", "card": saved["card"]}),
+                "its sound card couldn't be opened: the inputs' own sound goes out until the \
+                 card is set again, or the switcher starts again"
+                    .to_owned(),
+            ),
+            Part::Sound => (
+                json!({"part": "sound"}),
+                "its sound's source isn't here: the inputs' own sound goes out until it is"
+                    .to_owned(),
+            ),
+        });
+        parts
+            .map(|(fields, why)| {
+                idn_web::problems::problem(
+                    "program_not_restored",
+                    "warning",
+                    &format!("the program as it was saved: {why}"),
+                    fields,
+                )
             })
-            .expect("a thread");
+            .collect()
     }
 
     /// Notes a part given back, or keeps it as `saved` until it can be.

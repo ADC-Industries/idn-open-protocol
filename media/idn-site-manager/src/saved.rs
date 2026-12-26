@@ -7,8 +7,9 @@ use super::*;
 /// second's write lost the first's change.
 static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Whether the presets' file was said to be unreadable (once, until it reads again).
-static UNREAD_SAID: AtomicBool = AtomicBool::new(false);
+/// What keeps the site's templates, or one of them, from being read, by the Site Manager's
+/// folder and the template's name.
+static TEMPLATES_SAID: idn_common::log::Troubles = idn_common::log::Troubles::new();
 
 /// A file of the Site Manager's own that is read, changed and saved whole, and what there is
 /// of it: while it can't be read, nothing is saved in its place, nor is it taken as not set
@@ -36,12 +37,13 @@ impl State {
         self.kept_presets().unwrap_or_default()
     }
 
-    /// The routing presets (N3): `[{name, saved, receivers: [...]}]`, from their file. A
+    /// The routing presets: `[{name, saved, receivers: [...]}]`, from their file. A
     /// damaged file is set aside and said; one that can't be read now is an error, not taken
     /// as none (the next save wrote that over all of them).
     pub(super) fn kept_presets(&self) -> Result<Vec<serde_json::Value>, SiteError> {
         let say = |e: &str| self.log_named(&format!("site manager: {e}"));
-        let list = match read_kept(&self.dir.join(presets::FILE), |b| {
+        let file = self.dir.join(presets::FILE);
+        let list = match read_kept(&file, |b| {
             serde_json::from_slice::<serde_json::Value>(b)
                 .ok()
                 .and_then(|v| v["presets"].as_array().cloned())
@@ -52,13 +54,13 @@ impl State {
                 None
             }
             Kept::Unread(e) => {
-                if !UNREAD_SAID.swap(true, Ordering::Relaxed) {
+                if idn_common::log::file_trouble(&file, Some(&e)) {
                     say(&e);
                 }
                 return Err(unread(&e));
             }
         };
-        UNREAD_SAID.store(false, Ordering::Relaxed);
+        idn_common::log::file_trouble(&file, None);
         Ok(list.unwrap_or_default())
     }
 
@@ -180,19 +182,31 @@ impl State {
     /// from the site's one settings store (§SM.5.4; a template whose JSON can't be read is
     /// said and left out).
     pub(super) fn templates(&self) -> Vec<serde_json::Value> {
-        let kept = self
-            .settings
-            .of_kind(crate::site_settings::Kind::Template)
-            .unwrap_or_else(|e| {
-                self.log_named(&format!("site manager: templates: {e}"));
+        // (Read for every status: each trouble said once.)
+        let of = |name: &str| format!("{} {name}", self.dir.display());
+        let kept = match self.settings.of_kind(crate::site_settings::Kind::Template) {
+            Ok(kept) => {
+                TEMPLATES_SAID.over(&of(""));
+                kept
+            }
+            Err(e) => {
+                if TEMPLATES_SAID.is_new(&of(""), &e.to_string()) {
+                    self.log_named(&format!("site manager: templates: {e}"));
+                }
                 Vec::new()
-            });
+            }
+        };
         kept.into_iter()
             .filter_map(
                 |e| match serde_json::from_str::<serde_json::Value>(&e.value) {
-                    Ok(settings) => Some(serde_json::json!({"name": e.name, "settings": settings})),
+                    Ok(settings) => {
+                        TEMPLATES_SAID.over(&of(&e.name));
+                        Some(serde_json::json!({"name": e.name, "settings": settings}))
+                    }
                     Err(err) => {
-                        self.log_named(&format!("site manager: template {:?}: {err}", e.name));
+                        if TEMPLATES_SAID.is_new(&of(&e.name), &err.to_string()) {
+                            self.log_named(&format!("site manager: template {:?}: {err}", e.name));
+                        }
                         None
                     }
                 },
@@ -213,14 +227,18 @@ impl State {
             return Err("a template's name: 1 to 60 characters".into());
         }
         use crate::site_settings::{Kind, Scope};
-        // Its PIN kept (a hash) when a save of its Simple mode group gives no new one.
-        let kept_pin = self
-            .templates()
-            .iter()
-            .find(|t| t["name"].as_str() == Some(name))
-            .and_then(|t| t["settings"]["panel_pin"].as_str())
-            .map(str::to_owned);
         if let Some(mut s) = settings {
+            // Its PIN kept (a hash) when a save of its Simple mode group gives no new one.
+            // (Not known now: refused. Taken as none, the save dropped it.)
+            let kept = self
+                .settings
+                .of_kind(Kind::Template)
+                .map_err(|_| unread("the site's templates"))?;
+            let kept_pin = kept
+                .iter()
+                .find(|t| t.name == name)
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t.value).ok())
+                .and_then(|t| t["panel_pin"].as_str().map(str::to_owned));
             // (The status shows a template's PIN as `pin_set`, never its hash: a template
             // read from it and saved back carries that, not a setting.)
             let from_status = s

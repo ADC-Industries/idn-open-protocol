@@ -220,6 +220,10 @@ pub enum InputEvent {
     Log(String),
 }
 
+/// What a block of sound counts for at least in the queue: blocks that say they hold
+/// nothing are bounded too.
+const LEAST_SOUND: Duration = Duration::from_micros(100);
+
 impl InputEvent {
     /// For Metadata, Error and Log events (the ones kept within a limit): their size.
     pub(super) fn text_len(&self) -> Option<usize> {
@@ -231,13 +235,19 @@ impl InputEvent {
     }
 
     pub(super) fn is_media(&self) -> bool {
-        matches!(
-            self,
-            InputEvent::Video(_)
-                | InputEvent::Compressed(_)
-                | InputEvent::Audio(_)
-                | InputEvent::CompressedAudio(_)
-        )
+        matches!(self, InputEvent::Video(_) | InputEvent::Compressed(_))
+            || self.sound_len().is_some()
+    }
+
+    /// For a block of sound: how long it plays (at least [`LEAST_SOUND`]).
+    pub(super) fn sound_len(&self) -> Option<Duration> {
+        let h = match self {
+            InputEvent::Audio(a) => &a.header,
+            InputEvent::CompressedAudio(a) => &a.header,
+            _ => return None,
+        };
+        let us = u64::from(h.samples) * 1_000_000 / u64::from(h.sample_rate.max(1));
+        Some(Duration::from_micros(us).max(LEAST_SOUND))
     }
 }
 
@@ -276,9 +286,9 @@ pub struct InputStats {
     /// The same for blocks of sound.
     pub audio_lost: usize,
     /// Media events dropped because the application didn't read them in time (see
-    /// [`InputConfig::queue`]).
+    /// [`InputConfig::queue`] and [`InputConfig::sound_queue`]).
     pub dropped: usize,
-    /// Of those, pictures (the rest is audio).
+    /// Of those, pictures (the rest is blocks of sound).
     pub video_dropped: usize,
     /// Pictures not decoded because a newer one had already arrived: this machine (or
     /// this input's thread) couldn't keep up, so the input stays current instead of

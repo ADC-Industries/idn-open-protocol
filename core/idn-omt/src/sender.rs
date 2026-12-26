@@ -6,14 +6,15 @@
 use crate::vmx::{Profile, Vmx};
 use crate::wire::{self, Frame, msg};
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::access::limits::{ConnSlot, ConnSlots, Full};
 use idn_open_protocol::discovery::{self, service::ServiceAnnouncer};
 use std::collections::VecDeque;
-use std::io::{self, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WANT_VIDEO: u8 = 1;
 const WANT_AUDIO: u8 = 2;
@@ -68,6 +69,8 @@ struct Shared {
     /// The combined tally last told to every receiver.
     told: Mutex<(bool, bool)>,
     conns: Mutex<Vec<Arc<Conn>>>,
+    /// The connections' places, in all and from one address (as every server counts them).
+    places: ConnSlots,
     codec: Mutex<Option<Vmx>>,
     metadata: Mutex<VecDeque<String>>,
     /// Its alpha is premultiplied ([`Sender::set_premultiplied`]).
@@ -107,6 +110,7 @@ impl Sender {
             cfg,
             told: Mutex::new((false, false)),
             conns: Mutex::new(Vec::new()),
+            places: ConnSlots::new(MAX_CONNECTIONS, usize::MAX),
             codec: Mutex::new(None),
             metadata: Mutex::new(VecDeque::new()),
             premultiplied: AtomicBool::new(false),
@@ -197,11 +201,8 @@ impl Sender {
             return Ok(());
         }
         // The highest quality any receiver suggests, else the sender's own.
-        let profile = to
-            .iter()
-            .filter_map(|c| *c.quality.lock_ok())
-            .max_by_key(|p| *p as i32)
-            .unwrap_or(self.sh.cfg.profile);
+        let asked = to.iter().filter_map(|c| *c.quality.lock_ok());
+        let profile = profile_for(asked, self.sh.cfg.profile);
         let fps = rate.0 / rate.1.max(1);
         let cs = match self.sh.color_space.load(Ordering::Relaxed) {
             0 if height >= 720 => 709,
@@ -322,7 +323,7 @@ fn accept_loop(listener: TcpListener, sh: &Arc<Shared>) {
         if let Some((s, from)) = idn_common::net::accept_or_wait(&listener) {
             let _ = s.set_nonblocking(false);
             let _ = s.set_nodelay(true);
-            if let Err(e) = start_conn(s, sh) {
+            if let Err(e) = start_conn(s, from.ip(), sh) {
                 // Said here (OMT has no word for a refusal: the receiver sees only its
                 // connection closed), at most once each 10 s.
                 refused.log(
@@ -345,21 +346,75 @@ fn accept_loop(listener: TcpListener, sh: &Arc<Shared>) {
 const MAX_RECEIVERS: usize = 64;
 const MAX_CONNECTIONS: usize = 2 * MAX_RECEIVERS;
 
-fn start_conn(s: TcpStream, sh: &Arc<Shared>) -> io::Result<()> {
+/// Of them, the most from one address: an address's other receivers are refused, not
+/// everyone's. This machine's own programs aren't counted so.
+const MAX_PER_ADDRESS: usize = 32;
+/// The most a receiver sends in one frame: it sends short messages only.
+const MAX_FROM_RECEIVER: usize = 1 << 20;
+/// How long a new connection may say nothing, and how long a frame may take once begun.
+const SAY_WITHIN: Duration = Duration::from_secs(10);
+
+/// A place for another connection from `from`, else why there is none.
+fn admit(from: IpAddr, places: &ConnSlots) -> Result<ConnSlot, String> {
+    let take = |each| places.take_with(from, usize::MAX, each);
+    let mut place = take(MAX_PER_ADDRESS);
+    if place.as_ref().is_err_and(|full| *full == Full::Address)
+        && idn_open_protocol::machine::is_this_machine(from)
+    {
+        place = take(usize::MAX);
+    }
+    place.map_err(|full| match full {
+        Full::All => format!(
+            "{MAX_CONNECTIONS} connections already ({MAX_RECEIVERS} receivers), the most it serves"
+        ),
+        Full::Address => {
+            format!("{MAX_PER_ADDRESS} connections from its address already, the most one may have")
+        }
+    })
+}
+
+/// A connection read one frame at a time: a frame may be long in coming, but not in passing.
+struct Timed<'a> {
+    s: &'a TcpStream,
+    /// How long the frame's first byte is waited for (`None`: without end).
+    quiet: Option<Duration>,
+    /// How long the frame may take from its first byte.
+    within: Duration,
+    begun: Option<Instant>,
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let wait = match self.begun {
+            None => self.quiet,
+            Some(at) => match self.within.checked_sub(at.elapsed()) {
+                Some(left) if !left.is_zero() => Some(left),
+                _ => return Err(io::ErrorKind::TimedOut.into()),
+            },
+        };
+        self.s.set_read_timeout(wait)?;
+        let n = self.s.read(buf)?;
+        self.begun.get_or_insert_with(Instant::now);
+        Ok(n)
+    }
+}
+
+fn start_conn(s: TcpStream, from: IpAddr, sh: &Arc<Shared>) -> io::Result<()> {
     // Bounded, and read with a timeout: every connection took two threads, none was ever
     // refused or timed out. A
     // receiver that says nothing within 10 s of connecting is let go (one that has spoken
     // may then stay quiet).
-    {
-        let mut conns = sh.conns.lock_ok();
-        conns.retain(|c| c.alive.load(Ordering::Relaxed));
-        if conns.len() >= MAX_CONNECTIONS {
-            return Err(io::Error::other(format!(
-                "{MAX_CONNECTIONS} connections already ({MAX_RECEIVERS} receivers), the most it serves"
-            )));
-        }
-    }
-    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let place = admit(from, &sh.places).map_err(io::Error::other)?;
+    // A receiver that has spoken may stay quiet for good: one that is gone without a word is
+    // found by the system, and its place given back.
+    // (3 probes: with the system's own count its place, and its tally, stayed for two
+    // minutes.)
+    idn_open_protocol::transport::keepalive_every(
+        socket2::SockRef::from(&s),
+        Duration::from_secs(30),
+        Duration::from_secs(10),
+        3,
+    );
     let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(QUEUE);
     let c = Arc::new(Conn {
         tx,
@@ -407,17 +462,23 @@ fn start_conn(s: TcpStream, sh: &Arc<Shared>) -> io::Result<()> {
     );
     sh.conns.lock_ok().push(c.clone());
     drop(told);
-    let (sh2, mut r) = (sh.clone(), s);
+    let (sh2, s) = (sh.clone(), s);
     std::thread::Builder::new()
         .name("idn-omt-read".into())
         .spawn(move || {
+            // (Given back as its reading ends: whatever ends the connection ends that.)
+            let _place = place;
             let mut first = true;
             while c.alive.load(Ordering::Relaxed) {
-                match Frame::read(&mut r) {
+                let mut r = Timed {
+                    s: &s,
+                    quiet: first.then_some(SAY_WITHIN),
+                    within: SAY_WITHIN,
+                    begun: None,
+                };
+                match Frame::read_up_to(&mut r, MAX_FROM_RECEIVER) {
                     Ok(Some(f)) => {
-                        if std::mem::replace(&mut first, false) {
-                            let _ = r.set_read_timeout(None);
-                        }
+                        first = false;
                         if let Some(x) = f.text() {
                             on_metadata(&c, &sh2, x);
                         }
@@ -458,6 +519,25 @@ fn retell(sh: &Shared) {
     }
 }
 
+/// The profile a receiver's quality message suggests (`None`: a word that isn't one).
+fn quality_of(xml: &str) -> Option<Profile> {
+    if xml.contains("\"High\"") {
+        Some(Profile::High)
+    } else if xml.contains("\"Medium\"") || xml.contains("\"Default\"") {
+        // (Default is 166, Standard: §O.3.)
+        Some(Profile::Standard)
+    } else if xml.contains("\"Low\"") {
+        Some(Profile::Low)
+    } else {
+        None
+    }
+}
+
+/// The highest of the profiles the receivers `asked` for; none asked: the sender's `own`.
+fn profile_for(asked: impl Iterator<Item = Profile>, own: Profile) -> Profile {
+    asked.max_by_key(|p| *p as i32).unwrap_or(own)
+}
+
 /// A receiver's message: a subscription, tally, preview, quality, else the application's.
 fn on_metadata(c: &Conn, sh: &Shared, x: String) {
     let set = |w: u8| {
@@ -474,16 +554,7 @@ fn on_metadata(c: &Conn, sh: &Shared, x: String) {
             retell(sh);
         }
         q if q.starts_with(msg::QUALITY_PREFIX) => {
-            *c.quality.lock_ok() = if q.contains("\"High\"") {
-                Some(Profile::High)
-            } else if q.contains("\"Medium\"") || q.contains("\"Default\"") {
-                // (Default is 166, Standard: §O.3.)
-                Some(Profile::Standard)
-            } else if q.contains("\"Low\"") {
-                Some(Profile::Low)
-            } else {
-                None
-            };
+            *c.quality.lock_ok() = quality_of(q);
         }
         // Kept for the application, but within bounds: any client may send it (60 ×
         // 10 MiB was held otherwise).
@@ -495,5 +566,97 @@ fn on_metadata(c: &Conn, sh: &Shared, x: String) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One address takes a part of the places only, and all of them together no more than
+    /// there are; this machine's own programs aren't held to an address's part.
+    #[test]
+    fn one_address_leaves_places_for_others() {
+        let (a, b): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        let places = ConnSlots::new(MAX_CONNECTIONS, usize::MAX);
+        let fill = |ip: IpAddr, n: usize| -> Vec<ConnSlot> {
+            (0..n)
+                .map(|_| admit(ip, &places).unwrap_or_else(|e| panic!("{ip}: {e}")))
+                .collect()
+        };
+        let mut held = fill(a, MAX_PER_ADDRESS);
+        assert!(admit(a, &places).is_err());
+        held.pop();
+        held.extend(fill(a, 1));
+        held.extend(fill(b, 1));
+        let own: IpAddr = "127.0.0.1".parse().unwrap();
+        held.extend(fill(own, MAX_CONNECTIONS - MAX_PER_ADDRESS - 1));
+        assert!(admit(own, &places).is_err() && admit(b, &places).is_err());
+        held.clear();
+        assert_eq!(places.held(), 0);
+    }
+
+    /// A frame begun has to come whole within its time, however slowly its bytes drip; a
+    /// connection that is only quiet goes on.
+    #[test]
+    fn a_frame_begun_is_not_waited_for_without_end() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut far = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let read = |within| {
+            let mut r = Timed {
+                s: &s,
+                quiet: None,
+                within,
+                begun: None,
+            };
+            Frame::read_up_to(&mut r, MAX_FROM_RECEIVER)
+        };
+        let whole = Frame::metadata(msg::SUBSCRIBE_VIDEO, 0).encode(None);
+        let drip = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            far.write_all(&whole).unwrap();
+            // Another, a byte at a time, never finished before its time is up.
+            for b in &whole[..whole.len() - 1] {
+                if far.write_all(std::slice::from_ref(b)).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            far
+        });
+        assert_eq!(
+            read(Duration::from_secs(10)).unwrap().unwrap().text(),
+            Some(msg::SUBSCRIBE_VIDEO.to_owned())
+        );
+        assert!(read(Duration::from_millis(250)).is_err());
+        drop(drip.join().unwrap());
+
+        let mut big = Frame::metadata("x", 0).encode(None);
+        big[12..16].copy_from_slice(&(MAX_FROM_RECEIVER as i32 + 1).to_le_bytes());
+        assert!(Frame::read_up_to(&mut &big[..], MAX_FROM_RECEIVER).is_err());
+    }
+
+    /// §O.2, §O.3: each quality message's profile, and the highest one asked for is sent.
+    #[test]
+    fn the_highest_quality_asked_for_wins() {
+        let of = |word: &str| quality_of(&format!(r#"<OMTSettings Quality="{word}" />"#));
+        assert_eq!(of("Low"), Some(Profile::Low));
+        assert_eq!(of("Medium"), Some(Profile::Standard));
+        assert_eq!(of("Default"), Some(Profile::Standard));
+        assert_eq!(of("High"), Some(Profile::High));
+        assert_eq!(of("Best"), None);
+        assert_eq!(
+            [Profile::Low, Profile::Standard, Profile::High].map(|p| p as i32),
+            [133, 166, 199]
+        );
+
+        let sent = |words: &[&str], own| profile_for(words.iter().filter_map(|w| of(w)), own);
+        assert_eq!(sent(&["Low", "High"], Profile::Standard), Profile::High);
+        assert_eq!(sent(&["High", "Low"], Profile::Standard), Profile::High);
+        // The one that asked for High is gone.
+        assert_eq!(sent(&["Low"], Profile::Standard), Profile::Low);
+        assert_eq!(sent(&["Default", "Low"], Profile::High), Profile::Standard);
+        assert_eq!(sent(&[], Profile::Low), Profile::Low);
     }
 }

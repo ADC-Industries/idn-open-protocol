@@ -64,8 +64,8 @@ pub(in crate::engine) fn stored(store: Store) -> &'static str {
     }
 }
 
-/// Every change of any recording's moves file takes its turn on this.
-pub(super) static EDITS: Mutex<()> = Mutex::new(());
+/// Every change of a recording's moves and mix versions takes its turn on this.
+pub(super) static EDITS: crate::record::Turns = crate::record::Turns::new();
 
 /// The mix version `name` kept in folder `dir` (at `rate` when its file doesn't say; a
 /// new one when it has none) changed by `f` and written whole. Its lines now. The caller
@@ -103,7 +103,8 @@ pub(in crate::engine) fn versions_on_list(
     rate: u32,
     mut f: impl FnMut(&mut Version) -> bool,
 ) -> usize {
-    let _turn = EDITS.lock_ok();
+    let turn = EDITS.of(dir);
+    let _turn = turn.lock_ok();
     let mut any = 0;
     let places = places(sh, dir);
     for store in [Store::Local, Store::Library] {
@@ -151,6 +152,11 @@ pub(in crate::engine) fn touch_moved(
     place: Place,
 ) {
     let m = &sh.moves;
+    // (A touch ended and not written yet lies on the timeline too.)
+    for t in m.unwritten.lock_ok().iter_mut().filter(|t| t.dir == dir) {
+        t.moves = mv::moved(std::mem::take(&mut t.moves), &place);
+        t.until = place(&[], t.until);
+    }
     let tx = m
         .writer
         .lock_ok()
@@ -169,6 +175,150 @@ pub(in crate::engine) fn touch_moved(
         Err(SendError(Msg::Moved { first, .. })) => first(),
         Err(_) => {}
     }
+}
+
+/// The recording in `dir`'s rate (the desk's when it doesn't say).
+pub(super) fn rate_of(sh: &Shared, dir: &Path) -> u32 {
+    crate::record::Session::open(dir).map_or(sh.rate, |s| s.rate)
+}
+
+/// Changes the mix version `name` of the recording in `dir` by `f`, where it is kept
+/// (made when it isn't there: [`version_target`]): read, changed and written whole,
+/// the one before kept as `.bak`; the playback reads the moves again. The lines it
+/// has now.
+pub(super) fn change_version(
+    sh: &Shared,
+    dir: &Path,
+    name: &str,
+    f: impl FnOnce(&mut Version) -> Result<(), String>,
+) -> Result<usize, String> {
+    let rate = rate_of(sh, dir);
+    let turn = EDITS.of(dir);
+    let _turn = turn.lock_ok();
+    let places = places(sh, dir);
+    let at = places.dir(version_target(sh, dir, name));
+    let edit = super::edit::open_on_dir(sh, dir).map(|(l, _)| l.edit);
+    let n = version_edit(at, name, rate, edit, f)?;
+    sh.moves.generation.fetch_add(1, Ordering::AcqRel);
+    sh.version.bump();
+    Ok(n)
+}
+
+/// Changes the moves of the recording in `dir` by `f`: the file read, changed and
+/// written whole (the one before kept as `moves.jsonl.bak`); the playback reads them
+/// again. The moves it has now.
+pub(super) fn change_moves(
+    sh: &Shared,
+    dir: &Path,
+    f: impl FnOnce(&mut Log) -> Result<(), String>,
+) -> Result<usize, String> {
+    let turn = EDITS.of(dir);
+    let _turn = turn.lock_ok();
+    let rate = rate_of(sh, dir);
+    let mut log = Log::load(dir, rate)
+        .map_err(|e| format!("{}: {e}", mv::FILE))?
+        .unwrap_or_else(|| Log::new(rate));
+    f(&mut log)?;
+    log.save(dir)
+        .map_err(|e| format!("the moves couldn't be saved: {e}"))?;
+    sh.moves.generation.fetch_add(1, Ordering::AcqRel);
+    sh.version.bump();
+    Ok(log.moves.len())
+}
+
+/// Moves made by hand, their touch ended, on the way to the disk.
+pub(super) struct Touch {
+    pub(super) recording: String,
+    pub(super) dir: PathBuf,
+    /// The mix version they were made in (`None`: the recorded moves).
+    pub(super) version: Option<String>,
+    pub(super) moves: Vec<Move>,
+    /// Where the hand let go.
+    pub(super) until: u64,
+    /// Why they couldn't be written, once they were tried.
+    pub(super) why: Option<String>,
+}
+
+impl Touch {
+    fn write(&self, sh: &Shared) -> Result<(), String> {
+        match &self.version {
+            Some(n) => change_version(sh, &self.dir, n, |v| {
+                v.merge(&self.moves, self.until);
+                Ok(())
+            }),
+            None if crate::record::being_made(&self.dir) => {
+                Err("the recording is being made: open a mix version (mix_open)".into())
+            }
+            None => change_moves(sh, &self.dir, |log| {
+                log.merge(&self.moves);
+                Ok(())
+            }),
+        }
+        .map(|_| ())
+    }
+}
+
+/// The touches ended written, in the order they were made (a recording's later ones wait
+/// for its earlier ones). One that can't be is kept, a problem while it is, and tried
+/// again; the first one's reason answered. (They were thrown away with the error: with no
+/// mix version open, all of the touch.) The caller holds [`touch_turn`].
+pub(super) fn write_touches(sh: &Shared) -> Result<(), String> {
+    // (Taken out: the disk is asked with their lock let go.)
+    let touches = std::mem::take(&mut *sh.moves.unwritten.lock_ok());
+    let mut left: Vec<Touch> = Vec::new();
+    let mut first = Ok(());
+    for mut t in touches {
+        let waits = left.iter().find(|l| l.dir == t.dir);
+        let done = match waits.and_then(|l| l.why.clone()) {
+            Some(why) => Err(why),
+            None => t.write(sh),
+        };
+        match done {
+            Ok(()) if t.why.is_some() => {
+                sh.events.emit(
+                    "moves_failed",
+                    "ok",
+                    &format!("Mix moves of {}: written now", t.recording),
+                    json!({"recording": t.recording, "over": true}),
+                );
+            }
+            Ok(()) => {}
+            Err(e) => {
+                if t.why.is_none() {
+                    failed(&sh.events, &t.recording, &format!("{e} (tried again)"));
+                }
+                if first.is_ok() {
+                    first = Err(e.clone());
+                }
+                t.why = Some(e);
+                left.push(t);
+            }
+        }
+    }
+    if !left.is_empty() {
+        let mut g = sh.moves.unwritten.lock_ok();
+        left.append(&mut g);
+        *g = left;
+        drop(g);
+        sh.version.bump();
+    }
+    first
+}
+
+/// The touches that couldn't be written, tried again.
+pub(in crate::engine) fn save_touches(sh: &Shared) {
+    if !sh.moves.unwritten.lock_ok().is_empty() {
+        let _turn = touch_turn(sh);
+        let _ = write_touches(sh);
+    }
+}
+
+/// The recordings whose moves made by hand couldn't be written yet, and why.
+pub(in crate::engine) fn unwritten(sh: &Shared) -> BTreeMap<String, String> {
+    let all = sh.moves.unwritten.lock_ok();
+    all.iter()
+        .filter_map(|t| Some((t.recording.clone(), t.why.clone()?)))
+        .collect()
 }
 
 impl Console {
@@ -213,8 +363,9 @@ impl Console {
                 }
             }
         };
-        // (A touch under way is written where it was started.)
-        self.moves_record_end()?;
+        // (A touch under way is written where it was started; one that can't be now is kept
+        // for there, and said.)
+        let _ = self.moves_record_end();
         *m.version.lock_ok() = open;
         m.generation.fetch_add(1, Ordering::AcqRel);
         self.bump();
@@ -248,7 +399,8 @@ impl Console {
         if self.version_open_on(&dir, name) {
             return Err("the mix version is open: open another first (mix_open)".into());
         }
-        let _turn = EDITS.lock_ok();
+        let turn = EDITS.of(&dir);
+        let _turn = turn.lock_ok();
         let places = places(&self.shared, &dir);
         let store = places
             .find(NamedFiles::Mix, name)
@@ -298,7 +450,8 @@ impl Console {
             return Err("name: 1 to 40 letters, digits, - or _".into());
         }
         // (Under the lock a touch's writes take: none half way through the move.)
-        let turn = EDITS.lock_ok();
+        let turns = EDITS.of(&dir);
+        let turn = turns.lock_ok();
         let open = self.version_open_on(&dir, name);
         // (The one in the other place is the one moved, also when both places have the
         // name: then over the one there, which is refused without `replace`.)

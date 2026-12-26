@@ -2,6 +2,8 @@
 //! names of link modes.
 
 use super::*;
+use idn_common::code::Refusal;
+use idn_common::fsutil::{Unread, read_or_busy};
 
 impl std::fmt::Debug for Identity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,20 +92,17 @@ impl KeyMemory {
     }
 
     /// Remembered in `path` (lines of `fingerprint<TAB>peer name`, the peer seen longest
-    /// ago first).
+    /// ago first). One that can't be read starts empty, and is not written until it can be
+    /// read: its keys are then joined with those seen meanwhile.
     pub fn with_file(path: PathBuf) -> Arc<Self> {
-        // (One that can't be read is set aside and said, not saved over with none.)
-        let text = idn_common::fsutil::load_saved(&path, |b| String::from_utf8(b.to_vec()).ok())
-            .unwrap_or_else(|why| {
-                crate::log::log(&format!("linked computers: {why}"));
-                None
-            })
-            .unwrap_or_default();
-        let mut keys = Remembered::default();
-        for (fp, name) in text.lines().filter_map(|l| l.split_once('\t')) {
+        let (kept, unread) = Unread::start(Self::read(&path));
+        let mut keys = Remembered {
+            unread,
+            ..Default::default()
+        };
+        for (fp, name) in kept {
             keys.seen += 1;
-            keys.by_name
-                .insert(name.to_owned(), (fp.to_owned(), keys.seen));
+            keys.by_name.insert(name, (fp, keys.seen));
         }
         // (A file from before the bound: the oldest dropped at its next write.)
         if Self::trim(&mut keys) {
@@ -114,6 +113,54 @@ impl KeyMemory {
             keys: Arc::new(Mutex::new(keys)),
             saved: Default::default(),
         })
+    }
+
+    /// The keys in the file `path`; `None` when there is none.
+    fn read(path: &Path) -> Result<Option<KeptKeys>, Refusal> {
+        read_or_busy(
+            path,
+            |why| crate::log::log(&format!("linked computers: {why}")),
+            |b| {
+                let lines = std::str::from_utf8(b).ok()?.lines();
+                Some(
+                    lines
+                        .filter_map(|l| l.split_once('\t'))
+                        .map(|(fp, name)| (fp.to_owned(), name.to_owned()))
+                        .collect(),
+                )
+            },
+        )
+    }
+
+    /// A file that couldn't be read tried again, and its keys joined with those seen since
+    /// (the newer; a peer whose key isn't the one kept is said). False while it can't be
+    /// read: nothing is written over it.
+    fn joined(p: &Path, keys: &Mutex<Remembered>) -> bool {
+        let mut unread = keys.lock_ok().unread;
+        // (Read with the keys not held: a check never waits for the disk.)
+        let kept = match unread.again(|| Self::read(p)) {
+            Ok(None) => return true,
+            Ok(Some(kept)) => kept,
+            Err(_) => return false,
+        };
+        let mut k = keys.lock_ok();
+        let before = kept.len() as u64;
+        let since = std::mem::take(&mut k.by_name);
+        for (at, (fp, name)) in (1..).zip(kept) {
+            if since.get(&name).is_some_and(|(now, _)| *now != fp) {
+                crate::log::log(&format!(
+                    "link: {name} has another key than the one remembered for it"
+                ));
+            }
+            k.by_name.insert(name, (fp, at));
+        }
+        let since = since.into_iter().map(|(n, (f, at))| (n, (f, at + before)));
+        k.by_name.extend(since);
+        k.seen += before;
+        k.changes += 1;
+        k.unread = unread;
+        Self::trim(&mut k);
+        true
     }
 
     /// Remembers `fingerprint` for `peer`. Returns true if a different key was
@@ -135,7 +182,8 @@ impl KeyMemory {
             k.changes += 1;
             Self::trim(&mut k);
         }
-        let start = changed && self.claim_writer(&mut k);
+        // (Or its file couldn't be read: tried again.)
+        let start = (changed || k.unread.is()) && self.claim_writer(&mut k);
         drop(k);
         if start {
             self.save_later();
@@ -222,6 +270,9 @@ impl KeyMemory {
     /// waited behind another finds its change written). False if the write failed.
     fn save(p: &Path, keys: &Mutex<Remembered>, saved: &Mutex<u64>) -> bool {
         let mut saved = saved.lock_ok();
+        if !Self::joined(p, keys) {
+            return false;
+        }
         let (text, n) = {
             let k = keys.lock_ok();
             if k.changes == *saved {
@@ -295,9 +346,20 @@ impl LinkConfig {
 
 impl Default for LinkConfig {
     /// Persistent in [`LinkConfig::default_dir`]; for this process only if that can't
-    /// be used.
+    /// be used, which is logged (once).
     fn default() -> Self {
-        LinkConfig::in_dir(&LinkConfig::default_dir()).unwrap_or_else(|_| LinkConfig::ephemeral())
+        let dir = LinkConfig::default_dir();
+        LinkConfig::in_dir(&dir).unwrap_or_else(|e| {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                crate::log::log(&format!(
+                    "link: this device's key in {} can't be used ({e}): a key for this run \
+                     only, so other devices see a new one",
+                    dir.display()
+                ));
+            });
+            LinkConfig::ephemeral()
+        })
     }
 }
 

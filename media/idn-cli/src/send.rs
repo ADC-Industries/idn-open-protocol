@@ -556,6 +556,7 @@ pub fn main() -> std::io::Result<()> {
     let full = idn_open_protocol::discovery::full_name(&host.host, &o.name);
     let color = o.color();
     let precise = o.p216.then(|| test_card_16(o.size));
+    o.secure_args.sends = true;
     let secure_cfg = o.secure_args.config_with(
         &o.args,
         o.server.as_deref(),

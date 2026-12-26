@@ -196,10 +196,13 @@ pub(super) fn restore_snapshot_command(rest: &[String]) -> ExitCode {
     match folder_commands_only_on_redb("restore-snapshot").and_then(|()| {
         let keep_keys = idn_site_manager::keep_api_keys_asked(keep_keys);
         let keep_logins = idn_site_manager::keep_login_tokens_asked(keep_logins);
-        let n = idn_site_manager::link::server::sidecar::restore_snapshot(
+        // (Marked as being restored until the end: cut off before, the folder doesn't start
+        // as a site with half of this done.)
+        let n = idn_site_manager::link::server::sidecar::put_snapshot(
             std::path::Path::new(dir),
             &data,
             replace,
+            &idn_site_manager::restore_note(keep_keys, keep_logins),
         )?;
         let off = if keep_keys {
             0
@@ -214,6 +217,7 @@ pub(super) fn restore_snapshot_command(rest: &[String]) -> ExitCode {
         // gives them.
         #[cfg(unix)]
         same_owner_as_dir(&data)?;
+        idn_site_manager::restore_ends(&data)?;
         Ok((n, off, !keep_logins))
     }) {
         Ok((n, off, logins_off)) => {

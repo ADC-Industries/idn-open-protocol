@@ -256,6 +256,9 @@ pub struct Create {
     pub media_class: u16,
 }
 
+/// The frames per packet of every multicast flow a controller makes (§6.6).
+pub(crate) const FLOW_FPP: u16 = 32;
+
 /// Reads a create request, `None` when malformed.
 pub fn parse_create(req: &[u8]) -> Option<Create> {
     if u16_at(req, 10)? != 0x0101 || u16_at(req, 12)? != 0x0010 {
@@ -318,6 +321,9 @@ pub fn create_ok(c: &Create, tx_count: usize) -> bool {
     (1..=32).contains(&c.number)
         && c.channels.len() <= crate::flowctl::MAX_FLOW_CHANNELS.min(tx_count)
         && matches!(c.media_class, 0 | 1)
+        // Every flow made has 32 frames a packet (§6.6), 0 asks for the default: another
+        // number was accepted and the flow made with 32 all the same.
+        && matches!(c.fpp, 0 | FLOW_FPP)
         && c.channels.iter().enumerate().all(|(i, &ch)| {
             ch != 0 && usize::from(ch) <= tx_count && !c.channels[..i].contains(&ch)
         })
@@ -585,6 +591,10 @@ mod tests {
             },
             64
         ));
+        // Frames per packet: the ones it is made with, or the default.
+        for (fpp, ok) in [(0, true), (32, true), (16, false), (64, false)] {
+            assert_eq!(create_ok(&Create { fpp, ..c.clone() }, 64), ok, "{fpp}");
+        }
         // Delete flow 3.
         let del = [0x27, 0x29, 0, 16, 0, 2, 0x22, 0x02, 0, 0, 0, 1, 0, 0, 0, 3];
         assert_eq!(parse_delete(&del), Some(3));

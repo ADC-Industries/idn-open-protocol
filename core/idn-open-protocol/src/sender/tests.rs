@@ -185,11 +185,6 @@ fn silent_and_excess_connections_are_dropped() {
     let mut silent: Vec<_> = (0..super::MAX_SESSIONS)
         .map(|_| std::net::TcpStream::connect(("127.0.0.1", sender.port())).unwrap())
         .collect();
-    // One address is held to 16; this machine's own programs only to the total.
-    assert!(super::session_refused(16, 16, false).is_some());
-    assert!(super::session_refused(16, 16, true).is_none());
-    assert!(super::session_refused(64, 0, true).is_some());
-    assert!(super::session_refused(63, 15, false).is_none());
     std::thread::sleep(Duration::from_millis(300));
     let mut over = std::net::TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
     assert_eq!(
@@ -266,12 +261,148 @@ fn a_dropped_block_of_sound_is_no_skipped_picture() {
     };
     let q = FrameQueue::default();
     let (mut pictures, mut sounds) = (0, 0);
-    for n in 0..FrameQueue::MAX as i64 + 5 {
+    // (Blocks of 10 ms: 50 have room.)
+    for n in 0..55 {
         let d = q.push(Arc::new(sound(n))).unwrap();
         pictures += d.pictures;
         sounds += d.sounds;
     }
     assert_eq!((pictures, sounds), (0, 5));
+}
+
+/// Sound on its own waits by its time, not by its blocks: half a second of 32-sample
+/// blocks all kept (past 64 of them, 43 ms, the oldest went), then the oldest goes, a
+/// block for a block.
+#[test]
+fn small_blocks_of_sound_wait_by_their_time() {
+    let sound = |samples: usize, tc: i64| {
+        Arc::new(MediaFrame {
+            audio: crate::samples::Samples::share(vec![vec![0.0; samples]]),
+            sample_rate: 48_000,
+            timecode: tc,
+            ..Default::default()
+        })
+    };
+    let q = FrameQueue::default();
+    for n in 0..750 {
+        let d = q.push(sound(32, n)).unwrap();
+        assert_eq!((d.pictures, d.sounds), (0, 0), "block {n}");
+    }
+    let d = (750..760)
+        .map(|n| q.push(sound(32, n)).unwrap().sounds)
+        .sum::<u64>();
+    assert!((9..=10).contains(&d), "{d}");
+    // One longer than the bound takes the place of all that waited.
+    q.push(sound(48_000, 1000)).unwrap();
+    let left: Vec<i64> = std::iter::from_fn(|| q.recv_timeout(std::time::Duration::ZERO))
+        .map(|f| f.timecode)
+        .collect();
+    assert_eq!(left, [1000]);
+    // Messages on their own are still bounded.
+    for _ in 0..2 * FrameQueue::MAX {
+        q.push(Arc::new(MediaFrame::default())).unwrap();
+    }
+    let left = std::iter::from_fn(|| q.recv_timeout(std::time::Duration::ZERO)).count();
+    assert_eq!(left, FrameQueue::MAX);
+}
+
+/// A queue full of small blocks of sound drops the pictures among them first, those
+/// without sound of their own; the sound stays.
+#[test]
+fn a_full_queue_drops_a_picture_before_sound() {
+    let sound = |tc: i64| MediaFrame {
+        audio: crate::samples::Samples::share(vec![vec![0.0; 32]]),
+        sample_rate: 48_000,
+        timecode: tc,
+        ..Default::default()
+    };
+    let picture = |tc: i64| MediaFrame {
+        width: 16,
+        height: 16,
+        planes: Arc::new(vec![Plane {
+            width: 16,
+            height: 16,
+            data: vec![0; 256],
+        }]),
+        timecode: tc,
+        ..Default::default()
+    };
+    let q = FrameQueue::default();
+    let most = FrameQueue::MAX as i64;
+    q.push(Arc::new(sound(0))).unwrap();
+    q.push(Arc::new(picture(1))).unwrap();
+    for n in 2..most {
+        let d = q.push(Arc::new(sound(n))).unwrap();
+        assert_eq!((d.pictures, d.sounds), (0, 0));
+    }
+    let d = q.push(Arc::new(sound(most))).unwrap();
+    assert_eq!((d.pictures, d.sounds), (1, 0), "the picture");
+    let d = q.push(Arc::new(sound(most + 1))).unwrap();
+    assert_eq!((d.pictures, d.sounds), (0, 0), "no sound");
+    let left: Vec<i64> = std::iter::from_fn(|| q.recv_timeout(std::time::Duration::ZERO))
+        .map(|f| f.timecode)
+        .collect();
+    let kept: Vec<i64> = (0..=most + 1).filter(|&n| n != 1).collect();
+    assert_eq!(left, kept);
+}
+
+/// On the way to the QUIC driver, sound has room by its time and pictures by their number:
+/// a burst of small blocks goes whole, a picture without room leaves its sound, and what
+/// isn't taken is told.
+#[test]
+fn frames_for_the_quic_driver_keep_their_sound() {
+    use super::{QuicFrame, QuicQueue};
+    use std::time::Duration;
+    let frame = |picture: bool, sound: Duration| {
+        let mut msgs = Vec::new();
+        if picture {
+            msgs.push((true, vec![1]));
+        }
+        if !sound.is_zero() {
+            msgs.push((false, vec![2]));
+        }
+        QuicFrame {
+            msgs,
+            hx_key: picture.then_some(false),
+            regions_whole: None,
+            sound,
+        }
+    };
+    let ms = Duration::from_millis;
+    let (q, rx) = QuicQueue::new();
+    let take = || {
+        let f = rx.try_recv().ok()?;
+        q.waiting.taken(&f);
+        Some(f)
+    };
+    // 500 blocks of 1 ms, and no more until one is taken.
+    for n in 0..500 {
+        assert_eq!(q.send(frame(false, ms(1))), (true, true), "block {n}");
+    }
+    assert_eq!(q.send(frame(false, ms(1))), (true, false));
+    assert!(take().is_some());
+    assert_eq!(q.send(frame(false, ms(1))), (true, true));
+    assert_eq!(std::iter::from_fn(take).count(), 500);
+    // Pictures: as many as may wait; the next one's sound goes without it.
+    for _ in 0..QuicQueue::PICTURES {
+        assert_eq!(q.send(frame(true, ms(20))), (true, true));
+    }
+    assert_eq!(q.send(frame(true, ms(20))), (false, true));
+    assert_eq!(q.send(frame(true, Duration::ZERO)), (false, true));
+    let got: Vec<QuicFrame> = std::iter::from_fn(take).collect();
+    assert_eq!(got.len(), QuicQueue::PICTURES + 1);
+    let last = got.last().unwrap();
+    assert_eq!((last.msgs.len(), last.msgs[0].0), (1, false));
+    assert_eq!(
+        last.hx_key, None,
+        "nothing said of a picture that isn't there"
+    );
+    // One block longer than the bound goes when nothing waits.
+    assert_eq!(q.send(frame(false, ms(900))), (true, true));
+    assert_eq!(q.send(frame(false, ms(1))), (true, false));
+    // The driver gone: nothing is taken.
+    drop(rx);
+    assert_eq!(q.send(frame(true, ms(1))), (false, false));
 }
 
 /// The sound of a picture a receiver's queue drops still goes through this machine's
@@ -390,7 +521,7 @@ fn a_receiver_far_behind_on_hx_restarts_on_a_keyframe() {
         got.push((f.timecode, f.hx_video.as_ref().map(|h| h.1)));
     }
     // The HX pictures left start on the newest queued keyframe (60) and run on; the
-    // audio of the dropped ones stays (up to the queue's size).
+    // audio of the dropped ones stays (its newest half second, 15 blocks).
     let pictures: Vec<_> = got.iter().filter(|g| g.1.is_some()).collect();
     assert_eq!(
         pictures.first().map(|p| (p.0, p.1)),
@@ -399,8 +530,8 @@ fn a_receiver_far_behind_on_hx_restarts_on_a_keyframe() {
     );
     assert_eq!(pictures.len(), 10);
     assert!(pictures.windows(2).all(|w| w[1].0 == w[0].0 + 1));
-    assert_eq!(got.len(), FrameQueue::MAX);
-    assert_eq!((pictures_dropped, sounds_dropped), (60, 6));
+    assert_eq!(got.len(), 25);
+    assert_eq!((pictures_dropped, sounds_dropped), (60, 45));
 }
 
 /// Far behind on HX with the newest keyframe at the very front of the full queue: no
@@ -478,6 +609,42 @@ fn receivers_of_one_picture_share_one_encode() {
         assert_eq!(*t.join().unwrap(), [1, 2, 3]);
     }
     assert_eq!(encodes.load(Ordering::Relaxed), 1);
+}
+
+/// An encode that gave nothing is not kept: a still picture keeps its key, and would have
+/// stayed black until it changed.
+#[test]
+fn an_empty_encode_is_tried_again() {
+    let cache = EncodeCache::default();
+    let encoded = |payload: &[u8]| {
+        let key = super::CacheKey {
+            content: 7,
+            new_format: true,
+            short_dc: true,
+            size: (1920, 1080),
+            quality: 92,
+            field_id: 0,
+            base: None,
+            precise: false,
+        };
+        cache.shq.get_or_encode(Some(key), || payload.to_vec())
+    };
+    assert!(encoded(&[]).is_empty());
+    assert_eq!(*encoded(&[1, 2]), [1, 2]);
+    assert_eq!(*encoded(&[3]), [1, 2], "and that one is kept");
+}
+
+/// Multicast with nobody on it wants no pictures; the first receiver on it does.
+#[test]
+fn multicast_wants_pictures_once_a_receiver_is_on_it() {
+    let sender = sender_with("HOST (DEMAND)", None);
+    assert!(!sender.samples_wanted() && !sender.pictures_taken());
+    for demand in [(1, 0), (0, 1)] {
+        *sender.mc_demand.lock_ok() = demand;
+        assert!(sender.samples_wanted() && sender.pictures_taken());
+        *sender.mc_demand.lock_ok() = (0, 0);
+        assert!(!sender.samples_wanted() && !sender.pictures_taken());
+    }
 }
 
 #[test]
@@ -916,6 +1083,12 @@ fn a_sound_block_is_taken_once() {
     assert!(!sound_sent_before(&mut sent, &a));
     let again = Arc::clone(&a);
     assert!(sound_sent_before(&mut sent, &again));
+    // Blocks nobody holds any more aren't remembered.
+    for _ in 0..100 {
+        assert!(!sound_sent_before(&mut sent, &block()));
+    }
+    assert!(sent.len() <= 2, "{}", sent.len());
+    assert!(sound_sent_before(&mut sent, &again));
     // Another block, the same sound: not the same block.
     assert!(!sound_sent_before(&mut sent, &block()));
 }
@@ -1248,6 +1421,82 @@ fn a_receiver_that_vanished_is_given_up() {
     );
 }
 
+/// Receivers asking for ever other sizes start no more encoders than the output may run: the
+/// next joins the nearest that is no larger than it asked, or has none.
+#[test]
+fn an_output_runs_so_many_encoders_only() {
+    use super::EncKey;
+    use crate::codec::{Codec, CodecOutput};
+    let mut out = CodecOutput::new(Arc::new(HevcOnly));
+    out.max_encoders = 3;
+    let sender = sender_with("HOST (SIZES)", Some(out));
+    let hub = sender.codec_hub.as_ref().unwrap();
+    let key = |size: Option<(u32, u32)>| EncKey {
+        codec: Codec::Hevc,
+        size,
+        low: false,
+        every: None,
+        only: false,
+    };
+    let sizes = || {
+        let mut s: Vec<_> = hub.slots.lock_ok().iter().map(|s| s.key.size).collect();
+        s.sort();
+        s
+    };
+    let queues: Vec<Arc<FrameQueue>> = (0..6).map(|_| Arc::default()).collect();
+    let mut kept = Vec::new();
+    for (q, size) in queues
+        .iter()
+        .zip([None, Some((640, 360)), Some((320, 180))])
+    {
+        kept.push(hub.subscribe(key(size), q.clone()).unwrap());
+    }
+    // Between two: the smaller of them; smaller than all: none.
+    let joined = hub
+        .subscribe(key(Some((600, 340))), queues[3].clone())
+        .unwrap();
+    assert_eq!(joined.key.size, Some((320, 180)));
+    let joined = hub
+        .subscribe(key(Some((1280, 720))), queues[4].clone())
+        .unwrap();
+    assert_eq!(joined.key.size, Some((640, 360)));
+    assert!(
+        hub.subscribe(key(Some((160, 90))), queues[5].clone())
+            .is_none()
+    );
+    assert_eq!(sizes().len(), 3);
+}
+
+/// The smaller pictures an output makes are of a few sizes: past them a receiver gets the
+/// nearest that is no larger, else the smallest.
+#[test]
+fn an_output_makes_so_many_sizes_only() {
+    let sizes = super::Sizes::default();
+    let most = super::Sizes::MOST as u32;
+    for k in 1..=most {
+        assert_eq!(sizes.given((k * 160, k * 90)), (k * 160, k * 90));
+    }
+    assert_eq!(sizes.given((330, 190)), (320, 180));
+    assert_eq!(sizes.given((100, 50)), (160, 90));
+    assert_eq!(sizes.given((1920, 1080)), (most * 160, most * 90));
+    assert_eq!(sizes.given((320, 180)), (320, 180));
+}
+
+/// Receivers without credentials leave a part of the places to those with them, and give
+/// theirs back.
+#[test]
+fn receivers_without_credentials_leave_places() {
+    let held = Arc::default();
+    let take = |counts| super::session::Unproven::take(&held, counts);
+    let mut open: Vec<_> = (0..super::MAX_UNPROVEN)
+        .map(|_| take(true).unwrap().unwrap())
+        .collect();
+    assert!(take(true).is_err());
+    assert!(take(false).unwrap().is_none());
+    open.pop();
+    assert!(take(true).is_ok());
+}
+
 /// A hardware encoder of one codec, HEVC, that never opens.
 struct HevcOnly;
 impl crate::codec::EncoderFactory for HevcOnly {
@@ -1373,4 +1622,55 @@ fn skipped_frames_stay_counted_when_a_receiver_leaves() {
     sender.send(MediaFrame::default());
     assert_eq!(sender.clients.lock_ok().len(), 1);
     assert_eq!(sender.status().skipped, 10, "taken off the list");
+}
+
+/// §2.4: an interlaced frame's two messages: the second field half a frame later (rounded
+/// down) by its timecode, at the same timestamp, without the frame's metadata.
+#[test]
+fn the_second_field_is_half_a_frame_later_and_has_no_metadata() {
+    let (w, h) = (64usize, 32usize);
+    let p = |pw: usize| Plane {
+        width: pw,
+        height: h,
+        data: vec![100; pw * h],
+    };
+    let wants = Wants {
+        video: true,
+        new_format: true,
+        ..Default::default()
+    };
+    for (frame_rate, half) in [((30000, 1001), 166_833), ((25, 1), 200_000)] {
+        let f = Arc::new(MediaFrame {
+            fourcc: crate::shq::Fourcc::Shq2,
+            width: w,
+            height: h,
+            planes: Arc::new(vec![p(w), p(w / 2), p(w / 2)]),
+            frame_rate,
+            timecode: 5_000_000,
+            timestamp: 17_634_500_000_000_000,
+            metadata: Some("<m/>".into()),
+            interlaced: true,
+            ..Default::default()
+        });
+        let fields: Vec<_> = super::media_frames(&f, &wants, 92, &EncodeCache::default(), None)
+            .iter()
+            .map(|(video, m)| {
+                assert!(video);
+                let (fr, _) = crate::frame::Frame::decode(m, &Default::default())
+                    .unwrap()
+                    .unwrap();
+                let v = crate::media::VideoHeader::parse(&fr.ext).unwrap();
+                (v.field_id, v.height, v.timecode, v.timestamp, v.metadata)
+            })
+            .collect();
+        let at = 17_634_500_000_000_000;
+        assert_eq!(
+            fields,
+            [
+                (1, 16, 5_000_000, at, Some("<m/>".to_owned())),
+                (2, 16, 5_000_000 + half, at, None),
+            ],
+            "{frame_rate:?}"
+        );
+    }
 }

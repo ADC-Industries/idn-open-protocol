@@ -27,6 +27,26 @@ const VOX_HOLD: Duration = Duration::from_millis(600);
 /// How long a talk source waits to ask again once the server ended or refused its talk.
 const VOX_AGAIN: Duration = Duration::from_secs(1);
 
+/// How often the server is read while it has nothing to say. Each such read waits a socket
+/// timeout, a millisecond asked and up to several given (the system's tick).
+const SERVER_EVERY: Duration = Duration::from_millis(20);
+
+/// When the server is read next: not before every block of the source's. (It was: where the
+/// wait was longer than a block, the feed fell behind for good and lost sound.)
+struct Reads(Option<Instant>);
+
+impl Reads {
+    fn due(&self, now: Instant) -> bool {
+        self.0.is_none_or(|at| now >= at)
+    }
+
+    /// Read at `now`: again in a while when it had nothing, at once when it had something
+    /// (more may wait, and a read of it doesn't).
+    fn read(&mut self, now: Instant, nothing: bool) {
+        self.0 = nothing.then_some(now + SERVER_EVERY);
+    }
+}
+
 /// A talk source's voice switch: when it talks.
 struct Vox {
     open_until: Option<Instant>,
@@ -94,8 +114,8 @@ pub fn run(
         _ => None,
     };
     let mut frame = frames.of(channel);
-    // A short wait for the server: the source's blocks are the pace (a 20 ms wait here
-    // held each block back that long, and shorter blocks fell behind).
+    // A short wait for the server, now and then ([`Reads`]): the source's blocks are the
+    // pace.
     feed.set_wait(Duration::from_millis(1))?;
     let (name, first) = source_and_channel(source);
     let input = Input::open(InputConfig {
@@ -111,12 +131,20 @@ pub fn run(
     let mut opus = OpusFeed::new(name, first, FEED_KBPS, frame);
     let mut last_sent = Instant::now();
     let mut switch = Vox::new(Instant::now());
+    let mut reads = Reads(None);
     while !stop.load(Ordering::Relaxed) {
         // What the server says: its talk ended or refused is heeded; the rest (the hello,
         // pongs) let go; a closed socket ends it.
         // (An always-on feed's recording is rolled over every ten minutes, §V.9: the talk is
         // started again at once, and that is no end.)
-        match feed.recv()? {
+        let said = if reads.due(Instant::now()) {
+            let said = feed.recv()?;
+            reads.read(Instant::now(), matches!(said, Event::Nothing));
+            said
+        } else {
+            Event::Nothing
+        };
+        match said {
             Event::Closed => return Ok(()),
             Event::Message { message, text } => {
                 if let ServerMessage::Joined { channel: c } = &message
@@ -196,6 +224,31 @@ mod tests {
         assert_eq!(v.turn(&loud, t + ms(5000)), Some(true));
         // Silent blocks the same.
         assert_eq!(v.turn(&[vec![0.0; 480]], t + ms(5600)), Some(false));
+    }
+
+    /// The server is read now and then while it is silent, not before every block; what it
+    /// has to say is read to its end.
+    #[test]
+    fn a_silent_server_is_read_now_and_then() {
+        let t = Instant::now();
+        let mut r = Reads(None);
+        assert!(r.due(t));
+        // Blocks of 1.33 ms, each read of the silent server taking 4 ms.
+        let (mut now, mut waited) = (t, Duration::ZERO);
+        while now < t + Duration::from_secs(1) {
+            if r.due(now) {
+                let wait = Duration::from_millis(4);
+                (now, waited) = (now + wait, waited + wait);
+                r.read(now, true);
+            }
+            now += Duration::from_micros(1_333);
+        }
+        assert!(
+            waited < Duration::from_millis(200),
+            "{waited:?} of a second"
+        );
+        r.read(now, false);
+        assert!(r.due(now), "more may wait");
     }
 
     /// A talk the server ended is asked for again a second later, not at once.

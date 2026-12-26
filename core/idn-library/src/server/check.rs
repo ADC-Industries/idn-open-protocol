@@ -65,6 +65,7 @@ impl LibraryServer {
     /// (`skipped`). Refused while one is under way. Its state now
     /// ([`check_status`](Self::check_status)).
     pub fn check_start(&self) -> Result<Value, String> {
+        self.may_change()?;
         let todo: VecDeque<Checked> = self.index.lock_ok().to_check().into();
         let mut c = self.check.lock_ok();
         if c.under_way() {
@@ -131,7 +132,7 @@ impl LibraryServer {
             for id in &r.given {
                 if let Some((_, _, f)) = facts.remove(id) {
                     forget_made_here(&self.dir, id, &f);
-                    self.work.facts_dirty.store(true, Ordering::Relaxed);
+                    self.work.facts_changed();
                 }
             }
             self.saved(&ix);
@@ -234,9 +235,7 @@ pub(super) fn request(
         };
         match how {
             "status" => Ok(lib.check_status()),
-            "start" | "stop" if who.role == "viewer" => {
-                Err("a read-only token doesn't change the library".into())
-            }
+            "start" | "stop" if who.role == "viewer" => Err(LIBRARY_VIEWER.into()),
             "start" => lib.check_start(),
             "stop" => Ok(lib.check_stop()),
             _ => Err("how: status, start or stop".into()),

@@ -98,7 +98,7 @@ async fn connect(sh: &Shared) -> Connected {
         for url in &cfg.urls {
             match timeout(within, conn::websocket(cfg, url, resume.as_ref())).await {
                 Ok(Ok(c)) => return Ok(c),
-                Ok(Err(Refused::Credential(e))) => return Err(Refused::Credential(e)),
+                Ok(Err(e @ Refused::Credential { .. })) => return Err(e),
                 Ok(Err(e)) => last = Some(e),
                 Err(_) => {
                     last = Some(Refused::Other(format!(
@@ -142,7 +142,7 @@ async fn connect_overlapped(sh: &Shared) -> Result<(Conn, Value, u64), Refused> 
         tokio::select! {
             Some(r) = tries.next() => match r {
                 Ok(c) => return Ok(c),
-                Err(Refused::Credential(e)) => return Err(Refused::Credential(e)),
+                Err(e @ Refused::Credential { .. }) => return Err(e),
                 Err(e) if tries.is_empty() => return Err(e),
                 Err(_) => {}
             },
@@ -260,11 +260,11 @@ pub(crate) async fn run(sh: Arc<Shared>, mut close: watch::Receiver<bool>) {
                     }
                 }
             }
-            Err(Refused::Credential(why)) => {
+            Err(Refused::Credential { why, code }) => {
                 sh.emit(Event::Error {
                     what: None,
                     error: why.clone(),
-                    code: None,
+                    code,
                     channel: None,
                 });
                 sh.emit(Event::Closed { why });

@@ -41,6 +41,43 @@ fn copy(dir: &Path, file: &str, size: u64, used: u64) -> Copy {
     }
 }
 
+/// A list that can't be read (a folder in its place) is not saved over: the copies here are
+/// taken up, none is removed and no pin changed until it can be; then its pins are back.
+#[test]
+fn a_list_that_cant_be_read_is_not_saved_over() {
+    use idn_common::code::Code;
+    let dir = idn_common::testing::TempDir::new("cache-unread");
+    let id = "000000000000000a";
+    let mut had = State::default();
+    let one = copy(&dir, &format!("{id}.mp4"), 3, 7);
+    had.copies.insert(id.into(), one);
+    had.set_pins("show", "set", &ids(&[id])).unwrap();
+    let file = dir.join(CACHE_FILE);
+    std::fs::create_dir(&file).unwrap();
+
+    let mut st = State::open(&dir).unwrap();
+    assert!(st.unread.is() && st.copies.contains_key(id));
+    assert_eq!(st.list_known(&dir).unwrap_err().code, Code::Busy);
+    st.save(&dir);
+    make_room(&dir, 0, &mut st);
+    assert!(file.is_dir() && st.copies.contains_key(id));
+
+    std::fs::remove_dir(&file).unwrap();
+    had.save(&dir);
+    st.unread.look_now();
+    st.look_again(&dir);
+    assert!(!st.unread.is() && st.pinned.contains(id));
+    assert!(!st.copies[id].unchecked, "known from the list");
+}
+
+/// While many items change the whole catalog is read again after a rest, longer where it takes
+/// long to come.
+#[test]
+fn a_catalog_that_takes_long_is_read_less_often() {
+    assert_eq!(whole_rest(Duration::from_millis(200)), CATALOG_EVERY);
+    assert_eq!(whole_rest(Duration::from_secs(8)), Duration::from_secs(80));
+}
+
 /// Pins by holder: pinned while any holder pins it; set, add and remove; the same set
 /// again changes nothing; the bounds refused; an emptied holder frees its place.
 #[test]
@@ -305,6 +342,42 @@ fn copies_outlive_their_list() {
     assert!(!extra.exists());
 }
 
+/// What is pinned outlives a list that is lost or damaged: its copies aren't removed to make
+/// room. With its own copy damaged too, nothing is pinned until it is said again.
+#[test]
+fn pins_outlive_the_list() {
+    let dir = idn_common::testing::TempDir::new("lib-cache-pins-kept");
+    let a = "000000000000000a";
+    std::fs::write(dir.join(format!("{a}.mp4")), b"one").unwrap();
+    let mut st = State::open(&dir).unwrap();
+    st.set_pins("show", "set", &ids(&[a, "000000000000000b"]))
+        .unwrap();
+    st.set_kinds("titles", &ids(&["font"])).unwrap();
+    st.save(&dir);
+    let (pins, kinds) = (st.pins.clone(), st.kinds.clone());
+    std::fs::write(dir.join(CACHE_FILE), b"{\"pins\": {").unwrap();
+    let st = State::open(&dir).unwrap();
+    assert_eq!((&st.pins, &st.kinds), (&pins, &kinds));
+    assert_eq!(st.pinned, set(&[a, "000000000000000b"]));
+    std::fs::remove_file(dir.join(CACHE_FILE)).unwrap();
+    let mut st = State::open(&dir).unwrap();
+    assert_eq!((&st.pins, &st.kinds), (&pins, &kinds));
+    make_room(&dir, 0, &mut st);
+    assert!(st.copies.contains_key(a), "pinned");
+    // The list, while there is one, is what counts.
+    let old = std::fs::read(dir.join(PINS_FILE)).unwrap();
+    st.set_pins("show", "set", &[]).unwrap();
+    st.save(&dir);
+    std::fs::write(dir.join(PINS_FILE), old).unwrap();
+    assert!(State::open(&dir).unwrap().pins.is_empty());
+    // Both damaged.
+    for file in [CACHE_FILE, PINS_FILE] {
+        std::fs::write(dir.join(file), b"{").unwrap();
+    }
+    let st = State::open(&dir).unwrap();
+    assert!(st.pins.is_empty() && st.kinds.is_empty() && st.copies.contains_key(a));
+}
+
 /// A copy taken up without its list isn't used once its item's SHA-256 is known until it
 /// has been read against it: kept when it matches, removed when not (another file of the
 /// same size). One that can't be read stays unchecked.
@@ -353,4 +426,22 @@ fn a_bad_folder_entry_does_not_stop_the_copies_being_taken_up() {
     let bad = std::iter::once(Err(io::Error::other("unreadable")));
     let got = take_up(&dir, bad.chain(std::fs::read_dir(&*dir).unwrap()));
     assert_eq!(got.keys().collect::<Vec<_>>(), [a]);
+}
+
+/// A copy whose file someone removed is no longer here and wanted again; not while the cache's
+/// own list isn't there, which is its disk being away.
+#[test]
+fn a_copy_whose_file_is_gone_is_wanted_again() {
+    let dir = idn_common::testing::TempDir::new("cache-gone");
+    let id = "000000000000000a";
+    let mut st = State::default();
+    let one = copy(&dir, &format!("{id}.mp4"), 3, 7);
+    st.copies.insert(id.into(), one);
+    assert!(!st.gone(&dir, id), "its file is there");
+    std::fs::remove_file(dir.join(format!("{id}.mp4"))).unwrap();
+    assert!(!st.gone(&dir, id) && st.copies.contains_key(id));
+    st.save(&dir);
+    assert!(st.gone(&dir, id));
+    assert!(!st.copies.contains_key(id));
+    assert_eq!(st.wanted.iter().collect::<Vec<_>>(), [id]);
 }

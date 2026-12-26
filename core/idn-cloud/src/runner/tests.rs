@@ -4,7 +4,6 @@ use crate::sources::unlisted;
 use idn_common::testing::{TempDir, wait_for};
 use idn_rclone::Remote;
 use idn_storage::{Location, Scope, THIS_MACHINE};
-use std::time::UNIX_EPOCH;
 
 /// 2030-01-02 00:00:00, in seconds.
 const JAN2: u64 = 21_916 * 86_400;
@@ -12,12 +11,7 @@ const JAN2: u64 = 21_916 * 86_400;
 const WAIT: Duration = Duration::from_secs(60);
 
 fn put(dir: &Path, rel: &str, body: &[u8], modified: u64) {
-    let p = dir.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(&p, body).unwrap();
-    let f = std::fs::File::options().write(true).open(&p).unwrap();
-    f.set_modified(UNIX_EPOCH + Duration::from_secs(modified))
-        .unwrap();
+    idn_common::testing::put_file(dir, rel, body, Some(modified));
 }
 
 fn read(dir: &Path, rel: &str) -> Option<String> {
@@ -33,6 +27,8 @@ struct Stand {
     restored: Mutex<Vec<Value>>,
     checked: Mutex<Vec<(bool, Only)>>,
     left_out: Mutex<Vec<String>>,
+    /// It breaks off when it is told of a restore.
+    breaks: AtomicBool,
 }
 
 impl Program for Stand {
@@ -51,6 +47,7 @@ impl Program for Stand {
     }
     fn restored(&self, last: &Value) {
         self.restored.lock_ok().push(last.clone());
+        assert!(!self.breaks.load(Ordering::Relaxed), "a fault");
     }
     fn checked(&self, report: &Report, only: &Only) {
         self.checked.lock_ok().push((report.ok(), only.clone()));
@@ -93,6 +90,7 @@ impl Here {
             restored: Mutex::default(),
             checked: Mutex::default(),
             left_out: Mutex::default(),
+            breaks: AtomicBool::default(),
         });
         let runner = Runner::with_timing(&d.join("state"), program.clone(), timing);
         Here { d, program, runner }
@@ -146,7 +144,7 @@ impl Here {
         put(&base, "current/big.bin", &vec![7u8; 256 << 10], JAN2);
     }
 
-    fn restore(&self, v: Value, limit: &str) -> Result<(), String> {
+    fn restore(&self, v: Value, limit: &str) -> Result<(), Refusal> {
         self.runner
             .restore(&Asked::parse(&v).unwrap(), self.source(limit, true))
     }
@@ -226,7 +224,11 @@ fn nothing_starts_after_a_stop() {
     h.runner.follow();
     h.runner.begin();
     assert!(h.runner.status().is_null());
-    assert!(h.restore(look(), "").unwrap_err().contains("stopping"));
+    let e = h.restore(look(), "").unwrap_err();
+    assert!(
+        e.code == Code::NotRunning && e.text.contains("stopping"),
+        "{e}"
+    );
     let asked = *h.program.asked.lock_ok();
     h.runner.poke();
     assert!(!idn_common::testing::wait_until(
@@ -460,10 +462,16 @@ fn one_job_at_a_time_and_a_stop_ends_it() {
     assert!(h.runner.restoring());
     for again in [merge(), look()] {
         let e = h.restore(again, "100B").unwrap_err();
-        assert!(e.contains("already running"), "{e}");
+        assert!(
+            e.code == Code::Busy && e.text.contains("already running"),
+            "{e}"
+        );
     }
     let e = h.runner.check(&h.plan(""), Only::default()).unwrap_err();
-    assert!(e.contains("already running"), "{e}");
+    assert!(
+        e.code == Code::Busy && e.text.contains("already running"),
+        "{e}"
+    );
     h.restore(json!({"do": "stop"}), "").unwrap();
     let last = h.restored();
     assert!(last["stopped"] == true && last["error"] == "", "{last}");
@@ -536,7 +544,7 @@ fn nothing_is_copied_or_restored_while_what_is_owed_cant_be_read() {
     let owed = engine::owed_file(&h.d.join("state"), "recordings-desk");
     std::fs::create_dir(&owed).unwrap();
     let e = h.restore(merge(), "").unwrap_err();
-    assert!(e.contains("still owes"), "{e}");
+    assert!(e.code == Code::Busy && e.text.contains("still owes"), "{e}");
     assert!(!h.runner.restoring());
     h.want(h.plan(""));
     h.runner.follow();
@@ -558,6 +566,8 @@ fn nothing_is_copied_or_restored_while_what_is_owed_cant_be_read() {
     h.runner.wake();
     wait_for("the copy", WAIT, || h.job()["last_ok"] != 0);
     assert_eq!(read(&copy, "a.txt").as_deref(), Some("one"));
+    let j = h.job();
+    assert!(j["warning"].as_str().unwrap().contains("still owes"), "{j}");
     h.restore(merge(), "").unwrap();
     assert_eq!(h.restored()["error"], "");
     assert_eq!(read(&h.d.join("rec"), "a.txt").as_deref(), Some("one"));
@@ -711,6 +721,37 @@ fn a_recording_being_made_waits_until_it_is_whole() {
     });
 }
 
+/// What a library's copy leaves out: its recordings being written, and with its setting off
+/// the videos a switcher recorded.
+#[test]
+fn a_librarys_settings_say_what_its_copy_leaves_out() {
+    let h = Here::new("idn-cloud-runner-library-rules");
+    let dir = h.d.join("library");
+    put(&dir, "Recordings/cam.mp4", b"video", JAN2);
+    let library = LibraryServer::open(&dir, "Lib").unwrap();
+    let job = Folder::library(dir.clone()).job;
+    let rules = || {
+        before_run(&h.d.join("state"), h.program.clone())(&job)
+            .unwrap()
+            .rules
+    };
+    assert!(rules().is_empty());
+    let cam = dir.join("Recordings/cam.mp4");
+    idn_library::recording::mark_file_growing(&cam).unwrap();
+    assert!(rules().contains(&"/Recordings/cam.mp4".to_owned()));
+    idn_library::recording::clear_file_growing(&cam).unwrap();
+    library.set_backup_switcher_recordings(false).unwrap();
+    let left_out = rules();
+    assert_eq!(left_out, idn_library::recording::switcher_excludes());
+    let filter = crate::own::Filter::new(&left_out);
+    for path in ["Recordings/cam.mp4", "Recordings/Sunday/cam-2.MKV"] {
+        assert!(filter.excludes(path), "{path}");
+    }
+    for path in ["cam.mp4", "Videos/cam.mp4", "Recordings/Sunday/01 Vox.wav"] {
+        assert!(!filter.excludes(path), "{path}");
+    }
+}
+
 /// What a restore did is forgotten with the site it was for, over a restart too.
 #[test]
 fn the_last_restore_can_be_forgotten() {
@@ -822,7 +863,8 @@ fn a_destination_given_with_the_call_is_looked_through() {
         .site_backup(at.clone(), "Office (aa11bb)", None, &into)
         .unwrap();
     assert_eq!(f, into.join(name));
-    assert!(h.runner.site_backup(at, "Lobby", None, &into).is_err());
+    let none = h.runner.site_backup(at, "Lobby", None, &into);
+    assert_eq!(none.unwrap_err().code, Code::NotFound);
 }
 
 /// Which items come first is said of a library's restore only, and refused by name for
@@ -831,7 +873,8 @@ fn a_destination_given_with_the_call_is_looked_through() {
 fn what_comes_first_is_said_of_a_librarys_restore() {
     let h = Here::new("idn-cloud-runner-first");
     let ids = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    assert!(h.runner.restore_first(&ids(&["x"])).is_err(), "none runs");
+    let none_runs = h.runner.restore_first(&ids(&["x"]));
+    assert_eq!(none_runs.unwrap_err().code, Code::Conflict);
     let dir = h.d.join("library");
     std::fs::create_dir_all(&dir).unwrap();
     let library = LibraryServer::open(&dir, "Lib").unwrap();
@@ -879,9 +922,10 @@ fn what_comes_first_is_said_of_a_librarys_restore() {
         .restore_first(&ids(&["2222222222222222", "3333333333333333"]))
         .unwrap_err();
     assert!(
-        e.contains("3333333333333333") && !e.contains("2222222222222222"),
+        e.text.contains("3333333333333333") && !e.text.contains("2222222222222222"),
         "{e}"
     );
+    assert_eq!(e.code, Code::NotFound);
     h.runner.stop_restore(WAIT);
     let last = h.runner.restore_state()["last"].clone();
     assert_eq!(last["stopped"], true);
@@ -889,4 +933,50 @@ fn what_comes_first_is_said_of_a_librarys_restore() {
     // (Of a file cut short nothing is here.)
     assert_eq!(last["items"]["owed_bytes"], 2 * size);
     assert!(library.catalog().items.is_empty(), "listed no more");
+}
+
+/// A restore the program didn't outlive is told after the next start, once ended.
+#[test]
+fn a_restore_the_program_ended_under_is_told() {
+    let d = TempDir::new("idn-cloud-runner-cut");
+    let begun = json!({"do": "start", "job": "recordings-desk", "started": 5, "ended": 0});
+    std::fs::write(d.join(RESTORE_FILE), begun.to_string()).unwrap();
+    let last = kept_restore(&d);
+    assert!(last["ended"].as_u64() > Some(0), "{last}");
+    let why = last["error"].as_str().unwrap();
+    assert!(why.contains("the program ended"), "{last}");
+    assert_eq!(kept_restore(&d), last, "kept so");
+    assert!(kept_restore(&d.join("none")).is_null());
+}
+
+/// A fault in what the program does with a restore's end leaves the next one free to begin.
+#[test]
+fn a_fault_in_the_program_leaves_no_job_running() {
+    let h = Here::new("idn-cloud-runner-fault");
+    h.a_copy();
+    h.program.breaks.store(true, Ordering::Relaxed);
+    h.restore(merge(), "").unwrap();
+    assert_eq!(h.restored()["error"], "");
+    h.program.breaks.store(false, Ordering::Relaxed);
+    h.restore(look(), "").unwrap();
+    assert_eq!(h.restored()["do"], "look");
+}
+
+/// A copy asked for "soon" is made on the runner's own thread: what is wanted is followed
+/// first, long before the next look.
+#[test]
+fn a_copy_asked_for_soon_follows_first() {
+    let h = Here::timed(
+        "idn-cloud-runner-soon",
+        Timing {
+            first: Duration::from_secs(3600),
+            ..Default::default()
+        },
+    );
+    put(&h.d.join("rec"), "a.txt", b"one", JAN2);
+    h.want(h.plan(""));
+    h.runner.begin();
+    h.runner.run_now_soon();
+    wait_for("the copy", WAIT, || h.job()["last_ok"].as_u64() > Some(0));
+    assert!(!h.runner.0.copy.lock_ok().now_wanted);
 }

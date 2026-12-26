@@ -9,7 +9,8 @@
 //! (again within 10 s to stay) sends back each change made anywhere (changes made faster
 //! than [`PUSH_EVERY`] go together); `/subscribe "meters"` the meters as well, ten times
 //! a second. Everything sent to one address, answers and pushes alike, is held to its
-//! budget ([`ANSWER_BYTES_PER_S`]). `/ch/N/preamp/gain`, `…/phantom`
+//! budget ([`ANSWER_BYTES_PER_S`]); a query takes from it whatever it finds, one packet
+//! has at most 256 messages done, and one address at most four subscriptions. `/ch/N/preamp/gain`, `…/phantom`
 //! and `…/invert` are the X32 preamp behind channel N (§M.23.1: the `preamp` command, not
 //! a desk setting; `invert` is the X32 polarity, on the X32's own channel strip).
 //!
@@ -281,7 +282,9 @@ pub struct Osc {
 impl Osc {
     /// Listens on `port` (all interfaces; 0: any free one). `allow`: the only senders
     /// listened to (empty: any on this network — loopback, private and link-local
-    /// addresses; OSC has no password, so keep it to a trusted network).
+    /// addresses). OSC has no password and no encryption: with an empty list every
+    /// machine on the network can move the desk, and an address on the list can be forged.
+    /// A separate network for control is what keeps others out.
     pub fn start(console: Arc<Console>, port: u16, allow: Vec<IpAddr>) -> Result<Osc, String> {
         let socket =
             UdpSocket::bind(("0.0.0.0", port)).map_err(|e| format!("OSC port {port}: {e}"))?;
@@ -297,7 +300,8 @@ impl Osc {
                 .spawn(move || {
                     let mut buf = vec![0u8; 65536];
                     while !sh.stop.load(Ordering::Relaxed) {
-                        let Ok((n, from)) = sh.socket.recv_from(&mut buf) else {
+                        let Some((n, from)) = idn_common::net::recv_or_wait(&sh.socket, &mut buf)
+                        else {
                             continue;
                         };
                         if !listened_to(&sh.allow, from.ip()) {
@@ -305,10 +309,9 @@ impl Osc {
                             continue;
                         }
                         match decode(&buf[..n]) {
-                            Ok(msgs) => msgs.iter().for_each(|m| {
-                                sh.heard(from, Some(m.addr.as_str()), Instant::now());
-                                sh.handle(m, from);
-                            }),
+                            Ok(msgs) => {
+                                sh.packet(&msgs, from);
+                            }
                             Err(e) => {
                                 sh.heard(from, None, Instant::now());
                                 sh.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]);

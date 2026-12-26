@@ -31,8 +31,8 @@ mod web;
 pub mod ws;
 
 pub use clips::{
-    ClipFuture, ClipPlaces, ClipSettings, ClipStatus, ClipStore, ClipsConfig, MemoryClips,
-    Recordings,
+    ClipFuture, ClipPlaces, ClipSettings, ClipSize, ClipStatus, ClipStore, ClipsConfig,
+    MemoryClips, Recordings,
 };
 pub use data::{DataAnswer, DataFrom, DataHost, DataReply, DataRequest, SessionEvent};
 pub use link::{LinkName, LinkOffer, VoiceLink};
@@ -123,6 +123,14 @@ pub trait Host: Send + Sync + 'static {
     fn is_program(&self, _headers: &axum::http::HeaderMap) -> bool {
         false
     }
+    /// Whether the host's own session a person signed in with
+    /// ([`session_user`](Self::session_user), the same headers) still holds: asked every few
+    /// seconds while their Voice session lasts, which ends once it doesn't (logged out, past
+    /// its time). A host that may be unable to tell for a moment (its users unreadable)
+    /// answers for the session alone. By default: whether it still signs somebody in.
+    fn still_signed_in(&self, headers: &axum::http::HeaderMap) -> bool {
+        self.session_user(headers).is_some()
+    }
     /// A stamp of a site user's password as stored now ([`password_stamp`] of its hash),
     /// `None` for no such user or no password: Voice's own logins and the live sessions of
     /// a signed-in user end when it changes (a password changed or reset in the Site
@@ -195,6 +203,11 @@ pub struct VoiceConfig {
     /// their enrolment answer after the one they came by, and the first is the QR code's
     /// unless the request names one. `IDN_VOICE_URLS`, comma-separated.
     pub urls: Vec<String>,
+    /// Other origins whose pages may use this Voice (`https://app.example.com`): a request
+    /// or a WebSocket with an `Origin` header is taken from the site's own pages and these
+    /// alone; one without (an app, a handset, a program) as ever. Changed while Voice runs
+    /// by [`Voice::set_origins`]. `IDN_VOICE_ORIGINS`, comma-separated.
+    pub origins: Vec<String>,
     /// The name its log lines start with (`[name] voice: …`), when several Voices run in
     /// one process; `None`: no prefix.
     pub log_name: Option<String>,
@@ -246,6 +259,12 @@ impl VoiceConfig {
             cert_sha256: switches::value("IDN_VOICE_CERT_SHA256")
                 .and_then(|v| model::fingerprint_text(&v)),
             urls: urls_setting(switches::value("IDN_VOICE_URLS").as_deref()),
+            origins: switches::value("IDN_VOICE_ORIGINS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|o| o.trim().to_owned())
+                .filter(|o| !o.is_empty())
+                .collect(),
             log_name: None,
             recordings: Recordings::Database,
             places: None,
@@ -256,6 +275,34 @@ impl VoiceConfig {
             settings_retry: SETTINGS_RETRY,
         }
     }
+}
+
+/// Guests from other origins: refused. A guest's WebSocket opened by a page of an origin
+/// that is neither the site's own nor in [`VoiceConfig::origins`] is refused, as a signed-in
+/// one is. (Any web page a visitor of the site's network opened could join its guest
+/// channels.) `false`: guests are taken from any page.
+pub const GUESTS_FROM_OTHER_ORIGINS_REFUSED: bool = true;
+
+/// An origin as it is compared: `scheme://host[:port]` in lower case, without a trailing
+/// `/` or the scheme's own port. `None`: it isn't one (`null`, a path, no scheme).
+pub fn origin_form(o: &str) -> Option<String> {
+    let o = o.trim().to_ascii_lowercase();
+    let o = o.strip_suffix('/').unwrap_or(&o);
+    let (scheme, host) = o.split_once("://")?;
+    let bad = |c: char| c.is_whitespace() || matches!(c, '/' | '*' | '?' | '#' | '@');
+    if scheme.is_empty() || host.is_empty() || o.contains(['*', ',']) || host.contains(bad) {
+        return None;
+    }
+    let own_port = match scheme {
+        "https" => ":443",
+        "http" => ":80",
+        _ => "",
+    };
+    let host = match own_port {
+        "" => host,
+        p => host.strip_suffix(p).unwrap_or(host),
+    };
+    Some(format!("{scheme}://{host}"))
 }
 
 /// `IDN_VOICE_URLS` as set: each `http://` or `https://` address, without a trailing `/`.
@@ -273,6 +320,10 @@ pub const HTTPS_CONNECTIONS: usize = 1024;
 pub const HTTPS_PER_ADDRESS: usize = 32;
 /// A TLS handshake not finished by then: dropped.
 pub const HTTPS_HANDSHAKE: Duration = Duration::from_secs(10);
+/// A request's headers not whole by then (from the connection's start, or the last answer):
+/// its connection closed. (Its body has a time of its own, at whatever port Voice is:
+/// `http::BODY_WITHIN`.)
+pub const HTTPS_HEADERS: Duration = Duration::from_secs(10);
 /// A connection with no byte read or written for this long is closed, its slot free
 /// again: one that finished TLS and then sent nothing, or sat idle between requests, held
 /// it for ever. A WebSocket leaves this watch once upgraded, so a live
@@ -383,9 +434,36 @@ pub struct Voice {
     pub cfg: Arc<VoiceConfig>,
     pub(crate) logins: Arc<http::Logins>,
     pub(crate) feeds: Arc<feeds::Feeds>,
+    /// The certificate made after the start ([`Voice::set_cert_sha256`]).
+    pub(crate) late_cert: Arc<std::sync::OnceLock<String>>,
 }
 
 impl Voice {
+    /// The SHA-256 of the certificate clients see: [`VoiceConfig::cert_sha256`], or the one
+    /// said since ([`set_cert_sha256`](Self::set_cert_sha256)).
+    pub fn cert_sha256(&self) -> Option<&str> {
+        let late = self.late_cert.get().map(String::as_str);
+        late.or(self.cfg.cert_sha256.as_deref())
+    }
+
+    /// The certificate clients see has the SHA-256 `fp` (`AA:BB:…`): for a host that couldn't
+    /// make it before Voice started. Once: a later call changes nothing.
+    pub fn set_cert_sha256(&self, fp: &str) {
+        let _ = self.late_cert.set(fp.to_owned());
+    }
+
+    /// Pages of these origins may use this Voice from now on, in place of those of
+    /// [`VoiceConfig::origins`]. `Err`: one of them isn't an origin
+    /// (`https://app.example.com`), nothing changed.
+    pub fn set_origins(&self, origins: &[String]) -> Result<(), String> {
+        let list = origins
+            .iter()
+            .map(|o| origin_form(o).ok_or_else(|| format!("not an origin: {o}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.hub.set_origins(list);
+        Ok(())
+    }
+
     /// The addresses handsets are told: [`VoiceConfig::urls`], then the host's
     /// ([`Host::public_urls`]), each once.
     pub fn urls(&self) -> Vec<String> {
@@ -436,12 +514,28 @@ impl Voice {
             cfg.recordings.clone(),
             cfg.places.clone(),
         )?;
+        hub.set_origins(
+            cfg.origins
+                .iter()
+                .filter_map(|o| {
+                    let form = origin_form(o);
+                    if form.is_none() {
+                        log_as(
+                            cfg.log_name.as_deref(),
+                            &format!("voice: not an origin, left out: {o}"),
+                        );
+                    }
+                    form
+                })
+                .collect(),
+        );
         let cfg = Arc::new(cfg);
         let v = Voice {
             feeds: feeds::Feeds::new(cfg.clone()),
             hub,
             cfg,
             logins: Arc::new(http::Logins::default()),
+            late_cert: Arc::default(),
         };
         // (Threads, not tasks: a Site Manager may build its routes before its runtime runs.)
         // (Weak: the thread ends once the Site Manager lets Voice go.)
@@ -456,20 +550,22 @@ impl Voice {
                 loop {
                     std::thread::sleep(Duration::from_millis(250));
                     let Some(h) = weak.upgrade() else { return };
-                    h.tick();
+                    h.guarded("the tick", || h.tick());
                     // Each second: where the host's door is reached from outside.
                     if n.is_multiple_of(4) {
-                        h.follow_link_addrs();
+                        h.guarded("the host's addresses", || h.follow_link_addrs());
                     }
                     if h.settings_error().is_some() && settings_tried.elapsed() >= settings_retry {
-                        h.read_settings_again();
-                        // (Read now: they may have voice off.)
-                        if h.settings_error().is_none()
-                            && let Some(f) = feeds.upgrade()
-                        {
-                            f.sync(|| h.feed_channels());
-                        }
                         settings_tried = std::time::Instant::now();
+                        h.guarded("reading the settings again", || {
+                            h.read_settings_again();
+                            // (Read now: they may have voice off.)
+                            if h.settings_error().is_none()
+                                && let Some(f) = feeds.upgrade()
+                            {
+                                f.sync(|| h.feed_channels());
+                            }
+                        });
                     }
                     n += 1;
                 }
@@ -522,7 +618,8 @@ impl Voice {
     /// Serves the routes at their base path over HTTPS on `listener` (IDN Site Manager:
     /// port 29203 with its own certificate), on `rt`. HTTP/1.1 (WebSockets upgrade there).
     /// At most [`HTTPS_CONNECTIONS`] connections at once, [`HTTPS_PER_ADDRESS`] from one
-    /// address (IPv6: one /64); the TLS handshake within [`HTTPS_HANDSHAKE`]; closed after
+    /// address (IPv6: one /64); the TLS handshake within [`HTTPS_HANDSHAKE`], a request's
+    /// headers within [`HTTPS_HEADERS`]; closed after
     /// [`HTTPS_IDLE`] with nothing either way.
     pub fn serve_tls(
         &self,
@@ -578,6 +675,8 @@ impl Voice {
                         seen: seen.clone(),
                     };
                     let conn = hyper::server::conn::http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(HTTPS_HEADERS)
                         .serve_connection(hyper_util::rt::TokioIo::new(io), svc)
                         .with_upgrades();
                     // (Upgraded to a WebSocket, `conn` ends and its socket goes on there.)
@@ -624,6 +723,27 @@ mod tests {
         )
         .await
         .expect("idle noticed");
+    }
+
+    /// Origins are compared as browsers give them; what is none is left out.
+    #[test]
+    fn origins_have_one_form() {
+        for (given, form) in [
+            ("https://App.Example.com/", Some("https://app.example.com")),
+            (
+                "https://app.example.com:443",
+                Some("https://app.example.com"),
+            ),
+            ("http://10.0.0.5:8080", Some("http://10.0.0.5:8080")),
+            ("capacitor://localhost", Some("capacitor://localhost")),
+            ("null", None),
+            ("*", None),
+            ("https://*.example.com", None),
+            ("https://app.example.com/page", None),
+            ("app.example.com", None),
+        ] {
+            assert_eq!(origin_form(given).as_deref(), form, "{given}");
+        }
     }
 
     /// A password set again (a new hash) has another stamp; the same hash the same one.

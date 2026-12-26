@@ -106,6 +106,29 @@ mod tests {
         }
     }
 
+    /// The Windows loader (built on Windows only, so read here) has each function it passes
+    /// on, exported under OBS's name for it, and its calls into the plugin guarded.
+    #[test]
+    fn the_loaders_exports_are_guarded() {
+        let loader = include_str!("../../idn-obs-loader/src/lib.rs");
+        for name in exports::ALL {
+            let name = name.to_str().expect("plain ASCII");
+            let start = format!("#[unsafe(no_mangle)]\npub extern \"C\" fn {name}(");
+            let body = loader.split(start.as_str()).nth(1);
+            let body = body.unwrap_or_else(|| panic!("the loader exports no {name}"));
+            let body = body.split("\n}").next().unwrap_or_default();
+            assert!(body.contains(&format!("guarded(\"{name}\"")), "{name}");
+        }
+        // The others keep a pointer or give a constant: they don't call the plugin.
+        for part in loader.split("pub extern \"C\" fn ").skip(1) {
+            let body = part.split("\n}").next().unwrap_or_default();
+            assert!(
+                !body.contains("plugin()") || body.contains("guarded(\""),
+                "{body}"
+            );
+        }
+    }
+
     /// No object (its `create` failed): the safe answer. With one, a panic gives it too.
     #[test]
     fn a_missing_object_and_a_panic_give_the_safe_answer() {

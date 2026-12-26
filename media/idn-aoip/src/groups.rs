@@ -18,14 +18,14 @@ pub enum Ask {
 /// The thread that checks and holds the multicast flows' groups, one ask at a time: a
 /// check waits for answers (2.4 s, longer when the group is taken), which on the main
 /// loop held up every other flow's start meanwhile. It ends when the
-/// sender is dropped.
+/// sender is dropped: its handle is to look at, not to wait for before that.
 pub fn spawn(
     server: Arc<Server>,
     ip: Ipv4Addr,
     start_tx: impl Fn(usize) + Send + 'static,
-) -> std::io::Result<Sender<Ask>> {
+) -> std::io::Result<(Sender<Ask>, std::thread::JoinHandle<()>)> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("idn-aoip-groups".into())
         .spawn(move || {
             let mut held: BTreeMap<u16, Ipv4Addr> = BTreeMap::new();
@@ -40,7 +40,7 @@ pub fn spawn(
                 }
             }
         })?;
-    Ok(tx)
+    Ok((tx, thread))
 }
 
 /// Flow `n`'s group checked on the interface `ip` (moved while another device holds it),

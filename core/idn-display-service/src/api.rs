@@ -6,6 +6,7 @@
 //! it.
 
 use super::{ScreenRef, Service, typed};
+use idn_common::code::{Code, Refusal};
 use idn_web::{self as web, Request, Response, Who, audit};
 use serde_json::{Value, json};
 use std::net::TcpListener;
@@ -24,14 +25,19 @@ pub fn serve(
     port: Option<u16>,
     lan: Option<u16>,
 ) -> std::io::Result<Arc<AtomicBool>> {
-    let t = svc.tokens.clone();
-    serve_with(
-        svc,
-        port,
-        lan,
-        move || t.as_ref().is_some_and(|t| t.available()),
-        false,
-    )
+    let me = Arc::downgrade(svc);
+    let in_site = move || {
+        let Some(svc) = me.upgrade() else {
+            return false;
+        };
+        let there = svc.lan_available();
+        if there {
+            // (The state's `lan.available`.)
+            svc.changed();
+        }
+        there
+    };
+    serve_with(svc, port, lan, in_site, false)
 }
 
 /// As [`serve`], the network port running while `lan_when` says so, stopped when it no
@@ -97,6 +103,12 @@ fn serve_with(
 }
 
 impl Service {
+    /// Whether the network can use the API now: the machine is in a site, so tokens can be
+    /// checked.
+    pub(super) fn lan_available(&self) -> bool {
+        self.tokens.as_ref().is_some_and(|t| t.available())
+    }
+
     /// A request on this machine: everything allowed, audited as `local`; a
     /// token, if it carries one, counts as its holder's.
     pub fn handle(self: &Arc<Self>, r: Request) -> Response {
@@ -114,7 +126,7 @@ impl Service {
         if self.lan_off() {
             return Response::json_err(
                 "503 Service Unavailable",
-                "the display service's network API is turned off on this machine",
+                "the display service's network API is turned off on this machine (or its settings can't be read now)",
             );
         }
         let me = self.clone();
@@ -127,10 +139,10 @@ impl Service {
     }
 
     /// A command run for `who`, written in the audit as theirs.
-    pub fn command_as(&self, who: &Who, cmd: &str, v: &Value) -> Result<Value, String> {
+    pub fn command_as(&self, who: &Who, cmd: &str, v: &Value) -> Result<Value, Refusal> {
         let done = self.command_by(cmd, v, &who.name);
         self.audit
-            .record(who, cmd, v, done.as_ref().err().map(String::as_str));
+            .record(who, cmd, v, done.as_ref().err().map(|e| e.text.as_str()));
         done
     }
 
@@ -175,7 +187,12 @@ impl web::engine::Engine for Service {
     }
 
     fn run_for(&self, who: &Who, cmd: &str, body: &Value) -> Result<Value, web::engine::Refusal> {
-        self.command_as(who, cmd, body).map_err(Into::into)
+        let status = |e: &Refusal| match e.code {
+            Code::Busy => "503 Service Unavailable",
+            _ => "400 Bad Request",
+        };
+        self.command_as(who, cmd, body)
+            .map_err(|e| web::engine::Refusal::coded(status(&e), e))
     }
 
     /// The typed events (§D.8.5): `lost`, `other_site`, `reconnecting`, `fallback`,
@@ -217,7 +234,13 @@ impl web::engine::Engine for Service {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(480u32);
                 match this.thumbnail(&screen, width) {
-                    Ok(j) => Response::ok("image/jpeg", j).with("Cache-Control", "no-store"),
+                    Ok(t) => {
+                        let now = idn_common::epoch::now().as_millis() as u64;
+                        Response::ok("image/jpeg", t.jpeg)
+                            .with("Cache-Control", "no-store")
+                            .with("X-IDN-Taken-Ms", &t.at_ms.to_string())
+                            .with("X-IDN-Age-Ms", &now.saturating_sub(t.at_ms).to_string())
+                    }
                     // Over the screen's thumbnail limit with none kept yet.
                     Err(e) if e == super::THUMBNAIL_BUSY => {
                         Response::json_err("503 Service Unavailable", &e).with("Retry-After", "1")

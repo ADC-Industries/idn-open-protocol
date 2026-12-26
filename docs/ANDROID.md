@@ -32,7 +32,7 @@ messages, values and files in it: `docs/ANDROID-OUTBOX.md`.)
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.54-Beta89.aar"))
+    implementation(files("libs/idn-android-0.4.55-Beta90.aar"))
 }
 ```
 
@@ -72,8 +72,10 @@ class ScreenActivity : Activity() {
     }
 
     override fun onDestroy() {
-        idn.close()
-        lock.release()
+        // close() waits for the network and for any call still under way: not on the main
+        // thread, where Android would end the app for it.
+        val (display, wifi) = idn to lock
+        thread { display.close(); wifi.release() }     // kotlin.concurrent.thread
         super.onDestroy()
     }
 }
@@ -82,12 +84,17 @@ class ScreenActivity : Activity() {
 - **Keep it running:** run the display in a foreground service, or Android may stop it
   in the background.
 - **Threads:** any thread may call the API, but these talk to the network or wait for it,
-  seconds at worst, so call them off the main thread:
+  up to 30 s for a join by token, so call them off the main thread:
   - `joinWithCode`, `joinWithToken`, `askToJoin`;
   - `leave`;
-  - `close`;
+  - `close`: it also waits for a call another thread is still in;
   - `queueMessage`, `queueValues`, `queueFile`: they wait for the disk, and a file while
     it is copied.
+- **Errors:** `start`, `command` (and `feed` and `identify`, which are commands),
+  `joinWithCode`, `joinWithToken`, `askToJoin`, `leave` and the queue calls throw
+  `IllegalStateException` with why not in its message. So does any of them after `close`.
+  Catch it, or the app ends: a wrong token or a Site Manager that is off is an everyday
+  thing.
 - **The screen's size** is the display mode's. When the mode changes, call
   `idn.screenSize(width, height)`. The SurfaceView's own size doesn't count: you lay it
   out as `place` says.
@@ -107,8 +114,8 @@ Each event is a `JSONObject` with `t`.
 | `identify` | Show `lines` (the screen's number and name) large for `seconds`. |
 | `place` | Lay the SurfaceView out at `picture` (`[x, y, width, height]` in the screen's pixels, maybe larger than the screen), clipped to `clip` (`[x, y, width, height]` too; all zeros: nothing to show). Overscan, fit, video-wall tiles and the screen's turn all come this way. `rotation` is the turn the decoder gives the picture (degrees clockwise): `picture` is already the turned picture's rectangle, so don't turn the view. |
 | `thumbnail_wanted` | Call `idn.thumbnail(id, width)` with the event's `id` and `width`. It takes a PixelCopy of the attached view; where the device won't allow that, the library decodes the feed's latest keyframe instead. |
-| `status` | Under `status`: `state` (`idle`, `connecting`, `playing`, `hidden` (the feed comes, but there is no Surface to show it on: your app is in the background), `lost`, `fallback`), `showing`, `reason`, `attempts`, `gave_up`, `for_s`, and the figures under `status.stats`: `fps`, `received`, `shown`, `dropped`, `late`, `decode_errors`, `bitrate_kbps`, `transport`, `encrypted`, `site_trust`, `reconnects`, `source_size`, `screen_size`, `sync` (a wall), `decode_limit` (see "Keeping up"). The same object as the display API's screen status (`docs/MEDIA-API.md` §9). |
-| `site` | Joining and the site. Each has one key that says what: `trust`, `joined`, `left`, `file` or `file_error`. `trust.state` is named as the IDN Node names it: `pending` (show `trust.code` for the administrator to compare), `confirm` (`trust.code` to check against the Site Manager's), `waiting`, `enrolled` (`trust.connected`), `code_needed`, `code_accepted`, `wrong_code` (`trust.left`), `code_expired`, `denied`, `revoked`, `no_authority`, `starting` or `error` (`trust.error`). `joined: "token"` (with the link's status in `link`) and `left: true` say the device joined or left; `file` (`{id, name, path}`) means a file arrived in the media cache, `file_error` (a text) that one couldn't be stored. |
+| `status` | Under `status`: `state` (`idle`, `connecting`, `playing`, `hidden` (the feed comes, but there is no Surface to show it on: your app is in the background), `lost`, `fallback`), `showing`, `reason`, `attempts`, `gave_up`, `for_s`, and the figures under `status.stats`: `fps`, `received`, `shown`, `dropped`, `late`, `decode_errors`, `bitrate_kbps`, `transport`, `encrypted`, `site_trust`, `reconnects`, `source_size`, `screen_size`, `sync` (a wall), `decode_limit` (see "Keeping up"). While a new feed is being reached, `reason` says why it hasn't come yet (refused, not found), with the feed before it still on the screen. The same object as the display API's screen status (`docs/MEDIA-API.md` §9). |
+| `site` | Joining and the site. Each has one key that says what: `trust`, `joined`, `left`, `file` or `file_error`. `trust.state` is named as the IDN Node names it: `pending` (show `trust.code` for the administrator to compare), `confirm` (`trust.code` to check against the Site Manager's), `waiting`, `enrolled` (`trust.connected`), `code_needed`, `code_accepted`, `wrong_code` (`trust.left`), `code_expired`, `denied`, `revoked`, `no_authority`, `starting` or `error` (`trust.error`). `revoked` comes once: the site removed the device, which let go of it as if it had left, and joins again only when asked to. `joined: "token"` (with the link's status in `link`) and `left: true` say the device joined or left; `file` (`{id, name, path}`) means a file arrived in the media cache, `file_error` (a text) that one couldn't be stored. |
 
 ## A screen on its side
 
@@ -149,6 +156,9 @@ without reconnecting).
   late to show, the decoder's input overflowed, or more than 30 access units piled up
   waiting for it. Two behind windows in a row step down once. A window with a loss or a
   reconnect on the network doesn't count, and the count starts again.
+- **A decoder that stops** (pictures go in, none come out for 3 s, or 8 s for the first
+  one) is not a slow one: it is opened again at a keyframe asked for from the sender, and the
+  status says `lost` with "decoder: it stopped giving pictures" until the picture is back.
 - **It never steps back up by itself.** The step is kept in `stateDir/decode.json`, by
   the decoder's name and the codec, for this system build: a system update
   (`Build.FINGERPRINT`) forgets it, and so does `idn.resetDecodeLimit()` or setting
@@ -171,14 +181,19 @@ without reconnecting).
 
 These calls are on the `IdnDisplay` object:
 - `joinWithCode("482913")` joins with a pairing code from the Site Manager. The device
-  and the Site Manager must be on the same network.
+  and the Site Manager must be on the same network. It returns once the code was sent: the
+  answer is the `site` event's `trust` (`code_accepted`, `wrong_code` …). It throws when the
+  code isn't six digits, no site is found on the network, or the device is in a site already.
 - `askToJoin()` asks the Site Manager on the network to let the device in. An
   administrator approves it there; show them the `site` event's `trust.code` to compare.
 - `joinWithToken("IDNJ1-…")` joins with a join token made at the Site Manager. It works
-  on the network or off-site, with no approval step.
+  on the network or off-site, with no approval step. It returns once the device is in, and
+  throws when the token is refused or the Site Manager isn't reached (after up to 30 s).
 - `leave()` leaves the site.
 - `state()` returns `{site, service, status}`:
-  - `site`: `trust` (as the `site` event's), `link` (the link's status: `enrolled`,
+  - `site`: `trust` (as the `site` event's; `state` is `none` while the device is in no
+    site, `revoked` after its site removed it, until it joins again, leaves or is started
+    again), `link` (the link's status: `enrolled`, `revoked`,
     `connected`, `site` (the site CA's fingerprint), `transport`, `address`,
     `last_error` …) and `fingerprint` (the device's key);
   - `service`: the display service's state, as `GET /api/v1/state` gives it;
@@ -192,7 +207,12 @@ Once in a site, the device:
   display box. `IdnConfig.localPort` also opens the API on the device's loopback, with no
   tokens (any app on the device could use it): off unless you set it;
 - **stores files the site sends** in its media cache under their names. The fallback's
-  logo and slideshow are looked up there.
+  logo and slideshow are looked up there. The cache is looked over each minute, and a file
+  that is missing from it, or older there than the site's, is put back; one your app wrote
+  under the same name since stays;
+- **follows its Site Manager to another address**: when the connection on the network is down
+  for a minute while the link works, the site is looked for again (not when you set
+  `discoveryServer`).
 
 ## The display API from your app
 

@@ -3,11 +3,10 @@
 //! the IDN Node in the desktop session (`apps.display`).
 
 mod child;
+mod node;
 
 pub use idn_display_service::*;
-use idn_open_protocol::node::folders::OwnFolder;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 /// Where the service keeps its state: `display` in IDN's state folder.
 fn default_state_dir() -> PathBuf {
@@ -22,7 +21,8 @@ usage: idn-display --service [--port N] [--lan-port N] [--no-lan] [--state-dir D
   http://127.0.0.1:PORT/api/v1/ (default 29222; no UI of its own: the UI is the
   client's). With the machine's IDN Node in a site, the API is also on the network over
   HTTPS (--lan-port, default 29223) for the Site Manager's tokens (engine display) only;
-  --no-lan keeps it closed. Each screen given a feed runs an idn-display --commands.
+  --no-lan keeps it closed. A Node not running yet is looked for until it answers.
+  Each screen given a feed runs an idn-display --commands.
   The screens' feeds and settings are kept in screens.json in the state directory, and
   every change in audit.jsonl (GET /api/v1/audit).";
 
@@ -54,40 +54,20 @@ pub fn main(args: Vec<String>) {
             }
         }
     }
-    let node = use_node
-        .then(|| match idn_open_protocol::node::Node::connect("idn-display-service") {
-            Ok(n) => Some(n),
-            Err(e) => {
-                eprintln!("idn-display: no IDN Node ({e}): no site tokens, the API on this machine only");
-                None
-            }
-        })
-        .flatten();
-    let media = node.as_ref().and_then(|n| {
-        let r = n
-            .request(idn_open_protocol::xml::Element::new("media"))
-            .ok()?;
-        Some(PathBuf::from(r.attr("dir").filter(|d| !d.is_empty())?))
-    });
-    let tokens = node.as_ref().map(|n| {
-        let e = n.enrollment().clone();
-        idn_web::TokenCheck::builder("display")
-            .membership(move || Some(e.clone()))
-            .build()
-    });
+    // (Turned off with `IDN_NODE=off`: none to look for.)
+    let off =
+        idn_common::switches::value("IDN_NODE").is_some_and(|v| idn_common::switches::says_off(&v));
+    let node = (use_node && !off).then(node::TheNode::default);
     let dir = dir.unwrap_or_else(default_state_dir);
     let svc = Service::new(
         &dir,
-        media,
+        None,
         Box::new(child::Programs::next_to_me()),
-        tokens.clone(),
+        node.as_ref().map(|n| n.tokens()),
     );
-    // Failure events to the Site Manager's log through the Node (§N.41).
-    if let Some(n) = node {
-        let n = Arc::new(n);
-        // (And what it has for the machine's cloud backup.)
-        n.keep_telling_folders(vec![OwnFolder::settings("display", &dir)]);
-        svc.log.to_node(n);
+    // (Before the screens: their logos may be in its media folder.)
+    if let Some(n) = &node {
+        n.find(&svc);
     }
     let _tender = svc.start();
     // The screens' settings copied once a day, 14 days kept (idn-node.md §N.42).

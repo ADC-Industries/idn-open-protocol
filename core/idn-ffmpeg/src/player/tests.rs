@@ -935,20 +935,11 @@ fn call_with_silence(port: u16) -> usize {
     size as usize
 }
 
-/// A port of 127.0.0.1 nothing listens at.
-fn unused_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// An address with no picture in what it sends: the error says so without the address's
 /// secret.
 #[test]
 fn an_address_without_a_picture_keeps_its_secret() {
-    let port = unused_port();
+    let port = idn_common::testing::test_port();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let got = still(format!("tcp://127.0.0.1:{port}?listen=1&key=hidden"));
@@ -973,7 +964,10 @@ fn a_list_waiting_for_a_sender_can_be_dropped() {
     })
     .unwrap();
     let item = ListItem {
-        path: format!("tcp://127.0.0.1:{}?listen=1", unused_port()),
+        path: format!(
+            "tcp://127.0.0.1:{}?listen=1",
+            idn_common::testing::test_port()
+        ),
         seconds: 1.0,
         id: None,
     };
@@ -985,17 +979,113 @@ fn a_list_waiting_for_a_sender_can_be_dropped() {
         ListConfig::default(),
     )
     .unwrap();
-    let end = Instant::now() + Duration::from_secs(5);
-    while !list.opening() && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(list.opening(), "waiting for its sender");
+    waits_for_its_sender(&list);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         drop(list);
         let _ = tx.send(());
     });
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()), "dropped");
+}
+
+/// Waits until `list` waits for an item's sender (an address): that item's stop flag.
+fn waits_for_its_sender(list: &ListPlayer) -> Arc<AtomicBool> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some((path, stop)) = list.opening()
+            && path.contains("listen=1")
+        {
+            return stop;
+        }
+        assert!(Instant::now() < end, "waiting for its sender");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A list whose item listens for a sender does what it is told at once: the item is given
+/// up, and that is no failure of its. (Next, previous, goto and restart waited until a
+/// sender came, for good.) Only what leaves the item gives it up.
+#[test]
+fn a_list_waiting_for_a_sender_does_what_it_is_told() {
+    use idn_open_protocol::api::PublisherConfig;
+    let dir = idn_common::testing::TempDir::new("list-leaves");
+    let (w, h) = (32usize, 16usize);
+    let mut clip = format!("YUV4MPEG2 W{w} H{h} F25:1 Ip A1:1 C420mpeg2\n").into_bytes();
+    for _ in 0..5 {
+        clip.extend(b"FRAME\n");
+        clip.extend([128u8].repeat(w * h * 3 / 2));
+    }
+    let path = dir.join("clip.y4m");
+    std::fs::write(&path, clip).unwrap();
+    let item = |path: String| ListItem {
+        path,
+        seconds: 1.0,
+        id: None,
+    };
+    let clip = item(path.to_string_lossy().into_owned());
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        link: Some(idn_open_protocol::link::LinkConfig::ephemeral()),
+        ..Default::default()
+    })
+    .unwrap();
+    let ffmpeg = Arc::new(Ffmpeg::probe());
+    // A list of an item that waits and the clip, waiting.
+    let waiting = |name: &str| {
+        let listens = item(format!(
+            "tcp://127.0.0.1:{}?listen=1",
+            idn_common::testing::test_port()
+        ));
+        let list = ListPlayer::open(
+            &publisher,
+            OutputConfig::new(name),
+            vec![listens, clip.clone()],
+            ffmpeg.clone(),
+            ListConfig::default(),
+        )
+        .unwrap();
+        let stop = waits_for_its_sender(&list);
+        (list, stop)
+    };
+    let clip_plays = |list: &ListPlayer, what: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while list.status().item.as_ref() != Some(&clip.path) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let st = list.status();
+        assert_eq!(st.item.as_ref(), Some(&clip.path), "{what}");
+        assert_eq!((st.error, st.skipped), (None, None), "{what}: no failure");
+    };
+    let (list, _) = waiting("Next");
+    list.next();
+    clip_plays(&list, "next");
+    let (list, _) = waiting("Previous");
+    list.previous();
+    clip_plays(&list, "previous");
+    let (list, _) = waiting("Goto");
+    list.goto(1);
+    clip_plays(&list, "goto");
+    let (list, _) = waiting("Items");
+    list.set_items(vec![clip.clone()]).unwrap();
+    clip_plays(&list, "its item taken out");
+    // Begun again: another wait for its sender.
+    let (list, first) = waiting("Restart");
+    list.restart();
+    assert!(first.load(Ordering::Relaxed), "the wait given up");
+    let end = Instant::now() + Duration::from_secs(10);
+    while Arc::ptr_eq(&first, &waits_for_its_sender(&list)) {
+        assert!(Instant::now() < end, "begun again");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // What doesn't leave the item leaves it waiting.
+    let (list, stop) = waiting("Stays");
+    list.pause();
+    list.resume();
+    list.goto(9);
+    let mut items = list.items();
+    items.reverse();
+    list.set_items(items).unwrap();
+    assert!(!stop.load(Ordering::Relaxed), "still waited for");
 }
 
 /// A looped video without sound sought to its last picture gives one picture in that pass:
@@ -1025,26 +1115,8 @@ fn a_video_sought_to_its_last_picture_is_no_still() {
         let path = dir.join(format!("{n}.y4m"));
         std::fs::write(&path, b).unwrap();
         let demux = Demuxer::open(&path.to_string_lossy()).unwrap();
-        let ctl = Arc::new(Control {
-            cmds: Mutex::default(),
-            status: Mutex::new(PlayerStatus {
-                state: PlayerState::Paused,
-                position: Duration::ZERO,
-                duration: None,
-                video: None,
-                pass_through: Err("off".into()),
-                decoder: None,
-                decode_ms: 0.0,
-                shifted: Duration::ZERO,
-                late_pictures: 0,
-                caught_up: 0,
-                video_errors: 0,
-                paced_by: "own",
-            }),
-            stop: demux.stop_flag(),
-            #[cfg(feature = "gpu")]
-            gpu: Mutex::new(None),
-        });
+        let status = PlayerStatus::first(true, None, None, Err("off".into()));
+        let ctl = Control::new(status, demux.stop_flag());
         // (Paused: nothing is late, however long the test takes.)
         let cfg = PlayerConfig {
             looped: true,
@@ -1085,4 +1157,25 @@ fn a_video_sought_to_its_last_picture_is_no_still() {
     assert_eq!(to_end(&mut still), 1, "read again");
     assert!(still.loop_around().unwrap());
     assert!(still.still.is_some(), "and a still again");
+}
+
+/// Reading ahead stops as long before something is due as its steps take lately: at least
+/// 4 ms, at most 30, a slow one forgotten after 2 s.
+#[test]
+fn the_margin_follows_the_steps() {
+    let ms = Duration::from_millis;
+    let t = Instant::now();
+    let mut s = play_video::Steps::default();
+    assert_eq!(s.margin(), ms(4));
+    s.took(t, ms(1));
+    assert_eq!(s.margin(), ms(4));
+    s.took(t + ms(10), ms(11));
+    s.took(t + ms(30), ms(2));
+    assert_eq!(s.margin(), ms(11), "the longest lately");
+    s.took(t + ms(100), ms(900));
+    assert_eq!(s.margin(), ms(30), "a share that hung");
+    s.took(t + ms(2_050), ms(12));
+    assert_eq!(s.margin(), ms(30));
+    s.took(t + ms(2_200), ms(12));
+    assert_eq!(s.margin(), ms(12), "forgotten");
 }

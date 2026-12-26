@@ -20,6 +20,77 @@ fn rtmp_servers_and_paced_streams() {
     assert!(!paced("srt://1.2.3.4:9000"));
 }
 
+/// Stereo unless more is asked for; more than two are the stream's own, never made up.
+#[test]
+fn the_channels_sent() {
+    for (asked, source, sent) in [
+        (2, 6, 2),
+        (2, 1, 2),
+        (2, 2, 2),
+        (8, 6, 6),
+        (8, 2, 2),
+        (8, 1, 1),
+        (4, 6, 4),
+        (6, 8, 6),
+        (1, 2, 1),
+        (0, 2, 1),
+        (99, 16, 8),
+    ] {
+        assert_eq!(channels_sent(asked, source), sent, "{asked} of {source}");
+    }
+}
+
+/// A file's sound as six channels, each a level of its own: every channel comes out in its
+/// place, none mixed into another, also in a layout that isn't FFmpeg's usual one for as
+/// many (four with two at the back); mixed down to two when asked for two. Uses the ffmpeg
+/// program (skipped without it).
+#[test]
+fn a_streams_own_channels_stay_as_they_are() {
+    let dir = idn_common::testing::TempDir::new("own-channels");
+    for (layout, n) in [("5.1", 6), ("quad", 4), ("3.0", 3)] {
+        let file = dir.join(format!("{n}.wav"));
+        let levels: Vec<String> = (1..=n).map(|k| format!("{}", k as f32 / 10.0)).collect();
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "aevalsrc={}:c={layout}:s=48000:d=0.2",
+                levels.join("|")
+            ))
+            .args(["-c:a", "pcm_f32le"])
+            .arg(&file)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            idn_common::testing::skip("ffmpeg", "no ffmpeg program");
+            return;
+        }
+        let mut demux = Demuxer::open(file.to_str().unwrap()).unwrap();
+        let mut dec = FileDecoder::open(&demux.streams[0], None).unwrap();
+        let (mut own, mut two) = (None, None);
+        let mut seen = 0;
+        while let Some(p) = demux.read().unwrap() {
+            dec.send(&p).unwrap();
+            while let Ok(Some((f, _))) = dec.receive() {
+                assert_eq!(f.channels(), n);
+                let all = Resampler::own_channels(&mut own, f, 48_000).unwrap();
+                assert_eq!(all.len(), n);
+                for (k, ch) in all.iter().enumerate() {
+                    let want = (k + 1) as f32 / 10.0;
+                    assert!(
+                        ch.iter().all(|s| (s - want).abs() < 1e-3),
+                        "{layout}: channel {k}: {:?} for {want}",
+                        ch.first()
+                    );
+                    seen += ch.len();
+                }
+                let [l, r] = Resampler::run(&mut two, f).unwrap();
+                assert_eq!((l.len(), r.len()), (all[0].len(), all[0].len()));
+            }
+        }
+        assert!(seen > 0, "{layout}: no sound");
+    }
+}
+
 /// A pacer waiting for a packet's time sees a stop within a step (it slept up to 5 s,
 /// past a dropped ingest's wait). Uses the ffmpeg program (skipped without it).
 #[test]
@@ -106,10 +177,10 @@ fn push_until_received(port: u16, ingest: &Ingest, within: Duration) -> Pusher {
     p
 }
 
-/// An RTMP server listening in rounds of `round` at a free port: (the ingest, the port).
-fn rtmp_server(p: &Publisher, round: Duration) -> (Ingest, u16) {
+/// An RTMP server at a free port: (the ingest, the port).
+fn rtmp_server(p: &Publisher) -> (Ingest, u16) {
     let port = idn_common::testing::test_port();
-    let ingest = Ingest::start_in_rounds(
+    let ingest = Ingest::start(
         p,
         OutputConfig {
             port: idn_common::testing::test_port(),
@@ -118,7 +189,6 @@ fn rtmp_server(p: &Publisher, round: Duration) -> (Ingest, u16) {
         &format!("rtmp://127.0.0.1:{port}/live/test?listen=1"),
         Arc::new(Ffmpeg::probe()),
         IngestConfig::default(),
-        round,
     )
     .unwrap();
     (ingest, port)
@@ -133,18 +203,17 @@ fn publisher() -> Publisher {
     .unwrap()
 }
 
-/// A caller that connects to an RTMP server and says nothing holds it only until the
-/// round ends; the server listens again by itself (no reconnect counted) and the next
-/// push comes through (it waited on the silent one until the ingest stopped).
+/// A caller that connects to an RTMP server and says nothing doesn't hold it: a push comes
+/// through beside it (it waited on the silent one until the ingest stopped).
 /// Uses the ffmpeg program (skipped without it).
 #[test]
-fn an_rtmp_server_listens_again_after_a_silent_caller() {
+fn an_rtmp_server_takes_a_push_beside_a_silent_caller() {
     if !have_ffmpeg() {
         idn_common::testing::skip("ffmpeg", "no ffmpeg program");
         return;
     }
     let p = publisher();
-    let (ingest, port) = rtmp_server(&p, Duration::from_secs(2));
+    let (ingest, port) = rtmp_server(&p);
     let start = Instant::now();
     let _silent = loop {
         match std::net::TcpStream::connect(("127.0.0.1", port)) {
@@ -162,29 +231,44 @@ fn an_rtmp_server_listens_again_after_a_silent_caller() {
     assert_eq!(st.state, "receiving");
 }
 
-/// A push whose open finished inside a round is not cut when the round ends.
+/// The options say what may come, whichever kind of address it is; a listener whose key
+/// nothing would check is refused.
 #[test]
-fn a_push_outlasts_its_listen_round() {
-    if !have_ffmpeg() {
-        idn_common::testing::skip("ffmpeg", "no ffmpeg program");
-        return;
+fn a_listener_takes_its_own_format_only() {
+    for (url, formats) in [
+        ("srt://0.0.0.0:9000?mode=listener", "mpegts"),
+        ("tcp://0.0.0.0:9000?listen=1", "mpegts"),
+        ("udp://@:5000", "mpegts"),
+        ("rist://@0.0.0.0:5000", "mpegts"),
+        ("rtmp://0.0.0.0/live/k", "flv,live_flv"),
+    ] {
+        let o = options(url, Duration::from_secs(1));
+        let of = |k: &str| o.iter().find(|x| x.0 == k).map(|x| x.1.as_str());
+        assert_eq!(of("format_whitelist"), Some(formats), "{url}");
+        let protocols = of("protocol_whitelist").unwrap_or_default();
+        assert!(
+            !protocols.is_empty() && !protocols.contains("file"),
+            "{url}"
+        );
     }
-    let p = publisher();
-    let round = Duration::from_secs(2);
-    let (ingest, port) = rtmp_server(&p, round);
-    let _push = push_until_received(port, &ingest, Duration::from_secs(15));
-    let before = ingest.status().pictures;
-    assert!(
-        before > 0,
-        "no pictures from the push: {:?}",
-        ingest.status()
-    );
-    std::thread::sleep(round + Duration::from_secs(1));
-    let st = ingest.status();
-    // 25 a second for 3 s: well over 40 when nothing cut it.
-    assert!(st.pictures > before + 40, "{before} → {st:?}");
-    assert_eq!(st.reconnects, 0, "{st:?}");
-    assert_eq!(st.state, "receiving");
+    for no in [
+        "srt://0.0.0.0:9000?mode=listener&streamid=KEY",
+        "SRT://0.0.0.0:9000?streamid=KEY&passphrase=&mode=listener",
+        "srt://:9000?mode=listener&passphrase=0123456789&enforced_encryption=0",
+        "rtmp://0.0.0.0:1935/live",
+    ] {
+        let why = listener_refused(no).expect(no);
+        assert!(!why.contains("0123456789"));
+    }
+    for ok in [
+        "srt://0.0.0.0:9000?mode=listener",
+        "srt://0.0.0.0:9000?mode=listener&streamid=KEY&passphrase=0123456789",
+        "srt://10.0.0.5:9000?streamid=KEY",
+        "rtmp://0.0.0.0:1935/live/KEY",
+        "rtmp://a.example/live",
+    ] {
+        assert_eq!(listener_refused(ok), None, "{ok}");
+    }
 }
 
 /// A stream's extreme times (anyone may call an SRT listener) neither overflow nor

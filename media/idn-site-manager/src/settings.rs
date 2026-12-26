@@ -266,6 +266,12 @@ const GROUPS: &[G] = &[
                     ),
                 ],
             ),
+            ph(
+                "clock_leader",
+                Text,
+                "The only clocks it may follow (identities, separated by commas)",
+                "any",
+            ),
         ],
     },
     G {
@@ -446,7 +452,18 @@ const GROUPS: &[G] = &[
             f(
                 "netaudio.read_only",
                 Check,
-                "The network\u{2019}s devices are only read from the site (no changes)",
+                "The Site Manager only reads the network\u{2019}s devices (this doesn\u{2019}t lock the machine\u{2019}s own device)",
+            ),
+            f(
+                "netaudio.locked",
+                Check,
+                "No controller may change this device",
+            ),
+            ph(
+                "netaudio.controllers",
+                Text,
+                "The only controllers that may (their addresses, separated by commas)",
+                "any",
             ),
             sel(
                 "netaudio.desk_block",
@@ -701,6 +718,7 @@ pub(crate) fn values_of(e: &Element) -> Map<String, Value> {
                 p => p,
             }
             .into(),
+            "clock_leader" => child("clock", "leader").into(),
             "panel_site_only" => flag(child("panel", "site_only") == "true"),
             "services_off" => child("services", "off").into(),
             // (English, unset on the machine, as the picker's `en`.)
@@ -784,7 +802,7 @@ mod tests {
         assert_eq!(rate["options"][1]["value"], "44100");
 
         let e = idn_open_protocol::xml::parse(
-            r#"<idn_node_report require="true" audio_rate="96000"><video threads="4"/><clock state="machine" domain="3" protocol="v1" enabled="false"/><panel site_only="true" pin="true"/><audio mic="true" mic_name="Mic"/><services off="screen:1"/></idn_node_report>"#,
+            r#"<idn_node_report require="true" audio_rate="96000"><video threads="4"/><clock state="machine" domain="3" protocol="v1" leader="1d-4e-00-00-00-00-00-01" enabled="false"/><panel site_only="true" pin="true"/><audio mic="true" mic_name="Mic"/><services off="screen:1"/></idn_node_report>"#,
         )
         .unwrap();
         let v = values_of(&e);
@@ -801,6 +819,7 @@ mod tests {
             ),
             (Some("off"), Some("3"), Some("v1"))
         );
+        assert_eq!(v["clock_leader"], "1d-4e-00-00-00-00-00-01");
         assert_eq!(v["panel_site_only"], "true");
         assert_eq!(
             (

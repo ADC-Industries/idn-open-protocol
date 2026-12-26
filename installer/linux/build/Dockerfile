@@ -11,5 +11,6 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 ARG RUST=1.99.1
 ENV RUSTUP_HOME=/opt/rustup PATH=/opt/cargo/bin:$PATH
-RUN curl -sSf https://sh.rustup.rs | CARGO_HOME=/opt/cargo sh -s -- -y --profile minimal \
-      --default-toolchain $RUST --no-modify-path
+# (scripts/ is the build's context: installer/linux/build/build.sh.)
+COPY install-rust.sh /tmp/install-rust.sh
+RUN CARGO_HOME=/opt/cargo sh /tmp/install-rust.sh $RUST

@@ -10,13 +10,17 @@
 //! moves (a fader dragged: one control, one caller, changes under a second apart) are one
 //! line with the last value and `"repeats"`, so that a service's fader rides don't push
 //! the year's changes out.
+//!
+//! A line that can be written nowhere (a full disk) is held in memory ([`Held`]) and
+//! written, in its place in the order, once there is room again.
 
 use super::auth::Who;
 use super::ring::Ring;
 use idn_common::sync::LockOk as _;
 use idn_common::text::url_host_only;
 use serde_json::{Value, json};
-use std::io::Write as _;
+use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +35,10 @@ pub const DAYS: u64 = 2 * 365;
 /// The newest lines also kept in memory (the push channel's, and an audit without a
 /// folder).
 const RECENT: usize = 1000;
+/// The most lines held in memory while they can be written nowhere ([`Held`]).
+pub const HELD_MAX: usize = 1000;
+/// How long after a try that failed the lines held are tried again when no other line comes.
+pub const HELD_RETRY: Duration = Duration::from_secs(10);
 /// A continuous move's line is written once its control is still this long…
 const QUIET: Duration = Duration::from_secs(1);
 /// …or after this long at most.
@@ -162,6 +170,24 @@ pub fn detail_of(v: &Value) -> Value {
     }
 }
 
+/// The most characters of a line's own text fields ([`cut_line`]).
+const MAX_FIELD: usize = 256;
+
+/// A line's text fields beside its `detail` (who, from where, what, why not) cut at
+/// [`MAX_FIELD`] characters. (Their text may come from outside: one name of megabytes was
+/// one line of megabytes, and in the file it pushed every older line out.)
+fn cut_line(line: &mut Value) {
+    for k in ["user", "peer", "client", "machine", "action", "error"] {
+        let Some(Value::String(s)) = line.get_mut(k) else {
+            continue;
+        };
+        if let Some((at, _)) = s.char_indices().nth(MAX_FIELD) {
+            s.truncate(at);
+            s.push('…');
+        }
+    }
+}
+
 /// Fields that say which control a change is for (compared exactly when lines are
 /// joined); other numbers are the values that move.
 const IDS: &[&str] = &[
@@ -203,6 +229,89 @@ pub trait Sink: Send + Sync {
     }
 }
 
+/// Audit lines that could be written nowhere (a full disk), held in memory until they can
+/// be: oldest first, [`HELD_MAX`] at most, those past it counted as lost.
+#[derive(Debug, Default)]
+pub struct Held {
+    lines: VecDeque<Value>,
+    /// Those there was no room for, and those written, since the first was held.
+    lost: u64,
+    written: u64,
+    /// When they were last tried.
+    tried: Option<Instant>,
+}
+
+impl Held {
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// How long until the lines held are due to be tried again; `None`: there are none.
+    pub fn wait(&self) -> Option<Duration> {
+        let tried = self.tried.filter(|_| !self.is_empty())?;
+        Some(HELD_RETRY.saturating_sub(tried.elapsed()))
+    }
+
+    /// Whether there are lines held whose next try is due.
+    pub fn due(&self) -> bool {
+        self.wait().is_some_and(|w| w.is_zero())
+    }
+
+    /// Writes the lines held by `out`, oldest first and `most` at a time, then `lines`; from
+    /// the first it doesn't take on, they are held. What there is to say of it in the log:
+    /// once when lines begin to be held, when the first is lost, and when all are written.
+    pub fn write(
+        &mut self,
+        lines: &[Value],
+        most: usize,
+        mut out: impl FnMut(&[Value]) -> std::io::Result<()>,
+    ) -> Option<String> {
+        let held_before = !self.is_empty();
+        let mut failed = None;
+        while failed.is_none() && !self.lines.is_empty() {
+            let n = self.lines.len().min(most.max(1));
+            match out(&self.lines.make_contiguous()[..n]) {
+                Ok(()) => {
+                    self.lines.drain(..n);
+                    self.written += n as u64;
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        if failed.is_none() && !lines.is_empty() {
+            failed = out(lines).err();
+        }
+        let Some(e) = failed else {
+            let was = std::mem::take(self);
+            return held_before.then(|| match was.lost {
+                0 => format!("the {} lines held in memory are written", was.written),
+                n => format!(
+                    "the {} lines held in memory are written; {n} after them were lost",
+                    was.written
+                ),
+            });
+        };
+        self.tried = Some(Instant::now());
+        let room = HELD_MAX.saturating_sub(self.lines.len()).min(lines.len());
+        self.lines.extend(lines[..room].iter().cloned());
+        let none_lost = self.lost == 0;
+        self.lost += (lines.len() - room) as u64;
+        if !held_before {
+            Some(format!("{e} (held in memory until it can be written)"))
+        } else if none_lost && self.lost > 0 {
+            Some(format!(
+                "{HELD_MAX} lines are held in memory, those after them are lost ({e})"
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 struct Pending {
     key: String,
     line: Value,
@@ -216,6 +325,8 @@ struct Inner {
     /// The newest lines written, numbered (the push channel's place).
     recent: Ring<Value, RECENT>,
     pending: Option<Pending>,
+    /// The lines neither the sink nor the file took.
+    held: Held,
 }
 
 /// An audit, in a folder (`audit.jsonl`) or, without one, the newest lines in memory.
@@ -291,6 +402,7 @@ impl Audit {
         if line.get("at").is_none_or(Value::is_null) {
             line["at"] = json!(idn_common::epoch::secs());
         }
+        cut_line(&mut line);
         let mut g = self.inner.lock_ok();
         if let Some(p) = g.pending.take() {
             self.put(&mut g, p.line, p.repeats);
@@ -315,7 +427,7 @@ impl Audit {
         error: Option<&str>,
     ) {
         let detail = detail_of(detail);
-        let line = json!({
+        let mut line = json!({
             "at": idn_common::epoch::secs(),
             "user": user,
             "peer": peer,
@@ -325,6 +437,7 @@ impl Audit {
             "error": error,
             "detail": detail,
         });
+        cut_line(&mut line);
         let mut g = self.inner.lock_ok();
         if !self.join || error.is_some() {
             let p = g.pending.take();
@@ -360,9 +473,13 @@ impl Audit {
         }
     }
 
-    /// A joined line written once its control has been still for a second.
+    /// A joined line written once its control has been still for a second; the lines held
+    /// tried again when they are due.
     fn flush_if_quiet(&self) {
         let mut g = self.inner.lock_ok();
+        if g.held.due() {
+            self.out(&mut g, &[]);
+        }
         if g.pending
             .as_ref()
             .is_some_and(|p| p.last.elapsed() >= QUIET || p.first.elapsed() >= LONGEST)
@@ -372,11 +489,14 @@ impl Audit {
         }
     }
 
-    /// Writes any line still being joined.
+    /// Writes any line still being joined, and those held when they are due.
     pub fn flush(&self) {
         let mut g = self.inner.lock_ok();
         if let Some(p) = g.pending.take() {
             self.put(&mut g, p.line, p.repeats);
+        }
+        if g.held.due() {
+            self.out(&mut g, &[]);
         }
     }
 
@@ -385,12 +505,33 @@ impl Audit {
         if repeats > 1 {
             line["repeats"] = json!(repeats);
         }
-        let sink = self.sink.lock_ok().clone();
-        let taken = sink.is_some_and(|s| s.write(&line));
-        if !taken && let Some(path) = &self.path {
-            append(path, std::slice::from_ref(&line));
-        }
+        self.out(g, std::slice::from_ref(&line));
         g.recent.put(line);
+    }
+
+    /// The lines held, then `lines`, to the sink, else the file; held when neither takes
+    /// them. (They were lost, with a word in the log.)
+    fn out(&self, g: &mut Inner, lines: &[Value]) {
+        let sink = self.sink.lock_ok().clone();
+        let said = g.held.write(lines, 1, |lines| {
+            for l in lines {
+                if sink.as_ref().is_some_and(|s| s.write(l)) {
+                    continue;
+                }
+                if let Some(path) = &self.path {
+                    append(path, std::slice::from_ref(l))?;
+                }
+            }
+            Ok(())
+        });
+        if let Some(said) = said {
+            self.log(&said);
+        }
+    }
+
+    fn log(&self, said: &str) {
+        let path = self.path.as_deref().unwrap_or(Path::new(""));
+        idn_open_protocol::log::log(&format!("audit {}: {said}", path.display()));
     }
 
     /// The newest `n` lines, newest first.
@@ -402,13 +543,9 @@ impl Audit {
         }
         if let Some(path) = &self.path {
             // (A file not there yet: nothing changed since it was made.)
-            let text = std::fs::read_to_string(path).unwrap_or_default();
-            return text
-                .lines()
-                .rev()
-                .filter_map(|l| serde_json::from_str(l).ok())
-                .take(n)
-                .collect();
+            return std::fs::File::open(path)
+                .and_then(|mut f| newest_in(&mut f, n))
+                .unwrap_or_default();
         }
         let g = self.inner.lock_ok();
         g.recent.newest().take(n).cloned().collect()
@@ -445,47 +582,112 @@ impl Audit {
 impl Drop for Audit {
     fn drop(&mut self) {
         self.flush();
+        let mut g = self.inner.lock_ok();
+        if !g.held.is_empty() {
+            self.out(&mut g, &[]);
+        }
+        if !g.held.is_empty() {
+            self.log(&format!(
+                "the {} lines held in memory are lost",
+                g.held.len()
+            ));
+        }
     }
+}
+
+/// Read of an audit's file at a time, from its end ([`newest_in`]).
+const PAGE: u64 = 64 * 1024;
+
+/// The newest `n` lines of the audit file `f`, newest first, read from its end a page at a
+/// time and no further than they reach. (The whole file, 10 MB, was read for each look at
+/// the last few.) What isn't a line of JSON is left out.
+fn newest_in(f: &mut (impl Read + Seek), n: usize) -> std::io::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut at = f.seek(SeekFrom::End(0))?;
+    // The end of a line whose beginning is in an earlier page.
+    let mut rest: Vec<u8> = Vec::new();
+    while at > 0 && out.len() < n {
+        let size = at.min(PAGE);
+        at -= size;
+        f.seek(SeekFrom::Start(at))?;
+        let mut page = vec![0u8; size as usize];
+        f.read_exact(&mut page)?;
+        page.append(&mut rest);
+        // Whole lines from here on.
+        let whole = match at {
+            0 => 0,
+            _ => page
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(page.len(), |i| i + 1),
+        };
+        out.extend(
+            page[whole..]
+                .rsplit(|b| *b == b'\n')
+                .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
+                .take(n - out.len()),
+        );
+        page.truncate(whole);
+        rest = page;
+    }
+    Ok(out)
 }
 
 /// Held over every append to an audit file and its trim, by an [`Audit`] and by whoever
 /// else keeps lines there ([`append`]).
 static FILES: Mutex<()> = Mutex::new(());
 
-/// Appends `lines` to the audit file `path` (an error logged), trimmed when it has grown
-/// past its size. One at a time with every other append and trim in the program: a line
-/// appended during a trim was lost with the file it replaces (the Site Manager keeps the
-/// lines its store didn't take in the audit's file from a thread of its own).
-pub fn append(path: &Path, lines: &[Value]) {
+/// Appends `lines` to the audit file `path`, trimmed when it has grown past its size; an
+/// error: none of them is there (a line cut short may be, which every reader passes over).
+/// One at a time with every other append and trim in the program: a line appended during a
+/// trim was lost with the file it replaces (the Site Manager keeps the lines its store
+/// didn't take in the audit's file from a thread of its own).
+pub fn append(path: &Path, lines: &[Value]) -> std::io::Result<()> {
     let _one = FILES.lock_ok();
     // (Its length from the file just written, not looked up by its path again.)
-    let r = std::fs::OpenOptions::new()
+    let len = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .and_then(|mut f| {
-            for l in lines {
-                writeln!(f, "{l}")?;
+            let mut out = Vec::new();
+            // (A line cut short, by a full disk, stays alone: the next one isn't glued to
+            // it.)
+            let before = f.seek(SeekFrom::End(0))?;
+            if before > 0 {
+                let mut last = [0u8; 1];
+                f.seek(SeekFrom::End(-1))?;
+                f.read_exact(&mut last)?;
+                if last != *b"\n" {
+                    out.push(b'\n');
+                }
             }
+            for l in lines {
+                writeln!(out, "{l}")?;
+            }
+            // (Taken back, or the lines before the cut would be there twice once they are
+            // written again.)
+            f.write_all(&out).inspect_err(|_| {
+                let _ = f.set_len(before);
+            })?;
             Ok(f.metadata().map_or(0, |m| m.len()))
-        });
-    match r {
-        Err(e) => idn_open_protocol::log::log(&format!("audit {}: {e}", path.display())),
-        Ok(len) if len > (MAX as u64) * 200 => {
-            let _ = trim(path);
-        }
-        Ok(_) => {}
+        })?;
+    if len > (MAX as u64) * 200 {
+        let _ = trim(path);
     }
+    Ok(())
 }
 
 /// Drops lines older than two years, then all but the newest [`KEEP`] when over [`MAX`].
+/// One that isn't a line of JSON goes too (one cut short, inside a character even).
 pub fn trim(path: &Path) -> std::io::Result<()> {
-    let text = std::fs::read_to_string(path)?;
+    let text = std::fs::read(path)?;
     let cutoff = idn_common::epoch::secs().saturating_sub(DAYS * 86_400);
-    let mut lines: Vec<&str> = text
-        .lines()
+    let mut lines: Vec<&[u8]> = text
+        .split(|b| *b == b'\n')
         .filter(|l| {
-            serde_json::from_str::<Value>(l)
+            serde_json::from_slice::<Value>(l)
                 .ok()
                 .and_then(|v| v["at"].as_u64())
                 .is_some_and(|at| at >= cutoff)
@@ -503,8 +705,8 @@ pub fn trim(path: &Path) -> std::io::Result<()> {
         from += 1;
     }
     lines.drain(..from);
-    let mut out = lines.join("\n");
-    out.push('\n');
+    let mut out = lines.join(&b'\n');
+    out.push(b'\n');
     // Whole or not at all (the lines are appended to it in place between trims).
     idn_common::fsutil::write(path, out)
 }
@@ -641,6 +843,56 @@ mod tests {
         assert!(a.since(seq).0.is_empty());
     }
 
+    /// A line's text fields are cut: one name of megabytes isn't a line of megabytes.
+    #[test]
+    fn a_long_name_is_cut_in_its_line() {
+        let a = Audit::new(None);
+        let long = "é".repeat(1 << 20);
+        a.write_line(json!({"user": long, "action": long, "detail": {}}));
+        a.write(&long, &long, &long, "route", &json!({}), Some(&long));
+        for l in a.newest(10) {
+            assert!(l.to_string().len() < 8 << 10, "{}", l.to_string().len());
+            assert!(l["user"].as_str().unwrap().ends_with('…'));
+        }
+        a.write_line(json!({"user": "sam", "action": "chat"}));
+        assert_eq!(a.newest(1)[0]["user"], "sam", "a usual one as it is");
+    }
+
+    /// The newest lines are read from the file's end, across its pages, whatever a line's
+    /// length; one that isn't JSON is left out.
+    #[test]
+    fn the_newest_lines_are_read_from_the_end() {
+        let mut text = String::new();
+        for i in 0..3000 {
+            let pad = "x".repeat(i % 97);
+            text += &format!("{}\n", json!({"i": i, "pad": pad}));
+            if i == 2990 {
+                text += "half a li\n\n";
+            }
+        }
+        assert!(text.len() as u64 > 2 * PAGE);
+        let long = json!({"i": 3000, "pad": "y".repeat(3 * PAGE as usize)});
+        text += &format!("{long}\n");
+        let ids = |n: usize| -> Vec<u64> {
+            let l = newest_in(&mut std::io::Cursor::new(text.as_bytes()), n).unwrap();
+            l.iter().filter_map(|v| v["i"].as_u64()).collect()
+        };
+        assert_eq!(ids(0), [0u64; 0]);
+        assert_eq!(ids(3), [3000, 2999, 2998]);
+        let all: Vec<u64> = (0..=3000).rev().collect();
+        assert_eq!(ids(20), all[..20]);
+        assert_eq!(ids(10_000), all);
+        // Read no further than asked.
+        let mut f = std::io::Cursor::new(text.as_bytes());
+        newest_in(&mut f, 1).unwrap();
+        assert!(f.position() > 0);
+        assert!(
+            newest_in(&mut std::io::Cursor::new(b""), 5)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     /// With a sink (the Site Manager's store), the lines go there and are read from there,
     /// not the file; a sink that takes none (gone) leaves them to the file again.
     #[test]
@@ -698,6 +950,94 @@ mod tests {
         t.gone.store(true, std::sync::atomic::Ordering::Relaxed);
         a.write("sam", "", "", "logout", &json!({}), None);
         assert_eq!(a.newest(10).len(), 1, "the file's");
+    }
+
+    /// Lines neither the sink nor the file takes are held, and written in their order with
+    /// the first line that can be written again.
+    #[test]
+    fn lines_that_can_be_written_nowhere_are_held() {
+        struct Full;
+        impl Sink for Full {
+            fn write(&self, _: &Value) -> bool {
+                false
+            }
+            fn newest(&self, _: usize) -> Option<Vec<Value>> {
+                None
+            }
+        }
+        let d = idn_common::testing::TempDir::new("audit-held");
+        let a = Audit::new(Some(d.path()));
+        a.set_sink(Arc::new(Full));
+        // (A folder in the file's place: no append works.)
+        std::fs::create_dir(d.join(FILE)).unwrap();
+        assert!(append(&d.join(FILE), &[json!({"at": 1})]).is_err());
+        a.write("sam", "", "", "revoke_failed", &json!({}), Some("full"));
+        a.write("sam", "", "", "second", &json!({}), None);
+        assert_eq!(a.inner.lock_ok().held.len(), 2);
+        assert_eq!(a.since(0).0.len(), 2);
+        std::fs::remove_dir(d.join(FILE)).unwrap();
+        a.write("sam", "", "", "third", &json!({}), None);
+        assert!(a.inner.lock_ok().held.is_empty());
+        let actions: Vec<_> = a.newest(10).iter().map(|l| l["action"].clone()).collect();
+        assert_eq!(actions, ["third", "second", "revoke_failed"]);
+    }
+
+    /// What is held is bounded, and the log is told of its beginning, the first loss and its
+    /// end, not of every line.
+    #[test]
+    fn what_is_held_is_bounded_and_said_once() {
+        let mut held = Held::default();
+        let full = |_: &[Value]| Err(std::io::Error::other("no room"));
+        let said = held.write(&[json!(0)], 10, full).unwrap();
+        assert!(said.contains("no room") && said.contains("held"), "{said}");
+        assert!(!held.due() && held.wait().is_some());
+        for i in 1..HELD_MAX {
+            assert_eq!(held.write(&[json!(i)], 10, full), None);
+        }
+        let said = held.write(&[json!("a"), json!("b")], 10, full).unwrap();
+        assert!(said.contains("lost"), "{said}");
+        assert_eq!(held.write(&[json!("c")], 10, full), None);
+        assert_eq!(held.len(), HELD_MAX);
+        let mut got = Vec::new();
+        let said = held.write(&[json!("new")], 10, |l| {
+            assert!(l.len() <= 10);
+            got.extend_from_slice(l);
+            Ok(())
+        });
+        let said = said.unwrap();
+        assert!(
+            said.contains("1000 lines") && said.contains("3 after"),
+            "{said}"
+        );
+        let want: Vec<Value> = (0..HELD_MAX)
+            .map(|i| json!(i))
+            .chain([json!("new")])
+            .collect();
+        assert_eq!(got, want);
+        assert!(held.is_empty() && held.wait().is_none());
+        assert_eq!(held.write(&[json!(1)], 10, |_| Ok(())), None);
+    }
+
+    /// A line cut inside a character (a full disk) stops neither the lines after it nor
+    /// the trim.
+    #[test]
+    fn a_line_cut_short_is_left_alone_and_trimmed() {
+        let dir = idn_common::testing::TempDir::new("audit-cut");
+        let path = dir.join("audit.jsonl");
+        let line = |n: u64| json!({"at": idn_common::epoch::secs(), "n": n, "who": "Zoë"});
+        append(&path, &[line(1)]).unwrap();
+        let whole = line(2).to_string();
+        let cut = &whole.as_bytes()[..whole.find('ë').unwrap() + 1];
+        let mut file = std::fs::read(&path).unwrap();
+        file.extend_from_slice(cut);
+        std::fs::write(&path, file).unwrap();
+        append(&path, &[line(3), line(4)]).unwrap();
+        let read = || newest_in(&mut std::fs::File::open(&path).unwrap(), 10).unwrap();
+        let numbers = |l: Vec<Value>| l.iter().map(|v| v["n"].as_u64()).collect::<Vec<_>>();
+        assert_eq!(numbers(read()), [Some(4), Some(3), Some(1)]);
+        trim(&path).unwrap();
+        assert_eq!(numbers(read()), [Some(4), Some(3), Some(1)]);
+        assert!(std::fs::read_to_string(&path).is_ok());
     }
 
     /// A fader dragged is one line (its last value), another control or caller its own.

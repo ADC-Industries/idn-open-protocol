@@ -10,7 +10,8 @@
 //!   waits than its target, fades; mono or stereo out.
 //! - [`limit`]: talkers summed held under full scale (a smoothed limiter, a soft clip).
 //! - [`frame`]: the sound frame's 13-byte header from the server, and the client's.
-//! - [`hello`]: the timing settings in `hello`'s `link` block; [`have`]: a resume's
+//! - [`data`]: app data's rules: a topic's form, a long message's pieces.
+//! - [`hello`]: the timings and limits in `hello`'s `link` block; [`have`]: a resume's
 //!   `have` text; [`reason`]: the `bye` and `talking` off reasons clients act on (the
 //!   server's and the handset library's one copy).
 //! - `message` (the feature of that name): the server's JSON messages and the commands of the
@@ -28,6 +29,7 @@
 //! the default feature `opus` off, `opus` and `talker` are left out and nothing of C is
 //! built (the Site Manager's Voice, which needs only the frame's header).
 
+pub mod data;
 #[cfg(feature = "feed")]
 pub mod feed;
 pub mod frame;

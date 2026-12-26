@@ -220,6 +220,11 @@ impl SiteManager {
         let id = field("token");
         let ca_spki =
             idn_open_protocol::trust::pki::Anchor::new(self.0.authority.ca_der())?.ca_der_spki()?;
+        // The token and its proof first, by a plain read: only one who has the token takes
+        // the lock that enrolments wait for, and a write. (Joins with made-up tokens queued
+        // there held up everyone's.)
+        let found = self.0.store.read(|r| r.get(TOKENS, id.as_str()))?;
+        proven(&token_of(found.as_deref())?, &mac, &spki, &ca_spki)?;
         // Its record is this enrolment's to make (with the token's tags), not the
         // authority's join event's (`machine_joined`).
         let _enrolling = Enrolling::mark(self, idn_open_protocol::trust::pki::fingerprint(&spki));
@@ -249,15 +254,7 @@ impl SiteManager {
         // Revoked, denied or left: a token it used before does nothing for it any more.
         let gone = self.gone_from_site(&fp);
         let redeemed = self.0.store.write(|w| {
-            let mut rec: TokenRecord = w
-                .get(TOKENS, id.as_str())?
-                .and_then(|v| serde_json::from_slice(&v).ok())
-                // (Withdrawn, and past its time: as one never made.)
-                .filter(|r: &TokenRecord| !r.withdrawn || r.expires_ms >= wire::now_ms())
-                .ok_or_else(|| Code::NotFound.io_as(io::ErrorKind::Other, UNKNOWN_TOKEN))?;
-            if rec.withdrawn {
-                return Err(Code::CodeRevoked.io_as(io::ErrorKind::Other, UNKNOWN_TOKEN));
-            }
+            let mut rec = token_of(w.get(TOKENS, id.as_str())?.as_deref())?;
             // A waiting token's own machine asks again and again until it is decided:
             // not "used" for it, and not held to the token's life once it has asked.
             let its_own = rec.used_by.as_deref() == Some(fp.as_str());
@@ -276,14 +273,7 @@ impl SiteManager {
             if wire::now_ms() > rec.expires_ms && !asking_again && !once_more {
                 return Err(Code::CodeExpired.io_as(io::ErrorKind::Other, "token expired"));
             }
-            let secret: [u8; 32] = unb64(&rec.secret)
-                .and_then(|s| s.try_into().ok())
-                .ok_or_else(|| err("token damaged"))?;
-            if !token::same(&mac, &token::mac(&secret, "device", &spki, &ca_spki)) {
-                return Err(
-                    Code::CodeWrong.io_as(io::ErrorKind::Other, "the token's proof didn't match")
-                );
-            }
+            let secret = proven(&rec, &mac, &spki, &ca_spki)?;
             if rec.waiting {
                 match rec.asked.as_ref().and_then(|a| a.decision) {
                     // Admitted: enrolled below as with any token.
@@ -497,6 +487,7 @@ impl SiteManager {
             Ok(m)
         })?;
         self.records_changed();
+        self.name_told(&m.fingerprint);
         // The site CA's new device, sent to the store's copy of the folder.
         self.files_changed();
         if !told {
@@ -530,13 +521,14 @@ impl SiteManager {
     }
 
     pub(super) async fn join(&self, link: &Link) -> io::Result<()> {
-        let (mut s, mut r) = tokio::time::timeout(Duration::from_secs(10), link.accept())
+        let until = tokio::time::Instant::now() + JOIN_WITHIN;
+        let (mut s, mut r) = tokio::time::timeout_at(until, link.accept())
             .await
             .map_err(|_| Code::Timeout.io_as(io::ErrorKind::Other, "no join in time"))??;
         // Read through a cap: the link is not authenticated yet, and a join (a token, a
         // name, a key and its proof) is small.
         let mut capped = tokio::io::AsyncReadExt::take(&mut r, MAX_JOIN_ITEM);
-        let it = tokio::time::timeout(Duration::from_secs(10), wire::read_item(&mut capped))
+        let it = tokio::time::timeout_at(until, wire::read_item(&mut capped))
             .await
             .map_err(|_| Code::Timeout.io_as(io::ErrorKind::Other, "no join in time"))??;
         // (Off the runtime's workers: with a database that gives no answer, the joins that
@@ -560,11 +552,26 @@ impl SiteManager {
                 } else {
                     idn_common::code::said_as(&e, format!("{e}; try again with the same token"))
                 };
-                self.log(&format!("site manager: join refused: {e}"));
+                self.say_join(&format!("join refused: {e}"));
                 let said = idn_common::code::Refusal::from(&e).wire();
                 wire::write_answer(&mut s, wire::ST_REFUSED, &said).await
             }
         }
+    }
+
+    /// A join that came to nothing, in the log: anyone can send them, so a few seconds apart
+    /// at least, with how many there were.
+    pub(super) fn say_join(&self, what: &str) {
+        static SAID: std::sync::Mutex<idn_open_protocol::log::Throttle> = std::sync::Mutex::new(
+            idn_open_protocol::log::Throttle::new(Duration::from_secs(5)),
+        );
+        SAID.lock_ok().log(
+            &named_line(
+                self.0.cfg.log_name.as_deref(),
+                &format!("site manager: {what}"),
+            ),
+            "joins not done",
+        );
     }
 
     /// Whether the machine that sent the join `it` asks again by itself: its token is one
@@ -745,7 +752,7 @@ impl SiteManager {
     /// `first_link_record`), else recovered as after a restore (sidecar §SC.6,
     /// [`recover_machine`](Self::recover_machine)).
     pub(crate) fn record_at_link(&self, fp: &str, hello: &serde_json::Value) -> Option<Machine> {
-        match self
+        let m = match self
             .0
             .authority
             .devices()
@@ -754,7 +761,11 @@ impl SiteManager {
         {
             Some(dev) => self.first_link_record(dev, hello),
             None => self.recover_machine(fp, hello),
+        };
+        if m.is_some() {
+            self.name_told(fp);
         }
+        m
     }
 
     /// The record of a machine the site CA enrolled on the LAN (code or approval), made
@@ -894,6 +905,7 @@ impl SiteManager {
             l.close("revoked");
         }
         self.0.journal.gone(fp);
+        self.drop_left_by(&[fp.to_owned()]);
         match marked {
             Ok(true) => self.emit(Event::Revoked(fp.to_owned())),
             Ok(false) => {}
@@ -1072,6 +1084,7 @@ impl SiteManager {
                     compat: compat::compat_json(&m.version),
                     values: values.remove(&m.fingerprint).unwrap_or_default(),
                     down_waiting: waiting.get(&m.fingerprint).copied().unwrap_or(0),
+                    over_limits: self.0.limits.over(&m.fingerprint),
                 };
                 (m.fingerprint.clone(), side)
             })
@@ -1249,10 +1262,44 @@ impl SiteManager {
             return;
         }
         match self.update_machine(fp, |m| m.name = name.clone()) {
-            Ok(Some(_)) => self.publish_status(fp),
+            Ok(Some(_)) => {
+                self.publish_status(fp);
+                self.name_told(fp);
+            }
             Ok(None) => {}
             Err(e) => self.log(&format!("site manager: {name} (renamed)'s record: {e}")),
         }
+    }
+
+    /// Machine `fp` has another name now: `name_taken` told when another machine of the site
+    /// has that name already, and over when it next takes one of its own. (Names are the
+    /// machines' own: whoever goes by one is told that it doesn't say which any more.)
+    pub(super) fn name_told(&self, fp: &str) {
+        let Ok(all) = self.machines() else {
+            return;
+        };
+        let Some(m) = all.iter().find(|m| m.fingerprint == fp) else {
+            return;
+        };
+        let other = all
+            .iter()
+            .find(|o| !o.revoked && o.fingerprint != fp && o.name == m.name);
+        let mut ev = serde_json::json!({
+            "event": "name_taken", "fingerprint": fp, "machine": m.topic, "name": m.name,
+        });
+        match other {
+            Some(o) => {
+                ev["level"] = "warning".into();
+                ev["text"] = format!("{}: another machine has this name already", m.name).into();
+                ev["other"] = o.fingerprint.clone().into();
+            }
+            None => {
+                ev["level"] = "ok".into();
+                ev["text"] = format!("{}: has a name of its own", m.name).into();
+                ev["over"] = true.into();
+            }
+        }
+        self.0.journal.outage(ev);
     }
 
     /// Machine `fp`'s values (one item's): its record follows the name it holds as
@@ -1274,7 +1321,13 @@ impl SiteManager {
     /// certificate refused from now on, on the revoked list, its record marked, its link
     /// closed at once).
     pub fn revoke(&self, fp: &str) -> io::Result<()> {
-        self.0.authority.revoke(fp)?;
+        match self.0.authority.revoke(fp) {
+            Ok(()) => {}
+            // (Nothing active there: it is on the LAN's lists no more, or was revoked by a try
+            // that couldn't be saved. The rest is done all the same: a second try ended here.)
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         self.revoke_fingerprints(&[fp.to_owned()], "site", "api")?;
         // The site CA's list of revoked devices, sent to the store's copy of the folder.
         self.files_changed();
@@ -1332,6 +1385,13 @@ pub(crate) fn hello_name(hello: &serde_json::Value) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
+/// The machine's IDN version as its hello gives it, made safe as its name is
+/// ([`hello_name`]): at most 64 characters, no control characters; empty when it gives none.
+pub(crate) fn hello_version(hello: &serde_json::Value) -> String {
+    let v = hello["version"].as_str().unwrap_or("").trim().chars();
+    v.filter(|c| !c.is_control()).take(64).collect()
+}
+
 /// The name a hello or a join gives that was set on purpose ([`hello_name`]): `None` for
 /// the machine's default (`name_default`: the computer's), which never takes the place of
 /// the name the site knows it by.
@@ -1365,6 +1425,31 @@ fn check_tags(tags: &BTreeMap<String, String>) -> io::Result<()> {
     }
 }
 
+/// The token whose record is `kept`: unknown when there is none, or it was withdrawn (as one
+/// never made once its time is over).
+fn token_of(kept: Option<&[u8]>) -> io::Result<TokenRecord> {
+    let rec = kept
+        .and_then(|v| serde_json::from_slice::<TokenRecord>(v).ok())
+        .filter(|r| !r.withdrawn || r.expires_ms >= wire::now_ms())
+        .ok_or_else(|| Code::NotFound.io_as(io::ErrorKind::Other, UNKNOWN_TOKEN))?;
+    if rec.withdrawn {
+        return Err(Code::CodeRevoked.io_as(io::ErrorKind::Other, UNKNOWN_TOKEN));
+    }
+    Ok(rec)
+}
+
+/// The secret of the token `rec`, once `mac` proves that the machine with the key `spki` has
+/// it.
+fn proven(rec: &TokenRecord, mac: &[u8], spki: &[u8], ca_spki: &[u8]) -> io::Result<[u8; 32]> {
+    let secret: [u8; 32] = unb64(&rec.secret)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| err("token damaged"))?;
+    if !token::same(mac, &token::mac(&secret, "device", spki, ca_spki)) {
+        return Err(Code::CodeWrong.io_as(io::ErrorKind::Other, "the token's proof didn't match"));
+    }
+    Ok(secret)
+}
+
 /// Whether `e` is the site's answer to a join (this token, machine or request won't do); else
 /// something failed here, and the same join may do later.
 fn join_refused(e: &io::Error) -> bool {
@@ -1383,6 +1468,12 @@ fn join_refused(e: &io::Error) -> bool {
 /// The most bytes a join item may take on the wire (header included), read before the
 /// machine has proved anything.
 const MAX_JOIN_ITEM: u64 = 64 << 10;
+/// Joins at once, in all and from one address ([`idn_web::shares`]): each holds a connection,
+/// from anyone who reaches the door or the link's HTTP port.
+pub(super) const JOINS: usize = 128;
+pub(super) const JOINS_PER_ADDRESS: usize = 16;
+/// How long a join may take to send its item, its stream included.
+const JOIN_WITHIN: Duration = Duration::from_secs(10);
 /// How long after a machine left the site its link is closed (its answer sent first).
 const LEFT_CLOSE_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -1559,6 +1650,109 @@ mod tests {
         sm.shutdown().await;
     }
 
+    /// A join with a made-up token, or without the token's proof, is refused at once while
+    /// others are being enrolled: it doesn't wait where they do, nor hold them up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_made_up_token_waits_for_nobody() {
+        let d = idn_common::testing::TempDir::new("idn-sm-join-made-up");
+        let sm = started(d.path()).await;
+        let hour = Duration::from_secs(3600);
+        let mint = || {
+            let (text, _) = sm.mint_token(None, BTreeMap::new(), hour).unwrap();
+            Token::decode(&text).unwrap()
+        };
+        let mk = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+        let (mut made_up, real, mut forged) = (mint(), mint(), mint());
+        made_up.id = [7; 8];
+        forged.id = real.id;
+        let asks = [
+            (join(&sm, &made_up, &mk), Code::NotFound),
+            (join(&sm, &forged, &mk), Code::CodeWrong),
+        ];
+        // (An enrolment under way.)
+        let (locked, is) = std::sync::mpsc::channel();
+        let (done, over) = std::sync::mpsc::channel::<()>();
+        let me = sm.clone();
+        let enrolling = std::thread::spawn(move || {
+            let _one = me.0.new_records.lock_ok();
+            locked.send(()).unwrap();
+            let _ = over.recv();
+        });
+        is.recv().unwrap();
+        for (it, code) in asks {
+            let me = sm.clone();
+            let asked = tokio::task::spawn_blocking(move || me.redeem(&it));
+            let r = tokio::time::timeout(Duration::from_secs(10), asked).await;
+            if r.is_err() {
+                let _ = done.send(());
+            }
+            let e = r.expect("at once").unwrap().unwrap_err();
+            assert_eq!(code_of(&e), code);
+        }
+        done.send(()).unwrap();
+        enrolling.join().unwrap();
+        sm.redeem(&join(&sm, &real, &mk)).unwrap();
+        sm.shutdown().await;
+    }
+
+    /// Joins have places of their own: with none left one more is told so at once, and
+    /// counted; one that never asks is given up after a while.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn joins_have_places_of_their_own() {
+        let d = idn_common::testing::TempDir::new("idn-sm-join-places");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            door: Door::Own("127.0.0.1:0".parse().unwrap()),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let door = sm.0.door.lock_ok().clone().expect("its door");
+        let at = door.local_addr().unwrap().to_string();
+        let ca: [u8; 32] = idn_common::hex::unhex(&sm.ca_fingerprint())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let connect = || async {
+            let tls = idn_link::tls::join_config(ca, Arc::default()).unwrap();
+            transport::connect_quic(&at, tls, &idn_link::tls::site_name(&ca)).await
+        };
+        let own = || {
+            sm.0.joins
+                .take(idn_web::shares::from_remote("127.0.0.1:1"))
+                .expect("a place")
+        };
+        let mut held: Vec<_> = (0..JOINS).map(|_| own()).collect();
+        // (Told as it connects, or right after.)
+        let busy = match connect().await {
+            Err(e) => e,
+            Ok(link) => tokio::time::timeout(Duration::from_secs(10), link.accept())
+                .await
+                .expect("closed at once")
+                .err()
+                .expect("no room"),
+        };
+        let as_busy = idn_link::busy::classify(&busy);
+        assert_eq!(as_busy, idn_link::busy::Attempt::Busy, "{busy}");
+        assert_eq!(sm.0.joins.refused(), 1);
+        // A place free: it is taken by the next, which says nothing, and free again after.
+        held.pop();
+        let silent = connect().await.expect("room for it");
+        let t = tokio::time::Instant::now();
+        while sm.0.joins.held() < JOINS {
+            assert!(t.elapsed() < Duration::from_secs(10), "it takes a place");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ended = tokio::time::timeout(JOIN_WITHIN + Duration::from_secs(10), silent.closed());
+        ended.await.expect("ended");
+        drop(held);
+        sm.shutdown().await;
+    }
+
     /// A machine whose answer was lost asks again with its token, past the token's time too,
     /// until it has linked; no other machine can, nor it once it was removed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1619,6 +1813,26 @@ mod tests {
         let joined = sm.journal_after(0, 100).unwrap();
         let joined = joined.iter().filter(|e| e["event"] == "joined").count();
         assert_eq!(joined, 3);
+    }
+
+    /// A machine the site CA has nothing active of any more (a revoke that got no further) is
+    /// revoked here all the same: its record stayed as it was, and the call failed each time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoke_goes_on_where_an_earlier_one_stopped() {
+        let d = idn_common::testing::TempDir::new("idn-sm-revoke-again");
+        let sm = started(d.path()).await;
+        let hour = Duration::from_secs(3600);
+        let (text, _) = sm.mint_token(None, BTreeMap::new(), hour).unwrap();
+        let mk = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+        sm.redeem(&join(&sm, &Token::decode(&text).unwrap(), &mk))
+            .unwrap();
+        let fp = idn_open_protocol::trust::pki::fingerprint(&mk.spki());
+        sm.authority().revoke(&fp).unwrap();
+        let again = sm.authority().revoke(&fp).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::NotFound);
+        sm.revoke(&fp).unwrap();
+        assert!(sm.machine(&fp).is_none_or(|m| m.revoked));
+        sm.shutdown().await;
     }
 
     /// Only the site's own answers end a machine's asking; a failure here doesn't.

@@ -14,8 +14,10 @@ mod titles;
 
 impl Service {
     /// Runs the command `cmd` (§S.8) with its JSON body (`POST /api/v1/<cmd>`'s): what it answers
-    /// beside `ok`, or why not.
+    /// beside `ok`, or why not. A field the command doesn't have, or one of another kind than
+    /// it takes, is refused, whichever way the command comes (HTTP, the push channel, a cue).
     pub fn command(&self, cmd: &str, v: &Value) -> Result<Value, String> {
+        checked::check(cmd, v)?;
         self.run_command(cmd, v, true)
     }
 
@@ -291,8 +293,13 @@ pub(crate) const ADMIN_NAMES: [&str; ADMINS] = {
     names
 };
 
-/// Whether the table keeps `cmd` out of cues. (A name it doesn't have isn't: `starter`,
-/// `undo` and `redo`, run before the table is asked, and any other fails as it fires.)
+/// Whether there is a command `cmd`: one of the table's, or `starter`, `undo` or `redo`,
+/// which run before it is asked.
+pub(crate) fn is_command(cmd: &str) -> bool {
+    matches!(cmd, "starter" | "undo" | "redo") || entry(cmd).is_some()
+}
+
+/// Whether the table keeps `cmd` out of cues. (A name it doesn't have isn't.)
 pub(crate) fn barred_from_cues(cmd: &str) -> bool {
     entry(cmd).is_some_and(|e| !e.in_cues)
 }
@@ -348,7 +355,7 @@ const COMMANDS: &[Entry] = &[
     Entry::operator("scene_items", Service::cmd_scene_items).in_cues().undoable(),
     Entry::operator("scene_layer_visible", Service::cmd_scene_layer_visible).in_cues(),
     Entry::operator("global_layer", Service::cmd_global_layer).in_cues().undoable(),
-    Entry::operator("global_layer_remove", Service::cmd_global_layer_remove).in_cues(),
+    Entry::operator("global_layer_remove", Service::cmd_global_layer_remove).in_cues().undoable(),
     Entry::operator("scene_snapshot", Service::cmd_scene_snapshot).in_cues(),
     Entry::operator("multiview_layout", Service::cmd_multiview_layout).in_cues(),
     Entry::operator("multiview", Service::cmd_multiview).in_cues(),
@@ -386,6 +393,7 @@ const COMMANDS: &[Entry] = &[
     Entry::admin("destination_remove", Service::cmd_destination_remove),
     Entry::operator("go_live", Service::cmd_go_live).in_cues(),
     Entry::operator("iso_add", Service::cmd_iso_add).in_cues(),
+    Entry::operator("recordings", Service::cmd_recordings_place).in_cues(),
     Entry::operator("stream_pause", Service::cmd_stream_pause).in_cues(),
     Entry::operator("stream_remove", Service::cmd_stream_remove).in_cues(),
     // A masked address whole, for an administrator (address.rs).

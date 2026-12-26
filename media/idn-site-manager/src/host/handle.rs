@@ -35,13 +35,56 @@ pub struct Handle {
     pub(super) link: Option<LinkRunning>,
     /// Why the link component asked for doesn't run, or its HTTP port isn't served.
     pub(super) link_error: Option<String>,
-    /// IDN Voice, when it runs ([`Config::voice_options`]).
-    pub(super) voice: Option<crate::voice::Running>,
+    /// IDN Voice, when it was asked for ([`Config::voice_options`]): running, or tried again.
+    pub(super) voice: Option<crate::voice::Kept>,
     /// The name its log lines start with ([`Config::log_name`]), when it has one.
     pub(super) log_name: Option<String>,
+    /// Whether this start made the site.
+    pub(super) new_site: bool,
+    /// The folder's store registered while it runs (`crate::files`); let go last.
+    pub(super) store_kept: Option<crate::files::StoreKept>,
+}
+
+/// The site's events for a thread of the host's own ([`Handle::events_reader`]): it holds no
+/// part of the Site Manager, so the [`Handle`] can be stopped while the thread waits, and the
+/// wait then ends.
+#[derive(Clone)]
+pub struct EventsReader {
+    journal: crate::journal::WeakJournal,
+    stop: Arc<AtomicBool>,
+}
+
+/// How long a reader's wait goes on before it looks for the stop again.
+const READER_LOOK: Duration = Duration::from_millis(250);
+
+impl EventsReader {
+    /// The events after place `since` ([`Handle::events`]), waiting up to `timeout` for one
+    /// when there is none yet; `None` once the Site Manager stops (within a moment), and
+    /// from then on.
+    pub fn wait(&self, since: u64, timeout: Duration) -> Option<SiteEvents> {
+        let until = Instant::now() + timeout;
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            // (The journal held for one short wait at a time: it holds the database open.)
+            let page = self.journal.upgrade()?.wait(since, left.min(READER_LOOK));
+            if !page.0.is_empty() || page.2 || page.1 != since || Instant::now() >= until {
+                return Some(SiteEvents::of(page));
+            }
+        }
+    }
 }
 
 impl Handle {
+    /// Whether this start made a new site: the folder (or the database) held none. A host
+    /// that expects its own site says so to its person, or starts with
+    /// [`start_existing`](crate::host::start_existing).
+    pub fn new_site(&self) -> bool {
+        self.new_site
+    }
+
     /// Its API's state, for the tests of the parts behind it.
     #[cfg(test)]
     pub(crate) fn state_of_tests(&self) -> Arc<crate::State> {
@@ -117,7 +160,24 @@ impl Handle {
 
     /// IDN Voice's HTTPS port (its API, for handsets), when it runs and serves one.
     pub fn voice_port(&self) -> Option<u16> {
-        self.voice.as_ref().and_then(|v| v.port)
+        self.voice.as_ref()?.port()
+    }
+
+    /// Why the IDN Voice asked for ([`Config::voice_options`]) doesn't run, or runs without
+    /// the HTTPS port asked for (taken by another program) or without IDN's link; `None` when
+    /// nothing is wrong now or it wasn't asked for. Each is tried again until it is there; a
+    /// Voice that didn't start 5 s to 5 minutes apart
+    /// ([`voice_retry_at_ms`](Self::voice_retry_at_ms)), unless a setting is wrong or its
+    /// database damaged: only a restart of the Site Manager tries that again. The event
+    /// `voice_failed` tells each as it happens.
+    pub fn voice_error(&self) -> Option<String> {
+        self.voice.as_ref()?.error()
+    }
+
+    /// When the IDN Voice that couldn't start is tried again (Unix ms); `None`: it runs, wasn't
+    /// asked for, a try is under way, or it isn't tried again.
+    pub fn voice_retry_at_ms(&self) -> Option<u64> {
+        self.voice.as_ref()?.retry_at_ms()
     }
 
     /// Sets the site password ([`crate::users::set_site_password`]: the built-in
@@ -197,18 +257,32 @@ impl Handle {
         Ok(state.cloud_state()["restore"].take())
     }
 
-    /// The site's typed events after place `since` (0: all still kept), oldest first, and
-    /// the place to ask from next: join requests and their end, devices joined, denied,
+    /// The site's typed events after place `since`, oldest first, and the place to ask from
+    /// next (0: from the oldest kept). One call gives the newest 500 at most
+    /// (`IDN_EVENTS_PAGE`): with more after `since` it gives the newest of them, `missed`.
+    /// The older ones (100,000 are kept, `IDN_EVENTS_KEPT`) are read in pages with the link
+    /// component's [`journal_after`](crate::link::server::SiteManager::journal_after) or
+    /// `GET /api/v1/events/recent`. The events: join requests and their end, devices joined, denied,
     /// refused, removed, online and offline, join codes used, expired, burned and tried
     /// wrong, and the other typed events (a machine needing attention, a version mismatch,
     /// the machines' own: [`SiteEvent::Other`]). The same list as the push channel's.
-    /// `missed`: some after `since` are no longer kept (read the whole state again).
+    /// `missed`: some after `since` aren't in the answer (read the whole state again).
     pub fn events(&self, since: u64) -> SiteEvents {
         SiteEvents::of(self.journal.since(since))
     }
 
+    /// The events for a thread of the host's own, which may wait there while the host keeps
+    /// this handle to itself, and stops it.
+    pub fn events_reader(&self) -> EventsReader {
+        EventsReader {
+            journal: self.journal.downgrade(),
+            stop: self.stop.clone(),
+        }
+    }
+
     /// [`events`](Self::events), waiting up to `timeout` for one when there is none after
-    /// `since` yet (a host's thread, instead of polling).
+    /// `since` yet. A stop doesn't end the wait: a thread of its own takes an
+    /// [`events_reader`](Self::events_reader).
     pub fn events_wait(&self, since: u64, timeout: Duration) -> SiteEvents {
         SiteEvents::of(self.journal.wait(since, timeout))
     }
@@ -538,8 +612,16 @@ impl Handle {
         crate::voice::set_features(self.running_voice(), voice, messaging, data, by)
     }
 
+    /// Pages of these origins (`https://app.example.com`) may use IDN Voice from now on, in
+    /// place of those it listed until now, as `by`: for a program whose addresses change while
+    /// it runs. Not kept: the next start takes `IDN_VOICE_ORIGINS`'s again. `bad_request`: one
+    /// of them isn't an origin, nothing changed; `not_running` when Voice doesn't run here.
+    pub fn set_voice_origins(&self, origins: &[String], by: &str) -> Result<(), SiteError> {
+        crate::voice::set_origins(self.running_voice(), origins, by)
+    }
+
     fn running_voice(&self) -> Option<idn_voice::Voice> {
-        self.voice.as_ref().and_then(crate::voice::Running::voice)
+        self.voice.as_ref().and_then(crate::voice::Kept::voice)
     }
 
     /// `payload` pushed under `topic` to every session of the people `keys` connected to IDN
@@ -574,8 +656,10 @@ impl Handle {
         crate::voice::sessions(self.running_voice())
     }
 
-    /// A line for the Site Manager's log (as the program's console lines).
+    /// A line for the Site Manager's log: the process's, as its own lines, and the one its
+    /// API shows (`/api/v1/log`) when that runs. (Without the API it went nowhere.)
     pub fn log(&self, line: &str) {
+        crate::link::server::log_as(self.log_name.as_deref(), line);
         if let Some(p) = &self.api {
             p.log(line);
         }
@@ -738,7 +822,7 @@ impl Handle {
             0,
             Box::new(move || crate::files::last(&dir, sent_by)),
         );
-        crate::files::unregister(&self.dir);
+        self.store_kept.take();
     }
 
     /// The site's databases told that they close by `until`: its own store, Voice's and the
@@ -811,7 +895,9 @@ pub(super) fn wait_closed(file: &std::path::Path, until: Instant, log_name: Opti
     let from = Instant::now();
     let mut said = false;
     loop {
-        match idn_store::Store::open_redb(file) {
+        // (Opened only when it is there: a start that makes the file missing would leave a
+        // new, empty store beside the site's keys.)
+        match idn_store::snapshot::ensure_closed(file) {
             Err(e) if e.to_string().contains("already open") => {}
             // Free (or not there, or wrong in another way: the start says that).
             _ => break,

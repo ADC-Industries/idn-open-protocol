@@ -3,11 +3,12 @@
 //! the notes the site's program puts there. Administrators and the site's program only.
 
 use super::recordings::{LIST_MAX, channel_id, conversation_of, handset_of};
-use super::{admin, asked_here, bad, err, not_here};
+use super::{Admin, bad, err};
 use crate::Voice;
 use crate::store::{Message, Note, SosFrom, SosRecord};
+use axum::Extension;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -123,14 +124,7 @@ fn note_marker(n: &Note) -> Value {
 /// `GET BASE/api/markers`: the markers reaching into the range asked, by time (`at_ms`,
 /// then `id`): `{id, kind, at_ms, end_ms?, text?, from?, from_id?, handset?, handset_id?,
 /// channel?, …}`, with null for what a marker hasn't.
-pub(super) async fn list(
-    State(v): State<Voice>,
-    headers: HeaderMap,
-    Query(q): Query<MarkersQuery>,
-) -> Response {
-    if let Err(e) = admin(&v, &headers).await {
-        return e;
-    }
+pub(super) async fn list(State(v): State<Voice>, Query(q): Query<MarkersQuery>) -> Response {
     let r = tokio::task::spawn_blocking(move || {
         let since = q.since_ms.unwrap_or(0);
         let until = q.until_ms.unwrap_or(i64::MAX);
@@ -228,16 +222,9 @@ fn note_kind_ok(k: &str) -> bool {
 /// `id` is `note:N`).
 pub(super) async fn add(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     axum::Json(b): axum::Json<NoteBody>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
     let text: String = b
         .text
         .trim()
@@ -300,16 +287,9 @@ pub(super) async fn add(
 /// audited. SOS alerts and messages aren't removed here (400); 404 for no such note.
 pub(super) async fn remove(
     State(v): State<Voice>,
-    headers: HeaderMap,
+    Extension(Admin(who)): Extension<Admin>,
     Path(id): Path<String>,
 ) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
     let Ok(n) = id.strip_prefix("note:").unwrap_or(&id).parse::<u64>() else {
         return bad("only notes are taken off the timeline: note:N");
     };

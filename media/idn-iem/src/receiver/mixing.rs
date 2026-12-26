@@ -5,7 +5,7 @@
 
 use super::jitter::{Frame, Pop};
 use crate::codec::Decoder;
-use crate::levels::{gain, pan_law};
+use crate::levels::{gain, level, pan_law};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -117,6 +117,8 @@ pub struct Mix {
 }
 
 impl Mix {
+    /// A mix as the desk sends it, its levels held to the desk's own range (a faulty desk's
+    /// 100 dB was played: a full-scale square wave in the ear).
     pub fn from_json(v: &Value) -> Option<Mix> {
         let mut channels = BTreeMap::new();
         for (k, e) in v["channels"].as_object()? {
@@ -125,7 +127,9 @@ impl Mix {
             channels.insert(
                 id,
                 ChannelMix {
-                    level_db: e["level_db"].as_f64().map_or(d.level_db, |x| x as f32),
+                    level_db: e["level_db"]
+                        .as_f64()
+                        .map_or(d.level_db, |x| level(x as f32)),
                     pan: e["pan"].as_f64().map_or(d.pan, |x| x as f32),
                     mute: e["mute"].as_bool().unwrap_or(false),
                     solo: e["solo"].as_bool().unwrap_or(false),
@@ -134,13 +138,13 @@ impl Mix {
         }
         let t = &v["talkback"];
         let talkback = (t["on"] == true).then(|| Talkback {
-            level_db: t["level_db"].as_f64().unwrap_or(0.0) as f32,
-            dim_db: t["dim_db"].as_f64().unwrap_or(0.0) as f32,
+            level_db: level(t["level_db"].as_f64().unwrap_or(0.0) as f32),
+            dim_db: level(t["dim_db"].as_f64().unwrap_or(0.0) as f32),
         });
         Some(Mix {
             id: v["id"].as_str()?.to_owned(),
             name: v["name"].as_str().unwrap_or_default().to_owned(),
-            master_db: v["master_db"].as_f64().unwrap_or(0.0) as f32,
+            master_db: level(v["master_db"].as_f64().unwrap_or(0.0) as f32),
             channels,
             talkback,
         })
@@ -282,6 +286,8 @@ pub(crate) struct Engine {
     now: HashMap<u16, (f32, f32)>,
     pub compiled: Arc<Compiled>,
     pub version: u64,
+    /// The last frame was silence (not started, or the flow stopped): nothing to conceal.
+    pub silent: bool,
     /// The frame being played (stereo, interleaved) and how far.
     out: Vec<f32>,
     pos: usize,
@@ -305,6 +311,7 @@ impl Engine {
             now: HashMap::new(),
             compiled: Arc::default(),
             version: u64::MAX,
+            silent: true,
             out: Vec::new(),
             pos: 0,
             spare: Vec::new(),
@@ -362,6 +369,7 @@ impl Engine {
         if self.now.len() > chans.len() {
             self.now.retain(|id, _| chans.iter().any(|c| c.0 == *id));
         }
+        self.silent = matches!(pop, Pop::Silence);
         match pop {
             Pop::Silence => {
                 self.out.clear();
@@ -614,6 +622,34 @@ mod tests {
         );
         assert_eq!(Mix::from_json(&t.to_json()).unwrap(), t);
         assert!(!Channel::from_json(&json!({"id": 2})).unwrap().talkback);
+    }
+
+    /// Levels no desk keeps, from one gone wrong: +10 dB at the most, and what is past any
+    /// number is off; every gain is a number.
+    #[test]
+    fn a_desks_wild_levels_are_held() {
+        let chans = [ch(1, None, None)];
+        let (centre, _) = pan_law(0.0);
+        let most = gain(10.0) * centre * 1.0001;
+        for (db, want) in [
+            (100.0, 10.0),
+            (1000.0, 10.0),
+            (1e300, -144.0),
+            (-1e300, -144.0),
+        ] {
+            let m = Mix::from_json(&json!({"id": "a", "master_db": 0.0,
+                "channels": {"1": {"level_db": db}},
+                "talkback": {"on": true, "level_db": db, "dim_db": db}}))
+            .unwrap();
+            assert_eq!(m.channels[&1].level_db, want, "{db}");
+            let t = m.talkback.unwrap();
+            assert_eq!((t.level_db, t.dim_db), (want, want), "{db}");
+            for (_, l, r) in compile(Some(&m), &chans).chans {
+                assert!(l <= most && r <= most, "{db}: {l} {r}");
+            }
+            let m = Mix::from_json(&json!({"id": "a", "master_db": db, "channels": {}}));
+            assert_eq!(m.unwrap().master_db, want, "{db}");
+        }
     }
 
     #[test]

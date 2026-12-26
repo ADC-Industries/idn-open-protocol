@@ -50,13 +50,11 @@ struct Off {
 }
 
 impl HostClock {
-    /// A block of `frames` at `rate`, called for at `now`; `missed` frames came before it
-    /// that weren't taken. When its first sample was due.
-    pub(crate) fn block(&mut self, frames: usize, missed: usize, rate: u32, now: i64) -> i64 {
+    /// A block of `frames` at `rate`, called for at `now`. When its first sample was due.
+    pub(crate) fn block(&mut self, frames: usize, rate: u32, now: i64) -> i64 {
         let ns = |frames: usize| frames as f64 * 1e9 / f64::from(rate.max(1));
         let line = self
             .next
-            .map(|n| n + ns(missed) * (1.0 + self.drift))
             .filter(|n| (-AHEAD_NS..=STEP_NS).contains(&(now as f64 - n)));
         let due = match line {
             Some(line) => self
@@ -124,7 +122,7 @@ mod tests {
         for k in 0..12_000u64 {
             let due = START as f64 + k as f64 * period;
             let late = (k * 7919 % 21) as f64 * 1e5;
-            let at = c.block(256, 0, 48_000, (due + late) as i64) as f64;
+            let at = c.block(256, 48_000, (due + late) as i64) as f64;
             if k > 6_000 {
                 assert!((at - due - 1e6).abs() < 2e5, "block {k}: {} ns", at - due);
                 let step: f64 = at - last.expect("one before");
@@ -139,13 +137,10 @@ mod tests {
     #[test]
     fn a_stop_starts_the_line_again() {
         let mut c = HostClock::default();
-        assert_eq!(c.block(480, 0, 48_000, START), START);
-        assert_eq!(
-            c.block(480, 0, 48_000, START + 10_000_000),
-            START + 10_000_000
-        );
+        assert_eq!(c.block(480, 48_000, START), START);
+        assert_eq!(c.block(480, 48_000, START + 10_000_000), START + 10_000_000);
         let after = START + 1_020_000_000;
-        assert_eq!(c.block(480, 0, 48_000, after), after);
+        assert_eq!(c.block(480, 48_000, after), after);
     }
 
     /// A host that renders ahead in bursts (100 ms of blocks within a few ms, at its start
@@ -163,7 +158,7 @@ mod tests {
             } else {
                 10_000_000
             };
-            let at = c.block(480, 0, 48_000, now);
+            let at = c.block(480, 48_000, now);
             if let Some(last) = last {
                 let step = at - last;
                 assert!(step >= 9_889_000, "block {k}: {step} ns");
@@ -172,27 +167,17 @@ mod tests {
         }
     }
 
-    /// Frames that weren't taken count: the next block is stamped after them.
-    #[test]
-    fn missed_frames_count() {
-        let mut c = HostClock::default();
-        c.block(480, 0, 48_000, START);
-        // (Called for on time: exactly on the line.)
-        let at = c.block(480, 480, 48_000, START + 20_000_000);
-        assert_eq!(at, START + 20_000_000);
-    }
-
     /// Sound lost by the host (12 ms, less than a stop): the stamps are there within a
     /// quarter of a second, not leaning over for seconds.
     #[test]
     fn a_lost_buffer_moves_the_line_once() {
         let mut c = HostClock::default();
         for k in 0..1000 {
-            c.block(480, 0, 48_000, START + k * 10_000_000);
+            c.block(480, 48_000, START + k * 10_000_000);
         }
         let mut at = 0;
         for k in 1000..1026 {
-            at = c.block(480, 0, 48_000, START + k * 10_000_000 + 12_000_000);
+            at = c.block(480, 48_000, START + k * 10_000_000 + 12_000_000);
         }
         let due = START + 1025 * 10_000_000 + 12_000_000;
         assert!((at - due).abs() < 1_000_000, "{} ns", at - due);

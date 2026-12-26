@@ -78,11 +78,15 @@ impl Index {
             return Err(READ_ONLY_SHARE.to_owned() + ": put it aside there");
         }
         self.not_growing(&e)?;
+        self.share_here(&e.path)?;
         let into = self.trash_dir_of(&e.path).join(&id);
-        std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
+        self.make_folder(&into).map_err(|x| x.to_string())?;
         let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
         let from = self.full(&e.path).ok_or("no such folder")?;
-        crate::merge::move_file(&from, &into.join(name)).map_err(|x| x.to_string())?;
+        if let Err(x) = self.move_to_trash_dir(&from, &into.join(name)) {
+            let _ = std::fs::remove_dir(&into);
+            return Err(x.to_string());
+        }
         let now = idn_common::epoch::secs();
         self.trash.insert(
             id.clone(),

@@ -19,7 +19,8 @@ impl NodeCore {
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(name);
         if !path.exists() {
-            std::fs::write(&path, text.as_bytes())?;
+            // (Whole or not at all: half a report, there already, was never written again.)
+            idn_common::fsutil::write_atomic(&path, text.as_bytes())?;
             // Noted with the site active now: it goes to that site (§N.43.1).
             self.crash_site(&path);
             self.log(&format!(
@@ -108,11 +109,14 @@ impl NodeCore {
     /// Node sees it, as the site active then.
     fn crash_site(&self, p: &std::path::Path) -> String {
         let tag = p.with_extension("site");
-        if let Ok(t) = std::fs::read_to_string(&tag) {
+        // (An empty one, left by a write cut short, is none: its report went to no site.)
+        if let Ok(t) = std::fs::read_to_string(&tag)
+            && !t.trim().is_empty()
+        {
             return t.trim().to_owned();
         }
         let id = self.active_site_id();
-        let _ = std::fs::write(&tag, &id);
+        let _ = idn_common::fsutil::write_atomic(&tag, id.as_bytes());
         id
     }
 
@@ -126,7 +130,7 @@ impl NodeCore {
             .flatten()
         {
             let p = e.path();
-            if p.extension().is_some_and(|e| e == "txt") && !p.with_extension("site").exists() {
+            if p.extension().is_some_and(|e| e == "txt") {
                 self.crash_site(&p);
             }
         }
@@ -243,6 +247,22 @@ mod tests {
             ["idn-node", "aoip", "mixer", "switcher"]
         );
         assert_eq!(snapshot_order(None, vec![f("mixer")]), [f("mixer")]);
+    }
+
+    /// A report whose note of its site was cut short (an empty file) is sent all the same.
+    #[test]
+    fn a_report_with_an_empty_site_note_is_sent() {
+        let dir = idn_common::testing::TempDir::new("idn-node-crash-empty-note");
+        let mut s = Settings::defaults();
+        s.auto_site = false;
+        s.save(&dir.join(SETTINGS_FILE)).unwrap();
+        let core = NodeCore::start(dir.path()).unwrap();
+        core.keep_crash("crash-x-20260102-101010-1.txt", "x", "it crashed")
+            .unwrap();
+        let note = core.crashes_dir().join("crash-x-20260102-101010-1.site");
+        std::fs::write(&note, b"").unwrap();
+        assert_eq!(core.crashes_to_send(false, &BTreeMap::new()).len(), 1);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), NO_SITE);
     }
 
     /// A report sent since the start is not sent again at the next look, even with its

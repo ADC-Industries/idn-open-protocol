@@ -89,9 +89,18 @@ impl Gpu {
             name: "host-provided device".into(),
             precision,
             has_f64,
-            // Not populated: the host owns the device and its uncaptured-error handler.
+            // Not populated: the host owns the device and its uncaptured-error handler
+            // (unless it hands its errors on: `with_errors`).
             errors: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// An adopted device whose uncaptured errors its owner keeps in `errors`
+    /// ([`idn_open_protocol::gpu::catch_errors`], or a handler of its own): one there fails
+    /// the next picture, as on a device opened here, so the caller goes to the CPU.
+    pub fn with_errors(mut self, errors: idn_open_protocol::gpu::ErrorSlot) -> Gpu {
+        self.errors = errors;
+        self
     }
 
     /// The device and its queue, as the library's GPU work takes them.

@@ -220,13 +220,13 @@ fn synced_wall(
         sync: Some(SyncConfig::new("wall", SyncDelay::Auto).with_lead(Duration::from_millis(40))),
         ..InputConfig::new("SERVER (Wall)")
     })?;
-    while let Some(ev) = wall.recv(Duration::from_millis(100)) {
-        if let InputEvent::Video(v) = ev {
+    loop {
+        // (`None`: nothing came in that time, as while it connects. Go on.)
+        if let Some(InputEvent::Video(v)) = wall.recv(Duration::from_millis(100)) {
             let at = v.present_at.unwrap_or_else(Instant::now);
             queue(v, at); // shown at the first vsync at or after `at` (or the nearest)
         }
     }
-    Ok(())
 }
 
 fn main() -> std::io::Result<()> {

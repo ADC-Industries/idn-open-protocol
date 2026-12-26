@@ -36,7 +36,7 @@ fn element(payload: &[u8]) -> Option<Element> {
 }
 
 /// What a fetcher asks: a file, from an offset on, of the version it holds that much of.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Ask {
     /// The file's id at the holder.
     pub id: String,
@@ -44,16 +44,34 @@ pub struct Ask {
     pub offset: u64,
     /// The version they are of, or the one wanted (its SHA-256); none: whichever there is.
     pub version: Option<String>,
+    /// The site token of the user the file is fetched for, where the holder keeps who
+    /// fetched what (the site's media library); none: nobody named.
+    pub token: Option<String>,
+}
+
+/// (Without the token: it is a secret.)
+impl std::fmt::Debug for Ask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ask")
+            .field("id", &self.id)
+            .field("offset", &self.offset)
+            .field("version", &self.version)
+            .field("token", &self.token.as_ref().map(|_| "…"))
+            .finish()
+    }
 }
 
 impl Ask {
-    /// The message: `<idn_fetch id=… offset=… version=…/>`.
+    /// The message: `<idn_fetch id=… offset=… version=… token=…/>`.
     pub fn to_xml(&self) -> String {
         let mut e = Element::new("idn_fetch")
             .with_attr("id", &self.id)
             .with_attr("offset", &self.offset.to_string());
         if let Some(v) = &self.version {
             e = e.with_attr("version", v);
+        }
+        if let Some(t) = &self.token {
+            e = e.with_attr("token", t);
         }
         e.to_xml()
     }
@@ -68,6 +86,7 @@ impl Ask {
                 None => 0,
             },
             version: e.attr("version").map(str::to_owned),
+            token: e.attr("token").map(str::to_owned),
         })
     }
 
@@ -308,6 +327,7 @@ mod tests {
             id: "f".into(),
             offset,
             version: version.map(str::to_owned),
+            token: None,
         }
     }
 
@@ -329,6 +349,13 @@ mod tests {
         for a in [ask(0, None), ask(7, Some("ab")), ask(7, Some(""))] {
             assert_eq!(Ask::parse(a.to_xml().as_bytes()), Some(a));
         }
+        // For a user: the token goes with it, and never into a log.
+        let a = Ask {
+            token: Some("secret.token".into()),
+            ..ask(7, None)
+        };
+        assert!(!format!("{a:?}").contains("secret"));
+        assert_eq!(Ask::parse(a.to_xml().as_bytes()), Some(a));
         assert_eq!(
             Ask::parse(br#"<idn_fetch id="f"/>"#),
             Some(ask(0, None)),

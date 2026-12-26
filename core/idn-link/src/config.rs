@@ -96,7 +96,8 @@ pub struct MqttConfig {
     /// Runs only when on (default off).
     #[serde(default)]
     pub enabled: bool,
-    /// The loopback address (default `127.0.0.1:1883`).
+    /// The loopback address (default `127.0.0.1:1883`): this machine's own only, any other is
+    /// refused (no login is asked for there).
     pub loopback: Option<String>,
     /// Also on the plant's network, e.g. `0.0.0.0:1884`, with `username` and `password`.
     pub listen: Option<String>,

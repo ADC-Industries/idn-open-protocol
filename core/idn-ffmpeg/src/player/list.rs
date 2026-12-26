@@ -7,9 +7,12 @@
 
 use super::convert::{may_send_ten, sent_bits};
 use super::passthrough::{describe, stream_description};
-use super::{Cmd, Control, Play, PlayerConfig, PlayerState, PlayerStatus};
+use super::{
+    Cmd, Control, Play, PlayerConfig, PlayerState, PlayerStatus, limit_reads, wait_stopped,
+};
 use crate::Ffmpeg;
 use crate::ffi::Demuxer;
+use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Output, OutputConfig, Publisher};
 use idn_open_protocol::color::ColorConfig;
@@ -104,9 +107,20 @@ struct ListCtl {
     cmds: Mutex<VecDeque<ListCmd>>,
     status: Mutex<ListStatus>,
     stop: AtomicBool,
-    /// The stop flag of the item being opened: it ends the wait for an address (one this
-    /// side listens at is waited for as long as it takes).
-    opening: Mutex<Option<Arc<AtomicBool>>>,
+    /// The item being opened and its stop flag, which ends the wait for an address (one
+    /// this side listens at is waited for as long as it takes).
+    opening: Mutex<Option<(ListItem, Arc<AtomicBool>)>>,
+}
+
+impl ListCtl {
+    /// Gives up the item being opened, if there is one and `which` says so.
+    fn give_up(&self, which: impl FnOnce(&ListItem) -> bool) {
+        if let Some((item, stop)) = &*self.opening.lock_ok()
+            && which(item)
+        {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// A playlist playing as an output. Dropping it stops the output.
@@ -184,17 +198,30 @@ impl ListPlayer {
         self.ctl.cmds.lock_ok().push_back(c);
     }
 
+    /// As [`cmd`](Self::cmd), for one that leaves the item showing or starts it anew: one
+    /// still being opened is given up. (It waited until the item's sender came. The command
+    /// first, then the flag: the list's thread looks for commands once its flag is there.)
+    fn cmd_now(&self, c: ListCmd) {
+        self.cmd(c);
+        self.ctl.give_up(|_| true);
+    }
+
+    /// The next item, at once: one waiting for its sender, or for its address to answer, is
+    /// left (as by [`previous`](Self::previous), [`goto`](Self::goto) and
+    /// [`restart`](Self::restart)).
     pub fn next(&self) {
-        self.cmd(ListCmd::Next);
+        self.cmd_now(ListCmd::Next);
     }
 
     pub fn previous(&self) {
-        self.cmd(ListCmd::Previous);
+        self.cmd_now(ListCmd::Previous);
     }
 
-    /// Plays the item at `place` (in the list as given).
+    /// Plays the item at `place` (in the list as given); nothing when there is none.
     pub fn goto(&self, place: usize) {
-        self.cmd(ListCmd::Goto(place));
+        if place < self.items.lock_ok().len() {
+            self.cmd_now(ListCmd::Goto(place));
+        }
     }
 
     pub fn pause(&self) {
@@ -207,12 +234,13 @@ impl ListPlayer {
 
     /// The item showing, from its start.
     pub fn restart(&self) {
-        self.cmd(ListCmd::Restart);
+        self.cmd_now(ListCmd::Restart);
     }
 
     /// Replaces the items; the one showing goes on if it is still in the list: the one with
     /// its id, else (given without ids) the one with its file, a file listed twice told
-    /// apart by the order.
+    /// apart by the order. One still being opened goes on opening if it is, and the new items
+    /// are taken once it is open; else it is given up.
     pub fn set_items(&self, mut items: Vec<ListItem>) -> Result<(), String> {
         if items.len() > MAX_ITEMS {
             return Err(format!("at most {MAX_ITEMS} items"));
@@ -221,6 +249,7 @@ impl ListPlayer {
         number(&mut items, &now);
         now.clone_from(&items);
         self.cmd(ListCmd::Items(items));
+        self.ctl.give_up(|item| !still_in(item, &now));
         Ok(())
     }
 
@@ -233,10 +262,11 @@ impl ListPlayer {
         self.ctl.status.lock_ok().clone()
     }
 
-    /// Whether an item is being opened.
+    /// The path of the item being opened, and its stop flag.
     #[cfg(test)]
-    pub(super) fn opening(&self) -> bool {
-        self.ctl.opening.lock_ok().is_some()
+    pub(super) fn opening(&self) -> Option<(String, Arc<AtomicBool>)> {
+        let opening = self.ctl.opening.lock_ok();
+        opening.as_ref().map(|(i, s)| (i.path.clone(), s.clone()))
     }
 }
 
@@ -244,11 +274,9 @@ impl Drop for ListPlayer {
     fn drop(&mut self) {
         self.ctl.stop.store(true, Ordering::Relaxed);
         // (An item waiting for its sender held this, and whoever let the list go, for good.)
-        if let Some(stop) = &*self.ctl.opening.lock_ok() {
-            stop.store(true, Ordering::Relaxed);
-        }
+        self.ctl.give_up(|_| true);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            wait_stopped(t);
         }
     }
 }
@@ -300,6 +328,15 @@ pub(super) fn place_of(was: &[ListItem], k: usize, items: &[ListItem]) -> Option
         .last()
 }
 
+/// Whether `item` is still in `items` with the same file: the one with its id, else (its id
+/// gone) one with its file, as [`place_of`] finds it.
+fn still_in(item: &ListItem, items: &[ListItem]) -> bool {
+    match items.iter().find(|i| i.id == item.id) {
+        Some(i) => i.path == item.path,
+        None => items.iter().any(|i| i.path == item.path),
+    }
+}
+
 /// The order a list's `n` items play in.
 fn order(n: usize, shuffle: bool) -> Vec<usize> {
     let mut o: Vec<usize> = (0..n).collect();
@@ -328,7 +365,7 @@ pub(super) struct Playing {
 impl Playing {
     pub(super) fn stop(self) {
         self.ctl.stop.store(true, Ordering::Relaxed);
-        let _ = self.thread.join();
+        wait_stopped(self.thread);
     }
 }
 
@@ -343,7 +380,8 @@ pub(super) fn start(
     ten_bit: bool,
     stop: Arc<AtomicBool>,
 ) -> io::Result<Playing> {
-    let demux = Demuxer::open_until(&item.path, stop)?;
+    let mut demux = Demuxer::open_until(&item.path, stop)?;
+    limit_reads(&mut demux);
     let video = demux.streams.iter().position(|s| s.video);
     let audio = demux.streams.iter().position(|s| !s.video);
     if video.is_none() && audio.is_none() {
@@ -366,30 +404,8 @@ pub(super) fn start(
             out.set_bits(sent_bits(d.format, ten_bit));
         }
     }
-    let ctl = Arc::new(Control {
-        cmds: Mutex::default(),
-        status: Mutex::new(PlayerStatus {
-            state: if paused {
-                PlayerState::Paused
-            } else {
-                PlayerState::Playing
-            },
-            position: Duration::ZERO,
-            duration: demux.duration_us.map(|us| Duration::from_micros(us as u64)),
-            video: None,
-            pass_through: Err("a list".into()),
-            decoder: None,
-            decode_ms: 0.0,
-            shifted: Duration::ZERO,
-            late_pictures: 0,
-            caught_up: 0,
-            video_errors: 0,
-            paced_by: "own",
-        }),
-        stop: demux.stop_flag(),
-        #[cfg(feature = "gpu")]
-        gpu: Mutex::new(None),
-    });
+    let status = PlayerStatus::first(paused, demux.duration_us, None, Err("a list".into()));
+    let ctl = Control::new(status, demux.stop_flag());
     let cfg = PlayerConfig {
         // A picture is a one-picture file sent again and again while it shows.
         looped: picture,
@@ -417,6 +433,62 @@ pub(super) fn start(
         shown: Duration::ZERO,
         since: (!paused).then(Instant::now),
     })
+}
+
+/// How long a list that doesn't loop goes on trying its last items when none of them could be
+/// played, before it ends; and the first wait and the longest between two rounds.
+const AWAY_FOR: Duration = Duration::from_secs(60);
+const AWAY_WAITS: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(10));
+
+/// The end of a list that doesn't loop, held off while the items just before it can't be
+/// played: their share may be back in a moment. (A short outage used up the rest of the
+/// list: each item was skipped, and the list had ended.)
+#[derive(Default)]
+struct EndHeld {
+    /// The first item that failed since one last played.
+    first: Option<usize>,
+    /// Since when the end is held off, when it last was, and the waits.
+    tries: Option<(Instant, Instant, Backoff)>,
+    /// When the items are tried again, and from which.
+    again: Option<(Instant, usize)>,
+}
+
+impl EndHeld {
+    /// The item at `place` couldn't be played.
+    fn failed(&mut self, place: usize) {
+        self.first.get_or_insert(place);
+    }
+
+    /// An item plays.
+    fn plays(&mut self) {
+        self.first = None;
+    }
+
+    /// The list is at its end at `now`: whether it goes on from the first that failed, in a
+    /// moment ([`due`](Self::due)).
+    fn hold(&mut self, now: Instant) -> bool {
+        let Some(first) = self.first.take() else {
+            return false;
+        };
+        // (Another outage than the last one: its time is its own.)
+        let old =
+            |t: &mut (Instant, Instant, Backoff)| now.duration_since(t.1) > AWAY_FOR + AWAY_WAITS.1;
+        let _ = self.tries.take_if(old);
+        let (since, last, waits) = self
+            .tries
+            .get_or_insert_with(|| (now, now, Backoff::new(AWAY_WAITS.0, AWAY_WAITS.1)));
+        if now.duration_since(*since) >= AWAY_FOR {
+            return false;
+        }
+        *last = now;
+        self.again = Some((now + waits.next(), first));
+        true
+    }
+
+    /// The item to go on from, once it is time.
+    fn due(&mut self, now: Instant) -> Option<usize> {
+        self.again.take_if(|a| now >= a.0).map(|a| a.1)
+    }
 }
 
 fn run(
@@ -451,6 +523,7 @@ fn run(
         s.ended = ended;
     };
     let mut ended = false;
+    let mut end_held = EndHeld::default();
     let skip = |item: &ListItem, error: String| {
         ctl.status.lock_ok().skipped = Some(Skipped {
             id: item.id.unwrap_or(0),
@@ -465,26 +538,35 @@ fn run(
             }
             at = place;
             ended = false;
+            end_held.again = None;
             if let Some(item) = ord.get(at).and_then(|&i| items.get(i)) {
                 let stop = Arc::new(AtomicBool::new(false));
-                *ctl.opening.lock_ok() = Some(stop.clone());
+                *ctl.opening.lock_ok() = Some((item.clone(), stop.clone()));
                 // (Let go just before: nobody set the new flag.)
                 if ctl.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let started = start(item, out, ff, paused, own_colour, cfg.ten_bit, stop);
+                // (Nor did a command given just before: it is run first, below.)
+                let told = !ctl.cmds.lock_ok().is_empty();
+                let started = (!told)
+                    .then(|| start(item, out, ff, paused, own_colour, cfg.ten_bit, stop.clone()));
                 *ctl.opening.lock_ok() = None;
                 match started {
-                    Ok(p) => {
+                    None => want = Some(at),
+                    Some(Ok(p)) => {
                         now = Some(p);
+                        end_held.plays();
                         ctl.status.lock_ok().error = None;
                     }
                     // Stopped while it opened: no failure of the item's.
-                    Err(_) if ctl.stop.load(Ordering::Relaxed) => break,
-                    Err(e) => {
+                    Some(Err(_)) if ctl.stop.load(Ordering::Relaxed) => break,
+                    // Given up for a command, below: from this item on.
+                    Some(Err(_)) if stop.load(Ordering::Relaxed) => want = Some(at),
+                    Some(Err(e)) => {
                         // Skipped, after a moment (a list of missing files doesn't spin).
                         ctl.status.lock_ok().error = Some(format!("{}: {e}", item.path));
                         skip(item, e.to_string());
+                        end_held.failed(at);
                         std::thread::sleep(Duration::from_millis(500));
                         want = next_place(at, ord.len(), cfg.looped);
                         ended = want.is_none();
@@ -494,13 +576,28 @@ fn run(
         }
         // Commands.
         let cmds: Vec<ListCmd> = ctl.cmds.lock_ok().drain(..).collect();
+        // Where the next command goes from: the item showing, or the one a command before it
+        // went to (two "next" given while an item was being left moved the list by one).
+        let mut from = at;
         for c in cmds {
             let n = ord.len();
             match c {
-                ListCmd::Next if n > 0 => want = Some((at + 1) % n),
-                ListCmd::Previous if n > 0 => want = Some((at + n - 1) % n),
-                ListCmd::Goto(i) => want = ord.iter().position(|&p| p == i),
-                ListCmd::Restart if n > 0 => want = Some(at),
+                ListCmd::Next if n > 0 => {
+                    from = (from + 1) % n;
+                    want = Some(from);
+                }
+                ListCmd::Previous if n > 0 => {
+                    from = (from + n - 1) % n;
+                    want = Some(from);
+                }
+                // (One no longer in the list: nothing, and what was wanted still is.)
+                ListCmd::Goto(i) => {
+                    if let Some(p) = ord.iter().position(|&p| p == i) {
+                        from = p;
+                        want = Some(p);
+                    }
+                }
+                ListCmd::Restart if n > 0 => want = Some(from),
                 ListCmd::Pause => {
                     paused = true;
                     if let Some(p) = now.as_mut() {
@@ -530,6 +627,8 @@ fn run(
                         .is_some_and(|(k, i)| items[k].path == new[i].path);
                     items = new;
                     ord = order(items.len(), cfg.shuffle);
+                    // (Places of the list before.)
+                    let held = std::mem::take(&mut end_held).again.is_some();
                     {
                         let mut s = ctl.status.lock_ok();
                         if let Some(id) = s.skipped.as_ref().map(|x| x.id)
@@ -541,7 +640,7 @@ fn run(
                     match place {
                         Some(i) => {
                             at = ord.iter().position(|&p| p == i).unwrap_or(0);
-                            if want.is_some() || !same {
+                            if want.is_some() || !same || held {
                                 want = Some(at);
                             }
                         }
@@ -555,6 +654,7 @@ fn run(
                             }
                         }
                     }
+                    from = at;
                 }
                 _ => {}
             }
@@ -573,6 +673,7 @@ fn run(
                     if let Some(item) = item {
                         skip(item, e);
                     }
+                    end_held.failed(at);
                     true
                 }
                 _ => {
@@ -606,6 +707,12 @@ fn run(
                 }
             }
         }
+        if want.is_none() {
+            if ended && end_held.hold(Instant::now()) {
+                ended = false;
+            }
+            want = end_held.due(Instant::now());
+        }
         set_status(&items, &ord, at, &now, paused, ended);
         if want.is_none() {
             std::thread::sleep(Duration::from_millis(20));
@@ -624,5 +731,35 @@ fn next_place(at: usize, n: usize, looped: bool) -> Option<usize> {
         Some(0)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+
+    /// The end is held off while the last items can't be played, from the first of them, for
+    /// a minute; not when the last one played. A later outage has its own minute.
+    #[test]
+    fn a_list_goes_on_from_the_items_an_outage_skipped() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut e = EndHeld::default();
+        assert!(!e.hold(at(0)), "nothing failed");
+        e.failed(1);
+        e.plays();
+        assert!(!e.hold(at(0)), "the last one played");
+        e.failed(1);
+        e.failed(2);
+        assert!(e.hold(at(0)));
+        assert!(!e.hold(at(1)), "held already");
+        assert_eq!(e.due(at(10)), None);
+        assert_eq!(e.due(at(11_000)), Some(1));
+        assert_eq!(e.due(at(11_000)), None);
+        e.failed(1);
+        assert!(!e.hold(at(61_000)), "given up");
+        e.failed(3);
+        assert!(e.hold(at(600_000)), "another outage");
+        assert_eq!(e.due(at(611_000)), Some(3));
     }
 }

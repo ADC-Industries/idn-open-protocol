@@ -167,7 +167,7 @@ fn split_and_copy_match_plain_loops() {
     }
 }
 
-/// The CPU H.264 fallback (X.12.6): an I-frame from a test picture, also as I420
+/// The CPU H.264 fallback (idn-node.md §N.13): an I-frame from a test picture, also as I420
 /// (OpenH264's input) when that encoder is the one here.
 #[test]
 fn the_cpu_h264_encoder_encodes() {

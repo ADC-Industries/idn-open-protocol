@@ -3,12 +3,13 @@
 use super::video::{FarVideo, Said};
 use super::*;
 use idn_open_protocol::api::AudioOptions;
+use idn_open_protocol::codec::{AacError, AacIn};
 
 /// What the far end asks of a source being sent: a keyframe, what its receivers send the
 /// source, and what it wants the source as.
 pub(super) struct Asked<'a> {
     pub keyframe: &'a AtomicBool,
-    pub back: &'a Mutex<Vec<Back>>,
+    pub back: &'a Mutex<Waiting>,
     pub want: &'a Mutex<(Ask, bool)>,
 }
 
@@ -83,8 +84,11 @@ impl Session {
             return refuse("not a source that crosses this link".into());
         };
         let mut subs = self.subs.lock_ok();
-        if subs.contains_key(source) {
-            return;
+        // Asked for again while it is still sent: the far end has let go of what came (the
+        // source went away there for a moment) and waits for a new stream. (Left as it was,
+        // it got nothing, and no word of it.)
+        if let Some(old) = subs.remove(source) {
+            old.stop.store(true, Ordering::Relaxed);
         }
         let used = self.reserved(&subs);
         if used + FIRST_RESERVE.min(MIN_VIDEO * 2) > self.limit() {
@@ -179,8 +183,8 @@ impl Session {
         let mut enc =
             crate::live::LiveEncoder::new(self.settings.codec, &format!("site link: {name}"));
         let (mut enc_scale, mut period) = (100u32, Duration::from_millis(33));
-        let mut aac: Option<(Vec<u8>, Box<dyn idn_open_protocol::codec::AudioDecoder>)> = None;
-        // Sound as Opus once the link is tight (X.12.8); kept from then on, so it doesn't
+        let mut aac = AacIn::default();
+        // Sound as Opus once the link is tight (§N.14.2); kept from then on, so it doesn't
         // switch back and forth.
         let mut opus: Option<crate::opus::OpusEncoder> = None;
         // What crosses without the link's encoder (sound, NDI|HX as it came, metadata),
@@ -251,7 +255,8 @@ impl Session {
                 self.send_ctl(serving(name, ask, fixed));
             }
             // What the far receivers send the source (tally lights, PTZ).
-            for b in std::mem::take(&mut *back.lock_ok()) {
+            let waiting = back.lock_ok().take();
+            for b in waiting {
                 match b {
                     Back::Tally(program, preview) => input.set_tally(program, preview),
                     Back::Meta(xml) => input.send_metadata(&xml),
@@ -276,7 +281,7 @@ impl Session {
             };
             match ev {
                 InputEvent::Video(v) => {
-                    // A picture already late is dropped, not queued behind (X.12.4).
+                    // A picture already late is dropped, not queued behind (§N.14.2).
                     if v.received.elapsed() > Duration::from_millis(250) {
                         continue;
                     }
@@ -388,29 +393,21 @@ impl Session {
                     )?;
                 }
                 InputEvent::CompressedAudio(c) => {
-                    if aac.as_ref().is_none_or(|a| a.0 != c.config) {
-                        match self.ff.open_aac(&c.config) {
-                            Ok(d) => aac = Some((c.config.clone(), d)),
-                            Err(e) => {
-                                if audio_failures.failed(&e)? {
-                                    log(&format!("{name}: opening the AAC decoder: {e}"));
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    // A packet the decoder refuses: dropped, the decoder opened again for
+                    // A packet the decoder refuses is dropped, the decoder opened again for
                     // the next (the link goes on).
-                    let channels = match aac.as_mut().unwrap().1.decode(&c.data) {
+                    let channels = match aac.decode(&c.config, &c.data, |x| self.ff.open_aac(x)) {
                         Ok(ch) => {
                             audio_failures.ok();
                             ch
                         }
                         Err(e) => {
+                            let (what, e) = match e {
+                                AacError::Open(e) => ("opening the AAC decoder", e),
+                                AacError::Decode(e) => ("AAC decode", e),
+                            };
                             if audio_failures.failed(&e)? {
-                                log(&format!("{name}: AAC decode: {e}"));
+                                log(&format!("{name}: {what}: {e}"));
                             }
-                            aac = None;
                             continue;
                         }
                     };
@@ -440,12 +437,10 @@ impl Session {
             return;
         };
         let name = h["source"].as_str().unwrap_or_default().to_owned();
-        let Some((output, _receiving)) = self
-            .offers
-            .lock_ok()
-            .get(&name)
-            .map(|o| (o.output.clone(), Receiving::new(&o.receiving)))
-        else {
+        let Some((output, gone, _receiving)) = self.offers.lock_ok().get(&name).map(|o| {
+            let gone = o.gone.clone();
+            (o.output.clone(), gone, Receiving::new(&o.receiving))
+        }) else {
             return;
         };
         let mut video = FarVideo::default();
@@ -458,8 +453,12 @@ impl Session {
         let mut bad = idn_open_protocol::log::Throttle::new(DECODE_LOG_EVERY);
         // AAC as the source sent it: decoded here for receivers that take samples, and
         // sent on as it came to those that take AAC.
-        let mut aac: Option<(Vec<u8>, Box<dyn idn_open_protocol::codec::AudioDecoder>)> = None;
+        let mut aac = AacIn::default();
         while let Ok(Some(m)) = r.recv() {
+            // No longer offered here: the output is let go of.
+            if gone.load(Ordering::Relaxed) {
+                return;
+            }
             self.received
                 .fetch_add(m.len() as u64 + 4, Ordering::Relaxed);
             match m.first() {
@@ -511,7 +510,7 @@ impl Session {
                         let _ = output.send_audio(block, AudioOptions::default());
                     }
                 }
-                // One Opus packet: 20 ms of stereo 48 kHz sound (X.12.8).
+                // One Opus packet: 20 ms of stereo 48 kHz sound (§N.14.2).
                 Some(b'O') => {
                     if opus.is_none() {
                         let now = Instant::now();
@@ -543,25 +542,21 @@ impl Session {
                 }
                 Some(b'C') => {
                     let Some(c) = parse_aac(&m) else { continue };
-                    if aac.as_ref().is_none_or(|a| a.0 != c.config) {
-                        let now = Instant::now();
-                        if no_aac.waits(&c.config, now) {
-                            continue;
-                        }
-                        match self.ff.open_aac(&c.config) {
-                            Ok(d) => aac = Some((c.config.clone(), d)),
-                            Err(e) => {
-                                let why = format!("no AAC decoder here: {e}");
-                                let first = no_aac.failed(c.config.clone(), now);
-                                self.cant_decode(&name, why, first);
-                                continue;
-                            }
-                        }
-                        if no_aac.opened() {
-                            self.refusals.lock_ok().over(&name);
-                        }
+                    let (now, opening) = (Instant::now(), !aac.is_open_for(&c.config));
+                    if opening && no_aac.waits(&c.config, now) {
+                        continue;
                     }
-                    match aac.as_mut().unwrap().1.decode(&c.data) {
+                    let r = aac.decode(&c.config, &c.data, |x| self.ff.open_aac(x));
+                    if let Err(AacError::Open(e)) = r {
+                        let why = format!("no AAC decoder here: {e}");
+                        let first = no_aac.failed(c.config.clone(), now);
+                        self.cant_decode(&name, why, first);
+                        continue;
+                    }
+                    if opening && no_aac.opened() {
+                        self.refusals.lock_ok().over(&name);
+                    }
+                    match r {
                         Ok(ch) if !ch.is_empty() => {
                             let block = AudioBlock::new(c.sample_rate, ch);
                             let _ = output.send_audio(
@@ -573,9 +568,8 @@ impl Session {
                             );
                         }
                         Ok(_) => {}
-                        Err(e) => {
+                        Err(AacError::Open(e) | AacError::Decode(e)) => {
                             bad.log(&format!("site link: {name}: AAC: {e}"), "packets refused");
-                            aac = None;
                         }
                     }
                 }

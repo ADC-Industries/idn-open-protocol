@@ -86,7 +86,7 @@ export RUSTUP_HOME=/rust/rustup CARGO_HOME=/rust/cargo PATH=/rust/cargo/bin:$PAT
 # The sources named as in every build (scripts/remap.sh), not by the container'"'"'s folders.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=/rust/cargo/registry/src=/cargo --remap-path-prefix=/rust/rustup=/rustup --remap-path-prefix=/src=/idn"
 if ! rustup run "$TOOLCHAIN" rustc --version >/dev/null 2>&1; then
-  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$TOOLCHAIN" --no-modify-path
+  sh /src/scripts/install-rust.sh "$TOOLCHAIN"
 fi
 cd /src
 cargo +"$TOOLCHAIN" build --locked --release --jobs "$JOBS" -p idn-site-manager-napi
@@ -105,7 +105,10 @@ cp "/out/$VARIANT/idn-site-manager.linux-$VARIANT.node" /tmp/pkg/
 cp "/out/$VARIANT/idn-fake-machine" /tmp/pkg/bin/linux-$VARIANT/
 node -e "const i = require(\"/tmp/pkg/index.js\"); if (i.platformTag() !== \"linux-$VARIANT\") { console.error(\"platform tag\", i.platformTag()); process.exit(1) } console.log(\"loaded\", i.platformTag(), i.version)"
 if [ -n "$TEST" ]; then
-  cd /tmp/pkg && node --test --test-concurrency=1 tests/*.test.mjs
+  # (The browser Voice library beside the package, where its test against the real server
+  # looks for it: without it that test skipped itself.)
+  cp -r /src/media/idn-voice-web /tmp/
+  cd /tmp/pkg && VOICE_WEB_REQUIRED=1 node --test --test-concurrency=1 tests/*.test.mjs
 fi
 # Last: the tag says built and passed, which is what is packed.
 echo "$IDN_BUILD" > "/out/$VARIANT/BUILD.txt"

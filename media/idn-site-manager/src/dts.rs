@@ -8,11 +8,16 @@ use std::collections::BTreeSet;
 
 /// The napi binding's type file.
 fn dts() -> String {
-    let p = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../idn-site-manager-napi/index.d.ts"
+    of_the_binding("index.d.ts")
+}
+
+/// A file of the napi binding's.
+fn of_the_binding(name: &str) -> String {
+    let p = format!(
+        "{}/../idn-site-manager-napi/{name}",
+        env!("CARGO_MANIFEST_DIR")
     );
-    std::fs::read_to_string(p).expect("index.d.ts")
+    std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 /// `text` without its comments (`/* … */`, `// …`).
@@ -68,7 +73,7 @@ fn fields_after(text: &str, open: &str) -> BTreeSet<String> {
 }
 
 /// Interface `name`'s fields.
-fn interface(name: &str) -> BTreeSet<String> {
+pub(crate) fn interface(name: &str) -> BTreeSet<String> {
     fields_after(
         &without_comments(&dts()),
         &format!("export interface {name} {{"),
@@ -87,7 +92,7 @@ fn schema_fields<T: schemars::JsonSchema>() -> BTreeSet<String> {
 }
 
 /// The keys of a JSON object.
-fn keys(v: &serde_json::Value) -> BTreeSet<String> {
+pub(crate) fn keys(v: &serde_json::Value) -> BTreeSet<String> {
     v.as_object().expect("an object").keys().cloned().collect()
 }
 
@@ -145,6 +150,10 @@ fn door_health_is_the_engine_s() {
     assert_eq!(
         interface("DoorTurnedAway"),
         schema_fields::<crate::link::server::sidecar::DoorTurnedAway>()
+    );
+    assert_eq!(
+        interface("RefusedHealth"),
+        schema_fields::<crate::link::server::sidecar::RefusedHealth>()
     );
 }
 
@@ -222,6 +231,50 @@ fn link_record_is_the_engine_s() {
     assert_eq!(fields_after(link, "online: null | {"), keys(&v["online"]));
 }
 
+/// A minted token, and one in the list with the request made with it.
+#[test]
+fn tokens_are_the_engine_s() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        use crate::link::server::{Config, Listen, OffSite, SiteManager};
+        let d = idn_common::testing::TempDir::new("idn-sm-dts-tokens");
+        let config = |folder: &str, public_urls: Vec<String>| Config {
+            data_dir: d.path().join(folder),
+            listen: Listen {
+                public_urls,
+                ..Listen::default()
+            },
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..OffSite::default()
+            },
+            ..Config::default()
+        };
+        let ask = || crate::site_api::site_admin::MintAsk {
+            name: None,
+            tags: Default::default(),
+            hours: None,
+            waiting: true,
+        };
+        let mint = crate::site_api::site_admin::token_mint;
+        // With no address to put in it, no machine could join with one.
+        let sm = SiteManager::start(config("without", Vec::new()))
+            .await
+            .unwrap();
+        let e = mint(&sm, ask(), "key").await.unwrap_err();
+        assert_eq!(e.status(), 409, "{e:?}");
+        assert!(sm.tokens().unwrap().is_empty());
+        sm.shutdown().await;
+        let urls = vec!["wss://site.example.com/idn/link".into()];
+        let sm = SiteManager::start(config("with", urls)).await.unwrap();
+        let minted = mint(&sm, ask(), "key").await.unwrap();
+        assert_eq!(interface("Token"), keys(&minted));
+        let listed = crate::site_api::site_admin::tokens_list(&sm).unwrap();
+        assert_eq!(interface("TokenEntry"), keys(&listed[0]));
+        sm.shutdown().await;
+    });
+}
+
 #[test]
 fn waiting_down_is_the_engine_s() {
     let w = crate::link::server::WaitingDown {
@@ -265,16 +318,31 @@ fn the_reader_reads_nested_and_optional_fields() {
 /// The options `index.js` takes (it refuses any other) are those index.d.ts lists.
 #[test]
 fn the_options_index_js_takes_are_the_d_ts_s() {
-    let p = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../idn-site-manager-napi/index.js"
-    );
-    let js = std::fs::read_to_string(p).expect("index.js");
+    let js = of_the_binding("index.js");
     for name in [
         "EndpointOptions",
         "StoreOptions",
         "DoorOptions",
         "FeaturesChange",
+        "OfferUpdateOptions",
+        "StreamOptions",
+        "EventsOptions",
+        "MintTokenOptions",
+        "LinkTestOptions",
+        "CommandOptions",
+        "RequestAnswer",
+        "SendDownOptions",
+        "GetFileOptions",
+        "FileNameOptions",
+        "InboxOptions",
+        "DeadLettersOptions",
+        "RemoveStorageLocationOptions",
+        "SiteChange",
+        "UserChange",
+        "SnapshotOptions",
+        "AuditOptions",
+        "RequestOptions",
+        "RestoreSnapshotOptions",
     ] {
         let open = format!("  {name}: [");
         let at = js
@@ -288,5 +356,60 @@ fn the_options_index_js_takes_are_the_d_ts_s() {
             .filter(|o| !o.is_empty())
             .collect();
         assert_eq!(takes, interface(name), "{name}");
+    }
+}
+
+/// The addon's options, which it takes from Rust structs that pass over a field they don't
+/// have: each struct's fields are the d.ts's. (One listed there alone would be accepted and do
+/// nothing.)
+#[test]
+fn the_options_the_addon_reads_are_the_d_ts_s() {
+    let camel = |field: &str| {
+        let mut out = String::new();
+        let mut parts = field.split('_');
+        out.push_str(parts.next().unwrap_or_default());
+        for p in parts {
+            let (first, rest) = p.split_at(1);
+            out.push_str(&first.to_uppercase());
+            out.push_str(rest);
+        }
+        out
+    };
+    let source = without_comments(&of_the_binding("src/endpoint.rs"));
+    for name in ["EndpointOptions", "StoreOptions", "FeaturesChange"] {
+        let open = format!("pub struct {name} {{");
+        let at = source.find(&open).unwrap_or_else(|| panic!("{name}")) + open.len();
+        let body = &source[at..at + source[at..].find('}').expect("its end")];
+        let reads: BTreeSet<String> = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("pub ")?.split(':').next())
+            .map(camel)
+            .collect();
+        assert_eq!(reads, interface(name), "{name}");
+    }
+}
+
+/// The code of an answer that says none, by its status: `index.js` has the engine's table.
+#[test]
+fn the_codes_by_status_are_the_engine_s() {
+    let js = of_the_binding("index.js");
+    let at = js.find("function codeOfStatus(status)").expect("the table");
+    let table = &js[at..at + js[at..].find("};").expect("its end")];
+    let known: std::collections::BTreeMap<u16, &str> = table
+        .lines()
+        .filter_map(|l| {
+            let (status, code) = l.trim().split_once(": ")?;
+            Some((status.parse().ok()?, code.split('\'').nth(1)?))
+        })
+        .collect();
+    assert!(!known.is_empty());
+    for status in 400..=599 {
+        let other = if status < 500 {
+            "bad_request"
+        } else {
+            "internal"
+        };
+        let code = known.get(&status).copied().unwrap_or(other);
+        assert_eq!(code, crate::Code::of_status(status).as_str(), "{status}");
     }
 }

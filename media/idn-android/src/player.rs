@@ -50,6 +50,12 @@ pub trait VideoOut: Send {
     fn has_surface(&self) -> bool {
         true
     }
+    /// Whether the decoder has gone silent: given pictures for seconds with a Surface to
+    /// show them on, and none came out. It is closed then (said once), and opened again at
+    /// the next keyframe.
+    fn silent(&mut self) -> bool {
+        false
+    }
     /// Pictures put on the screen, dropped (late; not those let go with no Surface),
     /// failed to decode.
     fn counts(&self) -> (u64, u64, u64);
@@ -150,6 +156,8 @@ const PICTURE_GAP: Duration = Duration::from_secs(3);
 /// SpeedHQ only this long (no compressed picture) before the screen says why it shows
 /// nothing: the sender's first pictures may be SpeedHQ while its encoder starts.
 const SPEEDHQ_GRACE: Duration = Duration::from_secs(3);
+/// Why nothing shows then.
+const ONLY_SPEEDHQ: &str = "the source sends no H.264 or HEVC this device can show";
 
 /// A compressed picture's time to the screen on this device: a synced access unit goes
 /// to the decoder this long before its moment (the Android decoder's lead), and the
@@ -264,9 +272,19 @@ impl Feed {
     }
 
     /// The source channels asked for (over the link every channel comes: picked here).
-    fn set_audio_channels(&self, pick: Option<Vec<u16>>) {
+    fn set_audio_channels(&self, pick: Vec<u16>) {
         if let Feed::Lan(i) | Feed::Direct(i, _) = self {
-            i.set_audio_channels(pick);
+            i.set_audio_channels(Some(pick));
+        }
+    }
+
+    /// Its sender asked for a keyframe.
+    fn ask_keyframe(&self) {
+        match self {
+            Feed::Lan(i) | Feed::Direct(i, _) => {
+                i.send_metadata(r#"<ndi_video request_keyframe="true"/>"#);
+            }
+            Feed::Link(w) => w.ask_keyframe(),
         }
     }
 
@@ -316,6 +334,10 @@ struct Rx {
     asked: Ask,
     /// The source's picture rate, as it said while every picture was asked for.
     src_fps: Option<f64>,
+    /// While it is reached beside the feed shown: why its pictures don't come, as last
+    /// said, and since when it has sent only SpeedHQ.
+    trouble: Option<String>,
+    speedhq_since: Option<Instant>,
 }
 
 impl Rx {
@@ -328,7 +350,35 @@ impl Rx {
             id: FEED_IDS.fetch_add(1, Ordering::Relaxed),
             asked,
             src_fps: None,
+            trouble: None,
+            speedhq_since: None,
         }
+    }
+
+    /// Notes what an event of a feed still being reached says about why its pictures don't
+    /// come: the reason, when it is a new one.
+    fn note(&mut self, e: &InputEvent, now: Instant) -> Option<&str> {
+        let why = match e {
+            InputEvent::State(ConnectionState::Lost(why)) | InputEvent::Error(why) => why.as_str(),
+            // (It came after all; what follows is said anew.)
+            InputEvent::State(ConnectionState::Connected(_) | ConnectionState::Routed { .. }) => {
+                self.trouble = None;
+                return None;
+            }
+            InputEvent::Video(_) => {
+                let since = *self.speedhq_since.get_or_insert(now);
+                if now.duration_since(since) < SPEEDHQ_GRACE {
+                    return None;
+                }
+                ONLY_SPEEDHQ
+            }
+            _ => return None,
+        };
+        if self.trouble.as_deref() == Some(why) {
+            return None;
+        }
+        self.trouble = Some(why.to_owned());
+        self.trouble.as_deref()
     }
 
     /// Its sender asked for `want` from now on, what changed of it (an IDN sender changes
@@ -349,6 +399,18 @@ impl Rx {
             Feed::Link(w) => w.ask(want.0, want.1),
         }
         self.asked = want;
+    }
+}
+
+/// Whether two settings are of one site membership, or both of none. (Another membership
+/// of the same site is another: left and joined again at once, or its Site Manager at a new
+/// address, the feed went on with one that was closed.)
+fn same_site(a: Option<&SecureConfig>, b: Option<&SecureConfig>) -> bool {
+    let site = |s: Option<&SecureConfig>| s.and_then(|s| s.site.clone());
+    match (site(a), site(b)) {
+        (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -471,8 +533,7 @@ impl Run {
                 }
                 Ok(Cmd::ResetDecodeLimit) => self.forget_steps("reset"),
                 Ok(Cmd::Secure(sec)) => {
-                    let changed = sec.as_ref().map(|s| s.site.is_some())
-                        != self.cfg.secure.as_ref().map(|s| s.site.is_some());
+                    let changed = !same_site(sec.as_ref(), self.cfg.secure.as_ref());
                     self.cfg.secure = sec;
                     if changed && self.screen.wants_feed() {
                         self.open_feed();
@@ -564,15 +625,13 @@ impl Run {
         }
     }
 
-    /// The source channels to ask for: the screen's picks, in order, once each.
-    fn pick(&self) -> Option<Vec<u16>> {
-        let pick = &self.screen.settings().audio.channels;
-        (!pick.is_empty()).then(|| {
-            let mut p = pick.clone();
-            p.sort_unstable();
-            p.dedup();
-            p
-        })
+    /// The source channels to ask for: the screen's picks, in order, once each; none
+    /// picked, none (a desk's 64 all came to a screen that plays nothing).
+    fn pick(&self) -> Vec<u16> {
+        let mut p = self.screen.settings().audio.channels.clone();
+        p.sort_unstable();
+        p.dedup();
+        p
     }
 
     /// The feed comes over the link: the device holds its site on the link and has no
@@ -625,7 +684,7 @@ impl Run {
         c.transports
             .retain(|t| *t != idn_open_protocol::input::Transport::Multicast);
         c.frame_streams = false;
-        c.audio_channels = self.pick();
+        c.audio_channels = Some(self.pick());
         // No more than the screen shows, and the decode limit (its rate once the source's
         // is known: `apply_asks`).
         (c.max_size, c.picture_every) = keepup::ask(self.screen_box(), self.limit_now().0, None);
@@ -751,13 +810,28 @@ impl Run {
                     self.handle(e);
                     break;
                 }
+                // (What it said was thrown away until it was let in: nobody learned why the
+                // feed didn't change.)
+                if let Some(why) = n.note(&e, Instant::now()) {
+                    let why = why.to_owned();
+                    idn_open_protocol::log::log(&format!(
+                        "player: changing to {}: {why}",
+                        n.source
+                    ));
+                    self.screen.not_yet(&why);
+                }
             }
             if let Some(n) = &self.next
                 && n.started.elapsed() > SWITCH_WAIT
             {
+                let why = n.trouble.clone();
                 self.rx = self.next.take();
                 self.video.reset();
                 self.audio.stop();
+                // (The feed before it is let go: its pictures missing are no reason.)
+                if let Some(why) = why {
+                    self.screen.lost(&why);
+                }
             }
         }
         for _ in 0..64 {
@@ -786,6 +860,18 @@ impl Run {
                 self.screen.picture(size, turn);
             } else {
                 self.screen.held_picture(size, turn);
+            }
+        }
+        // (The keeping-up judge starts again with the next picture: a decoder that stopped
+        // is no slow one, and its step down was remembered for good.)
+        if self.video.silent() {
+            idn_open_protocol::log::log(&format!(
+                "player: the decoder {} gives no pictures; opened again",
+                self.video.decoder_name().unwrap_or_default()
+            ));
+            self.screen.lost("decoder: it stopped giving pictures");
+            if let Some(r) = &self.rx {
+                r.feed.ask_keyframe();
             }
         }
     }
@@ -832,8 +918,7 @@ impl Run {
                 self.stats.received += 1;
                 let since = *self.speedhq_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= SPEEDHQ_GRACE {
-                    self.screen
-                        .lost("the source sends no H.264 or HEVC this device can show");
+                    self.screen.lost(ONLY_SPEEDHQ);
                 }
             }
             InputEvent::State(s) => match s {
@@ -1275,6 +1360,7 @@ mod tests {
         given: u64,
         shown: u64,
         new: bool,
+        silent: bool,
     }
     impl VideoOut for OnSurface {
         fn frame(&mut self, _: CompressedVideo) -> io::Result<()> {
@@ -1295,6 +1381,9 @@ mod tests {
         fn reset(&mut self) {}
         fn has_surface(&self) -> bool {
             self.0.lock_ok().surface
+        }
+        fn silent(&mut self) -> bool {
+            std::mem::take(&mut self.0.lock_ok().silent)
         }
         fn counts(&self) -> (u64, u64, u64) {
             (self.0.lock_ok().shown, 0, 0)
@@ -1326,6 +1415,46 @@ mod tests {
             present_at: None,
             present_site_us: None,
         })
+    }
+
+    /// A new feed that doesn't come says why while the one before it is still shown, each
+    /// reason once; connected, it has none.
+    #[test]
+    fn a_change_of_feed_that_fails_says_why() {
+        let source = "NOWHERE (Nothing)";
+        let input = Input::open(InputConfig::new(source)).unwrap();
+        let t0 = Instant::now();
+        let mut rx = Rx::new(Feed::Lan(input), source.into(), (None, None), t0);
+        let lost = |why: &str| InputEvent::State(ConnectionState::Lost(why.into()));
+        assert_eq!(rx.note(&picture(1), t0), None);
+        assert_eq!(rx.note(&lost("refused"), t0), Some("refused"));
+        assert_eq!(rx.note(&lost("refused"), t0), None, "said already");
+        let e = InputEvent::Error("not a site's".into());
+        assert_eq!(rx.note(&e, t0), Some("not a site's"));
+        assert_eq!(rx.trouble.as_deref(), Some("not a site's"));
+        let at = "127.0.0.1:5961".parse().unwrap();
+        let up = InputEvent::State(ConnectionState::Connected(at));
+        assert_eq!(rx.note(&up, t0), None);
+        assert_eq!(rx.trouble, None);
+    }
+
+    /// No channel chosen: none asked for, not every one.
+    #[test]
+    fn no_channel_chosen_asks_for_none() {
+        let mut run = Run::new(
+            config(),
+            Box::new(NoVideo),
+            Box::new(NoAudio),
+            Default::default(),
+        );
+        let mut asked = |channels: &[u16]| {
+            let mut s = idn_display_proto::proto::Settings::default();
+            s.audio.channels = channels.to_vec();
+            run.screen.set_settings(s);
+            run.input_config("NOWHERE (Nothing)", None).audio_channels
+        };
+        assert_eq!(asked(&[]), Some(vec![]));
+        assert_eq!(asked(&[3, 1, 3]), Some(vec![1, 3]));
     }
 
     /// The app in the background shows nothing of what it receives: that is no slow
@@ -1376,6 +1505,38 @@ mod tests {
         let (state, step) = play(&mut run, 40);
         assert_eq!(state, State::Playing);
         assert!(step.is_some());
+    }
+
+    /// A decoder gone silent is a feed lost until its next picture, and no slow decoder.
+    #[test]
+    fn a_silent_decoder_is_said_and_plays_again() {
+        let source = "NOWHERE (Nothing)";
+        let video = OnSurface::default();
+        *video.0.lock_ok() = Decoder {
+            surface: true,
+            one_in: 1,
+            ..Default::default()
+        };
+        let mut run = Run::new(
+            config(),
+            Box::new(video.clone()),
+            Box::new(NoAudio),
+            Default::default(),
+        );
+        run.screen.set_feed(source);
+        let input = Input::open(InputConfig::new(source)).unwrap();
+        let feed = Feed::Lan(input);
+        run.rx = Some(Rx::new(feed, source.into(), (None, None), Instant::now()));
+        run.handle(picture(0));
+        run.shown();
+        assert_eq!(run.screen.state(), State::Playing);
+        video.0.lock_ok().silent = true;
+        run.shown();
+        assert_eq!(run.screen.state(), State::Lost);
+        assert_eq!(run.learned, None);
+        run.handle(picture(60));
+        run.shown();
+        assert_eq!(run.screen.state(), State::Playing);
     }
 
     #[test]

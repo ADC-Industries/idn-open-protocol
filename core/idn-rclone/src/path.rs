@@ -50,17 +50,7 @@ fn windows_takes(name: &str) -> bool {
         return false;
     }
     // (A device's name, whatever ending follows it.)
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .trim_end()
-        .to_ascii_uppercase();
-    let numbered = |device: &str| {
-        stem.strip_prefix(device)
-            .is_some_and(|n| n.len() == 1 && n.bytes().all(|b| (b'1'..=b'9').contains(&b)))
-    };
-    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") && !numbered("COM") && !numbered("LPT")
+    !idn_common::fsutil::windows_device(name.split('.').next().unwrap_or(name))
 }
 
 /// Whether `path` can be a file in a folder of this machine: [`is_safe`], and names this
@@ -149,6 +139,9 @@ mod tests {
             ("CON", true, true, false),
             ("a/nul.txt", true, true, false),
             ("com1", true, true, false),
+            ("COM¹.txt", true, true, false),
+            ("conin$", true, true, false),
+            ("nul .txt", true, true, false),
             ("com10", true, true, true),
             ("console.log", true, true, true),
             ("ends.", true, true, false),

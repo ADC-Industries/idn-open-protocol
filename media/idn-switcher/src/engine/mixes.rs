@@ -62,7 +62,7 @@ impl Mixes {
                 let tx = self
                     .send
                     .entry(*id)
-                    .or_insert_with(|| MixSender::new(o.clone()));
+                    .or_insert_with(|| MixSender::new(o.clone(), sh.alive.clone()));
                 let at = (due, (sh.cfg.width, sh.cfg.height));
                 // Kept on the GPU (sent from there, read back on the mix's thread only if
                 // something wants the samples: nothing waits for the GPU here).
@@ -82,7 +82,7 @@ impl Mixes {
                         // Its pictures as they are now: scaled on the mix's thread.
                         Following::ToMake(f) => {
                             drawer.keep_mix = false;
-                            tx.send(MixJob::Following(f, stamps));
+                            tx.send(MixJob::Following(f, stamps), &m.dropped);
                             continue;
                         }
                     }
@@ -93,7 +93,7 @@ impl Mixes {
                 let planes = match composed {
                     #[cfg(feature = "gpu")]
                     Composed::Owned(f) if f.gpu.is_some() => {
-                        tx.send(MixJob::Gpu(f, (m.width, m.height), stamps));
+                        tx.send(MixJob::Gpu(f, (m.width, m.height), stamps), &m.dropped);
                         continue;
                     }
                     // (In 4:2:2 always: a mix goes to receivers, §S.2a.)
@@ -105,7 +105,7 @@ impl Mixes {
                 };
                 let mut pf = planar(planes, m.width, m.height);
                 (pf.timecode, pf.timestamp) = (Some(stamps.0), Some(stamps.1));
-                tx.send(MixJob::Planes(pf));
+                tx.send(MixJob::Planes(pf), &m.dropped);
             }
         } else {
             self.send.clear();
@@ -139,13 +139,16 @@ pub(super) struct MixSender {
 }
 
 impl MixSender {
-    pub(super) fn new(out: Arc<Output>) -> MixSender {
+    /// (`alive` is let go once its thread has let go of `out`.)
+    pub(super) fn new(out: Arc<Output>, alive: Alive) -> MixSender {
         let (tx, rx) = std::sync::mpsc::sync_channel::<MixJob>(1);
         let o = out.clone();
         let reads = MixReads::default();
         let spawned = std::thread::Builder::new()
             .name("idn-switcher-mix".into())
             .spawn(move || {
+                // (Let go in the other order: the jobs and the output first.)
+                let (_alive, o, rx, reads) = (alive, o, rx, reads);
                 let work = || {
                     for job in &rx {
                         match job {
@@ -187,9 +190,12 @@ impl MixSender {
     }
 
     /// Hands a frame over; dropped while the one before is still being sent (the mix is
-    /// late, as a frame clock that is late skips).
-    pub(super) fn send(&self, job: MixJob) {
-        let _ = self.tx.try_send(job);
+    /// late, as a frame clock that is late skips) and counted in `dropped`. (Not counted, a
+    /// mix that stuttered looked well.)
+    pub(super) fn send(&self, job: MixJob, dropped: &AtomicU64) {
+        if self.tx.try_send(job).is_err() {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -229,4 +235,35 @@ fn send_gpu(o: &Output, f: Frame, (w, h): (usize, usize), stamps: (i64, i64), re
     } else {
         o.send_planes_gpu_sizes(pf, &g.picture.buffer, &from)
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame its busy sender can't take is dropped and counted.
+    #[test]
+    fn a_frame_a_busy_mix_drops_is_counted() {
+        let publisher = Publisher::new(PublisherConfig {
+            mdns: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = Output::new(&publisher, OutputConfig::new("Mix")).unwrap();
+        // (Its thread is busy: nothing is taken until the test does.)
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let sender = MixSender {
+            out: Arc::new(out),
+            tx,
+        };
+        let dropped = AtomicU64::new(0);
+        let send = || {
+            let planes = Frame::solid(16, 16, Ycc(60, 128, 128)).into_shared_planes();
+            sender.send(MixJob::Planes(planar(planes, 16, 16)), &dropped);
+            dropped.load(Ordering::Relaxed)
+        };
+        assert_eq!((send(), send(), send()), (0, 1, 2));
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(send(), 2);
+    }
 }

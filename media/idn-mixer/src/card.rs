@@ -81,6 +81,10 @@ fn keep_open<T>(
     r.is_ok()
 }
 
+/// What the status says once the cards' thread ended on an error of its own.
+const CARDS_ENDED: &str = "the sound card's part of the desk ended on an error (the crash \
+                           report has it): start the desk again";
+
 impl Cards {
     /// Opens the cards asked for, at the desk's `rate` (Hz); one that can't be opened says
     /// why in [`Cards::status`] and is tried again. The desk's outputs play on what
@@ -132,6 +136,9 @@ impl Cards {
             std::thread::Builder::new()
                 .name("idn-mixer-cards".into())
                 .spawn(move || {
+                    let (said, was_out, was_clock) =
+                        (status.clone(), out_lane.clone(), out_clock.clone());
+                    let run = std::panic::AssertUnwindSafe(move || {
                     let lane_cfg = LaneConfig { latency_ms, max_correction_ppm: 1000.0, ..Default::default() };
                     let counting = counted.clone();
                     // (Its lane's state in the status too: what the card's sound waits in.)
@@ -266,6 +273,7 @@ impl Cards {
                                            "lock": l.as_ref().map(|l| l.lock_state().json())});
                                     // (Set apart: this json! is long already.)
                                     v["cost"] = json!(l.as_ref().map(|l| l.cost.json()));
+                                    v["held_silent"] = json!(l.as_ref().map(|l| l.held_silent));
                                     v
                                 }
                                 Err(e) => json!({"device": c.device, "error": e.to_string()}),
@@ -286,6 +294,7 @@ impl Cards {
                                            "calm_drift_ppm": s.calm_drift_ppm, "through_ended": s.through_ended,
                                            "lock": s.lock_state().json()});
                                     v["cost"] = s.cost.json();
+                                    v["held_silent"] = json!(s.held_silent);
                                     v
                                 }
                                 Err(e) => json!({"device": o.device, "error": e.to_string()}),
@@ -305,6 +314,19 @@ impl Cards {
                     // Nothing goes to a card that is closing.
                     *out_lane.lock_ok() = None;
                     *out_clock.lock_ok() = None;
+                    });
+                    // (A panic ended the thread alone: the status went on saying what it
+                    // last said, that the cards play.)
+                    if std::panic::catch_unwind(run).is_err() {
+                        *was_out.lock_ok() = None;
+                        *was_clock.lock_ok() = None;
+                        let mut st = said.lock_ok();
+                        for part in ["input", "output"] {
+                            if st[part].is_object() {
+                                st[part]["error"] = json!(CARDS_ENDED);
+                            }
+                        }
+                    }
                 })
                 .expect("a thread")
         };

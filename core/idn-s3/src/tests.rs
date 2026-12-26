@@ -592,7 +592,7 @@ fn a_large_copy_goes_in_parts() {
         head(1 << 30),
         begun,
         copied(1),
-        said("500 Internal Server Error", ""),
+        said("403 Forbidden", ""),
         said("204 No Content", ""),
     ]);
     let c = Client::new(Settings {
@@ -654,9 +654,78 @@ fn a_large_copy_goes_in_parts() {
     );
 
     let e = c.copy("big", "to").unwrap_err();
-    assert_eq!(refusal(&e).unwrap().status, 500);
+    assert_eq!(refusal(&e).unwrap().status, 403);
     let heads: Vec<String> = (0..5).map(|_| first(&next().0)).collect();
     assert_eq!(heads[4], "DELETE /clips/to?uploadId=u1 HTTP/1.1");
+}
+
+/// A part that finds the store busy, or its answer lost, is sent again under its number; the
+/// bytes sent for nothing aren't counted, and a stop during the wait ends the upload.
+#[test]
+fn a_part_that_fails_is_sent_again() {
+    let said = |status: &str, more: &str, body: &str| {
+        let n = body.len();
+        format!("HTTP/1.1 {status}\r\n{more}Content-Length: {n}\r\n\r\n{body}").into_bytes()
+    };
+    let begun = said("200 OK", "", "<R><UploadId>u1</UploadId></R>");
+    let part = said("200 OK", "ETag: \"t\"\r\n", "");
+    let busy = said("503 Slow Down", "", "");
+    let (endpoint, got) = local_server(vec![
+        begun.clone(),
+        part.clone(),
+        busy.clone(),
+        part.clone(),
+        said("200 OK", "", "<CompleteMultipartUploadResult/>"),
+        begun,
+        part,
+        busy,
+        said("204 No Content", "", ""),
+    ]);
+    let c = Client::new(Settings {
+        endpoint,
+        part_mb: 5,
+        ..settings()
+    })
+    .unwrap();
+    let tmp = idn_common::testing::TempDir::new("s3-part-again");
+    let file = tmp.join("large");
+    let (whole, first) = ((5u64 << 20) + 9, 5u64 << 20);
+    std::fs::write(&file, vec![1u8; whole as usize]).unwrap();
+    let wait = Duration::from_secs(10);
+    let line = || {
+        let (head, _) = got.recv_timeout(wait).unwrap();
+        head.lines().next().unwrap_or_default().to_owned()
+    };
+    let mut told = Vec::new();
+    c.put_file("large", &file, "", &mut |done, _| {
+        told.push(done);
+        true
+    })
+    .unwrap();
+    assert_eq!(told.last(), Some(&whole));
+    let back = told.windows(2).position(|w| w[1] < w[0]).unwrap();
+    assert_eq!((told[back], told[back + 1]), (whole, first));
+    let lines: Vec<String> = (0..5).map(|_| line()).collect();
+    assert!(lines[1].contains("partNumber=1"), "{lines:?}");
+    assert!(
+        lines[2].contains("partNumber=2") && lines[3].contains("partNumber=2"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[4].starts_with("POST ") && lines[4].contains("uploadId=u1"),
+        "{lines:?}"
+    );
+
+    let mut most = 0;
+    let e = c
+        .put_file("large", &file, "", &mut |done, _| {
+            most = most.max(done);
+            done == most
+        })
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{e}");
+    let lines: Vec<String> = (0..4).map(|_| line()).collect();
+    assert!(lines[3].starts_with("DELETE "), "{lines:?}");
 }
 
 /// The requests of one client go over one connection while the store leaves it open.
@@ -1064,6 +1133,75 @@ fn an_answer_that_is_no_whole_list_is_an_error() {
     for body in [page, parts] {
         assert!(client(body).last_part("a/z", "u1").is_err());
     }
+}
+
+/// A store whose listing never ends (the same page again, empty pages for ever, more than one
+/// listing may be) is given up with an error; one stopped in between ends there.
+#[test]
+fn a_listing_that_never_ends_is_given_up() {
+    // (`next`: the token the page `n` names, `keys` its objects.)
+    let store = |next: fn(usize) -> String, keys: usize, most: ListMost| {
+        let answers = (0..40).map(|n| {
+            let objects: String = (0..keys)
+                .map(|k| format!("<Contents><Key>a/{n}-{k}</Key><Size>1</Size></Contents>"))
+                .collect();
+            let body = format!(
+                "<ListBucketResult><IsTruncated>true</IsTruncated>\
+                 <NextContinuationToken>{}</NextContinuationToken>{objects}</ListBucketResult>",
+                next(n)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        });
+        let (endpoint, _) = local_server(answers.collect());
+        Client::new(Settings {
+            endpoint,
+            listing: most,
+            ..settings()
+        })
+        .unwrap()
+    };
+    let most = ListMost {
+        empty_pages: 3,
+        ..Default::default()
+    };
+    let same: fn(usize) -> String = |_| "t".into();
+    let other: fn(usize) -> String = |n| format!("t{n}");
+    let given_up = |c: &Client| {
+        let e = [
+            c.list_all("a/", &mut |_| Ok(())).unwrap_err(),
+            c.list_folders("a").unwrap_err(),
+            c.list("a/", 10_000).unwrap_err(),
+        ];
+        for e in e {
+            assert!(e.to_string().contains("given up"), "{e}");
+        }
+    };
+    given_up(&store(same, 1, most));
+    given_up(&store(other, 0, most));
+    let few = |entries, pages, name_bytes| ListMost {
+        entries,
+        pages,
+        name_bytes,
+        ..most
+    };
+    given_up(&store(other, 2, few(5, 100, 1 << 20)));
+    given_up(&store(other, 2, few(1000, 3, 1 << 20)));
+    let mut seen = 0;
+    let c = store(other, 2, few(1000, 100, 20));
+    let e = c.list_all("a/", &mut |_| {
+        seen += 1;
+        Ok(())
+    });
+    assert!(e.unwrap_err().to_string().contains("given up") && seen < 10);
+    // Stopped: before the next page, though none of them has anything in it.
+    let stop = Arc::new(AtomicBool::new(true));
+    let c = store(other, 0, most).stopped_by(stop);
+    let e = c.list_all("a/", &mut |_| Ok(())).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{e}");
 }
 
 /// A file that would need more than 10,000 parts of the size set is sent in larger ones.

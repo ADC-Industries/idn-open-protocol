@@ -142,3 +142,26 @@ fn jitter_buffer() {
         }
     }
 }
+
+/// The values of `hello.link`: the file against the one list the server checks its settings
+/// by and this library keeps what a server sends within.
+#[test]
+fn link_settings() {
+    let cases = cases("link_settings");
+    let all: Vec<Value> = idn_voice_audio::hello::ALL
+        .iter()
+        .map(|s| serde_json::json!([s.name, s.default, s.min, s.max]))
+        .collect();
+    let given: Vec<Value> = cases
+        .iter()
+        .map(|c| serde_json::json!([c["name"], c["default"], c["least"], c["most"]]))
+        .collect();
+    assert_eq!(given, all);
+}
+
+#[test]
+fn numbers() {
+    let n = part("numbers");
+    assert_eq!(n["packet_max"], crate::framing::MAX_PACKET);
+    assert_eq!(n["frame_header"], idn_voice_audio::frame::HEADER);
+}

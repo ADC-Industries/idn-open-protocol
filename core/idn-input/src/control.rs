@@ -91,12 +91,9 @@ pub fn screen_area(index: usize) -> (f64, f64, f64, f64) {
     if let (Some(m), Some((w, h))) = (monitors.get(index), idn_common::screens::desktop(&monitors))
         && monitors.len() > 1
     {
-        let (w, h) = (w as f64, h as f64);
-        return (
-            m.x.max(0) as f64 / w,
-            m.y.max(0) as f64 / h,
-            m.width as f64 / w,
-            m.height as f64 / h,
+        return share(
+            (m.x.max(0), m.y.max(0), m.width, m.height),
+            (0.0, 0.0, w as f64, h as f64),
         );
     }
     (0.0, 0.0, 1.0, 1.0)
@@ -107,52 +104,55 @@ pub fn screen_area(index: usize) -> (f64, f64, f64, f64) {
 /// a position the two count differently.
 pub fn display_area(x: i32, y: i32, w: u32, h: u32) -> (f64, f64, f64, f64) {
     #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN,
-        };
-        // SAFETY: plain metric queries.
-        let (vx, vy, vw, vh) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN) as f64,
-                GetSystemMetrics(SM_YVIRTUALSCREEN) as f64,
-                GetSystemMetrics(SM_CXVIRTUALSCREEN) as f64,
-                GetSystemMetrics(SM_CYVIRTUALSCREEN) as f64,
-            )
-        };
-        if vw > 0.0 && vh > 0.0 {
-            return (
-                (x as f64 - vx) / vw,
-                (y as f64 - vy) / vh,
-                w as f64 / vw,
-                h as f64 / vh,
-            );
-        }
+    if let Some(whole) = virtual_desktop() {
+        return share((x, y, w, h), whole);
     }
     let monitors = idn_common::screens::x11_monitors();
     if let Some((dw, dh)) = idn_common::screens::desktop(&monitors)
         && monitors.len() > 1
     {
-        let (dw, dh) = (dw as f64, dh as f64);
-        return (
-            x.max(0) as f64 / dw,
-            y.max(0) as f64 / dh,
-            w as f64 / dw,
-            h as f64 / dh,
-        );
+        return share((x.max(0), y.max(0), w, h), (0.0, 0.0, dw as f64, dh as f64));
     }
     (0.0, 0.0, 1.0, 1.0)
+}
+
+/// The part of the desktop `whole` (its left, top, width and height) that the rectangle at
+/// `x, y` (`w` × `h`) takes, as fractions of it.
+fn share(
+    (x, y, w, h): (i32, i32, u32, u32),
+    (left, top, width, height): (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    (
+        (x as f64 - left) / width,
+        (y as f64 - top) / height,
+        w as f64 / width,
+        h as f64 / height,
+    )
+}
+
+/// Windows' virtual desktop: its left, top, width and height; `None` where it has no size.
+#[cfg(windows)]
+fn virtual_desktop() -> Option<(f64, f64, f64, f64)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    // SAFETY: plain metric queries, no pointers.
+    let (x, y, w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN) as f64,
+            GetSystemMetrics(SM_YVIRTUALSCREEN) as f64,
+            GetSystemMetrics(SM_CXVIRTUALSCREEN) as f64,
+            GetSystemMetrics(SM_CYVIRTUALSCREEN) as f64,
+        )
+    };
+    (w > 0.0 && h > 0.0).then_some((x, y, w, h))
 }
 
 #[cfg(windows)]
 fn windows_area(index: usize) -> Option<(f64, f64, f64, f64)> {
     use windows_sys::Win32::Foundation::{LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
-    };
     unsafe extern "system" fn cb(_m: HMONITOR, _dc: HDC, r: *mut RECT, lp: LPARAM) -> i32 {
         // SAFETY: `lp` is `&mut rects` from below, alive for the synchronous enumeration; `r` is
         // the monitor's RECT, valid during the call.
@@ -172,28 +172,23 @@ fn windows_area(index: usize) -> Option<(f64, f64, f64, f64)> {
         );
     }
     let r = rects.get(index)?;
-    // SAFETY: no pointers.
-    let (vx, vy, vw, vh) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN) as f64,
-            GetSystemMetrics(SM_YVIRTUALSCREEN) as f64,
-            GetSystemMetrics(SM_CXVIRTUALSCREEN) as f64,
-            GetSystemMetrics(SM_CYVIRTUALSCREEN) as f64,
-        )
-    };
-    (vw > 0.0 && vh > 0.0).then(|| {
-        (
-            (r.left as f64 - vx) / vw,
-            (r.top as f64 - vy) / vh,
-            (r.right - r.left) as f64 / vw,
-            (r.bottom - r.top) as f64 / vh,
-        )
-    })
+    let size = |from: i32, to: i32| u32::try_from(to - from).unwrap_or(0);
+    let at = (r.left, r.top, size(r.left, r.right), size(r.top, r.bottom));
+    Some(share(at, virtual_desktop()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screens_share_of_the_desktop() {
+        // The right one of two, the desktop beginning left of the main screen.
+        assert_eq!(
+            share((0, 270, 1920, 810), (-1920.0, 0.0, 3840.0, 1080.0)),
+            (0.5, 0.25, 0.5, 0.75)
+        );
+    }
 
     #[test]
     fn the_pointer_lands_on_the_screen_the_picture_shows() {

@@ -30,6 +30,12 @@ impl<K: Ord + Clone> Default for UnderWay<K> {
 }
 
 impl<K: Ord + Clone> UnderWay<K> {
+    /// Whether `what` is under way.
+    #[cfg(test)]
+    pub(super) fn has(&self, what: &K) -> bool {
+        self.now.lock_ok().contains(what)
+    }
+
     /// Begins `what`; `None` when it is under way already.
     pub(super) fn begin(self: &Arc<Self>, what: K) -> Option<Turn<K>> {
         let new = self.now.lock_ok().insert(what.clone());

@@ -51,7 +51,7 @@ impl NodeCore {
                     active,
                     revoked: r.revoked,
                     damaged: r.damaged,
-                    last_active: r.last_active,
+                    last_active: self.records.last_active(&slot, r.last_active),
                     slot,
                 }
             })
@@ -152,14 +152,14 @@ impl NodeCore {
             // No site, by choice: the auto-switch doesn't undo it while the Node runs
             // (§N.43.2: "leaves every site inactive").
             self.pause_auto_switch();
-            return Ok((self.compose(now, None), None));
+            return Ok((self.compose(now, None)?, None));
         };
         if let Some(slot) = self.slot_at(&server) {
             if self.record(&slot).revoked {
                 return Err(Code::CodeRevoked
                     .io("that site revoked this machine: forget it first, then join it again"));
             }
-            return Ok((self.compose(now, Some(&slot)), None));
+            return Ok((self.compose(now, Some(&slot))?, None));
         }
         if self.joined_count() >= now.sites.max as usize {
             self.problem_events.emit(
@@ -183,7 +183,13 @@ impl NodeCore {
             self.drop_slot(&slot);
             return Err(e);
         }
-        let mut s = self.compose(now, Some(&slot));
+        let mut s = match self.compose(now, Some(&slot)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.drop_slot(&slot);
+                return Err(e);
+            }
+        };
         // (A passphrase of the machine's own, set before any site, goes with the first.)
         if now.site.is_none() && s.psk.is_none() {
             s.psk = now.psk;
@@ -206,6 +212,7 @@ impl NodeCore {
             .find_slot(which)
             .ok_or_else(|| Code::NotFound.why(format!("no remembered site {which:?}")))?;
         let _one_at_a_time = self.changing.lock_ok();
+        self.settings_known()?;
         let now = self.settings();
         if now.site.as_deref() == Some(slot.as_str()) {
             return Ok(());
@@ -232,7 +239,7 @@ impl NodeCore {
         }
         self.tag_crashes();
         let from = now.site.clone().map(|s| self.record(&s));
-        let s = self.compose(&now, Some(&slot));
+        let s = self.compose(&now, Some(&slot))?;
         // The slot left goes only once the change is saved, if its join never finished
         // (let go before a save that failed, the site still active had lost its folder).
         self.commit(
@@ -282,6 +289,8 @@ impl NodeCore {
             .find_slot(which)
             .ok_or_else(|| Code::NotFound.why(format!("no remembered site {which:?}")))?;
         let _one_at_a_time = self.changing.lock_ok();
+        // (Not known now whether it is the active one.)
+        self.settings_known()?;
         if self.settings().site.as_deref() == Some(slot.as_str()) {
             return Err(Code::Conflict.why("that site is active: leave it instead"));
         }

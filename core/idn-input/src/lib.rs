@@ -666,6 +666,28 @@ mod win {
         }
     }
 
+    /// Tries to open the clipboard, and the wait between two.
+    const CLIPBOARD_TRIES: u32 = 10;
+    const CLIPBOARD_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
+    /// Opens the clipboard for `owner` (null: for no window), tried again for a moment
+    /// while another program has it open (a copy or a paste failed now and then).
+    fn open_clipboard(owner: HWND) -> io::Result<()> {
+        let mut tried = 1;
+        loop {
+            // SAFETY: a window of the caller's own, or null; no memory of ours is passed.
+            if unsafe { OpenClipboard(owner) } != 0 {
+                return Ok(());
+            }
+            let e = io::Error::last_os_error();
+            if tried >= CLIPBOARD_TRIES {
+                return Err(e);
+            }
+            tried += 1;
+            std::thread::sleep(CLIPBOARD_WAIT);
+        }
+    }
+
     pub(super) fn set_clipboard(text: &str) -> io::Result<()> {
         let wide = idn_common::win::wide(text);
         // SAFETY: the clipboard is opened before use and closed after; `h` holds `bytes` bytes, the
@@ -692,8 +714,7 @@ mod win {
                 std::ptr::null_mut(),
                 std::ptr::null(),
             );
-            if OpenClipboard(owner) == 0 {
-                let e = io::Error::last_os_error();
+            if let Err(e) = open_clipboard(owner) {
                 if !owner.is_null() {
                     DestroyWindow(owner);
                 }
@@ -735,9 +756,7 @@ mod win {
         // SAFETY: the clipboard is open while its data is read; the text is read only within
         // the memory block's size (another program may leave out the closing NUL).
         unsafe {
-            if OpenClipboard(0 as HWND) == 0 {
-                return None;
-            }
+            open_clipboard(std::ptr::null_mut()).ok()?;
             let h = GetClipboardData(CF_UNICODETEXT as u32);
             let out = if !h.is_null() {
                 let p = GlobalLock(h as HGLOBAL) as *const u16;
@@ -1096,6 +1115,59 @@ mod tests {
         let j = serde_json::to_string(&e).unwrap();
         assert_eq!(serde_json::from_str::<Event>(&j).unwrap(), e);
         assert!(j.contains("\"t\":\"key\""));
+    }
+
+    /// What is still held when a viewer goes is let go, each once; what it let go of itself
+    /// is not.
+    #[test]
+    fn what_is_held_is_let_go() {
+        let key = |code: &str, down| Event::Key {
+            code: code.into(),
+            down,
+        };
+        let button = |button: &str, down| Event::Button {
+            button: button.into(),
+            down,
+        };
+        let pad = |id, buttons, axes| Event::Pad { id, buttons, axes };
+        let mut h = Held::default();
+        assert!(h.is_empty());
+        for e in [
+            key("ControlLeft", true),
+            key("KeyA", true),
+            // (The key repeating.)
+            key("KeyA", true),
+            key("KeyB", true),
+            key("KeyB", false),
+            button("left", true),
+            button("right", true),
+            button("right", false),
+            pad(0, 1, [0; 6]),
+            pad(1, 0, [0, 0, 5, 0, 0, 0]),
+            pad(2, 4, [0; 6]),
+            pad(2, 0, [0; 6]),
+            Event::Move { x: 1, y: 2 },
+        ] {
+            h.note(&e);
+        }
+        assert!(!h.is_empty());
+        assert_eq!(
+            h.release(),
+            [
+                key("ControlLeft", false),
+                key("KeyA", false),
+                button("left", false),
+                pad(0, 0, [0; 6]),
+                pad(1, 0, [0; 6]),
+            ]
+        );
+        assert!(h.is_empty() && h.release().is_empty());
+        // Ever-new names don't grow it without end.
+        for k in 0..1000 {
+            h.note(&key(&format!("Key{k}"), true));
+            h.note(&button(&format!("b{k}"), true));
+        }
+        assert_eq!(h.release().len(), 256 + 16);
     }
 
     /// A viewer's wheel is bounded the same on every system (Linux took 2e9 notches).

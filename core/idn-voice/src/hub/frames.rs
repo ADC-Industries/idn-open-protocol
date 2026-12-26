@@ -5,7 +5,9 @@
 //! died without a word (cellular: no FIN, noticed only at the idle timeout) swallowed
 //! what was written into it, and a resume sends again whatever the client says it didn't
 //! get (`have`). Frame bodies are shared by every listener (`Arc<[u8]>`), and every
-//! queue on the site counts against one byte budget (`frame_budget_mb`).
+//! queue on the site counts against one byte budget (`frame_budget_mb`): each may hold a
+//! share of it, and past it there is still room for those that hold little, so listeners
+//! who stopped reading take nobody else's sound.
 
 use super::Sid;
 use idn_common::sync::LockOk as _;
@@ -19,6 +21,16 @@ use std::time::{Duration, Instant};
 pub const FRAME_QUEUE_MAX: usize = 20_000;
 /// What a queued frame costs the budget beyond its body (its header, its place).
 const OVERHEAD: u64 = 64;
+/// The part of the site's budget one session's queue may hold: past it its own oldest go.
+const SHARE: u64 = 8;
+/// The same for a guest's.
+pub(super) const SHARE_GUEST: u64 = 64;
+/// No share is less than this, bytes.
+const SHARE_LEAST: u64 = 64_000;
+/// The part of the budget there is beyond it for the queues that hold little.
+const RESERVE: u64 = 4;
+/// Little: up to this part of the budget (62 kB of 64 MB, some seconds of speech).
+const LITTLE: u64 = 1024;
 
 /// The site's byte budget for queued sound (all sessions together).
 #[derive(Debug, Default)]
@@ -45,8 +57,17 @@ impl Budget {
         self.used.load(Ordering::Relaxed)
     }
 
-    fn over(&self, more: u64) -> bool {
-        self.used.load(Ordering::Relaxed) + more > self.limit.load(Ordering::Relaxed)
+    /// Whether a queue that holds `held` bytes may take `more`: within the budget, or
+    /// within the reserve beyond it for one that holds little.
+    fn has_room(&self, held: u64, more: u64) -> bool {
+        let (used, limit) = (self.used(), self.limit.load(Ordering::Relaxed));
+        used + more <= limit
+            || (held + more <= limit / LITTLE && used + more <= limit + limit / RESERVE)
+    }
+
+    /// The most one queue may hold, one part in `part` of the budget.
+    fn share(&self, part: u64) -> u64 {
+        (self.limit.load(Ordering::Relaxed) / part).max(SHARE_LEAST)
     }
 }
 
@@ -103,6 +124,8 @@ struct Ring {
 pub struct FrameQueue {
     r: Mutex<Ring>,
     budget: Arc<Budget>,
+    /// Its share of the budget: one part in this many.
+    part: u64,
     pub ready: tokio::sync::Notify,
     /// Frames this session lost: past their window unsent, or the budget spent.
     pub dropped: AtomicU64,
@@ -110,9 +133,15 @@ pub struct FrameQueue {
 
 impl FrameQueue {
     pub fn new(budget: Arc<Budget>) -> FrameQueue {
+        FrameQueue::with_part(budget, SHARE)
+    }
+
+    /// A queue that may hold one part in `part` of the budget.
+    pub(super) fn with_part(budget: Arc<Budget>, part: u64) -> FrameQueue {
         FrameQueue {
             r: Mutex::default(),
             budget,
+            part,
             ready: tokio::sync::Notify::new(),
             dropped: AtomicU64::new(0),
         }
@@ -150,21 +179,29 @@ impl FrameQueue {
         lost
     }
 
-    /// Queues a frame: frames lost for it (past their windows, the queue's bound, the
-    /// site's budget; this one too if the budget has no room even then).
+    /// Queues a frame: frames lost for it (past their windows, the queue's bounds, the
+    /// site's budget; this one too if the budget has no room even then). It never waits.
+    /// With the budget spent, a queue that holds much gives up its oldest until it holds
+    /// little. (A few listeners who read nothing held all of it, and each new frame of
+    /// everyone who had nothing waiting was dropped.)
     pub fn push(&self, e: Queued) -> u64 {
         let mut r = self.r.lock_ok();
         let mut lost = self.prune(&mut r);
         let c = e.cost();
-        while !r.q.is_empty() && (r.q.len() >= FRAME_QUEUE_MAX || self.budget.over(c)) {
-            if self.budget.over(c) {
+        let share = self.budget.share(self.part);
+        while !r.q.is_empty() {
+            let room = self.budget.has_room(r.bytes, c);
+            if room && r.q.len() < FRAME_QUEUE_MAX && r.bytes + c <= share {
+                break;
+            }
+            if !room {
                 self.budget.dropped.fetch_add(1, Ordering::Relaxed);
             }
             if self.pop(&mut r) == Some(true) {
                 lost += 1;
             }
         }
-        if self.budget.over(c) {
+        if !self.budget.has_room(r.bytes, c) {
             // (Others' queues hold the budget: this frame goes.)
             self.budget.dropped.fetch_add(1, Ordering::Relaxed);
             drop(r);
@@ -238,7 +275,7 @@ impl FrameQueue {
     /// written into a link that died, or never sent — is sent again, in order. Without it,
     /// what was sent counts as received.
     pub fn take_from(old: &FrameQueue, have: Option<&HashMap<Sid, u32>>) -> FrameQueue {
-        let q = FrameQueue::new(old.budget.clone());
+        let q = FrameQueue::with_part(old.budget.clone(), old.part);
         let mut ring = std::mem::take(&mut *old.r.lock_ok());
         let lost = old.prune(&mut ring);
         if let Some(have) = have {
@@ -351,6 +388,48 @@ mod tests {
         assert_eq!(r.take().unwrap()[9..13], 3u32.to_le_bytes());
         assert_eq!(r.take().unwrap()[9..13], 4u32.to_le_bytes());
         assert!(r.take().is_none());
+    }
+
+    fn big(seq: u32) -> Queued {
+        Queued {
+            body: Arc::from(vec![seq as u8; 4000]),
+            ..frame(1, seq, 60_000, false)
+        }
+    }
+
+    /// Listeners who read nothing keep to their shares, and with the whole budget held by
+    /// them a frame still reaches one who reads.
+    #[test]
+    fn stalled_listeners_take_nobody_elses_sound() {
+        let limit = 64_000_000;
+        let b = Arc::new(Budget::new(limit));
+        let guest = FrameQueue::with_part(b.clone(), SHARE_GUEST);
+        for s in 1..=1000 {
+            guest.push(big(s));
+        }
+        assert!((900_000..=limit / SHARE_GUEST).contains(&b.used()));
+        assert_eq!(b.dropped.load(Ordering::Relaxed), 0, "its own share alone");
+        let stalled: Vec<_> = (0..10).map(|_| FrameQueue::new(b.clone())).collect();
+        for s in 1..=2000 {
+            for q in &stalled {
+                q.push(big(s));
+            }
+        }
+        // (Small ones too, for the last of the room.)
+        for q in &stalled {
+            q.push(frame(1, 2001, 60_000, false));
+        }
+        for q in &stalled {
+            assert!(q.r.lock_ok().bytes <= limit / SHARE);
+        }
+        let healthy = FrameQueue::new(b.clone());
+        for s in 1..=500 {
+            assert_eq!(healthy.push(frame(9, s, 60_000, false)), 0);
+            assert_eq!(healthy.take().unwrap()[9..13], s.to_le_bytes());
+        }
+        assert!(b.used() <= limit + limit / RESERVE);
+        drop((guest, stalled, healthy));
+        assert_eq!(b.used(), 0);
     }
 
     /// The site's budget: past it the queue's oldest go, counted.

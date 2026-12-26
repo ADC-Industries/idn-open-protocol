@@ -239,15 +239,7 @@ impl Plan {
     /// the recording is there), the recording holding `n` samples.
     pub fn recording_at(&self, t: u64, n: u64) -> Option<u64> {
         let p = self.touching(Lane::All, t, 1, n).first()?;
-        let end = p.end_now(n);
-        let d = t - p.at;
-        Some(match p.source {
-            Some(s) if p.stretched && end > p.at => {
-                p.start
-                    + u64::try_from(u128::from(d) * u128::from(s) / u128::from(end - p.at)).ok()?
-            }
-            _ => p.start + d,
-        })
+        Some(p.source_at(t, n))
     }
 
     /// A lane's sound over the timeline span `t..t + out[0].len()` added into `out` (one

@@ -61,8 +61,9 @@ fn a_restore_s_items_to_come_are_counted_in_the_catalog() {
     assert!(l.catalog().unwrap().get("coming").is_none());
     let copy = json!({"items": [{"id": "1111111111111111", "path": "a.wav", "size": 5,
         "mtime": 700_000, "title": "A", "tags": [], "kind": "sound"}]});
-    s.expect_back(&copy, &[("a.wav".to_owned(), "a.wav".to_owned())]);
-    s.coming_begin(&[("a.wav".to_owned(), 5)]);
+    s.expect_back(&copy, &[("a.wav".to_owned(), "a.wav".to_owned())])
+        .unwrap();
+    s.coming_begin(&[("a.wav".to_owned(), 5)]).unwrap();
     let c = l.catalog().unwrap();
     assert_eq!(c["items"], json!([]));
     assert_eq!(
@@ -314,7 +315,7 @@ fn a_programs_download_request_is_done_into_the_library() {
     let l = Library::new(dir.to_path_buf(), dl, None);
     std::fs::write(
             dir.join(".library/requests/7.json"),
-            json!({"url": "https://example.com/v", "choice": "1080p", "title": "Song", "folder": "Sunday"})
+            json!({"url": "http://192.0.2.7/v", "choice": "1080p", "title": "Song", "folder": "Sunday"})
                 .to_string(),
         )
         .unwrap();
@@ -583,4 +584,68 @@ fn a_failed_copy_waits_and_a_gone_item_loses_its_copy() {
     std::fs::write(&half, b"half").unwrap();
     l.copies.sweep_parts();
     assert!(!half.exists());
+}
+
+/// The items are looked at again only once something may have changed: a file, a title, what
+/// was found and couldn't be written; and every few minutes all the same.
+#[test]
+fn a_library_left_alone_is_not_looked_through_again() {
+    let (dir, s, l, _, _) = copies_library("data-lib-alone");
+    let mut last = None;
+    assert!(l.refresh_if_changed(&mut last));
+    // (Until what the library's own background writes has settled.)
+    let until = Instant::now() + Duration::from_secs(60);
+    while l.refresh_if_changed(&mut last) {
+        assert!(Instant::now() < until, "looked through again and again");
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    // A file more: seen at the next look, not after minutes.
+    std::fs::write(dir.join("New.bin"), b"new").unwrap();
+    assert!(l.refresh_if_changed(&mut last));
+    let id = s.id_of("New.bin").unwrap();
+    while l.refresh_if_changed(&mut last) {
+        assert!(Instant::now() < until, "looked through again and again");
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    // What was found and not written yet is tried again.
+    l.unkept.lock_ok().0.insert(id, json!({"size": 3}));
+    assert!(l.refresh_if_changed(&mut last));
+    while l.refresh_if_changed(&mut last) {
+        assert!(Instant::now() < until, "looked through again and again");
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    last.as_mut().unwrap().at = Instant::now().checked_sub(WHOLE_EVERY).unwrap();
+    assert!(l.refresh_if_changed(&mut last));
+}
+
+/// While the library's disk is away, no folder is made and no upload begun in its place.
+#[test]
+fn nothing_is_put_where_the_librarys_disk_was() {
+    let base = idn_common::testing::TempDir::new("data-lib-away");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dl = Arc::new(Downloads::new(
+        Arc::new(YtDlp::new(base.join(".tools"), None)),
+        dir.clone(),
+    ));
+    let away = Arc::new(AtomicBool::new(true));
+    let keeper: Keeper = {
+        let away = away.clone();
+        Arc::new(move |_: &Value| {
+            Ok(if away.load(Ordering::Relaxed) {
+                json!({"away": "its disk is gone"})
+            } else {
+                json!({})
+            })
+        })
+    };
+    let l = Library::new(dir.clone(), dl, Some(keeper));
+    let refused = Err(idn_common::code::LIBRARY_AWAY.to_owned());
+    assert_eq!(l.new_folder("Easter"), refused);
+    assert!(l.upload("", "a.mp4", 0, b"aa", false).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    away.store(false, Ordering::Relaxed);
+    l.new_folder("Easter").unwrap();
+    l.upload("", "a.mp4", 0, b"aa", false).unwrap();
+    assert!(dir.join("Easter").is_dir());
 }

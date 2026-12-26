@@ -7,7 +7,9 @@
 //! [`already_running`] recognises.
 
 use crate::NodeError;
+use crate::asker::Asker;
 use crate::server::NodeCore;
+use crate::server::offline_desk::DeskAsker;
 /// The host program's releases (it carries the Node, [`Config::product`]) installed by the
 /// host: see [`crate::update::on_host_release`].
 pub use crate::update::on_host_release;
@@ -16,6 +18,7 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::node;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The running Node whose log [`library_line`] writes to (the last one started).
@@ -28,8 +31,8 @@ static LOG_CORE: std::sync::Mutex<Option<std::sync::Weak<NodeCore>>> = std::sync
 /// A logger for a program that runs the Node alone (`idn-node run`; install it with
 /// `idn_open_protocol::log::set_logger`): the library's lines (the link, the local MQTT
 /// endpoint, the modules, the Site Manager's link) go into the Node's log beside its own,
-/// on standard error before the Node has started. Without it they went nowhere. A host
-/// program keeps its own logger.
+/// on standard error before the Node has started (lost when that is closed). Without it they
+/// went nowhere. A host program keeps its own logger.
 pub fn library_line(m: &str) {
     let core = LOG_CORE
         .lock_ok()
@@ -37,7 +40,7 @@ pub fn library_line(m: &str) {
         .and_then(std::sync::Weak::upgrade);
     match core {
         Some(c) => c.log(m),
-        None => eprintln!("{m}"),
+        None => idn_common::log::to_stderr(m),
     }
 }
 
@@ -139,20 +142,33 @@ pub async fn serve(
 }
 
 /// What [`start`] is told once the Node is up: it, and its panel's port.
-type Ready = std::sync::mpsc::Sender<(Arc<NodeCore>, u16, Option<crate::link::handle::LinkHandle>)>;
+type Ready = std::sync::mpsc::Sender<Up>;
+
+/// A Node that is up.
+struct Up {
+    core: Arc<NodeCore>,
+    panel_port: u16,
+    link: Option<crate::link::handle::LinkHandle>,
+    /// Why there is no link though one was asked for.
+    link_failed: Option<String>,
+}
 
 /// What every way out of [`serve_with`] after its endpoint is taken undoes: the endpoint
 /// (a socket file left behind), the Node's background work once it started, what this
 /// process's senders and receivers read of it (the site clock, the machine's rate and video
 /// settings), and the host as its carrier (an early error, an update
-/// installed at the start or the panel's port taken skipped all of it).
+/// installed at the start or the panel's port taken skipped all of it). And its services and
+/// routers told to end (a start that failed after them left them running).
 struct Ending<'a> {
     place: &'a Place,
     core: Option<Arc<NodeCore>>,
+    /// Ends the thread of [`node_services`].
+    link_stop: Arc<AtomicBool>,
 }
 
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
+        self.link_stop.store(true, Ordering::Relaxed);
         if let Some(core) = self.core.take() {
             core.set_panel_running(false);
             core.shutdown();
@@ -183,7 +199,12 @@ async fn serve_with(
     // enrollment and ports were up before the refusal).
     let listener = ipc::listen(place)?;
     // From here, every way out cleans up (the endpoint; the core once it runs).
-    let mut ending = Ending { place, core: None };
+    let link_stop = Arc::new(AtomicBool::new(false));
+    let mut ending = Ending {
+        place,
+        core: None,
+        link_stop: link_stop.clone(),
+    };
     // The host program as the Node's carrier: its releases offered here and installed by
     // it (idn-site-manager.md §SM.9). Set at every start: none for the `idn-node` program.
     // (After the endpoint is taken: a start refused leaves the running Node's as it is.)
@@ -215,6 +236,7 @@ async fn serve_with(
         core.set_own_site_manager(Some((dir.clone(), server.clone())));
     }
     core.set_auto_switch_override(cfg.auto_switch);
+    core.set_auto_site_override(cfg.auto_site);
     // Ports given on the command line win for this run.
     if let Some(p) = cfg.panel_port {
         core.set_panel_port(p);
@@ -225,6 +247,7 @@ async fn serve_with(
     core.log(&format!("listening on {}", place.endpoint));
     // The link, the modules and the local API for programs (§N.44–§N.46). Never fatal:
     // the media services run without them.
+    let mut link_failed = None;
     let link = match cfg.link {
         true => {
             let state = place.state.clone();
@@ -242,10 +265,12 @@ async fn serve_with(
                 Ok(Ok(l)) => Some(l),
                 Ok(Err(e)) => {
                     core.log(&format!("the link and its modules didn't start: {e}"));
+                    link_failed = Some(e.to_string());
                     None
                 }
                 Err(e) => {
                     core.log(&format!("the link and its modules didn't start: {e}"));
+                    link_failed = Some(e.to_string());
                     None
                 }
             }
@@ -255,6 +280,8 @@ async fn serve_with(
     // The SQL module's query states for the status's `<sql>` (§N.47.6.4).
     if let Some(l) = &link {
         core.set_sql_states(l.sql_reader());
+        // And what of the link couldn't start, for its problems (§N.41.3).
+        core.set_link_troubles(l.troubles_reader());
     }
     // Direct links to sources on other machines of the site (idn-link.md §L.4.6).
     // (Every Node: one on the site's LAN, with no link, takes offers for its sources.)
@@ -285,13 +312,17 @@ async fn serve_with(
         core.log(&format!("panel on http://127.0.0.1:{}/", p.port()));
     }
     if let Some(r) = ready {
-        let _ = r.send((core.clone(), panel_port, link.as_ref().map(|l| l.handle())));
+        let _ = r.send(Up {
+            core: core.clone(),
+            panel_port,
+            link: link.as_ref().map(|l| l.handle()),
+            link_failed,
+        });
     }
     let ipc_core = core.clone();
     let ipc_task = tokio::spawn(async move { ipc::accept(listener, ipc_core).await });
     // The site link to another location and AES67 streams run here, with the service
-    // (idn-remote.md X.12.1, idn-node.md §N.14.5): up at boot, no one logged in.
-    let link_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // (idn-node.md §N.14.2, §N.14.5): up at boot, no one logged in.
     // The site link reaches the main site on the machine link, through this relay
     // (idn-node.md §N.14.2).
     let relay = link.as_ref().and_then(|l| {
@@ -332,31 +363,47 @@ async fn serve_with(
             }
         }
     };
-    tokio::select! {
-        _ = stopped => {}
-        r = ipc_task => {
-            if let Ok(Err(e)) = r {
-                core.log(&format!("listener ended: {e}"));
-            }
-        }
-    }
+    let ended = tokio::select! {
+        _ = stopped => Ok(()),
+        r = ipc_task => listener_ended(r).inspect_err(|e| core.log(&e.to_string())),
+    };
     core.log("stopping");
     // The link to the Site Manager closed first, properly: the machine is offline there
     // at once, not when the link times out.
     if let Some(l) = &link {
         l.close_link();
     }
+    // The media library: its long requests end now, before the threads they run on are
+    // waited for.
+    core.stop_library();
     // The panels next: their ports free and their push channels ended once it returns.
     core.set_panel_running(false);
     drop(panel);
-    link_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = link_thread.join();
+    link_stop.store(true, Ordering::Relaxed);
+    if link_thread.join().is_err() {
+        core.log("the Node's services ended on an error (the crash report has it)");
+    }
     drop(direct);
     // The link to the Site Manager, its modules and the local API for programs.
     drop(link);
     // The core's shutdown, the endpoint's cleanup, the clock and the rest cleared: `ending`.
     drop(ending);
-    Ok(())
+    ended
+}
+
+/// How the listener for programs ended, which ends the Node: always an error, as it is to run
+/// for as long as the Node does. (A panic in it ended the Node with nothing in the log, and
+/// the host was told that it had stopped as asked.)
+fn listener_ended(r: Result<std::io::Result<()>, tokio::task::JoinError>) -> std::io::Result<()> {
+    let why = match r {
+        Ok(Ok(())) => "it stopped by itself".to_owned(),
+        Ok(Err(e)) => e.to_string(),
+        Err(e) if e.is_panic() => "it panicked (the crash report has it)".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    Err(std::io::Error::other(format!(
+        "the listener for programs ended: {why}"
+    )))
 }
 
 /// The services settings `s` name that this machine may run: with a Site Manager of the
@@ -375,21 +422,56 @@ fn services_here(
 /// until `stop`, reporting how each is doing.
 fn node_services(
     core: Arc<NodeCore>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
     endpoint: String,
     relay: Option<(std::net::SocketAddr, String)>,
+) {
+    // The routers run here too, in a thread of their own (§N.29).
+    let routers = crate::routers::start(core.clone(), stop.clone())
+        .inspect_err(|e| core.log(&format!("Routers: {e}")))
+        .ok();
+    services_kept(&core, &stop, || {
+        run_services(&core, &stop, &endpoint, relay.as_ref());
+    });
+    if let Some(t) = routers {
+        let _ = t.join();
+    }
+}
+
+/// Runs `run` until it returns, again after a panic; each time it ends, its services are
+/// reported no more (they ended with it). (A panic ended them for good, and the status went on
+/// saying that they ran.)
+fn services_kept(core: &NodeCore, stop: &AtomicBool, mut run: impl FnMut()) {
+    struct Reported<'a>(&'a NodeCore);
+    impl Drop for Reported<'_> {
+        fn drop(&mut self) {
+            self.0.set_node_services(Default::default());
+        }
+    }
+    let beat = idn_common::heartbeat::Heartbeat::new();
+    idn_common::heartbeat::keep_running("the Node's services", stop, &beat, || {
+        let _reported = Reported(core);
+        run();
+    });
+}
+
+/// The services of [`node_services`] but its routers, until `stop`.
+fn run_services(
+    core: &Arc<NodeCore>,
+    stop: &AtomicBool,
+    endpoint: &str,
+    relay: Option<&(std::net::SocketAddr, String)>,
 ) {
     use crate::supervisor::Supervisor;
     use idn_node_support::bridges::{Runs, Service};
     use std::collections::BTreeMap;
-    use std::sync::atomic::Ordering;
     // A bridge's messages in the log under its service's title (by its arguments).
     let titles: Arc<std::sync::Mutex<BTreeMap<Vec<String>, String>>> = Arc::default();
     let (log_core, log_titles) = (core.clone(), titles.clone());
     // The Site Manager's folder (§N.12).
     let site_manager_dir = core.site_manager_dir();
     let mut sup = Supervisor::idn()
-        .env("IDN_NODE", &endpoint)
+        .env("IDN_NODE", endpoint)
         .env("IDN_SITE_MANAGER_DIR", &site_manager_dir.to_string_lossy())
         // IDN Data's panel opens only with a token from this Node's.
         .env("IDN_DATA_PANEL_KEY", &core.data_panel_key())
@@ -399,15 +481,9 @@ fn node_services(
         // The site link's way to the main site: this Node's relay (idn-node.md §N.14.2).
         .env(
             "IDN_SITE_LINK_RELAY",
-            &relay
-                .as_ref()
-                .map(|(a, _)| a.to_string())
-                .unwrap_or_default(),
+            &relay.map(|(a, _)| a.to_string()).unwrap_or_default(),
         )
-        .env(
-            "IDN_SITE_LINK_TOKEN",
-            relay.as_ref().map_or("", |(_, t)| t.as_str()),
-        )
+        .env("IDN_SITE_LINK_TOKEN", relay.map_or("", |(_, t)| t.as_str()))
         .log_to(move |args, l| {
             let t = log_titles
                 .lock_ok()
@@ -421,10 +497,6 @@ fn node_services(
     let mut awake = awake::Awake::default();
     // The Node's own Site Manager left off beside the hosting program's: said once.
     let mut said_hosted = false;
-    // The routers run here too, in a thread of their own (§N.29).
-    let routers = crate::routers::start(core.clone(), stop.clone())
-        .inspect_err(|e| core.log(&format!("Routers: {e}")))
-        .ok();
     while !stop.load(Ordering::Relaxed) {
         // A restore of this machine's Site Manager: its certificate from the restored keys.
         core.take_host_issued(&site_manager_dir);
@@ -498,9 +570,6 @@ fn node_services(
         }
     }
     sup.stop_all();
-    if let Some(t) = routers {
-        let _ = t.join();
-    }
 }
 
 /// How a program hosting the Node starts it ([`start`]).
@@ -529,9 +598,11 @@ pub struct Config {
     /// The host program's release product (`example-player`: a-z, 0-9 and -): the host
     /// carries this Node, the Site Manager offers it the host's signed releases
     /// (`managed_by`, source `host`) and [`crate::update::on_host_release`] installs them;
-    /// `None`: the host takes no releases through IDN (offers refused).
+    /// `None`: the host takes no releases through IDN (offers refused). With
+    /// [`Config::release_key`]: [`start`] refuses one without it.
     pub product: Option<String>,
-    /// The public key the host's releases are signed with (the only key a release offered to it is checked against).
+    /// The public key the host's releases are signed with (the only key a release offered to
+    /// it is checked against).
     pub release_key: Option<[u8; 32]>,
     /// The host program's own version (its releases' scheme). An install the Node handed
     /// to [`crate::update::on_host_release`] that hadn't returned when the process ended
@@ -543,6 +614,12 @@ pub struct Config {
     /// mid-service), `Some(true)` always may; `None`: the Node's setting
     /// `sites.auto_switch`.
     pub auto_switch: Option<bool>,
+    /// The site search while this host runs the Node: in no site and with no address set,
+    /// the Node looks for Site Managers on the network and, finding exactly one, asks it to
+    /// join (nothing is joined before that site approves). `Some(false)` never asks (the
+    /// host's own "join a site" page does), `Some(true)` always may, after
+    /// [`Handle::leave_site`] too; `None`: the Node's setting `auto_site` (on until changed).
+    pub auto_site: Option<bool>,
     /// The link to the Site Manager and the modules (idn-node.md §N.44); false: neither in
     /// this Node. With it, [`Handle::link`] gives the link in-process (idn-link.md §L.9.1).
     pub link: bool,
@@ -583,6 +660,7 @@ impl Config {
             release_key: None,
             product_version: None,
             auto_switch: None,
+            auto_site: None,
             link: true,
             local_api: None,
             own_site_manager: None,
@@ -652,8 +730,11 @@ pub struct Handle {
     endpoint: String,
     panel_port: u16,
     link: Option<crate::link::handle::LinkHandle>,
+    link_failed: Option<String>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    /// Why the Node's work has ended, once it has.
+    ended: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Handle {
@@ -662,6 +743,14 @@ impl Handle {
     /// (`idn_open_protocol::node::Node`).
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// Whether the Node's own work has ended though nobody stopped it, and why; `None` while
+    /// it runs. This handle then answers from what it last knew, and nothing reaches the Node:
+    /// look now and then, [`stop`](Self::stop) it (which gives the same error) and
+    /// [`start`] it again.
+    pub fn ended(&self) -> Option<String> {
+        self.ended.lock_ok().clone()
     }
 
     /// The HTTP API's port (on 127.0.0.1).
@@ -682,9 +771,121 @@ impl Handle {
     }
 
     /// The link in-process (idn-link.md §L.9.1): status, joining by token, messages,
-    /// values, requests, the Site Manager's commands. `None` when [`Config::link`] is off.
+    /// values, requests, the Site Manager's commands. `None` when [`Config::link`] is off,
+    /// or no thread could be started for it ([`link_error`](Self::link_error)).
     pub fn link(&self) -> Option<&crate::link::handle::LinkHandle> {
         self.link.as_ref()
+    }
+
+    /// Why the link and the modules aren't running: a start that failed (the outbox's file,
+    /// a full disk) is tried again until it works. `None` while they run, are still at their
+    /// first start, or [`Config::link`] is off.
+    pub fn link_error(&self) -> Option<String> {
+        match &self.link {
+            Some(l) => l.why_not_started(),
+            None => self.link_failed.clone(),
+        }
+    }
+
+    /// Why the local API ([`Config::local_api`]) doesn't answer: its port is another
+    /// program's (tried again until it can be had), or its token can't be read. `None` while
+    /// it answers, or there is to be none; while the link hasn't started, see
+    /// [`link_error`](Self::link_error).
+    pub fn local_api_error(&self) -> Option<String> {
+        self.link.as_ref()?.local_api_down()
+    }
+
+    /// The Node's notices ([`Notice`]) after place `seq` (0: those kept), oldest first, and
+    /// the place now to ask from next time.
+    pub fn notices_since(&self, seq: u64) -> (Vec<Notice>, u64) {
+        notices_since(&self.core, seq)
+    }
+
+    /// The problems now, as notices (a problem's name in `event`).
+    pub fn problems(&self) -> Vec<Notice> {
+        problems_now(&self.core)
+    }
+
+    /// The programs that told the Node where their log is: each one's name and log file.
+    pub fn program_logs(&self) -> Vec<(String, PathBuf)> {
+        self.core.program_logs()
+    }
+
+    /// The last `lines` lines of program `app`'s log ([`program_logs`](Self::program_logs));
+    /// `None`: no log for it.
+    pub fn program_log_tail(&self, app: &str, lines: usize) -> Option<Vec<String>> {
+        self.core.program_log_tail(app, lines)
+    }
+
+    /// The machine's settings files: the settings document (`node`), its own module files,
+    /// and those its site pushed (`site/NAME`, read-only), without their secrets.
+    pub fn settings_files(&self) -> Vec<crate::link::settings::FileView> {
+        crate::link::settings::list(self.core.state_dir())
+    }
+
+    /// Writes module file `name` (idn-node.md §N.47) from `settings`, in the shape
+    /// [`settings_files`](Self::settings_files) gives it (`json`); the modules take it up at
+    /// once. `node` is the whole settings document ([`set_document`](Self::set_document) for
+    /// the Node's own keys). Refused with why, nothing written: a file that doesn't read as
+    /// settings.
+    pub fn set_module(&self, name: &str, settings: &serde_json::Value) -> Result<(), NodeError> {
+        self.change_modules(|state, node| {
+            crate::link::settings::write(state, name, settings, Some(node)).map(drop)
+        })
+    }
+
+    /// Turns every module of file `name` on or off; how many it has.
+    pub fn switch_module(&self, name: &str, on: bool) -> Result<usize, NodeError> {
+        self.change_modules(|state, _| crate::link::settings::set_enabled(state, name, on))
+    }
+
+    /// Deletes module file `name`; whether it was there.
+    pub fn remove_module(&self, name: &str) -> Result<bool, NodeError> {
+        self.change_modules(|state, _| crate::link::settings::remove(state, name))
+    }
+
+    /// The names of the secrets kept for the modules (never their values).
+    pub fn secret_names(&self) -> Vec<String> {
+        crate::link::settings::secret_names(self.core.state_dir())
+    }
+
+    /// Keeps `value` as the secret `name` the module files refer to, or deletes it (`None`);
+    /// the modules take it up at once.
+    pub fn set_secret(&self, name: &str, value: Option<&str>) -> Result<(), NodeError> {
+        self.change_modules(|state, _| crate::link::settings::set_secret(state, name, value))
+    }
+
+    /// A backup of the machine's settings files, without any secret: what couldn't be read
+    /// is named in its `left_out`.
+    pub fn settings_backup(&self) -> serde_json::Value {
+        crate::link::settings::backup(self.core.state_dir())
+    }
+
+    /// Puts a [`settings_backup`](Self::settings_backup) back, each file checked first;
+    /// `replace` also removes the files it doesn't have. The secrets its files name that
+    /// this machine lacks.
+    pub fn restore_settings(
+        &self,
+        backup: &serde_json::Value,
+        replace: bool,
+    ) -> Result<Vec<String>, NodeError> {
+        self.change_modules(|state, node| {
+            crate::link::settings::restore(state, backup, replace, Some(node))
+        })
+    }
+
+    /// One change of the settings files, then taken up by the modules (as the local API's
+    /// changes are).
+    fn change_modules<T>(
+        &self,
+        change: impl FnOnce(&std::path::Path, &dyn crate::link::sites::SiteStore) -> std::io::Result<T>,
+    ) -> Result<T, NodeError> {
+        let node: &dyn crate::link::sites::SiteStore = &*self.core;
+        let done = change(self.core.state_dir(), node).map_err(NodeError::from)?;
+        if let Some(l) = &self.link {
+            l.reload_modules();
+        }
+        Ok(done)
     }
 
     /// The site clock as the Node keeps it (state, lock, grandmaster, offset, the mapping
@@ -752,7 +953,7 @@ impl Handle {
     /// is set: to join another site while in one, [`set_site`](Self::set_site) its address
     /// first (the active site stays remembered, idn-node.md §N.43), then the code. Refused
     /// with why: no site address yet ([`set_site`](Self::set_site), or one found by site
-    /// search), or a code for the site this machine is already in (`already_in_site`).
+    /// search), or a code for the site this machine is already in (`in_site`).
     ///
     /// [`site_status`]: Self::site_status
     pub fn join_with_code(&self, code: &str) -> Result<(), NodeError> {
@@ -786,7 +987,7 @@ impl Handle {
     /// Makes a remembered site the active one, without asking it again (§N.43.2): `which`
     /// is its slot, id or name. Refused while the active site locks this machine, while
     /// this machine runs its site's Site Manager, or for a site that revoked it. The
-    /// `site_switched {from, to, why}` notice follows ([`notices_since`]).
+    /// `site_switched {from, to, why}` notice follows ([`notices_since`](Self::notices_since)).
     pub fn switch_site(&self, which: &str) -> Result<(), NodeError> {
         self.core.switch_site(which, false)
     }
@@ -826,12 +1027,14 @@ impl Handle {
         self.core.device_spki_hex()
     }
 
-    /// Changes this Node's settings as an administrator on this machine does in its panel:
-    /// `settings` is the panel's settings body (`POST settings`, the keys its `GET
-    /// settings` gives), only the keys to change; a key present changes the setting, ""
-    /// clears an optional one. A name, server or passphrase changed starts the membership
-    /// again with it, as `idn-node set` does. Refused with why: a value out of range, or a
-    /// machine its site locked (its settings come from the Site Manager then).
+    /// Changes this Node's settings with the body of the HTTP API's `POST settings` (its keys
+    /// are listed in docs/MEDIA-API.md §6; a program in this process has
+    /// [`set_document`](Self::set_document), in the shape [`settings`](Self::settings)
+    /// reads), only the keys to change; a key present changes the setting, "" or null clears
+    /// an optional one, null leaves any other. A name, server or passphrase changed starts
+    /// the membership again with it, as `idn-node set` does. Refused with why, nothing
+    /// changed: a value of another type than its setting's or out of range, or a machine its
+    /// site locked (its settings come from the Site Manager then).
     pub fn set_settings(&self, settings: &serde_json::Value) -> Result<(), NodeError> {
         let c = crate::server::change_from_panel(settings, false)?;
         self.core.set(c).map_err(NodeError::from)
@@ -877,19 +1080,21 @@ impl Handle {
     /// are taken too). One per machine. (A program hosting the desk itself has
     /// `Console::start_offline` instead: no process.)
     pub fn offline_desk(&self, ask: &serde_json::Value) -> Result<serde_json::Value, NodeError> {
-        self.core.offline_desk(ask, true)
+        self.core.offline_desk(ask, &DeskAsker::Here(Asker::Own))
     }
 
     /// As [`offline_desk`](Self::offline_desk), on machine `machine` of the site (its
     /// name or fingerprint): that machine's Node starts, stops or tells its own. A
     /// recording it doesn't hold is fetched from the site's library first (`state:
-    /// "fetching"` with `done` and `size` bytes: ask again).
+    /// "fetching"` with `done` and `size` bytes: ask again). It is stopped, and its `key`
+    /// told, only to the machine that started it; for one started by another, and for
+    /// `discard`, `ask` carries `"token"`, a site token for `node` with `control`.
     pub fn offline_desk_on(
         &self,
         machine: &str,
         ask: &serde_json::Value,
     ) -> Result<serde_json::Value, NodeError> {
-        self.core.offline_desk_on(machine, ask)
+        self.core.offline_desk_on(machine, ask, Asker::Own)
     }
 
     /// The Node itself (its internal interface: not a stable API).
@@ -899,8 +1104,10 @@ impl Handle {
     }
 
     /// Stops it and the services it runs; returns once they have. A program's request still
-    /// being worked on then (a large file taken into the library) is waited for 5 s at most,
-    /// and goes on by itself after that.
+    /// being worked on then is waited for 5 s at most, and goes on by itself after that (one
+    /// at a share that no longer answers); a long one of the media library's (a large file
+    /// taken in) ends at its next step, refused with `not_running`. An error: it had ended by
+    /// itself before ([`ended`](Self::ended)).
     pub fn stop(mut self) -> std::io::Result<()> {
         self.end()
     }
@@ -928,8 +1135,8 @@ impl Drop for Handle {
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// Ends the Node's runtime, waiting at most `wait` for the requests under way: one that
-/// takes longer (a large file taken into the library, a share that no longer answers) goes
-/// on by itself, with the library it holds. (Waited for without a limit, the host's exit
+/// takes longer (a share that no longer answers) goes on by itself, with the library it
+/// holds. (Waited for without a limit, the host's exit
 /// hung with it.) Whether all had ended.
 fn end_runtime(rt: tokio::runtime::Runtime, wait: Duration) -> bool {
     let began = std::time::Instant::now();
@@ -963,30 +1170,51 @@ pub fn start(cfg: Config) -> std::io::Result<Handle> {
             format!("the host's product {p:?} isn't a release product's name (a-z, 0-9, -)"),
         ));
     }
+    // Without its key every release offered would be refused, at the first one.
+    if cfg.product.is_some() && cfg.release_key.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the host's product needs the key its releases are signed with (release_key)",
+        ));
+    }
     if let Some(d) = &cfg.programs_dir {
         idn_common::paths::take_programs_dir(d)?;
     }
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let endpoint = cfg.place.endpoint.clone();
+    let ended = Arc::<std::sync::Mutex<Option<String>>>::default();
+    let told = ended.clone();
     let thread = std::thread::Builder::new()
         .name("idn-node-host".into())
         .spawn(move || {
             let rt = idn_common::runtime::Builder::workers(2)
                 .name("idn-node")
                 .build()?;
-            let r = rt.block_on(serve_with(cfg, Some(stop_rx), Some(ready_tx)));
+            let run = || rt.block_on(serve_with(cfg, Some(stop_rx), Some(ready_tx)));
+            let r =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+                    Err(std::io::Error::other(
+                        "the Node's thread panicked (the crash report has it)",
+                    ))
+                });
+            *told.lock_ok() = Some(match &r {
+                Ok(()) => "it was stopped".to_owned(),
+                Err(e) => e.to_string(),
+            });
             end_runtime(rt, STOP_WAIT);
             r
         })?;
     match ready_rx.recv() {
-        Ok((core, panel_port, link)) => Ok(Handle {
-            core,
+        Ok(up) => Ok(Handle {
+            core: up.core,
             endpoint,
-            panel_port,
-            link,
+            panel_port: up.panel_port,
+            link: up.link,
+            link_failed: up.link_failed,
             stop: Some(stop_tx),
             thread: Some(thread),
+            ended,
         }),
         // Ended before it was up: why.
         Err(_) => Err(match thread.join() {
@@ -1002,6 +1230,7 @@ pub fn start(cfg: Config) -> std::io::Result<Handle> {
 /// The machine's site membership as the hosting program (the Launcher) shows it
 /// (idn-node.md §N.42), typed: read with [`site_status`].
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
+#[non_exhaustive]
 pub struct SiteStatus {
     /// `none` (no site), `pending` (waiting for approval, `code` shown), `enrolled`,
     /// `code_needed`, `code_accepted`, `wrong_code`, `code_expired`, `denied`, `revoked`,
@@ -1043,6 +1272,7 @@ pub fn site_status(core: &NodeCore) -> SiteStatus {
 /// How much a notice matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Level {
     Error,
     Warning,
@@ -1064,6 +1294,7 @@ pub enum Level {
 ///   machine kept of a remembered site was damaged (`RememberedSite::damaged`).
 /// - `too_many_sites`: `max` (the `sites.max` setting).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[non_exhaustive]
 pub struct Notice {
     /// Its name (`clock_lost`, `site_manager_unreachable`, `site_revoked`, …).
     pub event: String,
@@ -1140,14 +1371,72 @@ mod start_tests {
         });
         cfg.link = false;
         cfg.product = Some("Not A Name".into());
+        cfg.release_key = Some([1; 32]);
+        let e = super::start(cfg.clone()).err().expect("refused");
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        // A name, and no key to check its releases with.
+        cfg.product = Some("example-player".into());
+        cfg.release_key = None;
         let e = super::start(cfg).err().expect("refused");
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("release_key"), "{e}");
     }
 }
 
 #[cfg(test)]
 mod stop_tests {
     use super::*;
+
+    /// Services whose loop panics are run again, and none is reported meanwhile nor once they
+    /// have ended.
+    #[test]
+    fn services_that_panic_are_run_again_and_not_reported_meanwhile() {
+        let dir = idn_common::testing::TempDir::new("idn-node-services-panic");
+        std::fs::write(
+            dir.join(crate::server::SETTINGS_FILE),
+            "auto_site = false\n\n[clock]\non = false\n",
+        )
+        .unwrap();
+        let core = NodeCore::start(&dir).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut runs = 0;
+        services_kept(&core, &stop, || {
+            runs += 1;
+            assert_eq!(core.node_services_reported(), 0, "run {runs}");
+            let up = idn_common::supervisor::BridgeState {
+                up: true,
+                restarts: 0,
+                for_s: 1,
+                line: String::new(),
+                gave_up: false,
+                again_in_s: None,
+            };
+            core.set_node_services([("a".to_owned(), up)].into());
+            assert_eq!(core.node_services_reported(), 1);
+            if runs == 1 {
+                panic!("a bug in the services");
+            }
+        });
+        assert_eq!(runs, 2);
+        assert_eq!(core.node_services_reported(), 0);
+        core.shutdown();
+    }
+
+    /// The listener's end is an error however it ended, a panic too.
+    #[test]
+    fn a_listener_that_ended_is_an_error_with_why() {
+        let rt = idn_common::runtime::Builder::workers(1)
+            .name("listener-test")
+            .build()
+            .unwrap();
+        let end = |r| listener_ended(r).unwrap_err().to_string();
+        assert!(end(Ok(Err(std::io::Error::other("no more pipes")))).contains("no more pipes"));
+        let bug = |_: &mut std::task::Context<'_>| -> std::task::Poll<std::io::Result<()>> {
+            panic!("a bug")
+        };
+        let r = rt.block_on(async { tokio::spawn(std::future::poll_fn(bug)).await });
+        assert!(end(r).contains("panicked"));
+    }
 
     /// A request that doesn't end doesn't hold up the stop; one runtime with nothing under
     /// way ends at once.

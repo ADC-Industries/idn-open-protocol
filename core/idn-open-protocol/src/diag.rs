@@ -10,18 +10,73 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// How large a log file grows before it is started again (the old one kept as `.1`).
 pub const MAX_LOG: u64 = 4 << 20;
 /// Lines kept in memory for a crash report.
 const RECENT: usize = 300;
+/// How often a log file that couldn't be opened is tried again.
+const OPEN_AGAIN: Duration = Duration::from_secs(10);
 
 struct State {
     app: String,
     dir: PathBuf,
-    file: Mutex<Option<std::fs::File>>,
-    size: Mutex<u64>,
+    out: Mutex<LogFile>,
     recent: Mutex<VecDeque<String>>,
+}
+
+/// The log file as it is written.
+struct LogFile {
+    /// `None` when it couldn't be opened ([`OPEN_AGAIN`]).
+    file: Option<std::fs::File>,
+    size: u64,
+    /// When it was opened last, or tried to be.
+    tried: Instant,
+}
+
+impl LogFile {
+    /// The file at `path` opened (made), written on at its end.
+    fn open(path: &Path) -> LogFile {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok();
+        let size = file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map_or(0, |m| m.len());
+        LogFile {
+            file,
+            size,
+            tried: Instant::now(),
+        }
+    }
+
+    /// One line written to `path`, the file started again when it would grow over
+    /// [`MAX_LOG`] (the old one kept as `old`). One that couldn't be opened is tried again
+    /// every `again`. (After one failed open, a full disk's or a folder's that was away,
+    /// the program wrote no more lines until it was started again.)
+    fn write(&mut self, path: &Path, old: &Path, line: &str, again: Duration) {
+        if self.file.is_none() && self.tried.elapsed() >= again {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            *self = LogFile::open(path);
+        }
+        if self.size + line.len() as u64 > MAX_LOG {
+            self.file = None;
+            let _ = std::fs::rename(path, old);
+            *self = LogFile::open(path);
+            self.size = 0;
+        }
+        if let Some(file) = self.file.as_mut()
+            && file.write_all(line.as_bytes()).is_ok()
+        {
+            self.size += line.len() as u64;
+        }
+    }
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -49,20 +104,10 @@ pub fn init_in(app: &str, dir: &Path) {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG) {
         let _ = std::fs::rename(&path, dir.join(format!("{app}.log.1")));
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .ok();
-    let size = file
-        .as_ref()
-        .and_then(|f| f.metadata().ok())
-        .map_or(0, |m| m.len());
     let _ = STATE.set(State {
         app: app.to_owned(),
         dir: dir.to_owned(),
-        file: Mutex::new(file),
-        size: Mutex::new(size),
+        out: Mutex::new(LogFile::open(&path)),
         recent: Mutex::new(VecDeque::new()),
     });
     write_line(&format!(
@@ -130,11 +175,7 @@ pub fn current() -> Option<(String, PathBuf)> {
 }
 
 fn now_text() -> String {
-    let t = crate::localtime::now();
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        t.year, t.month, t.day, t.hour, t.minute, t.second
-    )
+    crate::localtime::now().text()
 }
 
 /// Whether `line` starts with a time as [`now_text`] writes it ("2026-12-19 10:00:00 ").
@@ -173,24 +214,9 @@ fn write_line(line: &str) {
         }
     }
     let stamped = stamped(&now_text(), line);
-    let mut f = st.file.lock_ok();
-    let mut size = st.size.lock_ok();
-    if *size + stamped.len() as u64 > MAX_LOG {
-        let path = st.dir.join(format!("{}.log", st.app));
-        *f = None;
-        let _ = std::fs::rename(&path, st.dir.join(format!("{}.log.1", st.app)));
-        *f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok();
-        *size = 0;
-    }
-    if let Some(file) = f.as_mut()
-        && file.write_all(stamped.as_bytes()).is_ok()
-    {
-        *size += stamped.len() as u64;
-    }
+    let path = st.dir.join(format!("{}.log", st.app));
+    let old = st.dir.join(format!("{}.log.1", st.app));
+    (st.out.lock_ok()).write(&path, &old, &stamped, OPEN_AGAIN);
 }
 
 /// The lines logged most recently (up to 300).
@@ -204,16 +230,10 @@ pub fn recent_lines() -> Vec<String> {
 /// Writes a crash report for this panic: its path.
 fn crash_report(info: &std::panic::PanicHookInfo<'_>) -> std::io::Result<PathBuf> {
     let st = STATE.get().ok_or(std::io::ErrorKind::NotFound)?;
-    let t = crate::localtime::now();
     let name = format!(
-        "crash-{}-{:04}{:02}{:02}-{:02}{:02}{:02}-{}.txt",
+        "crash-{}-{}-{}.txt",
         st.app,
-        t.year,
-        t.month,
-        t.day,
-        t.hour,
-        t.minute,
-        t.second,
+        crate::localtime::now().file_stamp(),
         std::process::id()
     );
     let what = info
@@ -573,8 +593,8 @@ fn write_line_at_exit(line: &str) {
     let Some(st) = STATE.get() else {
         return;
     };
-    if let Some(mut f) = st.file.try_lock_ok()
-        && let Some(file) = f.as_mut()
+    if let Some(mut out) = st.out.try_lock_ok()
+        && let Some(file) = out.file.as_mut()
     {
         let _ = file.write_all(stamped(&now_text(), line).as_bytes());
     }
@@ -760,6 +780,17 @@ pub fn free_space(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// The room kept free on a disk others write to as well (a library's, a restore's), bytes.
+pub const KEEP_FREE: u64 = 2 << 30;
+
+/// Whether the disk holding the folder `at` plainly has no room for `needed` more bytes with
+/// `keep` left free: the bytes free on it then. A disk that doesn't say (a share may say 0 of
+/// 0) is taken to have it: `None`.
+pub fn short_of_room(at: &Path, needed: u64, keep: u64) -> Option<u64> {
+    let (free, total) = free_space(at)?;
+    (total > 0 && free < needed.saturating_add(keep)).then_some(free)
+}
+
 /// A disk's space as last seen, for [`free_space_seen`].
 #[derive(Default)]
 struct SpaceSeen {
@@ -852,6 +883,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_log_file_that_couldnt_be_opened_is_tried_again() {
+        let d = idn_common::testing::TempDir::new("diag-open");
+        std::fs::create_dir_all(&d).unwrap();
+        // A file where its folder should be: it can't be opened.
+        let dir = d.join("logs");
+        std::fs::write(&dir, "").unwrap();
+        let (path, old) = (dir.join("a.log"), dir.join("a.log.1"));
+        let mut f = LogFile::open(&path);
+        f.write(&path, &old, "one\n", Duration::ZERO);
+        assert!(f.file.is_none());
+        std::fs::remove_file(&dir).unwrap();
+        // Not before its time, then opened, its folder made.
+        f.write(&path, &old, "two\n", Duration::from_secs(60));
+        assert!(!path.exists());
+        f.write(&path, &old, "three\n", Duration::ZERO);
+        f.write(&path, &old, "four\n", Duration::ZERO);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "three\nfour\n");
+    }
+
+    #[test]
     fn a_closed_output_is_not_a_crash() {
         assert!(is_output_closed(
             "failed printing to stdout: Broken pipe (os error 32)"
@@ -902,6 +953,22 @@ mod tests {
         let (free, total) = free_space(&std::env::temp_dir()).expect("a disk");
         assert!(total > 0 && free <= total, "{free} of {total}");
         assert!(free_space(Path::new("/no/such/place/at/all")).is_none());
+    }
+
+    /// Room is refused only when the disk says it has less than is needed and kept.
+    #[test]
+    fn short_of_room_only_when_plainly_so() {
+        let dir = std::env::temp_dir();
+        assert_eq!(short_of_room(&dir, 0, 0), None);
+        assert!(short_of_room(&dir, u64::MAX, 0).is_some());
+        assert!(
+            short_of_room(&dir, 1, u64::MAX).is_some(),
+            "what is kept counts"
+        );
+        assert_eq!(
+            short_of_room(Path::new("/no/such/place/at/all"), 9, 9),
+            None
+        );
     }
 
     #[test]

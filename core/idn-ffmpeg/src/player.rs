@@ -35,7 +35,8 @@ use idn_common::backoff::Backoff;
 use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, PlanarFrame, Publisher};
 use idn_open_protocol::audio::pace::SiteRate;
 use idn_open_protocol::codec::{
-    Codec, CodecOutput, CodedAudio, CodedPicture, EncoderConfig, EncoderFactory, VideoEncoder,
+    Codec, CodecOutput, CodedAudio, CodedPicture, DEFAULT_MAX_ENCODERS, EncoderConfig,
+    EncoderFactory, VideoEncoder,
 };
 use idn_open_protocol::shq::Fourcc;
 use idn_open_protocol::thin::Thin;
@@ -206,6 +207,35 @@ enum Cmd {
     Seek(Duration),
 }
 
+impl PlayerStatus {
+    /// As a file begins, paused or playing: nothing decoded or sent yet.
+    fn first(
+        paused: bool,
+        duration_us: Option<i64>,
+        video: Option<String>,
+        pass_through: Result<Codec, String>,
+    ) -> Self {
+        PlayerStatus {
+            state: if paused {
+                PlayerState::Paused
+            } else {
+                PlayerState::Playing
+            },
+            position: Duration::ZERO,
+            duration: duration_us.map(|us| Duration::from_micros(us as u64)),
+            video,
+            pass_through,
+            decoder: None,
+            decode_ms: 0.0,
+            shifted: Duration::ZERO,
+            late_pictures: 0,
+            caught_up: 0,
+            video_errors: 0,
+            paced_by: "own",
+        }
+    }
+}
+
 struct Control {
     cmds: Mutex<VecDeque<Cmd>>,
     status: Mutex<PlayerStatus>,
@@ -216,6 +246,19 @@ struct Control {
     /// there while only this process's inputs on that GPU take them (§E.27).
     #[cfg(feature = "gpu")]
     gpu: Mutex<Option<idn_open_protocol::gpu::GpuHandIn>>,
+}
+
+impl Control {
+    /// A player's control as it begins with `status`; `stop` is its file's own flag.
+    fn new(status: PlayerStatus, stop: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Control {
+            cmds: Mutex::default(),
+            status: Mutex::new(status),
+            stop,
+            #[cfg(feature = "gpu")]
+            gpu: Mutex::new(None),
+        })
+    }
 }
 
 /// A media file opened, for [`FilePlayer::play`]: what an address may be waited for is
@@ -251,7 +294,7 @@ impl MediaFile {
             None => Err("no video".to_owned()),
         };
         demux.rewind()?;
-        demux.set_read_timeout(None);
+        limit_reads(&mut demux);
         Ok(MediaFile {
             path,
             demux,
@@ -264,6 +307,28 @@ impl MediaFile {
     /// Its path or address, as opened.
     pub fn path(&self) -> &str {
         &self.path
+    }
+}
+
+/// How long a player's thread, or a list's or one of its items', has to end when it is
+/// stopped. One that reads a file on a share whose server is gone is left then: it sends
+/// nothing more, and ends when the read does.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// What plays from an address waits no longer for its next bytes than for its opening: a
+/// server gone without a word is then a file that can't be read, not one that plays on
+/// with its last picture. (Not a caller's stream, which may be quiet, nor a file here.)
+fn limit_reads(demux: &mut Demuxer) {
+    let limit = (!demux.read_once()).then(address_wait);
+    demux.set_read_timeout(limit);
+}
+
+/// Waits for the thread `t` of what was just stopped, [`STOP_WAIT`] at most.
+fn wait_stopped(t: std::thread::JoinHandle<()>) {
+    if !idn_common::worker::join_within(t, STOP_WAIT) {
+        idn_open_protocol::log::log(
+            "player: stopped, but the file it reads doesn't answer: left to end by itself",
+        );
     }
 }
 
@@ -319,6 +384,7 @@ impl FilePlayer {
         }
         let policy = out_cfg.codec.as_ref().map(|c| c.policy).unwrap_or_default();
         let mbps = out_cfg.codec.as_ref().map_or(8.0, |c| c.mbps_1080p);
+        let max_encoders = out_cfg.codec.as_ref().map(|c| c.max_encoders);
         out_cfg.codec = cfg.compressed.then(|| CodecOutput {
             encoder: Arc::new(WithFileCodec {
                 gpu: ff.clone(),
@@ -328,6 +394,7 @@ impl FilePlayer {
             mbps_1080p: mbps,
             ndi: None,
             fixed: false,
+            max_encoders: max_encoders.unwrap_or(DEFAULT_MAX_ENCODERS),
         });
         let out = Arc::new(Output::new(publisher, out_cfg)?);
         cfg.ten_bit = may_send_ten(&out, cfg.ten_bit, own_colour);
@@ -338,30 +405,9 @@ impl FilePlayer {
             let s = &demux.streams[v];
             format!("{} {}x{}", codec_name(s.codec_id), s.width, s.height)
         });
-        let ctl = Arc::new(Control {
-            cmds: Mutex::default(),
-            status: Mutex::new(PlayerStatus {
-                state: if cfg.paused {
-                    PlayerState::Paused
-                } else {
-                    PlayerState::Playing
-                },
-                position: Duration::ZERO,
-                duration: demux.duration_us.map(|us| Duration::from_micros(us as u64)),
-                video: vinfo,
-                pass_through: pass.as_ref().map(|p| p.codec).map_err(Clone::clone),
-                decoder: None,
-                decode_ms: 0.0,
-                shifted: Duration::ZERO,
-                late_pictures: 0,
-                caught_up: 0,
-                video_errors: 0,
-                paced_by: "own",
-            }),
-            stop: demux.stop_flag(),
-            #[cfg(feature = "gpu")]
-            gpu: Mutex::new(None),
-        });
+        let codec = pass.as_ref().map(|p| p.codec).map_err(Clone::clone);
+        let status = PlayerStatus::first(cfg.paused, demux.duration_us, vinfo, codec);
+        let ctl = Control::new(status, demux.stop_flag());
         let (o, c) = (out.clone(), ctl.clone());
         let thread = std::thread::Builder::new()
             .name("idn-file-player".into())
@@ -415,7 +461,7 @@ impl Drop for FilePlayer {
     fn drop(&mut self) {
         self.ctl.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            wait_stopped(t);
         }
     }
 }
@@ -507,6 +553,8 @@ struct Play {
     coded: crate::coded::CodedByPts<CodedPicture>,
     /// Pictures above `PlayerConfig::picture_rate`, left out.
     thin: Option<Thin>,
+    /// How long a step of reading on takes lately.
+    steps: play_video::Steps,
     /// Late pictures in a row sent without their planes (the sound keeping its time).
     late_run: u32,
     /// AAC frames waiting for their decoded sound, by time (µs), when the file's sound
@@ -744,6 +792,7 @@ impl Play {
             queue: BTreeMap::new(),
             coded: crate::coded::CodedByPts::new(32),
             thin,
+            steps: play_video::Steps::default(),
             late_run: 0,
             coded_audio: crate::coded::CodedByPts::new(64),
             aac_config,
@@ -798,10 +847,13 @@ impl Play {
                 && self.ahead() < read_ahead
                 && self.queue.len() < 64
                 && !self.downloads_full()
-                && !self.due_soon()
+                && !self.due_soon(read_ahead)
                 && (self.pictures_fit() || self.sound_short())
             {
-                match self.read_on() {
+                let began = Instant::now();
+                let read = self.read_on();
+                self.steps.took(began, began.elapsed());
+                match read {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(e) => {

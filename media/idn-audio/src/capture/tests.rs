@@ -15,6 +15,25 @@ fn device_periods_are_powers_of_two() {
     }
 }
 
+/// The samples pass through exactly when the device has the rate sent and nothing is
+/// corrected, whatever is captured.
+#[test]
+fn samples_pass_through_when_nothing_changes_them() {
+    for (dev, out, ppm, through) in [
+        (48_000, 48_000, 0.0, true),
+        (48_000, 48_000, 1000.0, false),
+        (44_100, 48_000, 0.0, false),
+        (44_100, 48_000, 1000.0, false),
+    ] {
+        let cfg = CaptureConfig {
+            max_correction_ppm: ppm,
+            ..Default::default()
+        };
+        let r = chain(&cfg, dev, out, 2, 480).unwrap();
+        assert_eq!(r.is_through(), through, "{dev} {out} {ppm}");
+    }
+}
+
 /// `Work` fed straight (no device): the sink's blocks joined back together must be
 /// the input, sample for sample after the filter's delay, whatever size the device
 /// delivers in, and the timecodes must count samples exactly.
@@ -210,7 +229,7 @@ fn a_blocks_first_sample_is_at_least_a_block_old() {
 }
 
 /// A device with no clock (ALSA's `null`: a block costs it 1/37 of its length) is
-/// found too fast after its first window, said with how much, and from then on held
+/// found too fast after its first two windows, said with how much, and from then on held
 /// to its rate, nothing dropped; back at its rate (a clock, its blocks a little early
 /// and late), it is said to be back within two windows.
 #[test]
@@ -234,7 +253,8 @@ fn a_device_with_no_clock_is_found_out_and_paced() {
     }
     let (at, sent_then) = fast_at.expect("found too fast");
     assert!(
-        (FAST_SETTLE_S + FAST_WINDOW_S..FAST_SETTLE_S + FAST_WINDOW_S + 0.1).contains(&at),
+        (FAST_SETTLE_S + 2.0 * FAST_WINDOW_S..FAST_SETTLE_S + 2.0 * FAST_WINDOW_S + 0.1)
+            .contains(&at),
         "found at {at} s"
     );
     // Before: at most MAX_AHEAD_S ahead of real time; after: at the rate exactly.
@@ -303,11 +323,78 @@ fn a_card_with_a_clock_is_left_alone() {
     assert_eq!(Pacer::new(0).block(frames, 0.0), (0.0, None));
 }
 
+/// A card that stalls for 100 ms and then brings what it kept is not taken for one with no
+/// clock, wherever in a window the stall falls. (Its burst at a window's start was over the
+/// limit for that window.)
+#[test]
+fn a_stall_is_not_a_missing_clock() {
+    let (rate, frames) = (48_000u32, 512usize);
+    let len = frames as f64 / rate as f64;
+    for at in 0..700u64 {
+        let mut p = Pacer::new(rate);
+        let began = FAST_SETTLE_S + at as f64 * len;
+        for k in 0..1_200u64 {
+            let t = k as f64 * len;
+            let t = if (began..began + 0.1).contains(&t) {
+                began + 0.1
+            } else {
+                t
+            };
+            assert_eq!(p.block(frames, t), (0.0, None), "stalled at {began}, {t} s");
+        }
+    }
+}
+
+/// A device whose own clock calls: found too fast and said, never waited for.
+#[test]
+fn a_devices_own_clock_is_never_held_up() {
+    let (rate, frames) = (44_100u32, 256usize);
+    let mut p = Pacer::new(rate);
+    p.waits = false;
+    let mut said = Vec::new();
+    for k in 0..2_000u64 {
+        let (wait, v) = p.block(frames, k as f64 * frames as f64 / 48_000.0);
+        assert_eq!(wait, 0.0);
+        said.extend(v);
+    }
+    assert!(
+        matches!(said[..], [Verdict::Fast(r)] if (r - 48.0 / 44.1).abs() < 0.001),
+        "{said:?}"
+    );
+}
+
+/// The judgement of a device's rate, in the capture's stats and health while it lasts.
+#[test]
+fn a_rate_judged_is_the_captures_problem() {
+    let state = State {
+        health: Default::default(),
+        live: Default::default(),
+        stats: Mutex::new(CaptureStats {
+            device: "null".into(),
+            device_rate: 48_000,
+            ..Default::default()
+        }),
+    };
+    let line = state.rate_judged(Verdict::Fast(2.0), true);
+    assert_eq!(state.stats().problem.as_deref(), Some(line.as_str()));
+    let st = status_of(&state);
+    assert_eq!(st.state, crate::DeviceState::Failing);
+    assert_eq!(st.text, line);
+    let line = state.rate_judged(Verdict::Back, true);
+    assert!(line.contains("at its rate again"), "{line}");
+    assert_eq!(state.stats().problem, None);
+    assert_eq!(status_of(&state).state, crate::DeviceState::Running);
+}
+
 #[test]
 fn too_fast_said_plainly() {
     assert_eq!(
-        too_fast_text("null", 37.2, 48000),
+        too_fast_text("null", 37.2, 48000, true),
         "the device 'null' delivers sound 37 times faster than its rate (no clock?): paced to 48000 Hz here"
+    );
+    assert_eq!(
+        too_fast_text("Card", 1.088, 44100, false),
+        "the device 'Card' delivers sound 9% faster than its rate of 44100 Hz: open it again at the rate it has"
     );
     assert_eq!(faster(1.034), "3%");
     assert_eq!(faster(2.0), "2 times");

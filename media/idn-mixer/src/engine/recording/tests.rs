@@ -5,6 +5,10 @@ use idn_common::testing::TempDir;
 
 /// A two-channel desk recording into `folder`, with the library at `library`.
 fn desk(name: &str, library: Option<&std::path::Path>, folder: &std::path::Path) -> Console {
+    if let Some(l) = library {
+        // (A library's folder has its hidden one: an empty mount point none.)
+        std::fs::create_dir_all(l.join(idn_library::META_DIR)).unwrap();
+    }
     Console::start(ConsoleConfig {
         name: name.into(),
         channels: 2,
@@ -102,6 +106,34 @@ fn recordings_go_to_the_library_by_default() {
         (session["format"].as_str(), session["desk"].as_str()),
         (Some("pcm24"), Some("Places test"))
     );
+}
+
+/// While the library's disk isn't there a recording, a move and its place's problem say
+/// so, and nothing is made in the empty mount point; back, it records again.
+#[test]
+fn nothing_is_recorded_in_an_empty_mount_point() {
+    use idn_common::code::LIBRARY_AWAY;
+    let (lib, folder) = (
+        TempDir::new("mixer-away"),
+        TempDir::new("mixer-away-folder"),
+    );
+    let c = desk("Away test", Some(lib.path()), folder.path());
+    c.desk(&json!({"recordings_place": "folder"})).unwrap();
+    let own = take(&c, "Own");
+    c.desk(&json!({"recordings_place": "library"})).unwrap();
+    let meta = lib.join(idn_library::META_DIR);
+    std::fs::remove_dir(&meta).unwrap();
+    let e = c.record_start(Some(vec![1]), Some("Lost")).unwrap_err();
+    assert_eq!(e, LIBRARY_AWAY);
+    assert_eq!(c.recording_move(&own, "library").unwrap_err(), LIBRARY_AWAY);
+    assert_eq!(std::fs::read_dir(lib.path()).unwrap().count(), 0);
+    let look = problems::look(&c.shared);
+    let (path, why) = look.record_away.unwrap();
+    assert_eq!(path, c.recordings_dir().to_string_lossy());
+    assert_eq!(why, LIBRARY_AWAY);
+    std::fs::create_dir(&meta).unwrap();
+    assert!(problems::look(&c.shared).record_away.is_none());
+    take(&c, "Found");
 }
 
 /// The desk's settings as it started and as it stopped, kept with the recording, read

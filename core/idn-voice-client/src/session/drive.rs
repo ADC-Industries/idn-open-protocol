@@ -10,6 +10,7 @@ use crate::LockOk as _;
 use crate::conn::{self, Conn, Refused, Wire};
 use crate::event::{Event, Transport};
 use crate::outbox::{Cmd, Item, Outbox};
+use crate::uplink::{Ping, Uplink};
 use idn_nat::upgrade::{self, Upgrade, UpgradeTimings};
 use idn_voice_audio::reason::bye;
 use serde_json::{Value, json};
@@ -111,92 +112,75 @@ fn send_waiting(sh: &Shared, ob: &mut Outbox, conn: &Conn, paced: bool) {
         if conn.tx.try_send(w).is_err() {
             break;
         }
-        sh.written.fetch_add(n as u64 + 8, Ordering::Relaxed);
+        sh.uplink.lock_ok().wrote(n, Instant::now());
         ob.sent();
     }
 }
 
-/// A `ping`, marked in the outbox with when it went and the bytes written up to it: its
-/// `pong` confirms what was sent before it. Not sent while the writer's queue is full (a
-/// slow uplink still sending what came before: the loop isn't held up, and the idle
-/// timeout still counts): None. Sent: its mark.
-fn ping(sh: &Shared, conn: &Conn) -> Option<(Instant, u64)> {
+/// Sends a `ping`, marked in the outbox: its `pong` confirms what was sent before it. Not
+/// sent while the writer's queue is full (a slow uplink still sending what came before:
+/// the loop isn't held up, and the idle timeout still counts).
+fn ping(sh: &Shared, conn: &Conn, live: &mut Liveness) {
     let p = Wire::Json(json!({"t": "ping"}).to_string());
-    conn.tx.try_send(p).ok()?;
-    let mark = (Instant::now(), sh.written.load(Ordering::Relaxed));
-    sh.outbox.lock_ok().ping(mark.0, mark.1);
-    Some(mark)
+    let sent = conn.tx.try_send(p).is_ok();
+    let ping = sh.uplink.lock_ok().ping(Instant::now());
+    if sent {
+        sh.outbox.lock_ok().ping(ping);
+    }
+    live.pinged(ping, sent);
 }
 
-/// The least uplink a `ping` is given time for, bytes a second (32 kbit/s): one behind
-/// a held talk's burst (sent at 4× real time) waits for it to go out first, and a slow
-/// uplink is not taken for a dead one (it was, again and again, with the
-/// backlog sent once more each time).
-const UPLINK_FLOOR: f64 = 4_000.0;
-
-/// Bytes ahead of a `ping` given no extra time: a live talk's few seconds (pings go
-/// every second while anything is unconfirmed), so a dead link under a live talk is
-/// still noticed at `link_connect_ms` (a lab check on Beta23 10:13: 6.8 s, not 3).
-const LIVE_AHEAD: u64 = 32_000;
-
-/// What tells a live connection from a dead one: when anything last came from the
-/// server, the bytes up to the last `ping` answered, and since when no ping could be sent
-/// (the writer full) with the bytes written then. The pings not yet answered are the
-/// outbox's marks.
+/// What tells a live connection from a dead one, beside the outbox's marks (the pings not
+/// yet answered): when anything last came from the server, and since when no ping could
+/// be sent (the writer full).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Liveness {
     last_rx: Instant,
-    confirmed: u64,
     /// Counted as a ping that went, so a link that dies under a full writer is still
     /// noticed in seconds, not at the idle timeout.
-    blocked: Option<(Instant, u64)>,
+    blocked: Option<Ping>,
 }
 
 impl Liveness {
-    /// A connection made `now`, `written` bytes handed to writers so far.
-    fn new(now: Instant, written: u64) -> Liveness {
+    /// A connection made `now`.
+    fn new(now: Instant) -> Liveness {
         Liveness {
             last_rx: now,
-            confirmed: written,
             blocked: None,
         }
     }
 
-    /// A ping sent (the writer no longer counted as blocked), or not (the writer full:
-    /// blocked from `now`, if it wasn't, `written` bytes written then).
-    fn pinged(&mut self, sent: Option<(Instant, u64)>, now: Instant, written: u64) {
-        match sent {
-            Some(_) => self.blocked = None,
-            None => {
-                self.blocked.get_or_insert((now, written));
-            }
+    /// `ping` sent (the writer no longer counted as blocked), or not (the writer full:
+    /// blocked since then, if it wasn't).
+    fn pinged(&mut self, ping: Ping, sent: bool) {
+        if sent {
+            self.blocked = None;
+        } else {
+            self.blocked.get_or_insert(ping);
         }
     }
 
     /// When the link counts as dead: the oldest unanswered ping's time (or the blocked
     /// writer's), whichever comes first; `None` while nothing waits for an answer.
-    fn dead_at(&self, oldest_ping: Option<(Instant, u64)>, link: &Link) -> Option<Instant> {
+    fn dead_at(&self, oldest_ping: Option<Ping>, uplink: &Uplink, link: &Link) -> Option<Instant> {
         oldest_ping
             .into_iter()
             .chain(self.blocked)
-            .map(|p| dead_at(p, self.confirmed, self.last_rx, link))
+            .map(|p| dead_at(p, uplink, self.last_rx, link))
             .min()
     }
 }
 
-/// When the oldest unanswered `ping` makes the link dead: `unanswered` after it went (or
-/// after anything last came), plus the time the bytes sent ahead of it and not yet
-/// confirmed, past [`LIVE_AHEAD`], take at [`UPLINK_FLOOR`].
+/// When the oldest unanswered `ping` makes the link dead: `unanswered` after it went and
+/// what was ahead of it had the time to go out ([`Uplink::out_by`]), or after anything
+/// last came.
 ///
 /// What comes from the server meanwhile shows only the way down works: it puts the
-/// deadline off, but never past three times `unanswered` after the ping (a handset
-/// whose uplink died while it heard others talk noticed only when the server gave up
-/// on it, a lab check on Beta23 11:48).
-fn dead_at(ping: (Instant, u64), confirmed: u64, last_rx: Instant, link: &Link) -> Instant {
-    let ahead = ping.1.saturating_sub(confirmed).saturating_sub(LIVE_AHEAD) as f64;
-    let extra = Duration::from_secs_f64(ahead / UPLINK_FLOOR);
-    let quiet = ping.0.max(last_rx) + unanswered(link) + extra;
-    quiet.min(ping.0 + unanswered(link) * 3 + extra)
+/// deadline off, but never past three times `unanswered` (a handset whose uplink died
+/// while it heard others talk noticed only when the server gave up on it).
+fn dead_at(ping: Ping, uplink: &Uplink, last_rx: Instant, link: &Link) -> Instant {
+    let out = uplink.out_by(ping).max(ping.at);
+    (out.max(last_rx) + unanswered(link)).min(out + unanswered(link) * 3)
 }
 
 /// The connection changed under a talk: what wasn't confirmed goes again, after the
@@ -220,7 +204,9 @@ fn take_over(
     *conn = next;
     sh.busy.lock_ok().reset();
     *net_at = sh.net_gen.load(Ordering::SeqCst);
-    *live = Liveness::new(Instant::now(), sh.written.load(Ordering::Relaxed));
+    let now = Instant::now();
+    *live = Liveness::new(now);
+    *sh.uplink.lock_ok() = Uplink::new(now);
     requeue(sh);
     sh.connected_on(conn);
     sh.emit(Event::Connected(conn.transport));
@@ -237,12 +223,13 @@ pub(super) async fn drive(
     close: &mut watch::Receiver<bool>,
 ) -> End {
     let start = Instant::now();
+    *sh.uplink.lock_ok() = Uplink::new(start);
     sh.connected_on(&conn);
     sh.emit(Event::Connected(conn.transport));
     let mut h = sh.on_json(&hello.to_string(), true);
     let mut link = sh.link();
     // Anything from the server shows the link lives; nothing for `idle_timeout_s`: dead.
-    let mut live = Liveness::new(start, sh.written.load(Ordering::Relaxed));
+    let mut live = Liveness::new(start);
     let mut ping_every = every(start + link.ping, link.ping);
     // QUIC was tried first when connecting: on the WebSocket, again a `link_retry_s` on.
     let mut retry = Upgrade::new(retry_timings(&link));
@@ -254,9 +241,6 @@ pub(super) async fn drive(
     let mut pace = every(start, pace_period);
     let mut candidate: Option<Task<Connected>> = None;
     loop {
-        if let Some(b) = h.pong.take() {
-            live.confirmed = b;
-        }
         if h.hello {
             let now = sh.link();
             if now.ping != link.ping {
@@ -314,7 +298,8 @@ pub(super) async fn drive(
             pace = every(Instant::now(), p);
         }
         // The oldest ping unanswered, and nothing heard since it went: dead at this time.
-        let dead_at = live.dead_at(oldest_ping, &link);
+        let uplink = *sh.uplink.lock_ok();
+        let dead_at = live.dead_at(oldest_ping, &uplink, &link);
         tokio::select! {
             biased;
             _ = async { let _ = close.wait_for(|c| *c).await; } => {
@@ -392,15 +377,15 @@ pub(super) async fn drive(
                 }
             }
             _ = ping_every.tick() => {
-                live.pinged(ping(sh, &conn), Instant::now(), sh.written.load(Ordering::Relaxed))
+                ping(sh, &conn, &mut live);
             }
             _ = sh.ping_soon.notified() => {
                 // (What waits goes first, so the ping confirms it.)
                 drain(sh, &conn, false);
-                live.pinged(ping(sh, &conn), Instant::now(), sh.written.load(Ordering::Relaxed))
+                ping(sh, &conn, &mut live);
             }
             _ = confirm.tick(), if unconfirmed => {
-                live.pinged(ping(sh, &conn), Instant::now(), sh.written.load(Ordering::Relaxed))
+                ping(sh, &conn, &mut live);
             }
             _ = async { tokio::time::sleep_until(retry_at.unwrap_or(start)).await }, if quic_retry && retry_at.is_some() => {
                 let (resume, link) = {
@@ -453,39 +438,45 @@ mod tests {
     use super::*;
     use crate::Config;
 
-    /// A ping behind a held talk's burst on a slow uplink is given the time the bytes
-    /// ahead of it take at 32 kbit/s; with nothing ahead, `link_connect_ms` (3 s).
+    /// When the oldest ping makes the link dead, by the cases the browser library's tests
+    /// read too: a ping behind a held talk's burst on a slow uplink is given the time what
+    /// is ahead of it takes, framing counted; one with only the way up dead is not waited
+    /// for for ever.
     #[test]
-    fn a_ping_behind_a_burst_is_given_time_for_it() {
-        let link = Link::from_config(&Config::new("c"));
-        let t = Instant::now();
-        assert_eq!(
-            dead_at((t, 1_000), 1_000, t, &link),
-            t + Duration::from_secs(3)
-        );
-        // A live talk's few seconds ahead of it: no more.
-        assert_eq!(
-            dead_at((t, 29_000), 1_000, t, &link),
-            t + Duration::from_secs(3)
-        );
-        // 72 kB not yet confirmed ahead of it (a held burst): 40 kB past the live
-        // allowance, 10 s more.
-        assert_eq!(
-            dead_at((t, 73_000), 1_000, t, &link),
-            t + Duration::from_secs(13)
-        );
-        // Something came since it went: counted from then.
-        let later = t + Duration::from_secs(2);
-        assert_eq!(
-            dead_at((t, 1_000), 1_000, later, &link),
-            later + Duration::from_secs(3)
-        );
-        // Others heard all along (only the uplink dead): 9 s after the ping at most.
-        let all_along = t + Duration::from_secs(20);
-        assert_eq!(
-            dead_at((t, 1_000), 1_000, all_along, &link),
-            t + Duration::from_secs(9)
-        );
+    fn a_dead_link_of_the_shared_cases() {
+        for c in crate::rules::cases("dead_link") {
+            let mut link = Link::from_config(&Config::new("c"));
+            link.connect = Duration::from_millis(c["connect_ms"].as_u64().unwrap());
+            let start = Instant::now();
+            let ms = |v: &Value| start + Duration::from_millis(v.as_u64().unwrap());
+            let (mut up, mut live) = (Uplink::new(start), Liveness::new(start));
+            let mut pings = std::collections::VecDeque::new();
+            for step in c["steps"].as_array().unwrap() {
+                let (what, v) = step.as_object().unwrap().iter().next().unwrap();
+                match what.as_str() {
+                    "talk" => {
+                        let n = |i: usize| v[i].as_u64().unwrap();
+                        for i in 0..n(2) {
+                            let at = start + Duration::from_millis(n(0) + i * n(1));
+                            up.wrote(usize::try_from(n(3)).unwrap(), at);
+                        }
+                    }
+                    "ping" => pings.push_back(up.ping(ms(v))),
+                    "pong" => {
+                        live.last_rx = ms(v);
+                        up.pong(pings.pop_front().unwrap(), ms(v));
+                    }
+                    "heard" => live.last_rx = ms(v),
+                    "dead" => assert_eq!(
+                        live.dead_at(pings.front().copied(), &up, &link),
+                        (!v.is_null()).then(|| ms(v)),
+                        "{}",
+                        c["name"]
+                    ),
+                    _ => panic!("an unknown step: {step}"),
+                }
+            }
+        }
     }
 
     /// Nothing waiting for an answer: never dead by pings. A writer that stayed full
@@ -494,23 +485,22 @@ mod tests {
     fn a_full_writer_counts_as_an_unanswered_ping() {
         let link = Link::from_config(&Config::new("c"));
         let t = Instant::now();
-        let mut live = Liveness::new(t, 1_000);
-        assert_eq!(live.dead_at(None, &link), None);
-        live.pinged(None, t, 1_000);
+        let s = Duration::from_secs;
+        let (mut up, mut live) = (Uplink::new(t), Liveness::new(t));
+        assert_eq!(live.dead_at(None, &up, &link), None);
+        live.pinged(up.ping(t), false);
         // (A later full writer keeps the first time.)
-        live.pinged(None, t + Duration::from_secs(1), 2_000);
-        assert_eq!(live.dead_at(None, &link), Some(t + Duration::from_secs(3)));
+        live.pinged(up.ping(t + s(1)), false);
+        assert_eq!(live.dead_at(None, &up, &link), Some(t + s(3)));
         // The oldest of a ping and the blocked writer.
-        let p = (t + Duration::from_secs(2), 1_000);
-        assert_eq!(
-            live.dead_at(Some(p), &link),
-            Some(t + Duration::from_secs(3))
-        );
-        live.pinged(Some(p), p.0, 1_000);
-        assert_eq!(
-            live.dead_at(Some(p), &link),
-            Some(p.0 + Duration::from_secs(3))
-        );
+        let p = up.ping(t + s(2));
+        assert_eq!(live.dead_at(Some(p), &up, &link), Some(t + s(3)));
+        // An answer shows the way up alive: the blocked writer is counted from then.
+        live.last_rx = t + s(2);
+        up.pong(up.ping(t), t + s(2));
+        assert_eq!(live.dead_at(None, &up, &link), Some(t + s(5)));
+        live.pinged(p, true);
+        assert_eq!(live.dead_at(None, &up, &link), None);
     }
 
     /// A `bye` while QUIC is tried: a resume there, or a fresh session there that took

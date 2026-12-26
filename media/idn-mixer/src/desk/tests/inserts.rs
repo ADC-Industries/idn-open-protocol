@@ -327,6 +327,24 @@ fn results_waited_for_with_the_desk_let_go_sound_the_same() {
     assert!(peak(&o1[0]) > 0.1, "sound through the plugin");
 }
 
+/// The plugins get every block, in order, also the ones after an answer that came late: a
+/// block left out was a block cut out of what a send plugin sends on.
+#[test]
+fn the_plugins_get_every_block_after_a_late_answer() {
+    let mut d = Desk::new(1);
+    let fake = Arc::new(Fake::default());
+    let _ = d.set_plugins(Some(fake.clone()), BTreeMap::from([(channel_chain(0), 0)]));
+    let first = d.next_block();
+    let _ = run(&mut d, 4, |b| vec![sine(440.0, 0.5, b * BLOCK)]);
+    fake.drop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = run(&mut d, 3, |b| vec![sine(440.0, 0.5, (4 + b) * BLOCK)]);
+    fake.drop.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = run(&mut d, 4, |b| vec![sine(440.0, 0.5, (7 + b) * BLOCK)]);
+    let given = fake.given.lock_ok().clone();
+    assert_eq!(given, (first..first + 11).collect::<Vec<_>>());
+    assert!(d.meters().channel_late[0] >= 3, "the late ones are counted");
+}
+
 /// Each block's plugin results, done with, go back to the host to be filled again, not
 /// freed on the clock thread with the desk's lock held.
 #[test]

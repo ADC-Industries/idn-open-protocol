@@ -69,7 +69,9 @@ pub(crate) fn open_encoder_for_files_hdr(
         .find(|e| e.0 == cfg.codec)
         .map(|e| e.1)
         .ok_or_else(|| io::Error::other(format!("no hardware {} encoder", cfg.codec.name())))?;
-    let e = open_ff_encoder_bits(&ff.device_for(b), b, &cfg, true, Some(transfer))?;
+    let e = open_ff_encoder_bits(&ff.device_for(b), b, &cfg, true, Some(transfer));
+    ff.opened_on(b, e.is_ok());
+    let e = e?;
     let params = e.enc.parameters()?;
     Ok(MuxEncoder {
         encoder: Box::new(e),
@@ -101,7 +103,7 @@ pub(crate) struct Need {
     /// Parameter sets as extradata (a muxer's), not only in band.
     pub global_header: bool,
     /// The codec whatever the machine has: the CPU's even on a machine set to the GPU
-    /// (site links, browser viewing, remote support: idn-remote.md X.12.6; a conversion a
+    /// (site links, browser viewing, remote support: idn-node.md §N.13; a conversion a
     /// person asked for).
     pub must_have: bool,
 }
@@ -147,7 +149,9 @@ pub(crate) fn open_video_encoder(
     let cpu_first = side == Side::Cpu || (side == Side::Any && cpu_comes_first(set_to_cpu(), cpu));
     let mut failed = None;
     if !cpu_first && let Some(b) = gpu {
-        match open_ff_encoder(&ff.device_for(b), b, cfg, need.global_header) {
+        let opened = open_ff_encoder(&ff.device_for(b), b, cfg, need.global_header);
+        ff.opened_on(b, opened.is_ok());
+        match opened {
             Ok(e) => return Ok((e, b, false)),
             Err(e) => failed = Some((b, e)),
         }
@@ -193,7 +197,9 @@ pub(crate) fn open_video_encoder(
                 && cpu_first
                 && let Some(g) = gpu
             {
-                return match open_ff_encoder(&ff.device_for(g), g, cfg, need.global_header) {
+                let opened = open_ff_encoder(&ff.device_for(g), g, cfg, need.global_header);
+                ff.opened_on(g, opened.is_ok());
+                return match opened {
                     Ok(ge) => {
                         idn_open_protocol::log::log(&format!(
                             "encoder: {name} on the GPU ({}) {}x{}: the CPU's ({}) failed: {e}",
@@ -388,7 +394,9 @@ impl EncoderFactory for Ffmpeg {
             .find(|e| e.0 == cfg.codec)
             .map(|e| e.1)
             .ok_or_else(|| io::Error::other(format!("no hardware {} encoder", cfg.codec.name())))?;
-        open_encoder(&self.device_for(b), b, cfg)
+        let opened = open_encoder(&self.device_for(b), b, cfg);
+        self.opened_on(b, opened.is_ok());
+        opened
     }
 
     /// The CPU's codecs (OpenH264 or libx264, Kvazaar, SVT-AV1) where the machine may use

@@ -9,6 +9,7 @@
 use crate::downloads::Downloads;
 use crate::ytdlp::YtDlp;
 use crate::{Feed, Feeds, feeds::Format};
+use idn_common::code::{Code, Refusal};
 use idn_open_protocol::api::{Publisher, PublisherConfig};
 use idn_open_protocol::xml::Element;
 use idn_web::{self as web, HandOff, Handler, Request, Response, Sessions};
@@ -29,14 +30,16 @@ usage: idn data [--port N] [--lan-port N] [--no-lan] [--local-feeds] [--state-di
   its GitHub releases, checked against their checksums, and checked weekly; --yt-dlp:
   the system's instead) into --media (default: media in the state directory) as MP4.
   The feeds are kept in feeds.json in the state directory. With the machine's IDN Node
-  (unless --no-node): its site identity. Its API is on http://127.0.0.1:PORT/api/v1/
+  (unless --no-node): its site identity; until that Node answers it waits, with no feed sent
+  and no API. Its API is on http://127.0.0.1:PORT/api/v1/
   (default port 29212; no UI of its own: the UI is the client's); a client logs in with the IDN Node's one-time token
   (GET /?t=TOKEN, the Node's data_panel request), which gives a session cookie, or with
   a token from the Site Manager (Authorization: Bearer idn1…). On a machine in a site,
   the API is also on the network over HTTPS (--lan-port, default 29221) for the Site
   Manager's tokens only; --no-lan keeps it closed. Every change is written in
   audit.jsonl in the state directory (GET /api/v1/audit). A feed's address (and its
-  redirects) is never read from this machine itself unless --local-feeds.";
+  redirects) is never read from this machine itself, nor from a link-local address
+  (169.254.x.x), unless --local-feeds.";
 
 pub fn main() {
     idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
@@ -75,17 +78,14 @@ pub fn main() {
             }
         }
     }
+    // (Waited for: started before the Node, the feeds were sent unencrypted for as long as it
+    // ran.)
     let node = use_node
-        .then(
-            || match idn_open_protocol::node::Node::connect("idn-data") {
-                Ok(n) => Some(n),
-                Err(e) => {
-                    eprintln!("idn-data: no IDN Node ({e}): feeds without the site's identity");
-                    None
-                }
-            },
-        )
+        .then(|| idn_open_protocol::cli::node_to_send("idn-data"))
         .flatten();
+    if use_node && node.is_none() {
+        eprintln!("idn-data: without the IDN Node: feeds without the site's identity, unencrypted");
+    }
     let publisher = Publisher::new(PublisherConfig {
         secure: node.as_ref().map(|n| n.secure_config()),
         ..Default::default()
@@ -533,7 +533,16 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
             if !r.may_change(web::guard::DATA.header) {
                 return Response::json_err("403 Forbidden", "missing X-IDN-Data: 1");
             }
-            let offset = r.param("offset").and_then(|o| o.parse().ok()).unwrap_or(0);
+            // (One that isn't a number was read as 0: the pieces already in were removed.)
+            let offset = match r.param("offset").unwrap_or("0").parse::<u64>() {
+                Ok(o) => o,
+                Err(_) => {
+                    return Response::json_err(
+                        "400 Bad Request",
+                        "offset: a whole number of bytes",
+                    );
+                }
+            };
             let done = app.library.upload(
                 &param(&r, "folder"),
                 &param(&r, "name"),
@@ -575,11 +584,14 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
             let done = command(app, cmd, &v, by);
             if let Some(w) = &who {
                 app.audit
-                    .record(w, cmd, &v, done.as_ref().err().map(String::as_str));
+                    .record(w, cmd, &v, done.as_ref().err().map(|e| e.text.as_str()));
             }
             match done {
                 Ok(out) => Response::json(out.to_string()),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) if e.code == Code::Busy => {
+                    Response::json_coded("503 Service Unavailable", &e)
+                }
+                Err(e) => Response::json_coded("400 Bad Request", &e),
             }
         }
         _ => Response::json_err("404 Not Found", "no such page"),
@@ -587,7 +599,28 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
 }
 
 /// An API command (`POST /api/v1/<cmd>`, idn-data.md §D.3, §D.6, §D.8) from `by`.
-fn command(app: &App, cmd: &str, v: &Value, by: &str) -> Result<Value, String> {
+fn command(app: &App, cmd: &str, v: &Value, by: &str) -> Result<Value, Refusal> {
+    let feeds = &app.feeds;
+    let name = || v["name"].as_str().ok_or("name: the feed's");
+    match cmd {
+        "feed_add" => {
+            let f = with_from(v, source_allowed(app, v["from"].as_str().unwrap_or(""))?);
+            feeds.add(Feed::from_json(&f)?)?;
+        }
+        // {"name": its name now, "feed": {name, from, format, every}}.
+        "feed_set" => {
+            let from = source_allowed(app, v["feed"]["from"].as_str().unwrap_or(""))?;
+            let f = with_from(&v["feed"], from);
+            feeds.set(name()?, Feed::from_json(&f)?)?;
+        }
+        "feed_remove" => feeds.remove(name()?)?,
+        _ => return Ok(other_command(app, cmd, v, by)?),
+    }
+    Ok(json!({"ok": true}))
+}
+
+/// [`command`]'s that don't change the feeds.
+fn other_command(app: &App, cmd: &str, v: &Value, by: &str) -> Result<Value, String> {
     let (feeds, dl) = (&app.feeds, &app.downloads);
     let name = || {
         v["name"]
@@ -599,21 +632,6 @@ fn command(app: &App, cmd: &str, v: &Value, by: &str) -> Result<Value, String> {
     let url = || v["url"].as_str().unwrap_or("").trim().to_owned();
     let s = |k: &str| v[k].as_str().unwrap_or("").to_owned();
     match cmd {
-        "feed_add" => {
-            let f = with_from(v, source_allowed(app, v["from"].as_str().unwrap_or(""))?);
-            feeds
-                .add(Feed::from_json(&f)?)
-                .map(|()| json!({"ok": true}))
-        }
-        // {"name": its name now, "feed": {name, from, format, every}}.
-        "feed_set" => {
-            let from = source_allowed(app, v["feed"]["from"].as_str().unwrap_or(""))?;
-            let f = with_from(&v["feed"], from);
-            feeds
-                .set(&name()?, Feed::from_json(&f)?)
-                .map(|()| json!({"ok": true}))
-        }
-        "feed_remove" => feeds.remove(&name()?).map(|()| json!({"ok": true})),
         "feed_read" => feeds.read_now(&name()?).map(|()| json!({"ok": true})),
         // Reads an address once without adding it: {"from", "format"}.
         "preview" => {
@@ -663,6 +681,16 @@ fn command(app: &App, cmd: &str, v: &Value, by: &str) -> Result<Value, String> {
                 v["reason"].as_str(),
             )
             .map(|r| json!({"ok": true, "overridden": r["overridden"]})),
+        // The trash, newest first, and an item put back from it: {"id", "how"} (`how`: a copy
+        // merged into another comes back as "new" or by "unmerge").
+        "lib_trash" => app.library.trash().map(|mut t| {
+            t["ok"] = json!(true);
+            t
+        }),
+        "lib_restore" => app
+            .library
+            .restore(&s("id"), v["how"].as_str())
+            .map(|r| json!({"ok": true, "id": r["id"], "path": r["path"]})),
         "lib_move" => app
             .library
             .move_item(&s("id"), &s("folder"), v["confirm"].as_str())
@@ -876,6 +904,42 @@ mod tests {
         );
         assert_eq!(r.status, "200 OK", "{}", String::from_utf8_lossy(&r.body));
         assert!(dir.join("media/Sermons").is_dir());
+        // A change without the header that no other site's page can send, or from another
+        // site's page although with it: refused, whoever asks.
+        for path in ["/api/v1/lib_folder", "/api/v1/upload"] {
+            let mut bare = request("POST", path, Some(&control), json!({"path": "Other"}));
+            bare.headers.remove("x-idn-data");
+            let mut page = request("POST", path, Some(&control), json!({"path": "Other"}));
+            page.headers.insert("host".into(), "data.example".into());
+            let origin = "https://elsewhere.example";
+            page.headers.insert("origin".into(), origin.into());
+            for q in [bare, page] {
+                let r = handle(&app, q);
+                assert!(r.status.starts_with("403"), "{path}: {}", r.status);
+            }
+        }
+        assert!(!dir.join("media/Other").exists());
+        // An upload's place that isn't a number isn't taken for its start.
+        let mut q = request("POST", "/api/v1/upload", Some(&control), Value::Null);
+        q.query = "folder=&name=a.mp4&offset=12x".into();
+        let r = handle(&app, q);
+        assert!(r.status.starts_with("400"), "{}", r.status);
+        assert!(String::from_utf8_lossy(&r.body).contains("offset"));
+        // A one-time token of the Node's gives a session, once.
+        let mut login = request("GET", "/", None, Value::Null);
+        login.query = format!("t={}", app.handoff.issue());
+        let r = handle(&app, login.clone());
+        assert_eq!(r.status, "200 OK");
+        let cookie = |(k, v): &(String, String)| {
+            (k == "Set-Cookie").then(|| v.split(';').next().unwrap_or("").to_owned())
+        };
+        let session = r.headers.iter().find_map(cookie).unwrap();
+        let mut q = request("GET", "/api/v1/state", None, Value::Null);
+        q.headers.insert("cookie".into(), session);
+        assert_eq!(handle(&app, q).status, "200 OK");
+        let r = handle(&app, login);
+        assert!(r.status.starts_with("403"), "{}", r.status);
+        assert!(r.headers.iter().find_map(cookie).is_none());
         let other = make("bob", "desk", Scope::Control);
         let r = handle(
             &app,

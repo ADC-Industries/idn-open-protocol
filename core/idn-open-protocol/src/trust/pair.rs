@@ -498,4 +498,66 @@ mod tests {
             assert_eq!(Linked::from_element(&l.to_element()), Some(l));
         }
     }
+
+    /// §E.28: the code over the label, both keys and both nonces, in that order.
+    #[test]
+    fn the_code_is_made_as_the_spec_says() {
+        let mut m = b"IDN pair codeKEY-AKEY-B".to_vec();
+        m.extend_from_slice(&[1; 32]);
+        m.extend_from_slice(&[2; 32]);
+        let h = Sha256::digest(&m);
+        let n = u64::from_be_bytes(h[..8].try_into().unwrap()) % 1_000_000;
+        assert_eq!(
+            code(b"KEY-A", b"KEY-B", &[1; 32], &[2; 32]),
+            format!("{n:06}")
+        );
+    }
+
+    /// Someone in the middle who opens its commitment with another nonce (chosen once it
+    /// knows the asker's, to make the codes match) is refused: no code is shown.
+    #[test]
+    fn a_reveal_that_isnt_the_committed_nonce_is_refused() {
+        for honest in [true, false] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let middle = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                assert_eq!(first(&mut s).unwrap().name, "idn_pair");
+                let commit = Element::new("idn_pair_commit")
+                    .with_attr("name", "Alpha")
+                    .with_attr("key", &b64(&spki()))
+                    .with_attr("c", &b64(&Sha256::digest([7u8; 32])));
+                send(&mut s, &commit.to_xml()).unwrap();
+                next(&mut s, "idn_pair_nonce").unwrap();
+                let n = if honest { [7u8; 32] } else { [8u8; 32] };
+                let reveal = Element::new("idn_pair_reveal").with_attr("n", &b64(&n));
+                send(&mut s, &reveal.to_xml()).unwrap();
+            });
+            let r = ask(addr, "Bravo", &spki());
+            middle.join().unwrap();
+            match r {
+                Ok(_) => assert!(honest, "a false reveal was taken"),
+                Err(e) => {
+                    assert!(!honest, "{e}");
+                    assert!(
+                        e.to_string().contains("doesn't match its commitment"),
+                        "{e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A link is kept by a whole fingerprint only: one cut short or with another character
+    /// would let another key pass for it, or none.
+    #[test]
+    fn a_link_with_a_bad_fingerprint_is_not_read() {
+        let of = |fp: &str| Linked::from_element(&Element::new("pair").with_attr("fp", fp));
+        assert_eq!(of(&"AB".repeat(32)).unwrap().fp, "ab".repeat(32));
+        assert!(of(&"a".repeat(63)).is_none());
+        assert!(of(&"a".repeat(65)).is_none());
+        assert!(of(&format!("{}g", "a".repeat(63))).is_none());
+        assert!(of("").is_none());
+        assert!(Linked::from_element(&Element::new("pair")).is_none());
+    }
 }

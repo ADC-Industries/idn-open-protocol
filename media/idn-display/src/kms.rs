@@ -6,7 +6,7 @@ use crate::receive;
 use crate::{App, Wake};
 use drm::Device as _;
 use drm::control::{Device as ControlDevice, connector, crtc, plane};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,8 +24,8 @@ impl AsFd for Card {
 impl drm::Device for Card {}
 impl ControlDevice for Card {}
 
-/// The machine's graphics cards (`/dev/dri/card*`).
-fn cards_of_machine() -> Vec<(String, Card)> {
+/// The paths of the machine's graphics cards (`/dev/dri/card*`).
+fn card_paths() -> Vec<std::path::PathBuf> {
     let mut paths: Vec<_> = std::fs::read_dir("/dev/dri")
         .into_iter()
         .flatten()
@@ -39,15 +39,22 @@ fn cards_of_machine() -> Vec<(String, Card)> {
         .collect();
     paths.sort();
     paths
+}
+
+fn open_card(path: &std::path::Path) -> Option<Card> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()
+        .map(Card)
+}
+
+/// The machine's graphics cards, opened.
+fn cards_of_machine() -> Vec<(String, Card)> {
+    card_paths()
         .into_iter()
-        .filter_map(|p| {
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&p)
-                .ok()?;
-            Some((p.display().to_string(), Card(f)))
-        })
+        .filter_map(|p| Some((p.display().to_string(), open_card(&p)?)))
         .collect()
 }
 
@@ -83,14 +90,14 @@ pub fn connectors() -> Result<Vec<serde_json::Value>, String> {
     Ok(out)
 }
 
-/// How long a screen's draws may all fail before its program ends (whoever runs it then
-/// starts it again); one that fails now and then is only tried again.
-const DRAW_GIVE_UP: Duration = Duration::from_secs(10);
 /// How soon a failed draw is tried again when no new picture comes.
 const DRAW_AGAIN: Duration = Duration::from_millis(100);
+/// How long a display plugged in again is seen connected before its screen is set up again (a
+/// loose plug comes and goes).
+const PLUGGED_STEADY: Duration = Duration::from_secs(1);
 
 /// Shows the source on `connector` until the process is stopped, or no draw has worked
-/// for [`DRAW_GIVE_UP`].
+/// for [`crate::render::DRAW_GIVE_UP`].
 pub fn run(cfg: receive::Config, connector: &str) -> Result<(), String> {
     // The card that has it, connected, and its preferred mode (the first listed).
     let (card, info) = cards_of_machine()
@@ -141,6 +148,7 @@ pub fn run(cfg: receive::Config, connector: &str) -> Result<(), String> {
         receive::Config {
             gpu: Some(r.hand_in()),
             gpu_software: r.software,
+            gpu_errors: r.errors_in(),
             ..cfg
         },
         latest.clone(),
@@ -158,9 +166,9 @@ pub fn run(cfg: receive::Config, connector: &str) -> Result<(), String> {
             owed = drawn.is_err();
             if errors
                 .drawn(&drawn, std::time::Instant::now())
-                .is_some_and(|failing| failing >= DRAW_GIVE_UP)
+                .is_some_and(|failing| failing >= crate::render::DRAW_GIVE_UP)
             {
-                return drawn;
+                return drawn.map_err(|e| e.why);
             }
         }
         let wait = if owed {
@@ -236,9 +244,13 @@ fn pick_mode(info: &connector::Info, wanted: Option<&ScreenMode>) -> Option<drm:
 /// hands each screen's process a lease of its connector, a CRTC and that CRTC's primary
 /// plane: the process drives that screen alone, and the lease ends with it.
 pub struct Lessor {
-    cards: Vec<(String, Card)>,
+    /// The cards held, by path.
+    cards: BTreeMap<String, Card>,
+    /// Cards opened and not held (another program's, or one with no connectors): not opened
+    /// again while they are there.
+    not_ours: BTreeSet<String>,
     /// Each screen's lease: its card, CRTC and plane, and the lease's id.
-    leases: BTreeMap<String, (usize, crtc::Handle, plane::Handle, drm::control::LeaseId)>,
+    leases: BTreeMap<String, (String, crtc::Handle, plane::Handle, drm::control::LeaseId)>,
     /// The connectors seen connected at the last listing (a new one is probed for its
     /// modes).
     seen: BTreeMap<String, bool>,
@@ -248,37 +260,71 @@ impl Lessor {
     /// The machine's cards, held as their master; an error when none can be (a desktop has
     /// them).
     pub fn open() -> Result<Lessor, String> {
-        let mut cards = Vec::new();
+        let mut l = Lessor {
+            cards: BTreeMap::new(),
+            not_ours: BTreeSet::new(),
+            leases: BTreeMap::new(),
+            seen: BTreeMap::new(),
+        };
+        l.take_cards()?;
+        Ok(l)
+    }
+
+    /// The cards that are gone let go (a driver loaded again, a USB one pulled out: the one
+    /// that comes back is another), and new ones held. An error when none is left.
+    fn take_cards(&mut self) -> Result<(), String> {
+        let gone: Vec<String> = self
+            .cards
+            .iter()
+            .filter(|(_, c)| c.resource_handles().is_err())
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in gone {
+            eprintln!("idn-display: the graphics card {p} is gone");
+            self.cards.remove(&p);
+            self.leases.retain(|_, l| l.0 != p);
+        }
+        let there = card_paths();
+        self.not_ours
+            .retain(|n| there.iter().any(|p| p.as_path() == std::path::Path::new(n)));
         let mut held_elsewhere = false;
-        for (path, card) in cards_of_machine() {
+        for path in there {
+            let name = path.display().to_string();
+            if self.cards.contains_key(&name) || self.not_ours.contains(&name) {
+                continue;
+            }
+            let Some(card) = open_card(&path) else {
+                continue;
+            };
             // Master already (the first to open it), or made so; else a desktop holds it.
             if card.acquire_master_lock().is_err() {
                 held_elsewhere = true;
+                self.not_ours.insert(name);
+                continue;
+            }
+            if card.resource_handles().is_err() {
+                self.not_ours.insert(name);
                 continue;
             }
             let _ = card.set_client_capability(drm::ClientCapability::UniversalPlanes, true);
-            cards.push((path, card));
+            self.cards.insert(name, card);
         }
-        if cards.is_empty() {
-            return Err(if held_elsewhere {
-                "the screens are held by another program (a desktop)".into()
-            } else {
-                "no graphics card (/dev/dri/card*) to drive the screens".into()
-            });
+        if !self.cards.is_empty() {
+            Ok(())
+        } else if held_elsewhere {
+            Err("the screens are held by another program (a desktop)".into())
+        } else {
+            Err("no graphics card (/dev/dri/card*) to drive the screens".into())
         }
-        Ok(Lessor {
-            cards,
-            leases: BTreeMap::new(),
-            seen: BTreeMap::new(),
-        })
     }
 
     /// The connectors with a display on them, named as the kernel names them (`HDMI-A-1`),
-    /// at the mode they start in.
-    pub fn list(&mut self) -> Vec<ScreenInfo> {
+    /// at the mode they start in. An error when no graphics card is left.
+    pub fn list(&mut self) -> Result<Vec<ScreenInfo>, String> {
+        self.take_cards()?;
         let mut out = Vec::new();
         let mut seen = BTreeMap::new();
-        for (_, card) in &self.cards {
+        for card in self.cards.values() {
             let Ok(res) = card.resource_handles() else {
                 continue;
             };
@@ -314,21 +360,23 @@ impl Lessor {
             }
         }
         self.seen = seen;
-        out
+        Ok(out)
     }
 
     /// A lease of `connector` (a CRTC it can use that no other screen's lease has, and that
     /// CRTC's primary plane) for its screen's process; the lease it had before is ended.
     pub fn lease(&mut self, connector: &str) -> Result<OwnedFd, String> {
         // Leases whose processes ended are gone: their CRTCs free again.
-        for (k, (_, card)) in self.cards.iter().enumerate() {
+        for (k, card) in &self.cards {
             let alive = card.list_lessees().unwrap_or_default();
-            self.leases.retain(|_, l| l.0 != k || alive.contains(&l.3));
+            self.leases.retain(|_, l| l.0 != *k || alive.contains(&l.3));
         }
-        if let Some((k, _, _, id)) = self.leases.remove(connector) {
-            let _ = self.cards[k].1.revoke_lease(id);
+        if let Some((k, _, _, id)) = self.leases.remove(connector)
+            && let Some(card) = self.cards.get(&k)
+        {
+            let _ = card.revoke_lease(id);
         }
-        for (k, (_, card)) in self.cards.iter().enumerate() {
+        for (k, card) in &self.cards {
             let Ok(res) = card.resource_handles() else {
                 continue;
             };
@@ -346,7 +394,7 @@ impl Lessor {
             let taken: Vec<crtc::Handle> = self
                 .leases
                 .values()
-                .filter(|l| l.0 == k)
+                .filter(|l| l.0 == *k)
                 .map(|l| l.1)
                 .collect();
             // The CRTC it drives now first (no flicker), then any it can use.
@@ -372,7 +420,7 @@ impl Lessor {
                 )
                 .map_err(|e| format!("{connector}: a lease of it: {e}"))?;
             self.leases
-                .insert(connector.to_owned(), (k, crtc, plane, id));
+                .insert(connector.to_owned(), (k.clone(), crtc, plane, id));
             return Ok(fd);
         }
         Err(format!("no connector {connector}"))
@@ -432,6 +480,7 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
                     break;
                 }
             }
+            Ok(Wake::Node(n)) => app.node_there(*n),
             Ok(Wake::Quit) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => break,
@@ -452,6 +501,9 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
     let mut built = set_up(app, &card, connector)?;
     app.remode.set(false);
     let mut unplugged = false;
+    // Plugged in again since, and steadily so for long enough to be set up again.
+    let mut back = None::<std::time::Instant>;
+    let mut replugged = false;
     loop {
         // Pictures by time while the refreshes aren't known yet: woken at the earliest
         // moment waiting (as before, each drawn at its moment).
@@ -460,9 +512,15 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
         } else {
             app.commands_due_at()
         };
-        let wait = due.map_or(Duration::from_secs(1), |d| {
+        let owed = !unplugged && app.draw_errors.owed();
+        let most = if owed {
+            DRAW_AGAIN
+        } else {
+            Duration::from_secs(1)
+        };
+        let wait = due.map_or(most, |d| {
             d.saturating_duration_since(std::time::Instant::now())
-                .min(Duration::from_secs(1))
+                .min(most)
         });
         let (draw, refresh) = match rx.recv_timeout(wait) {
             Ok(Wake::Picture) => (true, false),
@@ -472,23 +530,43 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
                 app.on_command(*c);
                 (false, false)
             }
+            Ok(Wake::Node(n)) => {
+                app.node_there(*n);
+                (false, false)
+            }
             Ok(Wake::Tick) => {
                 app.commands_tick();
                 // Unplugged: said once (the service stops this screen at its next listing).
                 let on = card
                     .get_connector(connector, false)
                     .is_ok_and(|i| i.state() == connector::State::Connected);
-                if !on && !unplugged {
-                    eprintln!("idn-display: the display was unplugged");
+                if !on {
+                    if !unplugged {
+                        eprintln!("idn-display: the display was unplugged");
+                    }
+                    (unplugged, back) = (true, None);
+                } else if unplugged
+                    && back.get_or_insert_with(std::time::Instant::now).elapsed() >= PLUGGED_STEADY
+                {
+                    // Back before the service's listing saw it gone: nothing would light it
+                    // again (a new display knows nothing of the mode set before).
+                    eprintln!("idn-display: the display is back: set up again");
+                    (unplugged, back) = (false, None);
+                    replugged = true;
                 }
-                unplugged = !on;
                 (false, false)
             }
             Ok(Wake::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-            // A picture's moment (refreshes not known yet).
-            Err(RecvTimeoutError::Timeout) => (false, due.is_some()),
+            // A picture's moment (refreshes not known yet), or a draw that failed tried again.
+            Err(RecvTimeoutError::Timeout) => {
+                if owed {
+                    app.dirty.set(true);
+                }
+                (false, due.is_some())
+            }
         };
-        if app.remode.take() && wanted(app) != built {
+        let remode = app.remode.take() && wanted(app) != built;
+        if remode || std::mem::take(&mut replugged) {
             app.commands_end();
             app.renderer = None;
             built = set_up(app, &card, connector)?;
@@ -512,6 +590,14 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
                 }
                 let drawn = r.draw();
                 app.draw_errors.drawn(&drawn, std::time::Instant::now());
+                // Nothing drawn for long: the service starts a new process (black, and said
+                // to be playing, for good otherwise).
+                if let Err(e) = drawn
+                    && app.draw_errors.give_up()
+                {
+                    app.commands_end();
+                    return Err(e.why);
+                }
                 app.commands_presented();
             }
         }

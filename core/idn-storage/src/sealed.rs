@@ -16,7 +16,8 @@ pub struct Sealed {
 }
 
 impl Sealed {
-    /// The key in `dir` ([`KEY_FILE`]), made (random) if there is none.
+    /// The key in `dir` ([`KEY_FILE`]), made (random) if there is none. The error is of kind
+    /// `InvalidData` when the file was read and is no key, else it can't be read now.
     pub fn new(dir: &Path) -> io::Result<Sealed> {
         let path: PathBuf = dir.join(KEY_FILE);
         let k = match std::fs::read(&path) {
@@ -33,11 +34,40 @@ impl Sealed {
                 idn_common::fsutil::write_private(&path, &k)?;
                 k
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display())));
+            }
         };
-        Ok(Sealed {
-            key: LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &k).expect("a 32-byte key")),
-        })
+        Ok(Sealed::with(&k))
+    }
+
+    /// [`Sealed::new`] for what is sealed anew: a file that was read whole and is no key is set
+    /// aside, and a key made in its place. What was sealed with the lost one stays unreadable.
+    /// (Every change was refused until somebody removed the file.) One that can't be read now
+    /// is an error, and stays.
+    pub fn new_or_replaced(dir: &Path) -> io::Result<Sealed> {
+        match Sealed::new(dir) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let path = dir.join(KEY_FILE);
+                let aside = idn_common::fsutil::copy_aside(&path)?;
+                let k = idn_open_protocol::random::secure_random::<32>();
+                idn_common::fsutil::write_private(&path, &k)?;
+                idn_open_protocol::log::log(&format!(
+                    "sign-ins: {e}: a new key was made, the old file set aside as {}; sign-ins \
+                     sealed before are entered again",
+                    aside.display()
+                ));
+                Ok(Sealed::with(&k))
+            }
+            other => other,
+        }
+    }
+
+    /// With the key `k`, of 32 bytes.
+    fn with(k: &[u8]) -> Sealed {
+        Sealed {
+            key: LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, k).expect("a 32-byte key")),
+        }
     }
 
     /// `plain` sealed, as text (base64 of the nonce and the sealed bytes).
@@ -92,6 +122,21 @@ mod tests {
         );
         let b = Sealed::new(&d.join("b")).unwrap();
         assert!(b.open(&s).is_err());
+        // Damaged: said, and only replaced for what is sealed anew; what is left of it is kept.
+        let key = d.join("a").join(KEY_FILE);
+        std::fs::write(&key, b"short").unwrap();
+        let e = Sealed::new(&d.join("a")).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let anew = Sealed::new_or_replaced(&d.join("a")).unwrap();
+        assert!(anew.open(&s).is_err());
+        assert_eq!(idn_common::fsutil::set_aside_copies(&key).len(), 1);
+        assert!(Sealed::new(&d.join("a")).is_ok());
+        // Not to be read now (a folder in its place): an error, and nothing changed.
+        std::fs::remove_file(&key).unwrap();
+        std::fs::create_dir(&key).unwrap();
+        let e = Sealed::new_or_replaced(&d.join("a")).err().unwrap();
+        assert_ne!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(key.is_dir());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

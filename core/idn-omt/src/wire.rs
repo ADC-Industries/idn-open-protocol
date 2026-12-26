@@ -169,6 +169,12 @@ impl Frame {
 
     /// Reads one frame (`None` at the end of the connection).
     pub fn read(r: &mut impl Read) -> io::Result<Option<Frame>> {
+        Frame::read_up_to(r, MAX_FRAME + 64)
+    }
+
+    /// [`Frame::read`], a frame of more than `most` bytes after its header refused before any
+    /// is read.
+    pub fn read_up_to(r: &mut impl Read, most: usize) -> io::Result<Option<Frame>> {
         let mut h = [0u8; 16];
         match r.read_exact(&mut h) {
             Ok(()) => {}
@@ -183,11 +189,10 @@ impl Frame {
         let timestamp = i64::from_le_bytes(h[2..10].try_into().unwrap());
         let meta_len = u16::from_le_bytes([h[10], h[11]]) as usize;
         let len = i32::from_le_bytes(h[12..16].try_into().unwrap());
-        if len < 0 || len as usize > MAX_FRAME + 64 {
+        if len < 0 || len as usize > most {
             return Err(bad("a frame too large"));
         }
-        let mut rest = vec![0u8; len as usize];
-        r.read_exact(&mut rest)?;
+        let mut rest = idn_common::body::read(r, len as usize)?;
         let i = |k: usize| i32::from_le_bytes(rest[k..k + 4].try_into().unwrap());
         let (video, audio, ext) = match kind {
             VIDEO if rest.len() >= 32 => (
@@ -295,6 +300,187 @@ pub fn fpa1_decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// §O.2: a video frame, each field at its place.
+    #[test]
+    fn a_video_frame_has_the_spec_s_bytes() {
+        #[rustfmt::skip]
+        let want = [
+            1, 2, // version, type
+            8, 7, 6, 5, 4, 3, 2, 1, // timestamp
+            7, 0, // the length of its own metadata
+            44, 0, 0, 0, // the length of what follows: 32 + 12
+            b'V', b'M', b'X', b'1',
+            0x80, 0x07, 0, 0, 0x38, 0x04, 0, 0, // size
+            0x30, 0x75, 0, 0, 0xe9, 0x03, 0, 0, // frame rate
+            0x00, 0x00, 0xc0, 0x3f, // aspect ratio, a float
+            2, 0, 0, 0, // flags: alpha
+            0xc5, 0x02, 0, 0, // colour space
+            b'A', b'B', b'C', b'D', b'E', b'<', b'm', b'e', b't', b'a', b'/', b'>',
+        ];
+        let f = Frame {
+            kind: 2,
+            timestamp: 0x0102_0304_0506_0708,
+            video: Some(Video {
+                codec: VMX1,
+                width: 1920,
+                height: 1080,
+                rate_n: 30000,
+                rate_d: 1001,
+                aspect: 1.5,
+                flags: 2,
+                color_space: 709,
+            }),
+            audio: None,
+            data: b"ABCDE<meta/>".to_vec(),
+            meta_len: 7,
+        };
+        assert_eq!(f.encode(None), want);
+        assert_eq!(Frame::read(&mut &want[..]).unwrap().unwrap(), f);
+    }
+
+    /// §O.2: an audio frame, each field at its place.
+    #[test]
+    fn an_audio_frame_has_the_spec_s_bytes() {
+        #[rustfmt::skip]
+        let want = [
+            1, 4, // version, type
+            8, 7, 6, 5, 4, 3, 2, 1, // timestamp
+            0, 0, // no metadata
+            32, 0, 0, 0, // the length of what follows: 24 + 8
+            b'F', b'P', b'A', b'1',
+            0x80, 0xbb, 0, 0, // sample rate
+            2, 0, 0, 0, // samples a channel
+            3, 0, 0, 0, // channels
+            4, 0, 0, 0, // those present: the third
+            0, 0, 0, 0, // reserved
+            0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0xc0, // 1.0, -2.0
+        ];
+        let (data, active) = fpa1_encode(&[vec![0.0, 0.0], vec![0.0, 0.0], vec![1.0, -2.0]]);
+        let f = Frame {
+            kind: 4,
+            timestamp: 0x0102_0304_0506_0708,
+            video: None,
+            audio: Some(Audio {
+                codec: FPA1,
+                sample_rate: 48000,
+                samples: 2,
+                channels: 3,
+                active,
+            }),
+            data,
+            meta_len: 0,
+        };
+        assert_eq!(f.encode(None), want);
+        assert_eq!(Frame::read(&mut &want[..]).unwrap().unwrap(), f);
+    }
+
+    /// §O.2: control messages are compared exactly by the other side, the doubled `==` of
+    /// tally included.
+    #[test]
+    fn tally_has_the_spec_s_text() {
+        for (program, preview, text) in [
+            (
+                false,
+                false,
+                r#"<OMTTally Preview="false" Program=="false" />"#,
+            ),
+            (
+                false,
+                true,
+                r#"<OMTTally Preview="true" Program=="false" />"#,
+            ),
+            (
+                true,
+                false,
+                r#"<OMTTally Preview="false" Program=="true" />"#,
+            ),
+            (true, true, r#"<OMTTally Preview="true" Program=="true" />"#),
+        ] {
+            assert_eq!(msg::tally(program, preview), text);
+            assert_eq!(msg::tally_of(text), Some((program, preview)));
+        }
+    }
+
+    /// §O.2: a metadata frame, a control message in it, and each of those messages.
+    #[test]
+    fn control_messages_have_the_spec_s_bytes() {
+        let text = r#"<OMTSubscribe Video="true" />"#;
+        #[rustfmt::skip]
+        let mut want = vec![
+            1, 1, // version, type
+            9, 0, 0, 0, 0, 0, 0, 0, // timestamp
+            0, 0, // no metadata of its own
+            29, 0, 0, 0, // the length of what follows, no final NUL
+        ];
+        want.extend_from_slice(text.as_bytes());
+        let f = Frame::metadata(msg::SUBSCRIBE_VIDEO, 9);
+        assert_eq!(f.encode(None), want);
+        assert_eq!(Frame::read(&mut &want[..]).unwrap().unwrap(), f);
+        // (NULs at the end are dropped when reading.)
+        want[12] += 1;
+        want.push(0);
+        let read = Frame::read(&mut &want[..]).unwrap().unwrap();
+        assert_eq!(read.text().unwrap(), text);
+
+        assert_eq!(msg::SUBSCRIBE_AUDIO, r#"<OMTSubscribe Audio="true" />"#);
+        assert_eq!(
+            msg::SUBSCRIBE_METADATA,
+            r#"<OMTSubscribe Metadata="true" />"#
+        );
+        assert_eq!(msg::PREVIEW_ON, r#"<OMTSettings Preview="true" />"#);
+        assert_eq!(msg::PREVIEW_OFF, r#"<OMTSettings Preview="false" />"#);
+        assert!(r#"<OMTSettings Quality="High" />"#.starts_with(msg::QUALITY_PREFIX));
+        assert_eq!(
+            [
+                FLAG_INTERLACED,
+                FLAG_ALPHA,
+                FLAG_PREMULTIPLIED,
+                FLAG_PREVIEW,
+                FLAG_HIGH_BIT_DEPTH
+            ],
+            [1, 2, 4, 8, 16]
+        );
+    }
+
+    /// A picture or sound frame shorter than its own header is refused.
+    #[test]
+    fn a_short_header_is_refused() {
+        for (kind, len) in [(VIDEO, 31u8), (VIDEO, 0), (AUDIO, 23), (AUDIO, 0)] {
+            let mut b = vec![VERSION, kind, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, len, 0, 0, 0];
+            b.resize(16 + usize::from(len), 0);
+            let e = Frame::read(&mut &b[..]).unwrap_err();
+            assert!(e.to_string().contains("short header"), "{kind} {len}: {e}");
+        }
+    }
+
+    /// A frame's length comes from the sender, and memory is made for it: above 10 MB (and
+    /// a header's room) it is refused before that.
+    #[test]
+    fn a_frame_too_large_is_refused_by_its_length() {
+        let head = |len: i32| {
+            let mut h = vec![1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            h.extend_from_slice(&len.to_le_bytes());
+            Frame::read(&mut &h[..]).unwrap_err()
+        };
+        let most = 10 * 1024 * 1024 + 64;
+        // (Taken, its data then missing.)
+        assert_eq!(head(most).kind(), io::ErrorKind::UnexpectedEof);
+        for len in [most + 1, i32::MAX, -1] {
+            assert!(head(len).to_string().contains("too large"), "{len}");
+        }
+    }
+
+    /// Silent channels are made from the sender's sample count alone: a second at 192 kHz
+    /// is the most.
+    #[test]
+    fn a_huge_sample_count_makes_no_silence() {
+        assert!(fpa1_decode(&[], 32, 192_001, 0).is_none());
+        assert_eq!(
+            fpa1_decode(&[], 1, 192_000, 0).unwrap(),
+            [vec![0.0; 192_000]]
+        );
+    }
 
     #[test]
     fn frames_round_trip() {
