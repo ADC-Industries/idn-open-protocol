@@ -206,6 +206,89 @@ fn route_states_too_long_or_out_of_range_are_dropped() {
     assert!(idn_open_protocol::node::routing::route_json(&routes[1])["cost"].is_null());
 }
 
+/// While the settings are being saved (a busy disk takes seconds) those before are read at
+/// once, by a program's connection and by the report; the new ones are in force, and in the
+/// file, once saved.
+#[test]
+fn settings_being_saved_dont_hold_up_their_readers() {
+    use idn_common::sync::LockOk as _;
+    let dir = idn_common::testing::TempDir::new("idn-node-slow-save");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let before = core.settings();
+    let mut s = before.clone();
+    s.audio.mic = !before.audio.mic;
+    // The save waits here, as for a disk.
+    let disk = DOCUMENT.lock_ok();
+    let saving = {
+        let (core, before, s) = (core.clone(), before.clone(), s.clone());
+        std::thread::spawn(move || {
+            let _one_at_a_time = core.changing.lock_ok();
+            core.commit(&before, s, Commit::default())
+        })
+    };
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        || core.saving_settings.try_lock().is_err()
+    ));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = core.clone();
+    std::thread::spawn(move || {
+        let _ = (reader.identity(), reader.report());
+        let _ = tx.send(reader.settings().audio.mic);
+    });
+    let read = rx.recv_timeout(Duration::from_secs(20));
+    let going_on = !saving.is_finished();
+    drop(disk);
+    assert_eq!(read, Ok(before.audio.mic));
+    assert!(going_on);
+    saving.join().unwrap().unwrap();
+    assert_eq!(core.settings().audio.mic, s.audio.mic);
+    let kept = Settings::load(&dir.join(SETTINGS_FILE)).unwrap();
+    assert_eq!(kept.audio.mic, s.audio.mic);
+}
+
+/// While a change of the routes is being saved, the routes are read at once and the site
+/// loop's look at them goes on; changes made at once are all in force and all in the file.
+#[test]
+fn routes_being_saved_dont_hold_up_their_readers() {
+    use idn_common::sync::LockOk as _;
+    let dir = idn_common::testing::TempDir::new("idn-node-slow-routes");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let change = |ch: u16| RouteChange {
+        receiver: "Desk In".into(),
+        ch,
+        to: Some(("FOH (Desk)".into(), ch)),
+    };
+    core.apply_routes(&[change(0)], false).unwrap();
+    // As a change holds it through its save.
+    let saving = core.saving_routes.lock_ok();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = core.clone();
+    std::thread::spawn(move || {
+        reader.take_up_routes();
+        let _ = (reader.audio_elements(), reader.report());
+        let _ = tx.send(reader.routes_for("Desk In").children.len());
+    });
+    let read = rx.recv_timeout(Duration::from_secs(20));
+    drop(saving);
+    assert_eq!(read, Ok(1));
+    std::thread::scope(|s| {
+        for ch in 1..8 {
+            let (core, change) = (&core, change(ch));
+            s.spawn(move || core.apply_routes(&[change], false).unwrap());
+        }
+    });
+    let held = core.routes.lock_ok().clone();
+    assert_eq!(held.routes("Desk In").len(), 8);
+    assert_eq!(RouteTable::load(&dir.join("routes.xml")), held);
+}
+
 #[test]
 fn damaged_settings_are_set_aside_not_saved_over() {
     let dir = idn_common::testing::TempDir::new("idn-node-damaged");
@@ -516,6 +599,52 @@ fn own_settings_made_again_are_without_the_sites() {
     assert!(!own.site_lock && !own.panel_site_only && own.site.is_none());
     assert_eq!(own.audio_rate, Settings::defaults().audio_rate);
     assert_ne!(own.keep_awake, Settings::defaults().keep_awake, "its own");
+}
+
+/// A change that can't be saved changes nothing: neither the settings in force, nor the
+/// machine's own, nor what the active site pushed. (Said to have failed, it took effect at
+/// the next switch of sites.)
+#[test]
+fn a_change_that_cant_be_saved_is_undone_everywhere() {
+    use idn_common::sync::LockOk as _;
+    let dir = idn_common::testing::TempDir::new("idn-node-unsaved-change");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.audio.mic = true;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let slot = core.new_slot().unwrap();
+    core.settings.lock_ok().site = Some(slot.clone());
+    core.keep_pushed(&Element::new("idn_node_set").with_attr("service_off", "mic"))
+        .unwrap();
+    let own = || std::fs::read(dir.join(sites::OWN)).unwrap();
+    let (own_before, pushed_before) = (own(), core.record(&slot).pushed);
+    assert!(!pushed_before.is_empty());
+    let (mic, require) = {
+        let now = core.settings();
+        (now.audio.mic, now.require)
+    };
+    let change = || Change {
+        service: Some(("mic".into(), !mic)),
+        require: Some(!require),
+        ..Default::default()
+    };
+    // A folder where the settings go: no save works.
+    let file = dir.join(SETTINGS_FILE);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(core.set(change()).is_err());
+    let now = core.settings();
+    assert_eq!((now.audio.mic, now.require), (mic, require));
+    assert_eq!(own(), own_before, "the machine's own");
+    assert_eq!(core.record(&slot).pushed, pushed_before, "the site's");
+    // Once it can be saved, it is taken, and all three have it.
+    std::fs::remove_dir(&file).unwrap();
+    core.set(change()).unwrap();
+    let now = core.settings();
+    assert_eq!((now.audio.mic, now.require), (!mic, !require));
+    assert_ne!(own(), own_before);
+    assert!(core.record(&slot).pushed.is_empty());
 }
 
 /// Settings a site pushed that can't be kept in its record are answered as such.
@@ -1395,6 +1524,42 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
     assert!(core.link_connected(&s));
     // Once adopted, not again.
     assert!(!core.adopt_lan(&[]));
+    // Its Site Manager's machine given a new address: followed there, by its own
+    // announcement alone (another site's, none, or the address kept: nothing changes).
+    let moved = |last: u8, ca: &str| SiteInfo {
+        name: "sm".into(),
+        addr: std::net::Ipv4Addr::new(10, 255, 255, last),
+        port: 5959,
+        ca: ca.to_owned(),
+    };
+    let id = core.record(&slot).id;
+    assert!(!core.follow_lan(&[]));
+    assert!(!core.follow_lan(&[moved(9, &"ab".repeat(32))]));
+    assert!(!core.follow_lan(&[moved(1, &id)]));
+    // (Two answers for the site: which is it? Neither.)
+    assert!(!core.follow_lan(&[moved(8, &id), moved(9, &id)]));
+    assert_eq!(core.settings().server.as_deref(), Some("10.255.255.1:5959"));
+    assert!(core.follow_lan(&[moved(9, &"ab".repeat(32)), moved(9, &id)]));
+    let s = core.settings();
+    assert_eq!(s.server.as_deref(), Some("10.255.255.9:5959"));
+    assert_eq!(s.site.as_deref(), Some(slot.as_str()));
+    assert_eq!(site(&core).server.as_str(), "10.255.255.9:5959");
+    assert!(core.enrollment().is_some_and(|e| e.creds().is_some()));
+    assert!(!core.follow_lan(&[moved(9, &id)]));
+    // Out of reach there too while the old address is announced again (the new one was
+    // not the site's, say): back to it.
+    assert!(core.follow_lan(&[moved(9, &id), moved(1, &id)]));
+    assert_eq!(core.settings().server.as_deref(), Some("10.255.255.1:5959"));
+}
+
+/// An address typed without its port is numbers too, at the usual port; a name is not.
+#[test]
+fn a_kept_address_without_its_port_is_numbers_too() {
+    let at = |s: &str| sites::kept_numbers(s).map(|a| a.to_string());
+    assert_eq!(at("10.0.0.5").as_deref(), Some("10.0.0.5:5959"));
+    assert_eq!(at("10.0.0.5:7").as_deref(), Some("10.0.0.5:7"));
+    assert_eq!(at("booth-pc"), None);
+    assert_eq!(at("booth-pc:5959"), None);
 }
 
 /// The options told as the site's are that site's own: what is held of another site (its

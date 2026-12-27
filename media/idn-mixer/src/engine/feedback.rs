@@ -29,12 +29,11 @@ pub(super) fn run(sh: &Arc<Shared>) {
 pub(super) fn round(sh: &Shared) {
     let (s, changes, moved) = {
         let mut w = sh.feedback.lock_ok();
-        let s = {
-            for k in 0..crate::desk::BUS_STRIPS {
-                w.take_bus(&sh.desk.lock_ok(), k);
-            }
-            sh.desk.lock_ok().settings_arc()
-        };
+        // (The desk taken a bus at a time: the clock may have it between two.)
+        for k in 0..crate::desk::BUS_STRIPS {
+            w.take_bus(&sh.desk.lock_ok(), k);
+        }
+        let s = sh.said.settings();
         // (Analysed with the desk let go: the clock thread never waits for it.)
         let changes = w.analyse(&s);
         let moved = w.pending() && w.apply(&mut sh.desk.lock_ok());
@@ -93,7 +92,7 @@ impl Console {
     /// The rings found and the notches placed on each watched bus (§M.31): the state's
     /// `feedback` (and `GET /api/v1/feedback`), typed.
     pub fn feedback(&self) -> FeedbackView {
-        let s = self.shared.desk.lock_ok().settings_arc();
+        let s = self.shared.said.settings();
         self.shared.feedback.lock_ok().view(&s)
     }
 
@@ -105,7 +104,7 @@ impl Console {
         if strip.is_some_and(|k| k >= BUS_STRIPS) {
             return Err("no such bus".into());
         }
-        let s = self.shared.desk.lock_ok().settings_arc();
+        let s = self.shared.said.settings();
         let changes = {
             let mut w = self.shared.feedback.lock_ok();
             let changes = w.clear(strip);

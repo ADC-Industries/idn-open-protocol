@@ -786,11 +786,9 @@ fn soundcheck_loop_by_markers_or_seconds() {
     assert_eq!(sc["section"]["speed"], 1.0);
     c.command("soundcheck_loop", &json!({"on": false})).unwrap();
     assert!(c.state()["soundcheck"]["section"].is_null());
-    // Locked, as the transport is.
-    assert_eq!(
-        crate::engine::works_locked("soundcheck_loop"),
-        crate::engine::works_locked("soundcheck_transport")
-    );
+    // Not on a locked desk, as the transport.
+    assert!(!crate::engine::works_locked("soundcheck_loop"));
+    assert!(!crate::engine::works_locked("soundcheck_transport"));
     c.soundcheck(None).unwrap();
 }
 
@@ -845,4 +843,61 @@ fn a_recording_in_use_is_kept_from_what_would_disturb_it() {
     c.soundcheck(None).unwrap();
     c.recording_delete(&t).unwrap();
     assert!(!dir.exists());
+}
+
+/// A desk that starts puts right the recordings its own folder has left unfinished: the
+/// track's header says what the file holds and the mark is gone, with nothing opened. One
+/// whose mark is fresh (it may be being made) is left, and told to be looked at again; so
+/// is one being moved, and a move's hidden folder is never touched.
+#[test]
+fn a_starting_desk_puts_right_what_its_folder_has_left_unfinished() {
+    let root = TempDir::new("mixer-left-unfinished");
+    let make = |name: &str, stale: bool| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = json!({"rate": 48_000, "tracks": [
+            {"channel": 1, "name": "Pastor", "input": 1, "file": "01 Pastor.wav"},
+        ]});
+        std::fs::write(dir.join(crate::record::SESSION), session.to_string()).unwrap();
+        idn_library::recording::mark_growing(&dir).unwrap();
+        let path = dir.join("01 Pastor.wav");
+        let mut w = idn_common::wav::WavWriter::create(&path, idn_common::pcm::Pcm::F32, 1, 48_000)
+            .unwrap();
+        put(&mut w, 4_800);
+        w.sync().unwrap();
+        // (More than the header says, its desk then killed: the writer never finished.)
+        put(&mut w, 4_800);
+        std::mem::forget(w);
+        if stale {
+            let then = std::time::SystemTime::now() - Duration::from_secs(300);
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let f = std::fs::File::options().write(true).open(e.path()).unwrap();
+                f.set_modified(then).unwrap();
+            }
+        }
+        dir
+    };
+    let marked =
+        |dir: &std::path::Path| !idn_library::recording::RecordingFolder::new(dir).finished();
+    let data_bytes = |dir: &std::path::Path| {
+        let b = std::fs::read(dir.join("01 Pastor.wav")).unwrap();
+        let at = b.windows(4).position(|w| w == b"data").unwrap() + 4;
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    };
+    let (old, fresh) = (make("Old", true), make("Fresh", false));
+    let (moved, hidden) = (make("Moved", true), make(".moving-Other", true));
+    assert_eq!(data_bytes(&old), 4_800 * 4, "the header behind the file");
+    let moving = Mutex::new(std::collections::BTreeSet::from([moved.clone()]));
+    assert!(
+        super::places::finish_all_left(&root, &moving),
+        "one to look at again"
+    );
+    assert!(!marked(&old) && marked(&fresh) && marked(&moved) && marked(&hidden));
+    assert_eq!(data_bytes(&old), 9_600 * 4);
+    // A desk's start does it by itself.
+    let again = make("Again", true);
+    let _c = desk("left-unfinished", None, &root);
+    until("put right at the start", || !marked(&again));
+    assert_eq!(data_bytes(&again), 9_600 * 4);
+    assert!(marked(&fresh), "it may be being made");
 }

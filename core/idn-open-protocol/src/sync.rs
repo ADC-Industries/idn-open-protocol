@@ -824,10 +824,16 @@ impl Outbox {
 
 #[derive(Default)]
 struct Group {
+    /// The delay announced: [`Group::own_ms`] or the group's floor, the larger.
     delay_ms: Option<f64>,
+    /// The delay this process's receivers need by themselves: up at once, down slowly
+    /// (§E.14.4). What the Node is told ([`needs_now`]), so that every program and machine
+    /// of the group comes down by the same steps at the same moments.
+    own_ms: Option<f64>,
+    /// When `own_ms` last changed.
     changed: Option<Instant>,
     /// The member with the largest need at the last tick: when it leaves (or stops
-    /// reporting), the delay falls to the largest need left at once (§E.14.4).
+    /// reporting), `own_ms` falls to the largest need left at once (§E.14.4).
     setter: Option<u64>,
 }
 
@@ -835,6 +841,8 @@ struct Group {
 struct Registry {
     members: BTreeMap<u64, Member>,
     groups: BTreeMap<String, Group>,
+    /// The least delay of each group, from the machine and its site ([`set_site_floors`]).
+    floors: BTreeMap<String, f64>,
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
@@ -849,6 +857,8 @@ pub(crate) fn member_id() -> u64 {
 const DECREASE_AFTER: Duration = Duration::from_secs(30);
 /// Reports older than this are ignored (the receiver stopped reporting).
 const STALE: Duration = Duration::from_secs(15);
+/// The most groups whose needs a program tells its Node, the first by name.
+pub const MAX_GROUPS: usize = 64;
 
 /// A receiver's `x_idn_sync` report (`proven`: over a session with credentials; without
 /// them its need counts for less, [`max_open_need_ms`]). Starts the announcing thread on
@@ -872,6 +882,7 @@ pub(crate) fn report(
                     tick();
                 }
             });
+        crate::node::sync_groups::start();
     });
     let group: String = group.chars().take(MAX_GROUP).collect();
     // A receiver's figures, held to what a display can mean ("inf" parses as a number,
@@ -927,6 +938,78 @@ pub(crate) fn leave(id: u64) {
     }
 }
 
+/// The least delay of each sync group, by name, from the machine's IDN Node: the largest
+/// any program or machine feeding the group needs, this one among them. A group's delay
+/// follows its floor up and down at once (the one whose need leads comes down slowly, and
+/// the others with it). Replaces the whole set (a group not named has none any more). Held to the limits of a need: not a number or negative is
+/// left out, and [`max_need_ms`] caps it. The library sets it from its Node connection.
+pub fn set_site_floors(floors: &BTreeMap<String, f64>) {
+    let floors = floors
+        .iter()
+        .filter(|(_, ms)| ms.is_finite() && **ms >= 0.0)
+        .map(|(g, ms)| (g.chars().take(MAX_GROUP).collect(), ms.min(MAX_DELAY_MS)))
+        .collect();
+    REGISTRY
+        .lock_ok()
+        .get_or_insert_with(Registry::default)
+        .floors = floors;
+}
+
+/// What this process's receivers need in each group where one reports a need (auto mode),
+/// in milliseconds: the delay the group had by them alone, so up at once and down slowly.
+/// Never the floor of [`set_site_floors`]: two machines would hold each other up for good.
+/// At most [`MAX_GROUPS`], by name.
+pub fn needs_now() -> Vec<(String, f64)> {
+    let held = REGISTRY.lock_ok();
+    let Some(reg) = held.as_ref() else {
+        return Vec::new();
+    };
+    let now = Instant::now();
+    let names: std::collections::BTreeSet<&String> =
+        reg.members.values().map(|m| &m.group).collect();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let (_, need) = largest(&counting(&live_in(&reg.members, name, now)))?;
+            // (Before the first tick: the need itself.)
+            let own = reg.groups.get(name).and_then(|g| g.own_ms);
+            Some((name.clone(), own.unwrap_or(need)))
+        })
+        .take(MAX_GROUPS)
+        .collect()
+}
+
+/// The receivers of `group` that still report.
+fn live_in<'a>(
+    members: &'a BTreeMap<u64, Member>,
+    group: &str,
+    now: Instant,
+) -> Vec<(u64, &'a Member)> {
+    members
+        .iter()
+        .filter(|(_, m)| m.group == group && now.duration_since(m.seen) < STALE)
+        .map(|(id, m)| (*id, m))
+        .collect()
+}
+
+/// Those of a group's receivers whose need counts. Where receivers with credentials say what
+/// they need, theirs is the group's: one anybody can start held every display of it back.
+fn counting<'a>(live: &[(u64, &'a Member)]) -> Vec<(u64, &'a Member)> {
+    let by_proven = live.iter().any(|(_, m)| m.proven && m.need_ms.is_some());
+    live.iter()
+        .filter(|(_, m)| m.proven || !by_proven)
+        .copied()
+        .collect()
+}
+
+/// The largest need, and whose; `None` when nobody is in auto mode.
+fn largest(counting: &[(u64, &Member)]) -> Option<(u64, f64)> {
+    counting
+        .iter()
+        .filter_map(|(id, m)| m.need_ms.map(|n| (*id, n)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 /// The delay a receiver last said it uses (for `frames/1` deadlines, §E.13.2).
 pub(crate) fn member_delay(id: u64) -> Option<Duration> {
     let reg = REGISTRY.lock_ok();
@@ -949,8 +1032,9 @@ fn announce(w: &Arc<Mutex<TcpStream>>, group: &str, delay_ms: f64) {
     }
 }
 
-/// Recomputes each group's delay from its members' needs and announces changes:
-/// increases at once, decreases after 30 s and by one frame period at a time.
+/// Recomputes each group's delay from its members' needs and its floor, and announces changes.
+/// By the needs: increases at once, decreases after 30 s and by one frame period at a time.
+/// A floor is followed as it is.
 fn tick() {
     let outboxes: Vec<Arc<Outbox>> = {
         let mut reg = REGISTRY.lock_ok();
@@ -964,43 +1048,44 @@ fn tick() {
             reg.members.values().map(|m| m.group.clone()).collect();
         reg.groups.retain(|n, _| names.contains(n));
         for name in names {
-            let live: Vec<(u64, &Member)> = reg
-                .members
-                .iter()
-                .filter(|(_, m)| m.group == name && now.duration_since(m.seen) < STALE)
-                .map(|(id, m)| (*id, m))
-                .collect();
-            // Where receivers with credentials say what they need, theirs is the group's: one
-            // anybody can start held every display of it back.
-            let by_proven = live.iter().any(|(_, m)| m.proven && m.need_ms.is_some());
-            let setting = || live.iter().filter(move |(_, m)| m.proven || !by_proven);
-            let Some((top, need)) = setting()
-                .filter_map(|(id, m)| m.need_ms.map(|n| (*id, n)))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-            else {
-                continue; // nobody in auto mode
-            };
-            let step = setting().map(|(_, m)| m.frame_ms).fold(0.0, f64::max);
+            let live = live_in(&reg.members, &name, now);
+            let setting = counting(&live);
+            let floor = reg.floors.get(&name).map(|f| f.min(max_need_ms()));
             let g = reg.groups.entry(name.clone()).or_default();
-            // The member whose need set the delay is gone: no reason to wait for it.
-            let setter_gone = g.setter.is_some_and(|s| !setting().any(|(id, _)| *id == s));
-            g.setter = Some(top);
-            let new = match g.delay_ms {
-                None => need,
-                Some(d) if need > d => need,
-                Some(d) if need < d && setter_gone => need,
-                Some(d)
-                    if need < d - 0.5
-                        && g.changed
-                            .is_none_or(|c| now.duration_since(c) >= DECREASE_AFTER) =>
-                {
-                    need.max(d - step)
+            // (Nobody in auto mode: what they needed stays as it was.)
+            if let Some((top, need)) = largest(&setting) {
+                let step = setting.iter().map(|(_, m)| m.frame_ms).fold(0.0, f64::max);
+                // The member whose need set the delay is gone: no reason to wait for it.
+                let setter_gone = g
+                    .setter
+                    .is_some_and(|s| !setting.iter().any(|(id, _)| *id == s));
+                g.setter = Some(top);
+                let new = match g.own_ms {
+                    None => need,
+                    Some(d) if need > d => need,
+                    Some(d) if need < d && setter_gone => need,
+                    Some(d)
+                        if need < d - 0.5
+                            && g.changed
+                                .is_none_or(|c| now.duration_since(c) >= DECREASE_AFTER) =>
+                    {
+                        need.max(d - step)
+                    }
+                    Some(d) => d,
+                };
+                if g.own_ms != Some(new) {
+                    g.own_ms = Some(new);
+                    g.changed = Some(now);
                 }
-                Some(d) => d,
+            }
+            // The floor has this process's own delay in it, once the Node heard of it: while
+            // it is the larger one the group follows it, down too (who leads there comes
+            // down slowly, and every program of the group with it).
+            let Some(new) = g.own_ms.into_iter().chain(floor).reduce(f64::max) else {
+                continue; // nobody in auto mode, and no floor
             };
             if g.delay_ms != Some(new) {
                 g.delay_ms = Some(new);
-                g.changed = Some(now);
                 for (_, m) in &live {
                     m.outbox.put(&name, new);
                 }
@@ -1012,6 +1097,15 @@ fn tick() {
     for o in outboxes {
         o.send();
     }
+}
+
+/// Held by the tests that set floors: the set is the whole process's.
+#[cfg(test)]
+pub(crate) static FLOOR_TESTS: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn site_floor(group: &str) -> Option<f64> {
+    REGISTRY.lock_ok().as_ref()?.floors.get(group).copied()
 }
 
 #[cfg(test)]

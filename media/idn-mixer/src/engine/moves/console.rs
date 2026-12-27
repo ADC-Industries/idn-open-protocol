@@ -42,20 +42,22 @@ impl Console {
         let recording = name_of(&dir);
         let live = file.is_some();
         let (tx, rx) = sync_channel(QUEUE);
-        m.written.store(0, Ordering::Relaxed);
+        let count = Arc::<AtomicU64>::default();
+        let touched = Arc::<Mutex<Touched>>::default();
+        *m.written.lock_ok() = Arc::clone(&count);
         m.dropped.store(0, Ordering::Relaxed);
-        m.touched.lock_ok().clear();
+        *m.touched.lock_ok() = Arc::clone(&touched);
         let (events, name) = (sh.events.clone(), recording.clone());
         let out = Out {
             file,
             kept: Vec::new(),
-            count: m.written.clone(),
+            count,
             say: Box::new(move |e| failed(&events, &name, &e)),
             said: false,
             save,
             saved: 0,
         };
-        let (rate, touched) = (sh.rate, m.touched.clone());
+        let rate = sh.rate;
         let spawned = std::thread::Builder::new()
             .name("idn-mixer-moves-writer".into())
             .spawn(move || writing(rx, rate, live, &touched, out));
@@ -74,46 +76,75 @@ impl Console {
         }
     }
 
-    /// The writer ended, what it had written to the disk: its recording, folder, and the
-    /// moves it kept in memory. Only the recorder's (`live`) or only a touch's: `None`
-    /// when the one running is the other (a touch's end ended the writer of a recording
-    /// started meanwhile).
-    pub(super) fn moves_writer_end(&self, live: bool) -> Option<(String, PathBuf, Vec<Move>)> {
+    /// The recorder's writer ended, what it had written to the disk. Whether there was one
+    /// (a touch's is left alone: [`Self::touch_ended`]).
+    pub(super) fn moves_writer_end(&self) -> bool {
         let m = &self.shared.moves;
         let w = {
             let mut slot = m.writer.lock_ok();
-            if m.live.load(Ordering::Acquire) != live {
-                return None;
+            if !m.live.load(Ordering::Acquire) {
+                return false;
             }
             m.capturing.store(false, Ordering::Release);
             m.live.store(false, Ordering::Release);
-            slot.take()?
+            slot.take()
         };
-        let Writer {
+        let Some(Writer {
             recording,
-            dir,
             tx,
             thread,
-        } = w;
+            ..
+        }) = w
+        else {
+            return false;
+        };
         drop(tx);
-        if live {
-            // (Written as they came: nothing is kept in memory. A disk that takes nothing
-            // is left to it.)
-            if !idn_common::worker::join_within(thread, WRITER_WAIT) {
-                let why = "the disk doesn't answer: the last moves may not be written";
-                failed(&self.shared.events, &recording, why);
-            }
-            return Some((recording, dir, Vec::new()));
+        // (Written as they came: nothing is kept in memory. A disk that takes nothing is
+        // left to it.)
+        if !idn_common::worker::join_within(thread, WRITER_WAIT) {
+            let why = "the disk doesn't answer: the last moves may not be written";
+            failed(&self.shared.events, &recording, why);
         }
-        let kept = thread.join().unwrap_or_default();
-        Some((recording, dir, kept))
+        true
+    }
+
+    /// The touch under way ended, put with those to be written. Never waits for the disk:
+    /// its writer may be saving what it has, and gives its moves once it is done
+    /// ([`Touch::settle`]). A recording's writer is left alone (a touch's end ended the
+    /// writer of a recording started meanwhile).
+    pub(super) fn touch_ended(&self) {
+        let sh = &self.shared;
+        let m = &sh.moves;
+        // (Where the hand lets go: a control set and held keeps its value to here.)
+        let until = soundcheck_at(sh).unwrap_or(0);
+        let version = m.version.lock_ok().clone().map(|(n, _)| n);
+        let mut slot = m.writer.lock_ok();
+        if m.live.load(Ordering::Acquire) {
+            return;
+        }
+        m.capturing.store(false, Ordering::Release);
+        let Some(w) = slot.take() else {
+            return;
+        };
+        *m.touched.lock_ok() = Arc::default();
+        // (Before the writer's place is let go: a ripple finds the touch in one or the
+        // other. What the writer is sent ends with `w`.)
+        m.unwritten.lock_ok().push(Touch {
+            recording: w.recording,
+            dir: w.dir,
+            version,
+            writer: Some(w.thread),
+            moves: Vec::new(),
+            until,
+            why: None,
+        });
     }
 
     /// The recording being made started (`true`) or stopped: its moves written with it.
     pub(in crate::engine) fn moves_recording(&self, on: bool) {
         let sh = &self.shared;
         if !on {
-            self.moves_writer_end(true);
+            self.moves_writer_end();
             return;
         }
         // A touch under way is written where it was made first: there is one writer (with
@@ -167,42 +198,22 @@ impl Console {
         let m = &self.shared.moves;
         m.stop.store(true, Ordering::Release);
         idn_common::worker::join_taken(&m.follower);
-        if self.moves_writer_end(true).is_none() {
-            let _ = self.moves_record_end();
-        }
+        self.moves_writer_end();
+        // (Also a touch that ended a moment before, and is being written.)
+        let _ = self.moves_record_end();
     }
 
-    /// The moves made by hand written into their recording's: for each control touched,
-    /// its moves from the first change to the last replaced. Those that can't be written
-    /// are kept and tried again ([`save_touches`]); refused with why.
+    /// The touch under way ended, and the moves made by hand written into their
+    /// recording's before this returns: for each control touched, its moves from the first
+    /// change to the last replaced. Those that can't be written are kept and tried again
+    /// ([`save_touches`]); refused with why.
     pub(super) fn moves_record_end(&self) -> Result<(), String> {
         let sh = &self.shared;
         if sh.moves.live.load(Ordering::Acquire) {
             return Ok(());
         }
+        self.touch_ended();
         let _turn = touch_turn(sh);
-        // (Where the hand lets go: a control set and held keeps its value to here.)
-        let until = soundcheck_at(sh).unwrap_or(0);
-        if let Some((recording, dir, moves)) = self.moves_writer_end(false) {
-            sh.moves.touched.lock_ok().clear();
-            if !moves.is_empty() {
-                let version = sh.moves.version.lock_ok().clone().map(|(n, _)| n);
-                let mut all = sh.moves.unwritten.lock_ok();
-                if all.len() >= UNWRITTEN_MAX {
-                    let t = all.remove(0);
-                    let e = "too many touches wait to be written: the oldest is given up";
-                    failed(&sh.events, &t.recording, e);
-                }
-                all.push(Touch {
-                    recording,
-                    dir,
-                    version,
-                    moves,
-                    until,
-                    why: None,
-                });
-            }
-        }
         write_touches(sh)
     }
 
@@ -242,6 +253,7 @@ impl Console {
         version: Option<&str>,
     ) -> Result<Value, String> {
         let dir = self.recording_dir(recording)?;
+        touches_written(&self.shared, &dir);
         let rate = self.moves_rate(&dir);
         if let Some(n) = version {
             let found = version_found(&self.shared, &dir, n);
@@ -291,6 +303,7 @@ impl Console {
     ) -> Result<usize, String> {
         let dir = self.recording_dir(recording)?;
         self.not_in_use(&dir, To::Use)?;
+        touches_written(&self.shared, &dir);
         if let Some(n) = version
             && !file_name_ok(n)
         {
@@ -399,12 +412,15 @@ impl Console {
     }
 
     /// An offline desk's changes made by hand while the soundcheck plays written into the
-    /// loaded recording's moves ("touch"; off: written now). While on, a control changed
-    /// by hand is left out of the playback for a second after each change.
+    /// loaded recording's moves ("touch"; off: ended, and written on a thread of its own).
+    /// While on, a control changed by hand is left out of the playback for a second after
+    /// each change. (Its end was answered once its moves were on the disk: seconds, on a
+    /// slow one.) What can't be written is `moves_failed`, kept and tried again.
     pub fn moves_record(&self, on: bool) -> Result<(), String> {
         self.offline_only()?;
         if !on {
-            self.moves_record_end()?;
+            self.touch_ended();
+            save_touches_aside(&self.shared);
             self.bump();
             return Ok(());
         }
@@ -460,7 +476,7 @@ impl Console {
     pub fn moves_ignore(&self, sel: Select, on: bool) -> Result<(), String> {
         self.offline_only()?;
         if let Some(n) = sel.channel {
-            let channels = self.shared.desk.lock_ok().shape().0;
+            let channels = self.shared.said.shape().0;
             if n == 0 || n > channels {
                 return Err(format!("channel: 1 to {channels}"));
             }
@@ -485,14 +501,16 @@ impl Console {
 
     /// The moves in the state: `{recording, count, play, record, ignore, dropped}` (the
     /// recording being made on a live desk, the one loaded on an offline desk; there with
-    /// `version` and its `store`, `"local"` or `"library"`); null with neither.
+    /// `version` and its `store`, `"local"` or `"library"`, and `saving`: a touch that ended
+    /// isn't on the disk yet); null with neither.
     pub fn moves_state(&self) -> Value {
         let m = &self.shared.moves;
         let writing = m.writer.lock_ok().as_ref().map(|w| w.recording.clone());
         let dropped = m.dropped.load(Ordering::Relaxed);
+        let written = m.written.lock_ok().load(Ordering::Relaxed);
         if !self.shared.cfg.offline || m.live.load(Ordering::Acquire) {
             return writing.map_or(Value::Null, |r| {
-                json!({"recording": r, "count": m.written.load(Ordering::Relaxed),
+                json!({"recording": r, "count": written,
                     "play": false, "record": true, "ignore": [], "dropped": dropped})
             });
         }
@@ -507,7 +525,8 @@ impl Console {
             "count": m.loaded.load(Ordering::Relaxed),
             "play": m.play.load(Ordering::Relaxed),
             "record": writing.is_some(),
-            "recorded": writing.map(|_| m.written.load(Ordering::Relaxed)),
+            "recorded": writing.map(|_| written),
+            "saving": saving(&self.shared),
             "ignore": *m.ignore.lock_ok(),
             "dropped": dropped,
         })

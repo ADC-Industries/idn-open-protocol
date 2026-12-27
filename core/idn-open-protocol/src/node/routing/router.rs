@@ -18,10 +18,10 @@ pub enum RouterEvent<'a> {
     Gone(&'a str),
     /// A transmitter asks this receiver to identify itself (`identify/1`, §E.29): show
     /// where it is, and beep on its outputs only if `identify.tone` asks. Called on the
-    /// transmitter's lane thread under the callback lock that every event shares: the
-    /// handler must not block (sound from every transmitter waits on it); hand the work
-    /// (the screens, the beeps) to another thread. At most one a second per transmitter
-    /// (more are dropped); only with [`RouterConfig::identify`] on.
+    /// transmitter's own thread, which is real-time where that is allowed: the handler
+    /// must not block (that transmitter's sound waits on it); hand the work (the screens,
+    /// the beeps) to another thread. At most one a second per transmitter (more are
+    /// dropped); only with [`RouterConfig::identify`] on.
     Identify {
         /// The transmitter (`HOST (name)`).
         tx: &'a str,
@@ -30,8 +30,8 @@ pub enum RouterEvent<'a> {
     },
     /// A metadata message from a routed transmitter (an XML element: IDN Voice's
     /// `<idn_talkers>`, idn-extensions.md §E.30, or any other the transmitter sends).
-    /// Called on the transmitter's lane thread under the callback lock that every event
-    /// shares: the handler must not block. At most [`METADATA_PER_SECOND`] a second per
+    /// Called on the transmitter's own thread: the handler must not block (that
+    /// transmitter's sound waits on it). At most [`METADATA_PER_SECOND`] a second per
     /// transmitter, and none longer than [`METADATA_MOST`] bytes (longer ones dropped).
     /// One over the rate isn't lost for good: the latest of each element name held back
     /// is passed on as soon as the second has room (an older one of that name superseded),
@@ -161,7 +161,9 @@ impl Default for RouterConfig {
     }
 }
 
-type Callback = Arc<Mutex<dyn FnMut(RouterEvent) + Send>>;
+/// The program's handler, called by every transmitter's thread without a lock of the
+/// router's around it.
+type Callback = Arc<dyn Fn(RouterEvent) + Send + Sync>;
 
 /// Each routed transmitter's input while its lane is open, by transmitter; `None` while
 /// its lane won't open (tried again after a wait).
@@ -215,15 +217,26 @@ pub struct Router {
 
 impl Router {
     /// Starts receiving for `rx`, through `node`'s identity, calling `on_event` from the
-    /// router's threads (one at a time).
+    /// router's threads.
+    ///
+    /// Each transmitter has a thread of its own, and its events come from that thread:
+    /// one at a time and in their order. Events of different transmitters come at the
+    /// same time, with no lock of the router's around the handler: what the handler
+    /// shares between transmitters it guards itself, and holds for as short as it can (a
+    /// map of lanes for the lookup only, never for the push: see
+    /// [`RoutedLanes::play_in`](crate::audio::RoutedLanes::play_in)). A
+    /// [`RouterEvent::Gone`] comes from the router's own thread once that transmitter's
+    /// thread has ended: nothing of the transmitter comes after it, until it is routed
+    /// again. (One lock around the handler served every transmitter: one thread put aside
+    /// by the system while it held it kept every route's sound waiting.)
     pub fn start(
         node: Arc<super::super::Node>,
         rx: Arc<AudioReceiver>,
         cfg: RouterConfig,
-        on_event: impl FnMut(RouterEvent) + Send + 'static,
+        on_event: impl Fn(RouterEvent) + Send + Sync + 'static,
     ) -> io::Result<Router> {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cb: Callback = Arc::new(Mutex::new(on_event));
+        let cb: Callback = Arc::new(on_event);
         let inputs: Inputs = Arc::default();
         let thread = {
             let (stop, inputs) = (stop.clone(), inputs.clone());
@@ -293,7 +306,7 @@ fn route_loop(
         for t in gone {
             lanes.remove(&t);
             inputs.lock_ok().remove(&t);
-            (cb.lock_ok())(RouterEvent::Gone(&t));
+            cb(RouterEvent::Gone(&t));
         }
         // (And transmitters whose lane never opened, and their waits.)
         inputs.lock_ok().retain(|t, _| want.contains_key(t));
@@ -469,8 +482,9 @@ fn open_lane(
                 let note = idn_common::switches::on("IDN_ROUTING_LOG");
                 let (mut next_note, mut peaks) = (std::time::Instant::now(), Vec::<f32>::new());
                 // Real-time on every path: arrivals handed to the lane late eat its buffer,
-                // and every route's thread takes the callback's lock in turn (one at normal
-                // priority, set aside while it held it, kept the real-time ones waiting).
+                // and the handler may share a short lock with the other routes' threads (one
+                // at normal priority, set aside while it held it, kept the real-time ones
+                // waiting).
                 // Where RealtimeKit has to be asked, another thread asks: this one receives.
                 {
                     let tx = tx.clone();
@@ -505,11 +519,11 @@ fn open_lane(
                             identify.seconds,
                             if identify.tone { ", tone" } else { "" }
                         ));
-                        (cb.lock_ok())(RouterEvent::Identify { tx: &tx, identify });
+                        cb(RouterEvent::Identify { tx: &tx, identify });
                     }
                     // Metadata held back over the rate, once the second has room.
                     while let Some(xml) = metadata.due(std::time::Instant::now()) {
-                        (cb.lock_ok())(RouterEvent::Metadata { tx: &tx, xml: &xml });
+                        cb(RouterEvent::Metadata { tx: &tx, xml: &xml });
                     }
                     if drops_at.elapsed() >= DROPS_EVERY {
                         drops_at = std::time::Instant::now();
@@ -594,7 +608,7 @@ fn open_lane(
                                 next_note = std::time::Instant::now() + Duration::from_secs(10);
                             }
                             if !block_map.is_empty() {
-                                (cb.lock_ok())(RouterEvent::Block(RoutedBlock {
+                                cb(RouterEvent::Block(RoutedBlock {
                                     tx: &tx,
                                     audio: &a,
                                     map: &block_map,
@@ -606,16 +620,22 @@ fn open_lane(
                         }
                         Some(InputEvent::Metadata { xml, .. }) => {
                             if metadata.pass(std::time::Instant::now(), &xml) {
-                                (cb.lock_ok())(RouterEvent::Metadata { tx: &tx, xml: &xml });
+                                cb(RouterEvent::Metadata { tx: &tx, xml: &xml });
                             }
                         }
-                        Some(InputEvent::State(ConnectionState::Lost(_))) => {
-                            seen.lock_ok().lost = true;
+                        Some(InputEvent::State(ConnectionState::Lost(why))) => {
+                            // (Said once a loss: the input's own lines aren't passed on,
+                            // and a route that went and came back left no trace.)
+                            if !std::mem::replace(&mut seen.lock_ok().lost, true) {
+                                crate::log::log_later(format!("routing: {tx}: lost ({why})"));
+                            }
                         }
                         Some(InputEvent::State(
                             ConnectionState::Connected(addr) | ConnectionState::Routed { addr, .. },
                         )) => {
-                            seen.lock_ok().lost = false;
+                            if std::mem::replace(&mut seen.lock_ok().lost, false) {
+                                crate::log::log_later(format!("routing: {tx}: back"));
+                            }
                             path = idn_common::net::path_to(addr.ip());
                             if note {
                                 crate::log::log_later(format!("routing: {tx}: path {}", path.name()));

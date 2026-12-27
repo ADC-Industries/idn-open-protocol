@@ -206,3 +206,105 @@ fn a_backup_holds_a_copy_of_the_open_store() {
     })
     .unwrap();
 }
+
+/// The program's `backup` and `restore` commands: a Site Manager that runs is not backed up,
+/// the audit is left out, and a site put back starts with its unused enrolment tokens
+/// voided and its API keys switched off. Files already there are written over only with
+/// `--replace`.
+#[test]
+fn the_command_line_backs_up_and_restores_a_stopped_site() {
+    use idn_site_manager::typed::TokenAud;
+    const TOKENS: idn_store::Table<str, [u8]> = idn_store::Table::new("tokens");
+    const AUDIT: idn_store::Table<u64, [u8]> = idn_store::Table::new("audit");
+    let base = idn_common::testing::TempDir::new("idn-sm-backup-command");
+    let (dir, back, file) = (
+        base.join("sm"),
+        base.join("back"),
+        base.join("site.idnsite"),
+    );
+    let command = |data: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_idn-site-manager"))
+            .arg(args[0])
+            .arg(&file)
+            .args(&args[1..])
+            .env("IDN_DATA", data)
+            .env("IDN_BACKUP_PASSPHRASE", "a long passphrase")
+            .env_remove("IDN_STORE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!said.contains("a long passphrase"), "{said}");
+        (out.status.success(), said)
+    };
+    let h = host::start(
+        Config {
+            discovery_port: 0,
+            api_port: Some(0),
+            announce: false,
+            link: Some(host::LinkComponent {
+                http: "127.0.0.1:0".parse().unwrap(),
+                api_key: "test-key-0123456789abcdef0123456789".into(),
+                server: idn_site_manager::link::server::Config::default(),
+            }),
+            ..Config::new(dir.clone())
+        },
+        |_| {},
+    )
+    .unwrap();
+    let link = h.link().expect("the link component runs");
+    link.mint_token(None, Default::default(), Duration::from_secs(3600))
+        .unwrap();
+    h.run(
+        idn_site_manager::users::ADMIN,
+        &SiteCommand::ApiKey {
+            name: "Stream buttons".into(),
+            aud: TokenAud {
+                engine: "app:hostapp".into(),
+                machine: None,
+            },
+            scope: "read".into(),
+            days: None,
+        },
+    )
+    .unwrap();
+    assert!(!link.audit_log(0, 100).unwrap().is_empty());
+    let (ok, said) = command(&dir, &["backup"]);
+    assert!(
+        !ok && said.contains("stop the Site Manager first"),
+        "{said}"
+    );
+    assert!(!file.exists(), "nothing written while it runs");
+    h.stop();
+
+    let (ok, said) = command(&dir, &["backup"]);
+    assert!(ok, "{said}");
+    let rows = |site: &std::path::Path| {
+        let store = idn_store::Store::open_redb(&site.join("site.redb")).unwrap();
+        store.read(|r| Ok((r.len(TOKENS)?, r.len(AUDIT)?))).unwrap()
+    };
+    // As the file has it: the token, and no audit.
+    let opened = base.join("opened");
+    std::fs::create_dir_all(&opened).unwrap();
+    let data = std::fs::read(&file).unwrap();
+    let (m, files) = idn_open_protocol::backup::open(&data, "a long passphrase").unwrap();
+    assert_eq!(m.kind, "site-manager");
+    idn_open_protocol::backup::restore(&files, &opened, false).unwrap();
+    assert_eq!(rows(&opened), (1, 0));
+
+    std::fs::create_dir_all(&back).unwrap();
+    let (ok, said) = command(&back, &["restore"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("1 enrolment tokens"), "{said}");
+    assert!(said.contains("1 API keys switched off"), "{said}");
+    assert_eq!(rows(&back), (0, 0));
+    let (ok, said) = command(&back, &["restore"]);
+    assert!(!ok, "over the files there: {said}");
+    let (ok, said) = command(&back, &["restore", "--replace", "--keep-api-keys"]);
+    assert!(ok, "{said}");
+    assert!(!said.contains("API keys switched off"), "{said}");
+}

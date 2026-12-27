@@ -38,6 +38,8 @@ pub(super) struct Session {
     pub(super) mc_seq: [crate::mcast::Sequencer<Frame>; crate::mcast::STREAMS],
     /// The link, if it runs over one.
     pub(super) link: Option<crate::link::LinkClient>,
+    /// How long the link has been silent.
+    pub(super) quiet: Quiet,
     /// Per-frame streams: the link's late count already added to the statistics.
     pub(super) link_late_seen: u64,
     /// Mode open: the source's link key, checked once it announces its name.
@@ -67,6 +69,57 @@ pub(super) struct Session {
     pub(super) source: Source,
 }
 
+/// A link's silence. A program that was killed says no goodbye, and nothing on the way tells
+/// QUIC: the loss was noticed only by the idle timeout, 6 to 7 s later, however soon the
+/// program was back. Its machine does refuse a connection to the port it listened on (TCP,
+/// the link's number, §E.11.1), so a source silent for [`LINK_QUIET`] is asked there. Only
+/// that refusal ends the session early: no answer (a cable out, a network away for a
+/// moment) and a connection taken leave it to the idle timeout, as before.
+pub(super) struct Quiet {
+    /// What the link had heard at the last look, and since when no more than that.
+    pub(super) heard: u64,
+    since: Instant,
+    /// The next look, and the next time the source may be asked.
+    look: Instant,
+    ask: Instant,
+    /// The source is being asked: once at a time.
+    pub(super) asking: Arc<AtomicBool>,
+}
+
+impl Quiet {
+    pub(super) fn new(now: Instant) -> Self {
+        Quiet {
+            heard: 0,
+            since: now,
+            look: now,
+            ask: now,
+            asking: Arc::default(),
+        }
+    }
+
+    /// Whether the source is to be asked at `now`. `heard`: what the link has heard so far
+    /// (called only when a look is due).
+    pub(super) fn due(&mut self, now: Instant, heard: impl FnOnce() -> u64) -> bool {
+        if now < self.look {
+            return false;
+        }
+        self.look = now + LINK_LOOK;
+        let heard = heard();
+        if heard != self.heard {
+            (self.heard, self.since) = (heard, now);
+            return false;
+        }
+        if now.saturating_duration_since(self.since) < LINK_QUIET
+            || now < self.ask
+            || self.asking.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.ask = now + LINK_ASK;
+        true
+    }
+}
+
 impl Session {
     /// A session just started, with a source nothing is known of. `rate`:
     /// [`InputConfig::picture_rate`].
@@ -87,6 +140,7 @@ impl Session {
             mc_keys: None,
             mc_seq: Default::default(),
             link: None,
+            quiet: Quiet::new(Instant::now()),
             link_late_seen: 0,
             link_peer_key: None,
             machine: None,

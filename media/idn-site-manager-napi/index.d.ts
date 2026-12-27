@@ -655,6 +655,9 @@ export interface DeadLetterEvent extends EventMessage {
   item_id: string;
   item_type?: string;
   machine: string | null;
+  /** The machine's fingerprint and name, where the machine is known. */
+  fingerprint?: string;
+  name?: string;
   code: string | null;
   reason: string;
   by: string;
@@ -845,7 +848,10 @@ export type RefusalCode =
   | 'bad_request' | 'machine_offline' | 'machine_refused' | 'timeout' | 'code_wrong'
   | 'code_used' | 'code_expired' | 'code_revoked' | 'no_link' | 'no_site' | 'in_site'
   | 'in_use' | 'conflict' | 'busy' | 'too_many' | 'too_large' | 'no_room' | 'not_running'
-  | 'turned_off' | 'unsupported' | 'outside_failed' | 'archived' | 'ffmpeg_not_found' | 'internal';
+  | 'turned_off' | 'unsupported' | 'outside_failed' | 'archived' | 'cloud'
+  | 'no_such_item' | 'pinned' | 'sign_in_refused' | 'store_full' | 'store_unreachable'
+  | 'copy_missing' | 'copy_differs' | 'copy_unverified' | 'cancelled' | 'refused_by_store'
+  | 'failed' | 'ffmpeg_not_found' | 'no_media_worker' | 'internal';
 
 /** What every method here rejects with or throws: a refusal, or a failure of its own. */
 export declare class IdnError extends Error {
@@ -1836,8 +1842,8 @@ export declare class Endpoint {
    * resolves to: every later call rejects with `not_running`; make another. `closed` is
    * about its databases (its store, its broker's, Voice's; files in the data dir or
    * Postgres): `true` once it holds none of them, so an endpoint can be opened on the same
-   * data dir (or schema) at once; `false` when something still held one at the end of the
-   * time: wait a moment before opening it again. It doesn't say that everything was
+   * data dir (or schema) at once; `false` when something still held one 9 s after the call
+   * (a very slow disk; the log says which): wait a moment before opening it again. It doesn't say that everything was
    * written, `late` does: with a Postgres that is stopped or doesn't answer it resolves to
    * `{ closed: true, late: ['files'] }`. `late` is there only when
    * something ran past its 4 s and was cut (each said in the log too): `engine` (its own

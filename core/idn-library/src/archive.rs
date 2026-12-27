@@ -1,79 +1,103 @@
-//! The library's archive tier (idn-extensions.md §E.12.11): an item's bytes moved into a
-//! bucket and gone from the library's folder, its catalog entry kept (`archived`, its size
-//! and SHA-256 as they were) with its small files beside it (thumbnail, preview copy, the
-//! prober's facts). The folder stays the working store.
+//! The library's archive tier (idn-extensions.md §E.12.11): items' bytes in a bucket, beside
+//! the library's folder or in place of it. An item is in one of three places
+//! ([`crate::Item::cloud`]): only here (`local`), here and in the bucket, the same bytes
+//! (`both`), or only in the bucket (`cloud`, archived): its entry stays then (its size and
+//! SHA-256 as they were) with its small files (thumbnail, preview copy, the prober's facts).
 //!
 //! - **The store**: a folder in one of the machine's storage locations ([`idn_storage`]):
 //!   a folder, an S3-compatible store, an SMB share, a Google Drive, whatever it is, the
 //!   files kept there as plain files under their paths. It is opened on the archive's
-//!   thread, not as the library opens; until it answers (or is set up) the archive waits as
+//!   threads, not as the library opens; until it answers (or is set up) the archive waits as
 //!   for any bucket that doesn't answer. The location's health and its speed limit are the
 //!   ones every other use of it shares.
 //! - **Where**: the object's key is `LIBRARY/FOLDER/NAME (ID-RANDOM).EXT` (the item's path
-//!   in the library when it was archived, its id, and 8 hex digits of the job's own), the
-//!   file as it is: the bucket is readable without IDN, an item archived from a place
-//!   another was archived from before never takes that one's object, and two libraries with
-//!   the same item (one restored from the other's copy) never send under one key. The
-//!   key is kept with the item: a move in the library leaves the object where it is.
-//!   A recording's sound files go each under
-//!   `LIBRARY/PATH (ID-RANDOM)/FILE`.
-//! - **Reading**: a play link or a ranged read streams from the bucket through the
-//!   library, ranges of at most [`crate::proxy::CHUNK`] fetched as asked with a small
+//!   in the library when it was sent, its id, and 8 hex digits of the job's own), the
+//!   file as it is: the bucket is readable without IDN. Each time an item is sent it gets a
+//!   key of its own: nothing is sent over an object, an old one is never read for a new one,
+//!   and two libraries with the same item (one restored from the other's copy) never send
+//!   under one key. The key is kept with the item: a move in the library leaves the object
+//!   where it is. A recording's sound files go each under `LIBRARY/PATH (ID-RANDOM)/FILE`.
+//! - **What is asked**: a copy sent, the file kept ([`LibraryServer::archive_copy`]); the item
+//!   left only in the bucket ([`LibraryServer::archive`]), with nothing sent when its copy is
+//!   there; brought back, its object kept or not ([`LibraryServer::archive_restore`]); its copy
+//!   let go of ([`LibraryServer::archive_forget_copy`]). Of a recording (a folder of tracks) its
+//!   sound files move; its manifest, markers, waveforms, edit lists and other small files stay,
+//!   so it still lists and draws. Never an item of an indexed folder.
+//! - **By itself**: the rules, all off by default (`rules`): copies of what came in, items not
+//!   read for days archived, room made on a full disk of items that have their copy.
+//! - **The jobs** (`jobs`, `moves`): two queues and two threads, one bringing back, one sending
+//!   and removing. A restore never waits for an upload, which rests meanwhile and goes on from
+//!   what it has. A bucket that doesn't answer is waited for (back-off; no longer than until its
+//!   location is put right) and said in the status.
+//! - **Safely**: the file's SHA-256 is worked out again and checked against the index's
+//!   before it is sent, and what the bucket has is checked after, by its content where the
+//!   store can ([`index::Archived::verified`] says how). A file is removed at one place in the
+//!   code, in a job that has just compared it with what was sent and looked at its object, and
+//!   never one that is pinned, held, read lately or having new bytes come in: those are asked
+//!   with everything held still that could change the answer, so a hold given a moment before
+//!   keeps the file ([`LibraryServer::hold`], `holds`).
+//! - **An old copy never passes for the current one**: a copy counts only while the item has the
+//!   bytes that were sent. Every way an item gets others lets go of the copy in the same step.
+//!   A file gone from its folder while its disk is there leaves the item only in the bucket; the
+//!   item's own file put back at its place puts it in both again.
+//! - **Reading**: a play link or a ranged read of an archived item streams from the bucket
+//!   through the library, ranges of at most [`crate::proxy::CHUNK`] fetched as asked with a small
 //!   cache read ahead ([`ArchivedSource`]). A fetch over the file channel (a recording's
 //!   track fetched: the recording opened) brings the item back by itself
 //!   ([`ArchiveSettings::restore_on_open`]): it is answered [`RESTORING`] with how far it
 //!   is until it is back; with that off, it is served from a copy fetched first (a slower
 //!   start). What needs the file itself (a replace, a merge, a desk playing it from the
 //!   folder: [`LibraryServer::local_path`]) is refused with [`ARCHIVED`] until it is
-//!   restored ([`LibraryServer::archive_restore`]).
-//! - **What moves**: what is asked (`archive`, one item or a folder), and with the rule on
-//!   ([`ArchiveSettings::after_days`], [`ArchiveSettings::recordings_after_days`]) the
-//!   items not read and not changed for that many days, at least
-//!   [`ArchiveSettings::min_bytes`] big, not pinned, held by no program. Of a recording (a
-//!   folder of tracks) its sound files move; its manifest, markers, waveforms, edit lists
-//!   and other small files stay, so it still lists and draws. Never an item of an indexed
-//!   folder, an item whose new bytes are coming in, or a recording in use (being made or
-//!   fetched, an edit list of it open, its files read lately: followed, played, or a mix
-//!   of it being exported).
-//! - **Safely**: the file's SHA-256 is worked out again and checked against the index's
-//!   before it is sent; the object's size is checked after; only then is the file
-//!   removed. One job at a time, a bounded queue, the location's speed limit; a bucket that
-//!   doesn't answer is waited for (back-off; no longer than until its location is put right)
-//!   and said in the status.
+//!   restored.
 //! - **Deletes**: an archived item deleted goes into the trash as any item (no file to
-//!   move); once its days there are up its object is deleted. A delete the bucket refuses
-//!   (versions kept, a locked object) is tried [`ArchiveSettings::delete_tries`] times,
-//!   counted and said once, then left. The object of an item whose own file was put back by
-//!   hand is noted in the index with the place it is in, and deleted there: also after a
-//!   restart, and once the archive is kept in another location. The object of
-//!   an item taken from a copy of a library ([`index::Archived::from_copy`]) is never deleted,
-//!   brought back or not: the library the copy was made of may still have its item there.
-//!   Nor is a file sent over an object that is in the bucket already: each is sent under a
-//!   key of its own.
+//!   move); once its days there are up its object is deleted. An object needed no more is noted
+//!   in the index with the place it is in, in the write that lets go of it, and deleted there:
+//!   also after a restart, and once the archive is kept in another location. A delete the
+//!   bucket refuses (versions kept, a locked object) is tried [`ArchiveSettings::delete_tries`]
+//!   times, counted and said once, then left. The object of an item taken from a copy of a
+//!   library ([`index::Archived::from_copy`]) is never deleted: the library the copy was made of
+//!   may still have its item there; until this one takes them over
+//!   ([`LibraryServer::archive_take_over`]).
 //!
-//! Events on the changes feed: `archived`, `restored` (the item's entry changed),
-//! `archive_progress`, `restore_progress` (`{"done", "total"}`, a recording's over all its
-//! files) and `archive_failed` (`{"what": "archive"|"restore", "error"}`).
+//! **What a program that ended half-way through leaves**, and what the next start makes of it
+//! (the queue itself isn't kept):
+//! - an upload: the object, or its parts, noted before the first byte was sent: deleted, as the
+//!   item doesn't name them;
+//! - a copy or an archive written in the index: done; a file still at its place is the item's own
+//!   by its bytes, so the item is in both places;
+//! - a restore: the part fetched, beside the library: gone on from when it is asked for again,
+//!   removed after a day;
+//! - a file put back, the index not written: the item's own at its place, as above.
+//!
+//! Events on the changes feed: `copied`, `archived`, `restored` and `copy_forgotten` (the item's
+//! entry changed), `archive_progress`, `restore_progress` (`{"done", "total"}`, a recording's over
+//! all its files) and `archive_failed` (`{"what": "copy"|"archive"|"restore", "error", "code"}`,
+//! one of [`FAILED_CODES`]).
 
 mod deletes;
+mod holds;
 mod jobs;
 mod location;
 mod moves;
 mod reader;
 mod recordings;
 mod requests;
+mod rules;
 mod settings;
 
 use crate::index::{self, Entry, ObjectPlace};
 use crate::server::LibraryServer;
 use deletes::{Elsewhere, Owing};
+pub use holds::{HOLD_KEPT, Hold};
 use idn_common::sync::LockOk as _;
-use idn_rclone::place::{Place, PutAs, Trouble, sign_in_refused, trouble};
+use idn_rclone::place::{Found, Place, PutAs, Sent, Trouble, sign_in_refused, trouble};
 use idn_storage::Storage;
-use jobs::{JobError, Jobs};
+pub use jobs::FAILED_CODES;
+use jobs::{JobError, Jobs, Lane, Way};
 use location::LocationBucket;
 use reader::Staging;
 pub use reader::{ArchivedSource, Reader};
+pub(crate) use recordings::sound_files;
 pub(crate) use requests::request;
 use serde_json::{Value, json};
 pub use settings::ArchiveSettings;
@@ -202,6 +226,10 @@ pub trait Bucket: Place {
     ) -> io::Result<bool> {
         self.fetch(path, to, &mut |done, size| go_on() && moved(done, size))
     }
+    /// [`Place::check_kept`] for a job, as [`Bucket::send`].
+    fn check(&self, path: &str, sent: &Sent<'_>, go_on: &dyn Fn() -> bool) -> io::Result<Found> {
+        self.check_kept(path, sent, &mut |_| go_on())
+    }
 }
 
 /// Whether `e` is the disk here being full, or not to be written: nothing of the bucket's.
@@ -260,10 +288,10 @@ fn said_waiting(e: &io::Error) -> String {
 // ---------------------------------------------------------------------------------------
 // The library's archive state.
 
-/// The most recordings whose last read is kept (the oldest let go first).
+/// The most items whose last read is kept (the oldest let go first).
 const READS_KEPT: usize = 4096;
 
-/// Recording `id`'s files read now, in `reads` ([`Archive::reads`]).
+/// Item `id`'s files read now, in `reads` ([`Archive::reads`]).
 pub(crate) fn note_read_in(reads: &Mutex<BTreeMap<String, Instant>>, id: &str) {
     let mut r = reads.lock_ok();
     if r.len() >= READS_KEPT && !r.contains_key(id) {
@@ -281,10 +309,14 @@ pub(crate) struct Archive {
     pub(crate) set: Mutex<Option<ArchiveSettings>>,
     pub(crate) reader: Arc<Reader>,
     pub(crate) jobs: Mutex<Jobs>,
+    /// Its two threads: of the uploads, and of the restores.
     pub(crate) worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    pub(crate) restorer: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(crate) listened: crate::listened::Log,
-    /// When each recording's files were last read here (fetched, played by a link or in
-    /// a browser): a recording read lately is followed, played, or a mix of it being
+    /// The items whose files programs use from their paths.
+    pub(crate) holds: Arc<holds::Holds>,
+    /// When each item's file, or a recording's files, were last read here (fetched, played
+    /// by a link or in a browser): one read lately is played, followed, or a mix of it being
     /// exported, and is not archived meanwhile. Shared with the browser's playing
     /// ([`crate::play`]), which notes its reads itself.
     pub(crate) reads: Arc<Mutex<BTreeMap<String, Instant>>>,
@@ -297,6 +329,9 @@ pub(crate) struct Archive {
     elsewhere: Mutex<BTreeMap<ObjectPlace, Elsewhere>>,
     /// How the places where objects wait to be deleted did when last asked (said once).
     owing: Mutex<BTreeMap<ObjectPlace, Owing>>,
+    /// Recordings' files with the names and sizes of their sound in the bucket, read to have
+    /// other bytes: not read again until one changes.
+    other_sound: Mutex<BTreeMap<String, index::SoundBack>>,
 }
 
 impl Archive {
@@ -306,12 +341,15 @@ impl Archive {
             reader: Arc::new(Reader::new()),
             jobs: Mutex::new(Jobs::default()),
             worker: Mutex::new(None),
+            restorer: Mutex::new(None),
             listened: crate::listened::Log::default(),
+            holds: Arc::default(),
             reads: Arc::new(Mutex::new(BTreeMap::new())),
             staging: Mutex::new(BTreeMap::new()),
             storage: Mutex::new(None),
             elsewhere: Mutex::new(BTreeMap::new()),
             owing: Mutex::new(BTreeMap::new()),
+            other_sound: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -348,15 +386,14 @@ impl Archive {
         self.leave_elsewhere();
     }
 
-    /// The job under way stopped (the library closing).
+    /// The jobs under way stopped (the library closing).
     pub(crate) fn stop_job(&self) {
-        self.jobs
-            .lock_ok()
-            .stop_running
-            .store(true, Ordering::Relaxed);
+        let mut j = self.jobs.lock_ok();
+        j.up.stop_for_good();
+        j.down.stop_for_good();
     }
 
-    /// The job under way stopped and the store let go of (the library closing): what its
+    /// The jobs under way stopped and the store let go of (the library closing): what its
     /// location runs for it ends, and the location is no longer in use by it.
     pub(crate) fn halt(&self) {
         self.stop_job();
@@ -366,25 +403,60 @@ impl Archive {
         self.leave_elsewhere();
     }
 
-    /// Recording `id`'s files read now.
+    /// Item `id`'s files read now.
     pub(crate) fn note_read(&self, id: &str) {
         note_read_in(&self.reads, id);
     }
 
-    /// How long ago recording `id`'s files were last read here (`None`: not since the
+    /// How long ago item `id`'s files were last read here (`None`: not since the
     /// library opened).
     pub(crate) fn read_ago(&self, id: &str) -> Option<Duration> {
         self.reads.lock_ok().get(id).map(Instant::elapsed)
     }
+
+    /// How long an item, or a `recording`, counts as read after a read of it.
+    pub(crate) fn idle(&self, recording: bool) -> Duration {
+        let set = self.set.lock_ok();
+        let (item, rec) = set
+            .as_ref()
+            .map_or((Duration::from_secs(60), Duration::from_secs(600)), |s| {
+                (s.drop_idle, s.recording_idle)
+            });
+        if recording { rec } else { item }
+    }
+
+    /// The items held by a program, or read lately ([`idle`](Self::idle)).
+    fn used_now(&self, ix: &index::Index) -> BTreeSet<String> {
+        let mut used = self.holds.items();
+        let (item, rec) = (self.idle(false), self.idle(true));
+        for (id, at) in self.reads.lock_ok().iter() {
+            let recording = ix.get(id).is_some_and(|e| e.kind == crate::recording::KIND);
+            let idle = if recording { rec } else { item };
+            if at.elapsed() < idle {
+                used.insert(id.clone());
+            }
+        }
+        used
+    }
+}
+
+/// What is said of `n` items in both places whose files here are gone.
+fn files_gone_text(n: u64) -> String {
+    let (items, are) = if n == 1 {
+        ("item", "is")
+    } else {
+        ("items", "are")
+    };
+    format!(
+        "the files of {n} {items} that had a copy in the cloud are gone from the library's folder: \
+         the {items} {are} only in the cloud now"
+    )
 }
 
 /// The bytes archived item `e` has in the bucket: a recording's sound files', else its
 /// own.
 pub(crate) fn bucket_bytes(e: &Entry) -> u64 {
-    match &e.archived {
-        Some(a) if !a.files.is_empty() => a.files.iter().map(|f| f.size).sum(),
-        _ => e.size,
-    }
+    e.archived.as_ref().map_or(e.size, |a| a.bytes(e.size))
 }
 
 /// What a library knows of the items in use that it can't learn from its index alone,
@@ -399,7 +471,7 @@ impl LibraryServer {
     /// This library's archive kept in the location `s` names, one of `storage`'s, by its
     /// rule. Checked first ([`ArchiveSettings::check`]); nothing is asked of the location
     /// here (a job or a read does): one that isn't set up yet, or can't be reached, is
-    /// waited for, and one changed later is followed. The archive's work runs on a thread of
+    /// waited for, and one changed later is followed. The archive's work runs on threads of
     /// its own from now on. A bucket set before is let go of.
     pub fn set_archive(
         self: &Arc<Self>,
@@ -446,14 +518,18 @@ impl LibraryServer {
             .store(s.cache_ranges, Ordering::Relaxed);
         let place = s.place();
         self.archive.change(Some((s, bucket)));
-        {
+        let held = {
             let mut ix = self.index.lock_ok();
+            ix.archive_place = Some(place.clone());
             if ix.place_unneeded(&place) {
                 self.saved(&ix);
             }
-        }
+            ix.uploads_held
+        };
         {
             let mut j = self.archive.jobs.lock_ok();
+            j.uploads_held = held;
+            j.cleared_at = None;
             j.wait_until = None;
             j.backoff = Duration::ZERO;
             // (Of the bucket before.)
@@ -462,20 +538,23 @@ impl LibraryServer {
             // (The rule's first look a while after: not at every start.)
             j.rule_at.get_or_insert_with(Instant::now);
         }
-        let mut w = self.archive.worker.lock_ok();
-        if w.is_none() {
+        for (thread, name, way) in [
+            (&self.archive.worker, "idn-library-archive", Way::Up),
+            (&self.archive.restorer, "idn-library-restore", Way::Down),
+        ] {
+            let mut w = thread.lock_ok();
+            if w.is_some() {
+                continue;
+            }
             let weak = Arc::downgrade(self);
             let stop = self.work.stop.clone();
-            *w = Some(
-                std::thread::Builder::new()
-                    .name("idn-library-archive".into())
-                    .spawn(move || {
-                        crate::server::kept_running("archive", &stop, || {
-                            jobs::worker(weak.clone(), stop.clone());
-                        });
-                    })
-                    .map_err(|e| e.to_string())?,
-            );
+            let work = move || {
+                crate::server::kept_running("archive", &stop, || {
+                    jobs::worker(weak.clone(), stop.clone(), way);
+                });
+            };
+            let made = std::thread::Builder::new().name(name.into()).spawn(work);
+            *w = Some(made.map_err(|e| e.to_string())?);
         }
         Ok(())
     }
@@ -496,14 +575,19 @@ impl LibraryServer {
     }
 
     /// The archive's state: `{"location", "folder", "location_state", "archived_items",
-    /// "archived_bytes", "queued", "running", "waiting_s", "last_error",
-    /// "delete_failed", "delete_waiting"}` (`location`: the storage location's id, `null`
-    /// with no archive;
+    /// "archived_bytes", "totals", "queued", "running", "up", "down", "uploads_held",
+    /// "waiting_s", "last_error", "delete_failed", "delete_waiting", "problems"}` (`location`:
+    /// the storage location's id, `null` with no archive;
     /// `location_state`: its health's state on this machine, `ok`, `failing` and so on, or
     /// `not_here` until the machine has it: waited for;
-    /// `running`: `{"id", "what", "done", "total"}`; `waiting_s`: the bucket didn't answer,
-    /// jobs wait this long yet; `delete_waiting`: objects no longer needed, still to be
-    /// deleted where they are).
+    /// `up`, `down`: the copies and archives, and the restores, each `{"queued", "running":
+    /// {"id", "what", "done", "total"}}`; `queued`, `running`: of both, the restore under way
+    /// where there is one; `uploads_held`: nothing is sent
+    /// ([`archive_hold_uploads`](Self::archive_hold_uploads)); `waiting_s`: the bucket didn't
+    /// answer, jobs wait this long yet; `delete_waiting`: objects no longer needed, still to be
+    /// deleted where they are; `problems`: what is wrong, each `{"problem", "level", "text"}`:
+    /// `files_gone` with how many `items` were found with their file here gone and a copy in
+    /// the bucket since the library opened).
     pub fn archive_status(&self) -> Value {
         let ix = self.index.lock_ok();
         self.archive_status_of(&ix)
@@ -511,10 +595,22 @@ impl LibraryServer {
 
     /// [`archive_status`](Self::archive_status) with the index held.
     pub(crate) fn archive_status_of(&self, ix: &index::Index) -> Value {
-        let (n, bytes) = ix
-            .items()
-            .filter(|e| e.archived.is_some())
-            .fold((0u64, 0u64), |(n, b), e| (n + 1, b + bucket_bytes(e)));
+        let t = &ix.totals;
+        let checked_only = self
+            .archive
+            .set
+            .lock_ok()
+            .as_ref()
+            .is_none_or(|s| s.drop_needs_content_check);
+        let kept: u64 = self
+            .archive
+            .used_now(ix)
+            .iter()
+            .map(|id| ix.droppable(id, checked_only))
+            .sum();
+        let droppable = t.checked + if checked_only { 0 } else { t.by_size };
+        let totals = json!({"local": t.local.to_json(), "both": t.both.to_json(),
+            "cloud": t.cloud.to_json(), "droppable_bytes": droppable.saturating_sub(kept)});
         let at = self
             .archive
             .set
@@ -526,27 +622,50 @@ impl LibraryServer {
         let waiting = j
             .wait_until
             .map(|t| t.saturating_duration_since(Instant::now()).as_secs());
-        let running = j.running.as_ref().map(|r| {
-            let (done, total) = j.progress.unwrap_or((0, 0));
-            json!({"id": r.id, "what": if r.restore { "restore" } else { "archive" },
-                "done": done, "total": total})
-        });
+        let running = |l: &Lane| {
+            l.running.as_ref().map(|r| {
+                let (done, total) = l.progress.unwrap_or((0, 0));
+                json!({"id": r.id, "what": r.what.as_str(), "done": done, "total": total})
+            })
+        };
+        let of = |l: &Lane| json!({"queued": l.queue.len(), "running": running(l)});
         let (location, folder) = at.unzip();
+        let mut problems = Vec::new();
+        if ix.files_gone > 0 {
+            problems.push(json!({"problem": "files_gone", "level": "warning",
+                "items": ix.files_gone, "text": files_gone_text(ix.files_gone)}));
+        }
         json!({"location": location, "folder": folder, "location_state": state,
-            "archived_items": n, "archived_bytes": bytes, "queued": j.queue.len(),
-            "running": running, "waiting_s": waiting, "last_error": j.last_error,
-            "delete_failed": j.delete_failed, "delete_waiting": ix.unneeded.len()})
+            "archived_items": t.cloud.items, "archived_bytes": t.cloud.bytes,
+            "totals": totals, "queued": j.queued(),
+            "running": running(&j.down).or_else(|| running(&j.up)),
+            "up": of(&j.up), "down": of(&j.down), "uploads_held": ix.uploads_held,
+            "waiting_s": waiting, "last_error": j.last_error,
+            "delete_failed": j.delete_failed, "delete_waiting": ix.unneeded.len(),
+            "problems": problems})
     }
 
     /// The places of the archived items, as a copy's filter rules (rclone's): an
     /// archived item has no file here, and a restore of the library leaves a copy's
     /// older file for it where it is (a recording: its whole folder).
     pub fn archived_places(&self) -> Vec<String> {
+        self.places_of(|_| true)
+    }
+
+    /// Of [`archived_places`](Self::archived_places), those of items taken from a copy of the
+    /// library that this one has sent nothing for since
+    /// ([`Archived::from_copy`](index::Archived::from_copy)): a restore that still owes the
+    /// file of one brings the item's own bytes.
+    pub fn archived_from_copy(&self) -> Vec<String> {
+        self.places_of(|a| a.from_copy)
+    }
+
+    fn places_of(&self, which: impl Fn(&index::Archived) -> bool) -> Vec<String> {
         let mut out: Vec<String> = self
             .index
             .lock_ok()
             .items()
-            .filter(|e| e.archived.is_some())
+            .filter(|e| e.archived.as_ref().is_some_and(&which))
             .map(|e| {
                 let path: Vec<String> = e
                     .path
@@ -601,6 +720,47 @@ impl LibraryServer {
     fn bucket_state(&self) -> Value {
         let bucket = self.archive.reader.bucket();
         bucket.map_or(Value::Null, |b| b.state())
+    }
+
+    /// Those of `there` (the recordings only in the bucket whose sound files seem to be back,
+    /// [`index::Index::sound_there`]) whose files have the bytes in the bucket, each read whole
+    /// with the index let go, at the background's rate.
+    pub(crate) fn read_sound(&self, there: Vec<index::SoundBack>) -> Vec<index::SoundBack> {
+        let mut own = Vec::new();
+        for x in there {
+            if self.archive.other_sound.lock_ok().get(&x.id) == Some(&x) {
+                continue;
+            }
+            // (`None`: one can't be read now.)
+            let same = x.files.iter().try_fold(true, |same, f| {
+                if !same {
+                    return Some(false);
+                }
+                let at = x.dir.join(&f.file);
+                let sha = index::sha256_of_until(&at, crate::server::HASH_RATE, &self.work.stop);
+                let sha = sha.ok()?;
+                index::is_as_kept(&at, f).then(|| sha.eq_ignore_ascii_case(&f.sha256))
+            });
+            match same {
+                Some(true) => own.push(x),
+                Some(false) => {
+                    let mut other = self.archive.other_sound.lock_ok();
+                    other.insert(x.id.clone(), x);
+                }
+                None => {}
+            }
+        }
+        own
+    }
+
+    /// Says once that items' files are gone from the folder and the items only in the bucket
+    /// now, when `ix` found more of them than `was` ([`index::Index::files_gone`]): in the log
+    /// here, and in the archive's status (`problems`).
+    pub(crate) fn say_files_gone(&self, ix: &index::Index, was: u64) {
+        let n = ix.files_gone.saturating_sub(was);
+        if n > 0 {
+            idn_open_protocol::log::log(&format!("library: {}", files_gone_text(n)));
+        }
     }
 
     /// The files `at` archived items' places that have the items' sizes

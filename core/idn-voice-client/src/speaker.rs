@@ -10,6 +10,7 @@
 
 use crate::LockOk as _;
 use idn_voice_audio::jitter::Counters;
+use idn_voice_audio::talker::SPENT_ROOM;
 use idn_voice_audio::{Talker, TalkerPolicy, soft_clip};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -60,19 +61,29 @@ pub(crate) struct Speaker {
     at: usize,
     /// Counters of streams let go.
     gone: Counters,
+    /// Streams idle too long, for the network's thread to free: room for [`MAX_STREAMS`],
+    /// never grown.
+    let_go: Vec<Talker>,
 }
 
 /// A packet from the server into `speaker`. A new talker's stream (its decoder) is made,
 /// and one let go for it freed, with the lock not held: the app's audio thread takes it for
 /// every block it plays, and the talkers heard at that moment could click.
 pub(crate) fn put(speaker: &Mutex<Speaker>, key: Key, seq: u32, packet: Vec<u8>) {
-    let limits = {
-        let mut sp = speaker.lock_ok();
+    // What the audio thread is done with, freed here once the lock is let go: the stream's
+    // packets played, and a stream idle too long (one a packet).
+    let mut spent = Vec::with_capacity(SPENT_ROOM);
+    let (limits, _idle) = {
+        let mut guard = speaker.lock_ok();
+        let sp = &mut *guard;
+        let idle = sp.let_go.pop();
         if let Some(s) = sp.streams.get_mut(&key) {
+            s.talker.swap_spent(&mut spent);
             s.push(seq, packet);
+            drop(guard);
             return;
         }
-        sp.limits(key.2)
+        (sp.limits(key.2), idle)
     };
     // (An IEM channel's stream is stereo, mixed down here.)
     let Ok(talker) = Talker::new(key.0 == 3, false, limits, TalkerPolicy::HANDSET) else {
@@ -100,6 +111,7 @@ impl Speaker {
             frame: vec![0.0; STEP],
             at: STEP,
             gone: Counters::default(),
+            let_go: Vec::with_capacity(MAX_STREAMS),
         }
     }
 
@@ -207,21 +219,24 @@ impl Speaker {
     fn mix(&mut self) {
         self.frame.fill(0.0);
         self.at = 0;
-        let mut forget = Vec::new();
+        // (One a step, and only while there is room to hand it over: nothing is made or
+        // freed on the audio thread.)
+        let mut forget = None;
         for (k, s) in self.streams.iter_mut() {
             let gain = self.volumes.get(&s.channel).copied().unwrap_or(1.0);
             s.talker.mix_into(&mut [&mut self.frame[..]], gain);
             if s.talker.idle() {
                 s.idle_for += 1;
                 if s.idle_for > FORGET_STEPS {
-                    forget.push(*k);
+                    forget = Some(*k);
                 }
             }
         }
-        for k in forget {
-            if let Some(s) = self.streams.remove(&k) {
-                self.gone.add(&s.talker.jitter().counters);
-            }
+        if self.let_go.len() < MAX_STREAMS
+            && let Some(s) = forget.and_then(|k| self.streams.remove(&k))
+        {
+            self.gone.add(&s.talker.jitter().counters);
+            self.let_go.push(s.talker);
         }
         // Talkers together may pass full scale: held to it softly, not wrapped.
         soft_clip(&mut self.frame);

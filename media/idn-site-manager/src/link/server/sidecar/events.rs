@@ -6,6 +6,38 @@
 use super::*;
 use crate::journal::Way;
 
+/// A dead letter as the journal's event, from what the list gives of it (without its
+/// item): its number as `dead_letter`, its item's id and kind as `item_id` and
+/// `item_type` (the event's own `id` is the journal's), and its machine's fingerprint and
+/// name beside the machine's topic, as an item has them. (The name was looked up by a
+/// fingerprint the list doesn't give: no dead letter's event had one.)
+fn dead_letter_event(
+    mut d: serde_json::Value,
+    fingerprint: Option<&str>,
+    name: Option<String>,
+) -> serde_json::Value {
+    if let Some(o) = d.as_object_mut() {
+        o.remove("time_ms");
+        for (from, to) in [
+            ("n", "dead_letter"),
+            ("type", "item_type"),
+            ("id", "item_id"),
+        ] {
+            if let Some(v) = o.remove(from) {
+                o.insert(to.into(), v);
+            }
+        }
+    }
+    if let Some(fp) = fingerprint {
+        d["fingerprint"] = fp.into();
+    }
+    if let Some(name) = name {
+        d["name"] = name.into();
+    }
+    d["event"] = "dead_letter".into();
+    d
+}
+
 impl SiteManager {
     /// This volume's stream id: a stream's event numbers belong to it
     /// ([`Journal::stream_id`](crate::journal::Journal::stream_id)).
@@ -213,29 +245,11 @@ impl SiteManager {
     /// Dead letter `n` (just made, or refused again) into the journal (and onto
     /// `idn/site/events`), without its item.
     pub fn journal_dead_letter(&self, n: u64) {
-        let Ok(Some(mut d)) = self.dead_letter(n) else {
+        let Ok(Some((d, fp))) = self.dead_for_event(n) else {
             return;
         };
-        if let Some(o) = d.as_object_mut() {
-            o.remove("text");
-            o.remove("payload");
-            o.remove("time_ms");
-            if let Some(n) = o.remove("n") {
-                o.insert("dead_letter".into(), n);
-            }
-            if let Some(t) = o.remove("type") {
-                o.insert("item_type".into(), t);
-            }
-            // (The event's own `id` is the journal's.)
-            if let Some(id) = o.remove("id") {
-                o.insert("item_id".into(), id);
-            }
-        }
-        if let Some(name) = d["fingerprint"].as_str().map(|fp| self.name_of(fp)) {
-            d["name"] = name.into();
-        }
-        d["event"] = "dead_letter".into();
-        self.journal(d);
+        let name = fp.as_deref().and_then(|fp| self.name_of(fp));
+        self.journal(dead_letter_event(d, fp.as_deref(), name));
     }
 
     /// The Site Manager's events into the journal as they happen (a sidecar's task), from
@@ -339,5 +353,39 @@ impl SiteManager {
             v["compat"] = crate::link::server::compat::compat_json(&m.version);
         }
         v
+    }
+}
+
+#[cfg(test)]
+mod dead_letter_event_tests {
+    use super::dead_letter_event;
+    use serde_json::json;
+
+    /// A dead letter's event names its machine as an item does, and carries the item's id
+    /// and kind under names of their own.
+    #[test]
+    fn a_dead_letters_event_names_its_machine() {
+        let view = json!({
+            "n": 7, "id": "ab", "machine": "hall/desk", "type": "report", "time_ms": 5,
+            "code": "bad_request", "reason": "no", "kept": true, "down": false,
+        });
+        let e = dead_letter_event(view.clone(), Some("fp-a"), Some("Hall desk".into()));
+        assert_eq!(e["event"], "dead_letter");
+        assert_eq!(
+            (&e["dead_letter"], &e["item_id"]),
+            (&json!(7), &json!("ab"))
+        );
+        assert_eq!(e["item_type"], "report");
+        assert_eq!(
+            (&e["fingerprint"], &e["name"]),
+            (&json!("fp-a"), &json!("Hall desk"))
+        );
+        assert_eq!(e["machine"], "hall/desk");
+        for gone in ["n", "id", "type", "time_ms"] {
+            assert!(e.get(gone).is_none(), "{gone}");
+        }
+        // A machine unknown: neither.
+        let e = dead_letter_event(view, None, None);
+        assert!(e.get("fingerprint").is_none() && e.get("name").is_none());
     }
 }

@@ -34,6 +34,7 @@
 //!
 //! A change of source starts the new one from the block due now, never a jump.
 
+use crate::log::{ClockLine, Followed};
 use crate::ptp::{Mapping, mono_ns};
 use idn_common::sync::LockOk as _;
 use std::collections::{HashMap, VecDeque};
@@ -451,7 +452,7 @@ pub struct Pacer {
     rate: u32,
     /// The reference handed in (the card), and the named device ([`Pacer::set_device`]).
     card: Option<Meter>,
-    device: Option<(String, Meter)>,
+    device: Option<(Arc<str>, Meter)>,
     source: Source,
     /// Block `anchor.0` is due at monotonic `anchor.1` (ns).
     anchor: (u64, f64),
@@ -541,9 +542,12 @@ impl Pacer {
     pub fn set_device(&mut self, device: Option<(String, ClockRef)>) {
         match device {
             Some((name, clock)) => match &mut self.device {
-                Some((n, m)) if *n == name => m.clock = clock,
+                Some((n, m)) if **n == *name => m.clock = clock,
                 _ => {
-                    self.device = Some((name, Meter::new(clock, DEVICE_SETTLE_NS, DEVICE_STEP_NS)));
+                    self.device = Some((
+                        name.into(),
+                        Meter::new(clock, DEVICE_SETTLE_NS, DEVICE_STEP_NS),
+                    ));
                     self.relabel = self.source == Source::Device;
                     self.last_check = 0;
                 }
@@ -558,7 +562,7 @@ impl Pacer {
 
     /// The named device's name, when it has one.
     pub fn device(&self) -> Option<&str> {
-        self.device.as_ref().map(|(n, _)| n.as_str())
+        self.device.as_ref().map(|(n, _)| &**n)
     }
 
     /// What it follows now.
@@ -652,11 +656,11 @@ impl Pacer {
         // still usable). Waited out, the program was silent for the step and its stop
         // waited too: on from now.
         if self.source == Source::Site && at - now as f64 > self.step_ns() {
-            crate::log::log_later(format!(
-                "{} clock: its time stepped back {:.0} ms; on from now",
-                self.what,
-                (at - now as f64) / 1e6
-            ));
+            crate::log::clock_later(ClockLine::Stepped {
+                what: self.what,
+                back: true,
+                ms: (at - now as f64) / 1e6,
+            });
             self.anchor_at(k, now as f64);
             self.stepped = true;
             return self.at(k).round() as i64;
@@ -695,11 +699,11 @@ impl Pacer {
             let site = self.site_ns(self.site_frames(k));
             let sooner = (was.mono(site) - m.mono(site)) as f64;
             if sooner > self.step_ns() {
-                crate::log::log_later(format!(
-                    "{} clock: its time stepped forward {:.0} ms; on from now",
-                    self.what,
-                    sooner / 1e6
-                ));
+                crate::log::clock_later(ClockLine::Stepped {
+                    what: self.what,
+                    back: false,
+                    ms: sooner / 1e6,
+                });
                 self.anchor_at(k, now as f64);
                 self.stepped = true;
             }
@@ -736,23 +740,26 @@ impl Pacer {
         }
     }
 
-    /// What it follows, for the log (a device with its name).
-    fn describe(&self) -> String {
-        match (self.source, &self.device) {
-            (Source::Device, Some((name, _))) => format!("device {name}"),
-            _ => self.source_name().to_owned(),
+    /// What it follows, for the log (a device with its name): nothing allocated.
+    fn followed(&self) -> Followed {
+        Followed {
+            by: self.source_name(),
+            device: match (self.source, &self.device) {
+                (Source::Device, Some((name, _))) => Some(name.clone()),
+                _ => None,
+            },
         }
     }
 
     fn switch(&mut self, to: Source, k: u64, at: f64) {
-        let was = self.describe();
+        let was = self.followed();
         self.source = to;
         self.ppm = 0.0;
-        crate::log::log_later(format!(
-            "{} clock follows {} (was {was})",
-            self.what,
-            self.describe()
-        ));
+        crate::log::clock_later(ClockLine::Follows {
+            what: self.what,
+            now: self.followed(),
+            was,
+        });
         self.anchor_at(k, at);
     }
 

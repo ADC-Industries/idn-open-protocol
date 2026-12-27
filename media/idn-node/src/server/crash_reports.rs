@@ -1,7 +1,122 @@
 //! Crash reports and log snapshots, kept and sent to the Site Manager.
 
+use super::alerts::{OverLink, Way};
 use super::requests::Req;
 use super::*;
+use std::collections::BTreeSet;
+
+/// How often the crash reports' folder is looked at for reports not sent yet (a report
+/// kept here is looked for at once).
+const LOOK_EVERY: Duration = Duration::from_secs(60);
+/// Crash reports sent at most at one pass.
+const AT_ONCE: usize = 20;
+/// The most of one report that is sent: of a longer one its end.
+const SENT_BYTES: u64 = 256 << 10;
+
+/// The crash reports on their way to the Site Manager.
+pub(super) struct Outgoing {
+    /// Those sent since the start (by name), and when.
+    sent: BTreeMap<String, Instant>,
+    /// Those the Site Manager answered for over the link: never sent again.
+    taken: BTreeSet<String>,
+    /// When the folder was last looked at with nothing left to send.
+    looked: Option<Instant>,
+    /// Those of the last day go again: the connection is a new one, and the last may have
+    /// dropped them.
+    again: bool,
+    /// Whether a `.sent` that couldn't be written was said.
+    mark_said: bool,
+    link: OverLink,
+}
+
+impl Default for Outgoing {
+    fn default() -> Self {
+        Outgoing {
+            sent: BTreeMap::new(),
+            taken: BTreeSet::new(),
+            looked: None,
+            again: false,
+            mark_said: false,
+            link: OverLink::of("crash reports"),
+        }
+    }
+}
+
+impl Outgoing {
+    /// While `core` has a `way` to the Site Manager (`new`: since this look): the folder
+    /// looked at when the way is new, when a report was kept, and every minute, and what is
+    /// to go given to `send`, oldest first. `send` says whether one is done with; one that
+    /// isn't stays, with those behind it, for a later look: soon, or when the tries over the
+    /// link it is given say so.
+    pub(super) fn send(
+        &mut self,
+        core: &NodeCore,
+        way: Way,
+        new: bool,
+        mut send: impl FnMut(&Element, &mut OverLink) -> bool,
+    ) {
+        if new {
+            self.again = true;
+            self.looked = None;
+            self.link = OverLink::of("crash reports");
+        }
+        if !self.link.may_try(Instant::now()) {
+            return;
+        }
+        if !core.crash_kept() && self.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
+            return;
+        }
+        self.looked = None;
+        let batch = core.crashes_to_send(self.again, &self.sent);
+        let full = batch.len() >= AT_ONCE;
+        for p in batch {
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_owned();
+            if self.taken.contains(&name) {
+                continue;
+            }
+            if !send(&message(&p, &name), &mut self.link) {
+                return;
+            }
+            if way == Way::Link {
+                self.taken.insert(name.clone());
+            }
+            self.sent.insert(name, Instant::now());
+            if let Err(err) = std::fs::write(p.with_extension("sent"), b"")
+                && !std::mem::replace(&mut self.mark_said, true)
+            {
+                core.log(&format!(
+                    "crash reports: can't mark {} as sent ({err}); kept as sent in memory",
+                    p.display()
+                ));
+            }
+        }
+        self.again = false;
+        // (A full batch: the rest at the next pass.)
+        self.looked = (!full).then(Instant::now);
+    }
+}
+
+/// The report `name` at `p` as it is sent.
+fn message(p: &Path, name: &str) -> Element {
+    let text = idn_open_protocol::diag::tail(p, SENT_BYTES)
+        .map(|t| t.0)
+        .unwrap_or_default();
+    // crash-<program>-<date>-<time>-<pid>.txt: a program's name has hyphens.
+    let app = name
+        .trim_start_matches("crash-")
+        .trim_end_matches(".txt")
+        .rsplitn(4, '-')
+        .nth(3)
+        .unwrap_or("");
+    Element::new("idn_node_crash")
+        .with_attr("name", name)
+        .with_attr("app", app)
+        .with_text(&text)
+}
 
 impl NodeCore {
     /// Keeps a program's crash report (`name` as the program made it), once.
@@ -92,7 +207,7 @@ impl NodeCore {
             })
             .collect();
         v.sort();
-        v.truncate(super::background::CRASHES_AT_ONCE);
+        v.truncate(AT_ONCE);
         v
     }
 
@@ -263,6 +378,50 @@ mod tests {
         std::fs::write(&note, b"").unwrap();
         assert_eq!(core.crashes_to_send(false, &BTreeMap::new()).len(), 1);
         assert_eq!(std::fs::read_to_string(&note).unwrap(), NO_SITE);
+    }
+
+    /// Over the link a report is done with once the Site Manager answered for it: one it
+    /// doesn't take stays, and is tried again after a while or on a new link, and nothing
+    /// is sent twice there. Over the trust connection, which answers nothing, those of the
+    /// last day go again on the next connection.
+    #[test]
+    fn a_report_goes_over_the_link_until_it_is_taken() {
+        use idn_link::wire;
+        let dir = idn_common::testing::TempDir::new("idn-node-crash-link");
+        let mut s = Settings::defaults();
+        s.auto_site = false;
+        s.save(&dir.join(SETTINGS_FILE)).unwrap();
+        let core = NodeCore::start(dir.path()).unwrap();
+        let name = "crash-idn-mixer-20260102-101010-1.txt";
+        core.keep_crash(name, "idn-mixer", &"x".repeat(300 << 10))
+            .unwrap();
+        let mut out = Outgoing::default();
+        let look = |out: &mut Outgoing, way, new, status: u8| {
+            let mut went = 0;
+            out.send(&core, way, new, |m, tries| {
+                assert_eq!(m.attr("name"), Some(name));
+                assert_eq!(m.attr("app"), Some("idn-mixer"));
+                assert_eq!(m.text.len() as u64, SENT_BYTES);
+                went += 1;
+                way == Way::Trust
+                    || tries.answered(Ok((status, Vec::new())), Instant::now(), |_| ())
+            });
+            went
+        };
+        // An older Site Manager: kept, and not tried again on this link soon.
+        assert_eq!(look(&mut out, Way::Link, true, wire::ST_UNKNOWN), 1);
+        assert_eq!(look(&mut out, Way::Link, false, wire::ST_OK), 0);
+        assert_eq!(core.crashes_to_send(false, &out.sent).len(), 1);
+        // A new link: taken, and not sent again on another.
+        assert_eq!(look(&mut out, Way::Link, true, wire::ST_OK), 1);
+        assert!(core.crashes_to_send(false, &BTreeMap::new()).is_empty());
+        assert_eq!(look(&mut out, Way::Link, true, wire::ST_OK), 0);
+        assert_eq!(look(&mut out, Way::Trust, true, wire::ST_OK), 0);
+        // (As after a restart of the Node: the `.sent` is of today.)
+        let mut out = Outgoing::default();
+        assert_eq!(look(&mut out, Way::Trust, true, wire::ST_OK), 1);
+        assert_eq!(look(&mut out, Way::Trust, false, wire::ST_OK), 0);
+        assert_eq!(look(&mut out, Way::Trust, true, wire::ST_OK), 1);
     }
 
     /// A report sent since the start is not sent again at the next look, even with its

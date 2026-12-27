@@ -26,14 +26,13 @@
 //! ```
 
 use crate::Ffmpeg;
-use crate::ffi::{Demuxer, FileDecoder, Frame, ReadPacket, Resampler, Scaler};
+use crate::ffi::{Demuxer, FileDecoder, Frame, Resampler, Scaler};
 use crate::player::{PassThrough, parse_config, to_annex_b};
 use ffmpeg_sys_next as ff;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
     AudioBlock, AudioOptions, Output, OutputConfig, PlanarFrame, Publisher,
 };
-use idn_open_protocol::audio::pace::SiteRate;
 use idn_open_protocol::codec::{
     Codec, CodecOutput, CodedAudio, CodedPicture, EncoderConfig, EncoderFactory, VideoEncoder,
 };
@@ -43,7 +42,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod clock;
+mod pace;
 mod rtmp;
+use clock::StreamClock;
+use pace::{Pacer, Packets};
 
 /// The most channels of a stream's sound sent ([`IngestConfig::channels`]).
 pub const MAX_CHANNELS: u32 = 8;
@@ -599,265 +602,6 @@ fn run(
     Ok(())
 }
 
-/// Where packets come from: the demuxer as they arrive, or a pacer.
-enum Packets {
-    Live(Demuxer),
-    Paced(Pacer),
-}
-
-impl Packets {
-    fn next(&mut self, stop: &AtomicBool) -> io::Result<Option<ReadPacket>> {
-        match self {
-            Packets::Live(d) => d.read(),
-            Packets::Paced(p) => p.next(stop),
-        }
-    }
-
-    /// What the pacer's clock runs at ("site", "own"); `None` as they arrive.
-    fn paced_by(&self) -> Option<&'static str> {
-        match self {
-            Packets::Live(_) => None,
-            Packets::Paced(p) => Some(p.clock.source_name()),
-        }
-    }
-}
-
-/// A stream that comes in bursts (HLS: a segment at a time) read ahead on a thread of its
-/// own — up to about 30 s — and handed out at its own times, a second behind its first
-/// packet, so a segment's download (which happens while the last one plays) doesn't
-/// stall the pictures. Its times are kept by a clock that runs at the site clock's rate
-/// while this machine's is usable, else at this machine's own ([`SiteRate`]).
-struct Pacer {
-    rx: std::sync::mpsc::Receiver<io::Result<Option<ReadPacket>>>,
-    tbs: [(Option<usize>, (i32, i32)); 2],
-    clock: SiteRate,
-    /// (the stream's time of the first packet, when it is handed out), µs and a time of
-    /// `clock`.
-    zero: Option<(i64, Duration)>,
-    quit: Arc<AtomicBool>,
-}
-
-/// A paced stream that brings nothing for this long has stopped (an HLS address whose
-/// playlist isn't renewed; its segments come up to some ten seconds apart).
-const PACED_QUIET: Duration = Duration::from_secs(30);
-
-/// The longest a pacer sleeps between looks at `stop`.
-const PACE_STEP: Duration = Duration::from_millis(50);
-
-impl Pacer {
-    fn start(
-        mut demux: Demuxer,
-        stop: &AtomicBool,
-        tbs: [(Option<usize>, (i32, i32)); 2],
-    ) -> Pacer {
-        let (tx, rx) = std::sync::mpsc::sync_channel(3000);
-        let quit = Arc::new(AtomicBool::new(stop.load(Ordering::Relaxed)));
-        let q = quit.clone();
-        let _ = std::thread::Builder::new()
-            .name("idn-ingest-read".into())
-            .spawn(move || {
-                while !q.load(Ordering::Relaxed) {
-                    let r = demux.read();
-                    let end = !matches!(r, Ok(Some(_)));
-                    if tx.send(r).is_err() || end {
-                        break;
-                    }
-                }
-            });
-        Pacer {
-            rx,
-            tbs,
-            clock: SiteRate::new(),
-            zero: None,
-            quit,
-        }
-    }
-
-    fn next(&mut self, stop: &AtomicBool) -> io::Result<Option<ReadPacket>> {
-        let asked = Instant::now();
-        let p = loop {
-            if stop.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            // (It said "receiving" for as long as its reader went on asking.)
-            if asked.elapsed() >= PACED_QUIET {
-                return Err(io::Error::other(format!(
-                    "no pictures for {} s",
-                    PACED_QUIET.as_secs()
-                )));
-            }
-            match self.rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(r) => break r?,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => return Ok(None),
-            }
-        };
-        let Some(p) = p else { return Ok(None) };
-        let tb = self
-            .tbs
-            .iter()
-            .find(|(i, _)| *i == Some(p.stream))
-            .map(|(_, tb)| *tb);
-        if let (Some(tb), Some(t)) = (tb, p.dts.or(p.pts)) {
-            let us = (t as i128 * tb.0 as i128 * 1_000_000 / tb.1.max(1) as i128) as i64;
-            let now = self.clock.elapsed();
-            let (t0, at0) = *self.zero.get_or_insert((us, now + Duration::from_secs(1)));
-            let due = at0 + Duration::from_micros((us - t0).max(0) as u64);
-            if due > now {
-                // A jump forward (a new stream, a wrap): start over from here.
-                if due - now > Duration::from_secs(5) {
-                    self.zero = Some((us, now));
-                } else {
-                    // In steps, so a stop is seen (a dropped ingest waited up to 5 s, past
-                    // its Drop's wait).
-                    while !stop.load(Ordering::Relaxed) {
-                        let left = self.clock.until(due);
-                        if left.is_zero() {
-                            break;
-                        }
-                        std::thread::sleep(left.min(PACE_STEP));
-                    }
-                }
-            } else if now - due > Duration::from_secs(5) {
-                // Far behind (the network stalled): from here again.
-                self.zero = Some((us, now));
-            }
-        }
-        Ok(Some(p))
-    }
-}
-
-impl Drop for Pacer {
-    fn drop(&mut self) {
-        self.quit.store(true, Ordering::Relaxed);
-    }
-}
-
-/// The stream's times (each stream's pts in its time base) as timestamps (100 ns since
-/// 1970) on one line: the first is now, the rest follow the stream's own clock, so sound
-/// and pictures keep the relation the encoder gave them however far apart the container
-/// carries them (MPEG-TS often has the sound hundreds of ms away from its pictures: by
-/// their arrival the sound was 85–215 ms late).
-///
-/// The line follows the sender's clock, which runs at its own rate (an encoder's crystal,
-/// tens of ppm off ours: a third of a second an hour): where it should be is where the
-/// earliest arrivals of the last [`DRIFT_WINDOW`] put it (a packet can come late, never
-/// early: the earliest are those the network held least), and it moves there by at most
-/// [`DRIFT_SLEW_PPM`] of the time passing. The stamps so stay within the network's jitter
-/// of the arrivals, without steps, instead of drifting up to 2 s off before starting
-/// over. Arrivals more than [`DRIFT_SNAP`] off the line (a start that came in a burst, a
-/// path that changed, a sender over 500 ppm off) move it there at once. Started over at
-/// once when the stream's clock jumps (over 2 s off now: a restart, a wrap).
-#[derive(Default)]
-struct StreamClock {
-    /// (the stream's time, the timestamp it was given), 100 ns.
-    base: Option<(i64, i64)>,
-    /// Where the arrivals put the timestamp of the stream's time `base.0`.
-    earliest: Earliest,
-    /// When the latest time was stamped (100 ns since 1970).
-    last: Option<i64>,
-}
-
-/// How long a [`StreamClock`] looks back for its earliest arrivals (100 ns units: 10 s).
-const DRIFT_WINDOW: i64 = 100_000_000;
-/// The stretches its earliest arrival is kept for (100 ns units: 1 s), of which
-/// [`DRIFT_WINDOW`] holds ten.
-const DRIFT_BUCKET: i64 = 10_000_000;
-/// The fastest a [`StreamClock`] moves its line towards the arrivals (ppm of the time
-/// passing: 0.5 ms a second).
-const DRIFT_SLEW_PPM: i64 = 500;
-/// The arrivals further from the line than this (100 ns units: 50 ms) move it there at
-/// once: not drift, which the slewing keeps well within it.
-const DRIFT_SNAP: i64 = 500_000;
-/// A stream time this far from now (100 ns units: 2 s) is a jump: started over.
-const STREAM_JUMP: i64 = 20_000_000;
-
-impl StreamClock {
-    fn stamp(&mut self, pts: Option<i64>, tb: (i32, i32)) -> i64 {
-        self.stamp_at(pts, tb, idn_open_protocol::api::timestamp_now())
-    }
-
-    /// [`StreamClock::stamp`] arrived at `now` (100 ns since 1970).
-    fn stamp_at(&mut self, pts: Option<i64>, tb: (i32, i32), now: i64) -> i64 {
-        let Some(pts) = pts else { return now };
-        // In i128: a stream's pts is whatever it says (an extreme one must not overflow).
-        let t = pts as i128 * tb.0 as i128 * 10_000_000 / tb.1.max(1) as i128;
-        let t = t.clamp(i64::MIN as i128 / 4, i64::MAX as i128 / 4) as i64;
-        match self.base {
-            Some((s, b))
-                if (b as i128 + t as i128 - s as i128 - now as i128).abs()
-                    < STREAM_JUMP as i128 =>
-            {
-                // Within 2 s of now, so none of this overflows: the line that would
-                // stamp this packet with its arrival.
-                self.earliest.note(now, now - (t - s));
-                let passed = self.last.map_or(0, |l| now.saturating_sub(l).max(0));
-                let to = self.earliest.least().unwrap_or(b);
-                // Further off than drift: the stream's start came in a burst (a server's
-                // buffered pictures, late against the rest), or its path changed: there
-                // at once.
-                let b = if to.abs_diff(b) > DRIFT_SNAP as u64 {
-                    to
-                } else {
-                    slewed_toward(b, to, passed)
-                };
-                self.base = Some((s, b));
-                self.last = Some(now);
-                b + t - s
-            }
-            _ => {
-                self.base = Some((t, now));
-                self.earliest = Earliest::default();
-                self.earliest.note(now, now);
-                self.last = Some(now);
-                now
-            }
-        }
-    }
-}
-
-/// `from` moved towards `to` by at most [`DRIFT_SLEW_PPM`] of `passed` (100 ns units).
-fn slewed_toward(from: i64, to: i64, passed: i64) -> i64 {
-    let most = passed.saturating_mul(DRIFT_SLEW_PPM) / 1_000_000;
-    from.saturating_add(to.saturating_sub(from).clamp(-most, most))
-}
-
-/// The least of values noted over the last [`DRIFT_WINDOW`]: one per [`DRIFT_BUCKET`],
-/// so it stays small however many packets a stream sends.
-#[derive(Default)]
-struct Earliest {
-    /// (when its stretch began, the least noted in it), oldest first; 100 ns units.
-    buckets: std::collections::VecDeque<(i64, i64)>,
-}
-
-impl Earliest {
-    /// The most stretches kept, should the time noted go back.
-    const MAX: usize = (DRIFT_WINDOW / DRIFT_BUCKET) as usize + 2;
-
-    /// `value` noted at `at`.
-    fn note(&mut self, at: i64, value: i64) {
-        match self.buckets.back_mut() {
-            Some((start, least)) if at >= *start && at - *start < DRIFT_BUCKET => {
-                *least = (*least).min(value);
-            }
-            _ => self.buckets.push_back((at, value)),
-        }
-        while self
-            .buckets
-            .front()
-            .is_some_and(|&(start, _)| at.saturating_sub(start) >= DRIFT_WINDOW)
-            || self.buckets.len() > Self::MAX
-        {
-            self.buckets.pop_front();
-        }
-    }
-
-    /// The least noted over the window; `None` before anything was.
-    fn least(&self) -> Option<i64> {
-        self.buckets.iter().map(|&(_, v)| v).min()
-    }
-}
-
 #[cfg(test)]
 mod shown_tests {
     use super::shown_in;
@@ -890,4 +634,4 @@ mod shown_tests {
 }
 
 #[cfg(test)]
-mod clock_tests;
+mod tests;

@@ -142,7 +142,8 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 P="$STAGE/package"
 mkdir -p "$P/bin"
-cp "$CRATE/index.js" "$CRATE/index.d.ts" "$CRATE/package.json" "$IMPL/LICENSE-MIT" "$IMPL/LICENSE-APACHE" "$P/"
+cp "$CRATE/index.js" "$CRATE/index.d.ts" "$CRATE/package.json" "$IMPL/LICENSE-MIT" "$IMPL/LICENSE-APACHE" "$IMPL/NOTICE" \
+  "$IMPL/core/idn-voice-audio/NOTICE-libopus.txt" "$P/"
 cp -r "$CRATE/tests" "$P/"
 # The Postgres store's migrations, for an application that runs them itself
 # (`store.migrate` off).

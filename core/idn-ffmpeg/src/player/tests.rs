@@ -900,6 +900,26 @@ fn the_first_callers_clip_plays() {
     assert_eq!(got, Ok(Ok(size)));
 }
 
+/// The wait for a sender ends once its flag is set, and the port is free again.
+#[test]
+fn a_wait_for_a_sender_can_be_ended() {
+    let port = idn_common::testing::test_port();
+    let url = format!("tcp://127.0.0.1:{port}?listen=1");
+    assert!(waits_for_caller(&url));
+    assert!(!waits_for_caller("http://h/a.mp4") && !waits_for_caller("a?listen=1.mp4"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let until = stop.clone();
+    std::thread::spawn(move || {
+        let got = MediaFile::open_until(url, &PlayerConfig::default(), until);
+        let _ = tx.send(got.is_err());
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+    std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+}
+
 /// Calls the listener at `port` (within 5 s) and sends it a second of silence as a WAV file
 /// (48 kHz, mono, 16 bits); the bytes of its sound.
 fn call_with_silence(port: u16) -> usize {
@@ -1159,23 +1179,26 @@ fn a_video_sought_to_its_last_picture_is_no_still() {
     assert!(still.still.is_some(), "and a still again");
 }
 
-/// Reading ahead stops as long before something is due as its steps take lately: at least
-/// 4 ms, at most 30, a slow one forgotten after 2 s.
+/// A measured decoder is saved off the thread that measured: the save is synced to the
+/// disk, and the player's own thread takes no pause while it waits there.
 #[test]
-fn the_margin_follows_the_steps() {
-    let ms = Duration::from_millis;
-    let t = Instant::now();
-    let mut s = play_video::Steps::default();
-    assert_eq!(s.margin(), ms(4));
-    s.took(t, ms(1));
-    assert_eq!(s.margin(), ms(4));
-    s.took(t + ms(10), ms(11));
-    s.took(t + ms(30), ms(2));
-    assert_eq!(s.margin(), ms(11), "the longest lately");
-    s.took(t + ms(100), ms(900));
-    assert_eq!(s.margin(), ms(30), "a share that hung");
-    s.took(t + ms(2_050), ms(12));
-    assert_eq!(s.margin(), ms(30));
-    s.took(t + ms(2_200), ms(12));
-    assert_eq!(s.margin(), ms(12), "forgotten");
+fn a_decoder_is_remembered_off_the_callers_thread() {
+    let key = "v4 none 2x2 1fps ?M";
+    let was = remembered(key);
+    let now = was != Some(true);
+    // Another rewrite under way: the save can't start.
+    let held = REWRITING.lock_ok();
+    remember_later(key.to_owned(), now);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        remembered(key),
+        was,
+        "nothing written yet, and the caller is back"
+    );
+    drop(held);
+    let end = Instant::now() + Duration::from_secs(10);
+    while remembered(key) != Some(now) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(remembered(key), Some(now));
 }

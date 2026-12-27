@@ -72,17 +72,21 @@ fn rig_with(channels: usize) -> Rig {
         let start = Instant::now();
         let mut n = 0u32;
         let mut phase = 0f64;
+        // (The picture without its bar made once: made anew for each frame, an unoptimised
+        // build on a busy machine fed fewer pictures a second than it said, and a stream of
+        // them was smaller than its rate.)
+        let of = |v: u8| [v, 128, 255 - v, 255];
+        let mut plain = vec![0u8; w * h * 4];
+        for (i, p) in plain.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = of((40 + (i % w) * 150 / w) as u8);
+        }
         while !s.load(Ordering::Relaxed) {
-            let mut px = vec![0u8; w * h * 4];
+            let mut px = plain.clone();
             let bar = (n as usize * 10) % w;
-            for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let x = i % w;
-                let v = if (bar..bar + 40).contains(&x) {
-                    230
-                } else {
-                    (40 + x * 150 / w) as u8
-                };
-                *p = [v, 128, 255 - v, 255];
+            for row in px.chunks_exact_mut(w * 4) {
+                for p in row.as_chunks_mut::<4>().0[bar..(bar + 40).min(w)].iter_mut() {
+                    *p = of(230);
+                }
             }
             let mut f = VideoFrame::rgba(w, h, px.into(), AlphaMode::Opaque);
             let tone: Vec<f32> = (0..1600)
@@ -739,7 +743,13 @@ fn an_adaptive_stream_follows_a_slow_upload() {
     let mp4 = d.join("as-sent.mp4");
     let rec = gw.record(id, mp4.clone(), Container::Mp4).unwrap();
     assert_eq!(gw.encodes(), 1, "the recording shares the stream's encode");
+    // Followed: its rate under the upload's; or, lowered, the stream keeping up for a
+    // while with nothing waiting. (On a busy machine fewer pictures reach the encoder and
+    // it makes less than its rate: the upload is then no longer what limits a rate still
+    // over it, and nothing brings that rate further down.)
+    const CALM_S: u32 = 15;
     let end = Instant::now() + Duration::from_secs(90);
+    let mut calm = 0;
     let st = loop {
         std::thread::sleep(Duration::from_secs(1));
         let st = gw.status().into_iter().find(|s| s.id == id).unwrap();
@@ -747,12 +757,22 @@ fn an_adaptive_stream_follows_a_slow_upload() {
             "{:?}: video {} of {} kbit/s, sent {} kbit/s, waited {} ms, dropped {}",
             st.state, st.video_kbps, st.target_kbps, st.sent_kbps, st.lag_ms, st.dropped
         );
-        if (st.video_kbps as u64) < THROTTLE_KBPS || Instant::now() > end {
+        calm = if st.video_kbps < st.target_kbps && st.lag_ms < 500 {
+            calm + 1
+        } else {
+            0
+        };
+        let under = (st.video_kbps as u64) < THROTTLE_KBPS;
+        if under || calm >= CALM_S || Instant::now() > end {
             break st;
         }
     };
     assert!(st.adaptive);
-    assert!((st.video_kbps as u64) < THROTTLE_KBPS, "{st:?}");
+    assert!(st.video_kbps < st.target_kbps, "{st:?}");
+    assert!(
+        (st.video_kbps as u64) < THROTTLE_KBPS || calm >= CALM_S,
+        "{st:?}"
+    );
     // Some seconds at the new rate, then the stream as the server got it.
     std::thread::sleep(Duration::from_secs(5));
     let st = gw.status().into_iter().find(|s| s.id == id).unwrap();

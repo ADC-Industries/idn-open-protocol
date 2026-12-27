@@ -11,8 +11,9 @@ pub(super) struct ProgramSound {
     audio_from: Vec<(u32, u32)>,
     /// The heard input the program's sound is stamped by (§S.12).
     lead: Option<u32>,
-    /// The routed lanes' latency.
-    lane_latency: u32,
+    /// Both sides of each pair of routed sound taken (0: the program's, then the mix
+    /// slots'), held back to meet the pictures.
+    lines: BTreeMap<usize, [HoldLine; 2]>,
     /// The inputs in the monitor and their lanes' latency (§S.24).
     monitor_from: Vec<(u32, u32)>,
     /// The stream sound's noise suppression, both sides, while it is on.
@@ -24,11 +25,12 @@ pub(super) struct ProgramSound {
 }
 
 /// One frame's program sound: both channels, how much earlier than the picture it is
-/// stamped (100 ns), and the sound of each mix with a feed of its own.
+/// stamped (100 ns), and the sound of each mix with a feed of its own, with how far from its
+/// picture that is stamped.
 pub(super) struct Sound {
     pub(super) channels: Vec<Vec<f32>>,
     pub(super) offset: i64,
-    pub(super) mix_sound: BTreeMap<u32, AudioBlock>,
+    pub(super) mix_sound: BTreeMap<u32, (AudioBlock, i64)>,
 }
 
 impl ProgramSound {
@@ -45,7 +47,7 @@ impl ProgramSound {
         let ProgramSound {
             audio_from,
             lead,
-            lane_latency,
+            lines,
             monitor_from,
             denoise,
             lags,
@@ -72,14 +74,19 @@ impl ProgramSound {
         if sh.routing.routed_on.swap(routed, Ordering::Relaxed) && !routed {
             sh.routing.routed.lock_ok().clear();
         }
-        let global_latency = SOUND_BUFFER_MS + s.delay_ms;
-        if *lane_latency != global_latency {
-            // The routed lanes made again at the next block, with the new delay (held,
-            // or adapting again without one).
-            sh.routing.routed_delay.store(s.delay_ms, Ordering::Relaxed);
-            sh.routing.routed.lock_ok().clear();
-            *lane_latency = global_latency;
-        }
+        // Each pair taken, held back by the delay of the sound that comes without pictures
+        // less what its desk's processing already has it late: each its own, as one desk
+        // may send a mix with noise suppression and one without.
+        let lined: BTreeMap<usize, LinedUp> = {
+            let said = sh.routing.desk_late.lock_ok();
+            program_routed
+                .then_some(0)
+                .into_iter()
+                .chain(s.mixes.values().filter(|m| fed(m.slot)).map(|m| m.slot + 1))
+                .map(|p| (p, LinedUp::of(s.delay_ms, pair_late(&routes, &said, p))))
+                .collect()
+        };
+        lines.retain(|p, _| lined.contains_key(p));
         // What the stream hears: the input's sound — a virtual shot's or preset's, its
         // camera's — or a scene's inputs', each at its items' level (§S.12). Each heard
         // input's lane at what its own delays hold its sound back by (§S.28; the delay
@@ -166,12 +173,27 @@ impl ProgramSound {
             l.sort_unstable();
             l.get(l.len() / 2).copied().unwrap_or(0)
         };
+        // A desk's sound later than its delay could take in is stamped that much earlier, so
+        // receivers that go by the timestamps have it with its picture all the same.
+        let offset = offset
+            - if program_routed {
+                lined.get(&0).map_or(0, LinedUp::stamp)
+            } else {
+                lead.and_then(|i| inputs.get(&i))
+                    .map_or(0, |slot| input_lined_up(slot).stamp())
+            };
         // The routed sound, once a frame while anything takes it: the program's pair, then
         // the mix slots'.
         let mut rbuf = Vec::new();
         if routed {
             rbuf = vec![0f32; n * FEED_CHANNELS];
             sh.routing.routed_mixer.fill(&mut rbuf);
+            for (&p, l) in &lined {
+                for (c, line) in lines.entry(p).or_default().iter_mut().enumerate() {
+                    let side = rbuf.iter_mut().skip(2 * p + c).step_by(FEED_CHANNELS);
+                    line.run(side, l.held_ms, sh.rate());
+                }
+            }
         }
         let side = |c: usize| -> Vec<f32> {
             rbuf.iter()
@@ -189,13 +211,15 @@ impl ProgramSound {
             sh.sound.mixer.fill(&mut mix);
         }
         // Each mix with a feed of its own sends that instead of the stream's sound.
-        let mix_sound: BTreeMap<u32, AudioBlock> = s
+        let mix_sound: BTreeMap<u32, (AudioBlock, i64)> = s
             .mixes
             .iter()
             .filter(|(_, m)| fed(m.slot))
             .map(|(&id, m)| {
                 let c = 2 + 2 * m.slot;
-                (id, AudioBlock::new(sh.rate(), vec![side(c), side(c + 1)]))
+                let block = AudioBlock::new(sh.rate(), vec![side(c), side(c + 1)]);
+                let early = lined.get(&(m.slot + 1)).map_or(0, LinedUp::stamp);
+                (id, (block, -early))
             })
             .collect();
         let gain = 10f32.powf(s.gain_db / 20.0) * (1.0 - s.ftb_level);

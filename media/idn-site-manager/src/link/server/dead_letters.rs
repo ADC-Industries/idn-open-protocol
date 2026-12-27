@@ -11,51 +11,11 @@
 
 use super::*;
 
-/// How much of what was handed over is kept for a later refusal.
-const RECENT_MAX_BYTES: u64 = 256 << 20;
+mod inbox_limit;
+mod prune;
+mod recent;
 
-/// Dead letters are pruned past their limits ([`InboxLimits::dead_max_per_machine`],
-/// [`InboxLimits::dead_max_age`]) at most this often (as they are made, and hourly), and what
-/// a pruning dropped is logged then, once for them all.
-const DEAD_PRUNE_EVERY: Duration = Duration::from_secs(60);
-/// The most dead letters dropped in one write.
-const DEAD_DROP_PER_WRITE: usize = 1_000;
-/// The dead letters dropped past their limits so far, in [`COUNTS`].
-const DEAD_DROPPED: &str = "dead_dropped";
-
-/// What pruning reads of a dead letter (the rest, its item too, isn't kept).
-#[derive(Deserialize)]
-struct DeadAge {
-    fingerprint: Option<String>,
-    at_ms: i64,
-}
-
-/// Of the dead letters `rows` (number, machine, last refused; by number, oldest first),
-/// those to drop, oldest first: each whose last refusal is before `before_ms` (`true`:
-/// for its age alone), and each machine's beyond its newest `per_machine`.
-fn dead_to_drop(
-    rows: &[(u64, Option<String>, i64)],
-    per_machine: u64,
-    before_ms: i64,
-) -> Vec<(u64, bool)> {
-    let mut kept: HashMap<&str, u64> = HashMap::new();
-    let mut gone = Vec::new();
-    for (seq, fp, at) in rows.iter().rev() {
-        if *at < before_ms {
-            gone.push((*seq, true));
-            continue;
-        }
-        if let Some(fp) = fp.as_deref() {
-            let n = kept.entry(fp).or_insert(0);
-            *n += 1;
-            if *n > per_machine {
-                gone.push((*seq, false));
-            }
-        }
-    }
-    gone.reverse();
-    gone
-}
+use recent::item_kept;
 
 /// A dead letter as stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,149 +177,6 @@ fn dead_new(w: &idn_store::Write<'_>, d: &Dead) -> io::Result<u64> {
     Ok(seq)
 }
 
-/// The code of a dead letter made of an item the inbox's limit for its machine pushed
-/// out.
-pub(crate) const INBOX_FULL: &str = "inbox_full";
-
-/// What a machine over the inbox's limit `most` is brought down to: the limit less 1%,
-/// so its oldest items go in groups, not one at every batch.
-fn inbox_trim_to(most: u64) -> u64 {
-    most - most / 100
-}
-
-/// Machine `fp`'s oldest inbox items taken out in the write `w` when it has more there
-/// than `most_items` or `most_bytes`, until it is 1% under both ([`inbox_trim_to`]), its
-/// index rows and counts with them: each one's sequence and record (`None`: an index row
-/// whose item had gone).
-fn inbox_trim_rows(
-    w: &idn_store::Write<'_>,
-    fp: &str,
-    most_items: u64,
-    most_bytes: u64,
-) -> io::Result<Vec<(u64, Option<Vec<u8>>)>> {
-    let (mut items, mut bytes) = inbox_held(w, fp)?;
-    let mut taken = Vec::new();
-    if items <= most_items && bytes <= most_bytes {
-        return Ok(taken);
-    }
-    let (to_items, to_bytes) = (inbox_trim_to(most_items), inbox_trim_to(most_bytes));
-    let (lo, hi) = (inbox_by_key(fp, 0), inbox_by_key(fp, u64::MAX));
-    'trim: while items > to_items || bytes > to_bytes {
-        let rows = w.range(INBOX_BY, lo.as_slice()..=hi.as_slice(), 256)?;
-        if rows.is_empty() {
-            // Nothing of it indexed: nothing of it counted either.
-            (items, bytes) = (0, 0);
-            break;
-        }
-        for (key, size) in rows {
-            if items <= to_items && bytes <= to_bytes {
-                break 'trim;
-            }
-            w.remove(INBOX_BY, key.as_slice())?;
-            items = items.saturating_sub(1);
-            bytes = bytes.saturating_sub(size);
-            let Some(seq) = key
-                .get(fp.len()..)
-                .and_then(|b| <[u8; 8]>::try_from(b).ok())
-                .map(u64::from_be_bytes)
-            else {
-                continue;
-            };
-            let rec = w.remove(INBOX, &seq)?;
-            w.remove(INBOX_TAGS, &seq)?;
-            // (Looked at first: a removal would make the table where there is none.)
-            if w.get(sidecar::STREAM_RETRIES, &seq)?.is_some() {
-                w.remove(sidecar::STREAM_RETRIES, &seq)?;
-            }
-            taken.push((seq, rec));
-        }
-    }
-    inbox_held_set(w, fp, items, bytes)?;
-    Ok(taken)
-}
-
-/// The row key in [`RECENT_IDS`] of item `id` from machine `fp`.
-fn recent_key(id: &[u8; 16], fp: &str) -> Vec<u8> {
-    let mut k = id.to_vec();
-    k.extend_from_slice(fp.as_bytes());
-    k
-}
-
-/// Record `rec` of a handed-over message or file kept in the write `w` among the recent
-/// ones, the oldest going while they hold more than `max_bytes`.
-fn recent_in(w: &idn_store::Write<'_>, rec: &[u8], max_bytes: u64) -> io::Result<()> {
-    let Some((fp, _, it)) = rec_parts(rec) else {
-        return Ok(());
-    };
-    if it.op == wire::OP_VALUES {
-        return Ok(());
-    }
-    let seq = w.get(COUNTS, "recent")?.unwrap_or(0) + 1;
-    w.insert(COUNTS, "recent", &seq)?;
-    let mut bytes = w.get(COUNTS, "recent_bytes")?.unwrap_or(0);
-    w.insert(RECENT, &seq, rec)?;
-    w.insert(RECENT_IDS, recent_key(&it.id, &fp).as_slice(), &seq)?;
-    bytes += rec.len() as u64;
-    while bytes > max_bytes {
-        let Some((gone, old)) = w.pop_first(RECENT)? else {
-            break;
-        };
-        bytes = bytes.saturating_sub(old.len() as u64);
-        if let Some((fp, _, o)) = rec_parts(&old) {
-            // (Handed over again since, sent again by hand: the row is the newer one's.)
-            let key = recent_key(&o.id, &fp);
-            if w.get(RECENT_IDS, key.as_slice())? == Some(gone) {
-                w.remove(RECENT_IDS, key.as_slice())?;
-            }
-        }
-    }
-    w.insert(COUNTS, "recent_bytes", &bytes)
-}
-
-/// The stored record of item `id` from machine `fp` (`None`: whichever machine's, the
-/// newest): among the recent ones, else still in the inbox.
-fn item_kept(
-    r: &idn_store::Read<'_>,
-    id: &[u8; 16],
-    fp: Option<&str>,
-) -> io::Result<Option<Vec<u8>>> {
-    let newest = match fp {
-        Some(fp) => r.get(RECENT_IDS, recent_key(id, fp).as_slice())?,
-        None => {
-            let (lo, mut hi) = (id.to_vec(), id.to_vec());
-            hi.extend_from_slice(&[0xff; 64]);
-            let mut newest: Option<u64> = None;
-            r.scan(
-                RECENT_IDS,
-                lo.as_slice()..=hi.as_slice(),
-                false,
-                |_, seq| {
-                    newest = newest.max(Some(seq));
-                    Ok(true)
-                },
-            )?;
-            newest
-        }
-    };
-    if let Some(seq) = newest
-        && let Some(v) = r.get(RECENT, &seq)?
-    {
-        return Ok(Some(v));
-    }
-    let mut found = None;
-    r.scan(INBOX, .., false, |_, v| {
-        if let Some((from, _, it)) = rec_parts(&v)
-            && it.id == *id
-            && fp.is_none_or(|fp| fp == from)
-        {
-            found = Some(v);
-            return Ok(false);
-        }
-        Ok(true)
-    })?;
-    Ok(found)
-}
-
 /// Where a dead letter's item went when sent again.
 enum SentAgain {
     /// Down to its machine again (its queue).
@@ -371,12 +188,6 @@ enum SentAgain {
 }
 
 impl SiteManager {
-    /// Keeps a handed-over message or file among the recent ones (values aren't: they
-    /// are retained topics already), the oldest going beyond the limit.
-    pub(super) fn keep_recent(&self, w: &idn_store::Write<'_>, rec: &[u8]) -> io::Result<()> {
-        recent_in(w, rec, RECENT_MAX_BYTES)
-    }
-
     fn dead_all(&self) -> io::Result<Vec<(u64, Dead)>> {
         let mut v = Vec::new();
         self.0.store.read(|r| {
@@ -402,96 +213,6 @@ impl SiteManager {
             1,
             true,
         ));
-    }
-
-    /// Dead letters dropped past their limits so far.
-    fn dead_dropped(&self) -> u64 {
-        self.0
-            .store
-            .read(|r| r.get(COUNTS, DEAD_DROPPED))
-            .ok()
-            .flatten()
-            .unwrap_or(0)
-    }
-
-    /// Whether a pruning of the dead letters is due ([`DEAD_PRUNE_EVERY`] since the
-    /// last); from now on, not again for a while.
-    pub(super) fn dead_prune_due(&self) -> bool {
-        let mut last = self.0.dead_pruned.lock_ok();
-        let now = std::time::Instant::now();
-        if last.is_some_and(|t| now.duration_since(t) < DEAD_PRUNE_EVERY) {
-            return false;
-        }
-        *last = Some(now);
-        true
-    }
-
-    /// A pruning when one is due, off the caller's thread (a machine's batch or a
-    /// refusal doesn't wait for it).
-    fn dead_prune_soon(&self) {
-        if !self.dead_prune_due() {
-            return;
-        }
-        let me = self.clone();
-        self.0.rt.spawn_blocking(move || me.dead_prune_logged());
-    }
-
-    /// [`dead_prune`](Self::dead_prune), what it dropped logged (once for them all) and
-    /// told in the open count.
-    pub(super) fn dead_prune_logged(&self) {
-        match self.dead_prune() {
-            Ok(0) => {}
-            Ok(n) => {
-                self.log(&format!(
-                    "site manager: {n} dead letter(s) dropped past their limits ({} a \
-                     machine, {} days; IDN_DEAD_MAX_PER_MACHINE, IDN_DEAD_MAX_DAYS), {} so far",
-                    self.0.cfg.inbox.dead_max_per_machine,
-                    self.0.cfg.inbox.dead_max_age.as_secs() / 86_400,
-                    self.dead_dropped()
-                ));
-                self.dead_announce();
-            }
-            Err(e) => self.log(&format!("site manager: dead letters not pruned: {e}")),
-        }
-    }
-
-    /// Dead letters past their limits dropped, oldest first, in writes of at most
-    /// [`DEAD_DROP_PER_WRITE`]: each machine's beyond its newest
-    /// [`InboxLimits::dead_max_per_machine`], and each last refused longer than
-    /// [`InboxLimits::dead_max_age`] ago (one refused again meanwhile stays). Each counted in
-    /// [`COUNTS`]. How many were dropped. (none ever was, and a machine's
-    /// full inbox made them without end, filling the disk all the same.)
-    pub(super) fn dead_prune(&self) -> io::Result<u64> {
-        let before_ms = wire::now_ms() - self.0.cfg.inbox.dead_max_age.as_millis() as i64;
-        let mut rows = Vec::new();
-        self.0.store.read(|r| {
-            r.scan(DEAD, .., false, |k, v| {
-                if let Ok(d) = serde_json::from_slice::<DeadAge>(&v) {
-                    rows.push((k, d.fingerprint, d.at_ms));
-                }
-                Ok(true)
-            })
-        })?;
-        let gone = dead_to_drop(&rows, self.0.cfg.inbox.dead_max_per_machine, before_ms);
-        let mut dropped = 0;
-        for some in gone.chunks(DEAD_DROP_PER_WRITE) {
-            dropped += self.0.store.write(|w| {
-                let mut n = 0u64;
-                for &(seq, for_age) in some {
-                    let young = for_age
-                        && w.get(DEAD, &seq)?
-                            .and_then(|v| serde_json::from_slice::<DeadAge>(&v).ok())
-                            .is_some_and(|d| d.at_ms >= before_ms);
-                    if !young && w.remove(DEAD, &seq)?.is_some() {
-                        n += 1;
-                    }
-                }
-                let total = w.get(COUNTS, DEAD_DROPPED)?.unwrap_or(0) + n;
-                w.insert(COUNTS, DEAD_DROPPED, &total)?;
-                Ok(n)
-            })?;
-        }
-        Ok(dropped)
     }
 
     /// An application refused the item `id_hex` (`{"code", "reason"}`). Kept as a dead
@@ -639,87 +360,6 @@ impl SiteManager {
         Ok(Some(seq))
     }
 
-    /// Machine `fp`'s oldest items out of the inbox, in the write `w`, when it has more
-    /// there than the inbox's limit for one machine ([`InboxLimits::max_items`],
-    /// [`InboxLimits::max_mb`]; a stopped application, or a hold of 0, would otherwise
-    /// fill the disk), until it is 1% under it. Each is kept as a
-    /// dead letter by `site manager`, code `inbox_full`, the reason saying so, without
-    /// its item (kept, the items would fill the disk all the same). The dead letters'
-    /// numbers, to be told once the write is done ([`inbox_trimmed`](Self::inbox_trimmed)).
-    pub(super) fn inbox_trim_in(&self, w: &idn_store::Write<'_>, fp: &str) -> io::Result<Vec<u64>> {
-        let inbox = &self.0.cfg.inbox;
-        let (most_items, most_bytes) = (inbox.max_items, inbox.max_mb.saturating_mul(1 << 20));
-        let taken = inbox_trim_rows(w, fp, most_items, most_bytes)?;
-        let mut made = Vec::with_capacity(taken.len());
-        if taken.is_empty() {
-            return Ok(made);
-        }
-        let reason = format!(
-            "the inbox held more of this machine's items than its limit ({most_items} items, \
-             {} MiB: IDN_INBOX_MAX_ITEMS, IDN_INBOX_MAX_MB) while the application's side \
-             didn't take them: the oldest left the inbox, not kept",
-            most_bytes >> 20
-        );
-        let m = self.machine(fp);
-        let tags = m.as_ref().map(|m| tags_text(&m.tags));
-        let topic = m.map(|m| m.topic);
-        for (_, rec) in taken {
-            let Some((_, at, it)) = rec.as_deref().and_then(rec_parts) else {
-                continue;
-            };
-            let d = Dead {
-                id: it.id_hex(),
-                machine: topic.clone(),
-                fingerprint: Some(fp.to_owned()),
-                kind: Some(it.kind.clone()),
-                op: Some(it.op),
-                tags: tags.clone(),
-                time_ms: Some(it.time_ms),
-                arrived_ms: Some(at),
-                payload: None,
-                code: Some(INBOX_FULL.to_owned()),
-                reason: reason.clone(),
-                by: "site manager".to_owned(),
-                at_ms: wire::now_ms(),
-                times: 1,
-                retries: 0,
-                resolved: None,
-                down: false,
-            };
-            made.push(dead_new(w, &d)?);
-        }
-        Ok(made)
-    }
-
-    /// Dead letters `made` of machine `fp`'s items the inbox's limit pushed out
-    /// ([`inbox_trim_in`](Self::inbox_trim_in)), told once for them all: the open count,
-    /// one `inbox_full` event in the journal (on `idn/site/events`), one audit line and
-    /// one log line.
-    pub(super) fn inbox_trimmed(&self, fp: &str, made: &[u64]) {
-        let (Some(first), Some(last)) = (made.first(), made.last()) else {
-            return;
-        };
-        // (Past the machine's limit of dead letters, its oldest go: else these fill the
-        // disk in the inbox's place.)
-        self.dead_prune_soon();
-        self.dead_announce();
-        let machine = self.machine(fp).map(|m| m.topic).unwrap_or_default();
-        let ev = serde_json::json!({
-            "machine": machine, "fingerprint": fp, "code": INBOX_FULL,
-            "items": made.len(), "dead_letters": [first, last],
-        });
-        let mut journal = ev.clone();
-        journal["event"] = INBOX_FULL.into();
-        journal["name"] = self.name_of(fp).into();
-        self.journal(journal);
-        self.audit("site manager", fp, "inbox.full", ev);
-        self.log(&format!(
-            "site manager: {machine}: more in the inbox than its limit; its {} oldest items \
-             are dead letters {first}-{last}, not kept",
-            made.len()
-        ));
-    }
-
     fn dead_view(seq: u64, d: &Dead, with_payload: bool) -> serde_json::Value {
         let mut v = serde_json::json!({
             "n": seq, "id": d.id, "machine": d.machine, "type": d.kind,
@@ -756,6 +396,19 @@ impl SiteManager {
             .store
             .read(|r| dead_get(r, seq))?
             .map(|d| Self::dead_view(seq, &d, true)))
+    }
+
+    /// Dead letter `seq` for its event: as the list gives it (without its item), and its
+    /// machine's fingerprint, which the list doesn't give.
+    pub(super) fn dead_for_event(
+        &self,
+        seq: u64,
+    ) -> io::Result<Option<(serde_json::Value, Option<String>)>> {
+        Ok(self
+            .0
+            .store
+            .read(|r| dead_get(r, seq))?
+            .map(|d| (Self::dead_view(seq, &d, false), d.fingerprint)))
     }
 
     /// Marks a dead letter resolved (it stays, marked), read and written in one write.
@@ -853,7 +506,7 @@ impl SiteManager {
 mod tests {
     use super::*;
 
-    fn dead(id: &str, fp: Option<&str>) -> Dead {
+    pub(super) fn dead(id: &str, fp: Option<&str>) -> Dead {
         Dead {
             id: id.to_owned(),
             machine: None,
@@ -875,55 +528,6 @@ mod tests {
         }
     }
 
-    /// A recent item is found while a copy of it is kept: the oldest going takes only its
-    /// own place in the index. Two machines' items with one id are told apart.
-    #[test]
-    fn a_recent_item_is_found_by_its_machine_while_one_is_kept() {
-        let dir = idn_common::testing::TempDir::new("idn-sm-recent");
-        let db = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-        db.write(|w| {
-            w.create_table(INBOX)?;
-            w.create_table(COUNTS)?;
-            w.create_table(RECENT)?;
-            w.create_table(RECENT_IDS)
-        })
-        .unwrap();
-        let (a, b) = ("a".repeat(64), "b".repeat(64));
-        let rec = |fp: &str, id: u8, body: u8| {
-            let mut it = Item::new(wire::OP_MESSAGE, "x", vec![body; 10]);
-            it.id = [id; 16];
-            let mut r = fp.as_bytes().to_vec();
-            r.extend_from_slice(&0i64.to_le_bytes());
-            r.extend_from_slice(&store::encode(&it));
-            r
-        };
-        let max = 2 * rec(&a, 1, 0).len() as u64;
-        let keep = |r: Vec<u8>| db.write(|w| recent_in(w, &r, max)).unwrap();
-        let find = |id: u8, fp: Option<&str>| {
-            db.read(|r| item_kept(r, &[id; 16], fp))
-                .unwrap()
-                .map(|v| rec_parts(&v).unwrap().2.payload[0])
-        };
-        // Handed over twice, then another: the first copy goes, the second is found.
-        keep(rec(&a, 1, 10));
-        keep(rec(&a, 1, 11));
-        keep(rec(&a, 2, 20));
-        assert_eq!(find(1, Some(&a)), Some(11));
-        assert_eq!(find(1, None), Some(11));
-        // Another machine's with the id of the one there: each its own; by the id alone,
-        // the newest.
-        keep(rec(&b, 2, 21));
-        assert_eq!(find(1, None), None, "gone with its last copy");
-        assert_eq!(find(2, Some(&a)), Some(20));
-        assert_eq!(find(2, Some(&b)), Some(21));
-        assert_eq!(find(2, None), Some(21));
-        // Still in the inbox: found there, its machine's only.
-        db.write(|w| w.insert(INBOX, &1, rec(&a, 3, 30).as_slice()))
-            .unwrap();
-        assert_eq!(find(3, Some(&a)), Some(30));
-        assert_eq!(find(3, Some(&b)), None);
-    }
-
     /// Another machine's item with the same id is another dead letter.
     #[test]
     fn a_dead_letter_is_its_machines_item() {
@@ -934,80 +538,6 @@ mod tests {
         // The machine unknown: by id.
         assert!(same_item(&d, "ab", None));
         assert!(!same_item(&dead("ab", None), "ab", Some("fp-a")));
-    }
-
-    /// A machine over the inbox's limit loses its oldest items, down to 1% under it, its
-    /// counts following; another machine's items stay; an item taken twice is counted off
-    /// once.
-    #[test]
-    fn the_inbox_keeps_a_machine_under_its_limit() {
-        let dir = idn_common::testing::TempDir::new("idn-sm-inbox-limit");
-        let db = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-        let (a, b) = ("a".repeat(64), "b".repeat(64));
-        let (a, b) = (a.as_str(), b.as_str());
-        let rec = |fp: &str, n: u8| {
-            let mut r = fp.as_bytes().to_vec();
-            r.extend_from_slice(&0i64.to_le_bytes());
-            r.extend_from_slice(&store::encode(&Item::new(
-                wire::OP_MESSAGE,
-                "x",
-                vec![n; 10],
-            )));
-            r
-        };
-        let size = rec(a, 0).len() as u64;
-        // 300 items: every third machine b's (100), the rest machine a's (200).
-        db.write(|w| {
-            for seq in 1..=300u64 {
-                let fp = if seq % 3 == 0 { b } else { a };
-                let r = rec(fp, seq as u8);
-                w.insert(INBOX, &seq, r.as_slice())?;
-                inbox_by_put(w, seq, &r)?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        let held = |fp: &str| db.read(|r| inbox_held(r, fp)).unwrap();
-        assert_eq!(held(a), (200, 200 * size));
-        assert_eq!(held(b), (100, 100 * size));
-        // At the limit: nothing goes.
-        let taken = db.write(|w| inbox_trim_rows(w, a, 200, u64::MAX)).unwrap();
-        assert!(taken.is_empty());
-        // Over the item limit: the oldest go, down to 1% under it (100 → 99).
-        let a_seqs: Vec<u64> = (1..=300).filter(|s| s % 3 != 0).collect();
-        let taken = db.write(|w| inbox_trim_rows(w, a, 100, u64::MAX)).unwrap();
-        let seqs: Vec<u64> = taken.iter().map(|(s, _)| *s).collect();
-        assert_eq!(seqs, a_seqs[..101].to_vec());
-        assert!(taken.iter().all(|(_, r)| r.is_some()));
-        assert_eq!(held(a), (99, 99 * size));
-        assert_eq!(held(b), (100, 100 * size), "another machine's items stay");
-        assert!(db.read(|r| r.get(INBOX, &a_seqs[100])).unwrap().is_none());
-        assert!(db.read(|r| r.get(INBOX, &a_seqs[101])).unwrap().is_some());
-        // Over the byte limit: as many as bring it 1% under.
-        let most = 50 * size;
-        let taken = db.write(|w| inbox_trim_rows(w, b, u64::MAX, most)).unwrap();
-        let left = held(b);
-        assert!(left.1 <= most - most / 100, "{left:?}");
-        assert!(
-            left.1 + size > most - most / 100,
-            "no more than needed: {left:?}"
-        );
-        assert_eq!(left.0 + taken.len() as u64, 100);
-        // An item done (as `inbox_done_in` does it) is counted off once, however often.
-        let seq = a_seqs[101];
-        db.write(|w| {
-            let r = w.remove(INBOX, &seq)?.unwrap();
-            inbox_by_take(w, seq, &r)?;
-            inbox_by_take(w, seq, &r)
-        })
-        .unwrap();
-        assert_eq!(held(a), (98, 98 * size));
-        // A limit of none takes them all; the counts go with the last.
-        let taken = db.write(|w| inbox_trim_rows(w, a, 0, u64::MAX)).unwrap();
-        assert_eq!(taken.len(), 98);
-        assert_eq!(held(a), (0, 0));
-        let key = format!("inbox_items/{a}");
-        assert!(db.read(|r| r.get(COUNTS, key.as_str())).unwrap().is_none());
     }
 
     /// The open count reads only whether each was resolved: the resolved ones aren't
@@ -1034,37 +564,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(db.read(dead_open).unwrap(), 2);
-    }
-
-    /// A machine over the limit is brought 1% under it (a limit under 100: to the limit).
-    #[test]
-    fn the_inbox_is_trimmed_a_little_under_its_limit() {
-        assert_eq!(inbox_trim_to(100_000), 99_000);
-        assert_eq!(inbox_trim_to(99), 99);
-        assert_eq!(inbox_trim_to(1), 1);
-        assert_eq!(inbox_trim_to(0), 0);
-    }
-
-    /// Each machine keeps its newest dead letters up to its limit; any past its age goes
-    #[test]
-    fn the_oldest_dead_letters_past_the_limits_go() {
-        let (a, b) = (Some("a".to_owned()), Some("b".to_owned()));
-        let rows: Vec<(u64, Option<String>, i64)> = vec![
-            (1, None, 5),
-            (2, a.clone(), 50),
-            (3, b.clone(), 50),
-            (4, a.clone(), 50),
-            (5, a.clone(), 50),
-            (6, None, 50),
-            (7, a.clone(), 50),
-            (8, b.clone(), 5),
-        ];
-        // Two a machine, refused at 10 or later.
-        assert_eq!(
-            dead_to_drop(&rows, 2, 10),
-            [(1, true), (2, false), (4, false), (8, true)]
-        );
-        assert!(dead_to_drop(&rows, 4, 0).is_empty());
     }
 
     /// An item sent again and then taken over HTTP (`POST /api/inbox/{seq}/done`, not the
@@ -1147,61 +646,6 @@ mod tests {
         full.payload = Some(b64(b"text"));
         let short = SiteManager::dead_view(1, &full, false);
         assert_eq!(interface("DeadLetter"), keys(&short));
-        sm.shutdown().await;
-    }
-
-    /// A Site Manager prunes its dead letters: a machine's beyond its limit, the oldest
-    /// first, and one past its age; counted, the count in what is retained on
-    /// `idn/site/dead-letters` (a full inbox made them without end).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dead_letters_past_their_limits_are_dropped() {
-        let d = idn_common::testing::TempDir::new("idn-sm-dead-prune");
-        let sm = SiteManager::start(Config {
-            data_dir: d.path().to_owned(),
-            off_site: OffSite {
-                stun: Vec::new(),
-                ..Default::default()
-            },
-            inbox: InboxLimits {
-                dead_max_per_machine: 3,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let (a, b) = ("a".repeat(64), "b".repeat(64));
-        let now = wire::now_ms();
-        let made: Vec<u64> =
-            sm.0.store
-                .write(|w| {
-                    let mut made = Vec::new();
-                    for i in 0..5u8 {
-                        let mut x = dead(&format!("{i:02x}"), Some(a.as_str()));
-                        x.at_ms = now;
-                        made.push(dead_new(w, &x)?);
-                    }
-                    let mut x = dead("bb", Some(b.as_str()));
-                    x.at_ms = now;
-                    made.push(dead_new(w, &x)?);
-                    // Last refused long ago (`at_ms` 0): past any age.
-                    made.push(dead_new(w, &dead("cc", Some(b.as_str())))?);
-                    Ok(made)
-                })
-                .unwrap();
-        // (The start's own hourly pruning may run meanwhile: what is left is looked at.)
-        sm.dead_prune().unwrap();
-        let left: Vec<u64> = sm
-            .dead_letters(true)
-            .unwrap()
-            .iter()
-            .filter_map(|v| v["n"].as_u64())
-            .collect();
-        // Newest first: a's newest three and b's young one.
-        assert_eq!(left, [made[5], made[4], made[3], made[2]]);
-        assert_eq!(sm.dead_dropped(), 3);
-        assert_eq!(sm.dead_prune().unwrap(), 0, "nothing more to drop");
-        assert_eq!(sm.dead_dropped(), 3);
         sm.shutdown().await;
     }
 }

@@ -182,7 +182,20 @@ errors the code the text stands for, read with `code::code_of`.
 | `unsupported` | This build, system or older machine can't do it |
 | `outside_failed` | Something outside failed: a storage place, a DNS or tunnel service, a router, a database, a driver |
 | `archived` | The file is in the archive: restore it first |
-| `ffmpeg_not_found` | FFmpeg is missing |
+| `cloud` | The library item's file isn't on the library's machine, only in the library's cloud storage: bring it back first |
+| `no_such_item` | The library has no such item |
+| `pinned` | The library item is pinned: its file stays on the library's machine |
+| `sign_in_refused` | The storage place refuses the sign-in (a key replaced, an account signed out) |
+| `store_full` | The storage place is full (`no_room`: the disk here) |
+| `store_unreachable` | The storage place doesn't answer |
+| `copy_missing` | The copy in the storage place isn't there |
+| `copy_differs` | The copy in the storage place, or the file here, isn't what was sent |
+| `copy_unverified` | Only the size of the copy in the storage place could be checked, and the settings ask for more before the file goes |
+| `cancelled` | Stopped by whoever asked, or by another |
+| `refused_by_store` | The storage place's rules refuse this read, write or delete |
+| `failed` | It failed for a reason with no code of its own: the text says it |
+| `no_media_worker` | There is no media worker: nothing here reads or makes media files (docs/HOSTING.md, section 6) |
+| `ffmpeg_not_found` | FFmpeg's `ffmpeg` or `ffprobe` program is missing (IDN Data's video downloads need them) |
 | `internal` | A fault of IDN's own |
 
 The code is the same at every door of the Site Manager; the HTTP status is not always:
@@ -255,8 +268,9 @@ Every engine says what goes wrong three ways (idn-node.md §N.41): typed events 
 channel, `problems` in its state (what is wrong now), and lines in the Site Manager's
 log (through the Node; the same event about the same thing once a minute at most, with
 `repeats`; one held back that says another state than the last line is written when the
-minute is over; `dropped`: lines lost before this one while the Node was away). Not on
-MQTT.
+minute is over; `dropped`: lines lost before this one while the Node was away). A
+program publishes nothing on MQTT itself; what reaches the Site Manager's log is in the
+site's journal, which the Site Manager publishes on the broker's `idn/site/events`.
 
 - An event: `{"type": "event", "event", "level": "error"|"warning"|"info"|"ok", "text",
   "at", …fields}`. A problem ending: the same event with `level` `ok` and `over: true`
@@ -289,12 +303,14 @@ MQTT.
 | switcher | `camera_unreachable` | input, label, error (`over`) |
 | switcher | `desk_link_lost`, `desk_link` | output, desk |
 | switcher | `overloaded` | part (`compositor`, `encoder`), frame_ms, late_frames (`over`) |
-| switcher | `thread_failed` | part (`problems`, `show`, `mixes`, `program`, `shots`, `restore`, `streams`, `monitor_card`, or the input setting saved: `filters`, `camera`, `keep_active`, `on_air_snapshot`, `delay`): a thread of the service stopped on an error and is started again, 0.1 to 5 s apart (`over` once it did its work again) |
+| switcher | `thread_failed` | part (`problems`, `show`, `mixes`, `program`, `shots`, `restore`, `streams`, `monitor_card`, `library` (its holds on the library's files), or the input setting saved: `filters`, `camera`, `keep_active`, `on_air_snapshot`, `delay`): a thread of the service stopped on an error and is started again, 0.1 to 5 s apart (`over` once it did its work again) |
 | switcher | `delay_short` | input, label, by (`pictures`, `memory`: what cuts it), hold_ms, reached_ms, held, held_mb, held_mb_most: an input's picture delay is cut short by the most it may hold (`over`, with input and label alone) |
 | switcher | `stream_input_lost` | input, label, state: a `stream` input that was received hasn't been for 5 s, `state` as its program says it (`over`, with input and label alone) |
 | switcher | `stream_auth_expired` | destination (the stream's id, `streams[].id`), name, error; saved (the saved destination it was started from, `destinations[].id`) where it was |
-| switcher | `stream_failed` | destination, name, error, saved as above; a recording's: file, place too. Also for a recording whose file wasn't finished in time as the switcher closed |
-| switcher | `dropped_frames` | destination, name, saved as above, dropped, skipped_pictures, dropped_total, skipped_total |
+| switcher | `stream_failed` | destination, name, error, saved as above; a recording's: file, place too; an input's own recording's: iso (the input), input_label. Also for a recording whose file wasn't finished in time as the switcher closed |
+| switcher | `dropped_frames` | destination, name, saved, file, place, iso and input_label as above, dropped, skipped_pictures, dropped_total, skipped_total |
+| switcher | `iso_reduced` | level (`half`, `paused`), why (`late_frames`, `pictures_skipped`, `disk_behind`), ids (`streams[].id`): the inputs' own recordings take fewer pictures, so that the program keeps up |
+| switcher | `iso_restored` | level (`half`, `full`), why (as before; `setting`: `iso_gives_way` was set to false), ids: a step back (`over` with `full`) |
 | display | `lost` | screen, feed, reason, cause |
 | display | `other_site` | screen, feed, reason |
 | display | `reconnecting` | screen, feed, attempt, reason |
@@ -305,9 +321,10 @@ MQTT.
 | desk | `lost` | source, label, inputs, reason, cause (`not_found`, `unreachable`) |
 | desk | `recovered` | source, label, inputs |
 | desk | `failover` | channel, name, input, backup (`over`: back on its first input) |
-| desk | `plugin_failed` | strip (`host`: the plugin host crashed and was started again, with restarts; not one that ended with no plugin in use), error, and where it is one plugin its index on the strip (from 0, as `insert` counts), name and key, as the strip's `inserts` in the state have them; one event a plugin (`over`, with the same index, name and key) |
-| desk | `recorder_failed` | folder, path, error. Level `error`: the recording stopped, or (`folder` empty, `path` where it would go) one was refused because that folder's disk isn't there, a problem until it is back; `warning`: it goes on, but part of it may not be on the disk |
-| desk | `disk_low` | folder, path, free_gb, free_bytes (`over`) |
+| desk | `plugin_failed` | strip (`host`: the plugin host crashed and was started again, with restarts; not one that ended with no plugin in use), error, and where it is one plugin its index on the strip (from 0, as `insert` counts), name and key, as the strip's `inserts` in the state have them; scope: `plugin` (that plugin alone is out, the strip's others run; for one that can't be loaded, with `desk {"plugins_run_without_failed": true}`) or `strip` (the whole strip plays without its plugins, though one is named as the cause; with `host`: every strip), absent where every plugin still runs (its settings couldn't be saved, a change of it was refused); one event a plugin (`over`, with the same index, name and key) |
+| desk | `recorder_failed` | folder, path, error, code (`disk_full`; `disk_gone`: not there, not answering, or answering with errors; `no_permission`; `file_too_large`; `gap_too_long`; `other`). Level `error`: the recording stopped, or (`folder` empty, `path` where it would go) one was refused because that folder's disk isn't there, a problem until it is back. A recording that stopped is kept, with its error and its last numbers in the state's `record`, until `record_stop` closes it; `warning`: it goes on, but part of it may not be on the disk |
+| desk | `disk_low` | folder, path, free_gb, free_bytes (`over`): the recording's disk, or, while nothing records, the disk the next recording goes to (`folder` empty, `path` the recordings' folder; looked at every 10 s), so it is known before `record_start`. An event when the level changes; the problem's numbers follow the disk |
+| desk | `soundcheck_late` | recording, underruns (its blocks silent since it was loaded), new (those since the problem began): the soundcheck's files could not be read in time, on a slow or busy disk or a busy machine, and those blocks played as silence. The problem's numbers follow the count (`over`: 30 s without another, or the soundcheck stopped) |
 | desk | `x32_unreachable` | address, error (`over`) |
 | desk | `card_lost` | part (`input`, `output`, `network`), device, error, errors (`over`) |
 | desk | `clock_device_missing` | device: the transmitter chosen as the clock isn't followed (not received, or stopped) for 6 s (`over`) |
@@ -398,16 +415,18 @@ never received yet, which is no event), `stream_auth_expired`,
 for more than 4 s, or at once when its rate was lowered: reconnecting, behind, nothing to send,
 pictures skipped, a disk that can't keep up; `health` `warning` or `error`, the problem's level
 too; until it is well again; not one that is `stream_auth_expired` or `stream_failed`; a problem
-only, no event), `disk_low` (`{destination, path, free_gb, free_bytes}`: a recording's disk almost
+only, no event), `iso_reduced` (`{level, why, ids}`, as its event: until they take every picture
+again), `disk_low` (`{destination, path, free_gb, free_bytes}`: a recording's disk almost
 full, a warning under 5 GB or 5%, an error under 1 GB, until over 10 GB and 10% are free or the
 recording stops; a problem only; in the problems of streams and recordings `destination` is
-`streams[].id`, with `saved` as in their events), `setting_not_restored` (`{input, label, setting, error}`: a saved setting
+`streams[].id`, with `saved` and `iso` as in their events), `setting_not_restored` (`{input, label, setting, error}`: a saved setting
 that couldn't be given back; a problem only, no event), `input_not_restored` (`{input, label,
 uid, error}`: a saved input that isn't here yet, at the start or from a setup: a file not there,
 or a network address or the site's library that hasn't answered, which neither waits for. It is
 among the inputs with its id and place, its `source` `{"waiting": why}`, so what names it
 stays; kept in the saved inputs and tried again every 30 s, and once the Node is there, a
-long fetch or a silent server holding up none of the others; a problem only), `state_not_saved`
+long fetch or a silent server holding up none of the others; not one that only waits for its
+sender, at an address the switcher listens at; a problem only), `state_not_saved`
 (`{file, error}`: a file of what the switcher keeps between runs couldn't be written, such as on
 a full disk, so a restart would bring back what it had before; until that file is saved; or one
 couldn't be read, and isn't written over; a problem only), `gpu_read_failed` (`{input, error}`,
@@ -416,8 +435,9 @@ the last one read stays; a problem only), `file_failed` (`{input, path, error}`:
 list's item, that can't be read; its last picture stays and a looped one is opened again until
 it can be, the same error as the input's entry in `media`; for a list, `path` is the skipped
 item's, whatever the list does since, until that item plays or leaves the list; a problem only),
-`gpu_failed` (`{error}`: the GPU failed, and the switcher composes on the CPU until it starts
-again; a problem only), `sound_card_lost` (`{part, card, error}`, `part` `program` or `monitor`,
+`gpu_failed` (`{error}`: the GPU failed, and the switcher composes on the CPU; the GPU is tried
+again after a minute, then at waits that double up to half an hour, and composes again once it
+works; a problem only), `sound_card_lost` (`{part, card, error}`, `part` `program` or `monitor`,
 `card` `""` or null for the default one: the card went away and is opened again, 3 s to a minute
 apart; for the monitor also the saved card that wasn't there at the start, kept as saved until
 the `monitor` command sets another; a problem only), `program_not_restored` (`{part, number?,
@@ -433,8 +453,8 @@ them, the network API stays closed, and they are read again every 5 s; an error,
 only), `settings_lost` (`{file, error}`: the saved settings were damaged and set aside, so the
 screens' feeds and settings, and `lan`, are the defaults; until settings are saved again; a
 problem only); desk `lost`, `failover`,
-`plugin_failed`, `recorder_failed`, `disk_low`, `x32_unreachable`, `card_lost`,
-`clock_device_missing`, `overloaded` (with `for_s`), `state_not_saved` (`{file, error}`: a file
+`plugin_failed`, `recorder_failed`, `disk_low`, `soundcheck_late`, `x32_unreachable`,
+`card_lost`, `clock_device_missing`, `overloaded` (with `for_s`), `state_not_saved` (`{file, error}`: a file
 of what the desk keeps between runs (its settings, its switcher inputs, the last snapshot's
 name) couldn't be written, such as on a full disk, so a restart would bring back what it had
 before; until that file is saved; or one of them, its snapshots or its presets couldn't be read,
@@ -675,7 +695,7 @@ an `id`. A cue with a command there isn't is refused as it is made.
 
 A refusal's status and code: 404 `not_found` (no such input, stream, mix, setup, show…); 409
 `conflict` (not as things are now: a format while it streams, nothing to undo, a show changed
-meanwhile); 503 `busy` when a saved file can't be read now; a missing FFmpeg and the library's own
+meanwhile); 503 `busy` when a saved file can't be read now; a missing media worker and the library's own
 refusals have their codes; 400 `bad_request` for the rest. In Rust it is the text alone.
 
 The files in `dir` are the running service's: what the state shows of them (setups, shows,
@@ -752,6 +772,22 @@ What a UI no longer works out for itself:
   by its label and keeps them over restarts. The sound that
   comes without pictures (a desk's mix, a card) has `audio {delay_ms}` (0 to 2000),
   the same whichever input shows; it holds no input's own sound.
+- **A desk's sound is lined up by itself.** `delay_ms` is how long the sound would have to wait
+  if the desk's own processing took no time: set it once, with any setting of the desk. The desk
+  tells its receivers how late its noise suppression and plugins make each of its outputs, and the
+  switcher holds that sound back so much less, each output's by its own figure (the program's and
+  every mix's own feed). When the figure changes while it plays, the sound crossfades to its new
+  place, within about a quarter of a second of the change. A desk's output taken as an input is
+  lined up likewise, against that input's delays. An output's or a channel's delay set on the desk is
+  meant, and isn't taken off.
+  - A sound can't be played before it comes: where the desk is later than `delay_ms`, what is left
+    over is `short_ms`. The program's sound is then stamped that much earlier, so recordings, streams
+    and receivers that go by the timestamps still have it with its picture; one that plays sound as
+    it arrives has it that much late. To have none left over, make `delay_ms` at least the desk's
+    figure and delay the pictures as much (`input_delay`).
+  - The state's `audio.desk_sound: [{to, late_ms, held_ms, short_ms}]`, one for each feed taken:
+    `to` is `"program"` or `{"mix": id}`, `late_ms` what the desk says, `held_ms` how long the
+    switcher holds the sound back. An input's: `inputs[].delay {desk_late_ms, desk_short_ms}`.
 - Setups (`setup_save`/`setup_load {name}`) also keep the inputs' sound offsets, the
   program's transition (a luma wipe's pattern by label), the 8 stingers, the global layers,
   the multiview and the inputs kept active (`setup_save` answers an error, and saves
@@ -781,10 +817,43 @@ What a UI no longer works out for itself:
   not known on Windows, nor when it was away from the switcher's start), the recording is
   refused with `busy`. `POST
   /api/v1/recordings {"recordings_place": "library" | "folder"}` sets it (kept between runs;
-  one under way stays where it is) and answers `recordings_place` and `recordings_dir`; the
+  one under way stays where it is) and answers `recordings_place`, `recordings_dir` and
+  `recordings` (how recordings are made, below: a key not given stays as it is); the
   state has both (`recordings_dir`: the folder the next one goes in). A `file` with a full
   path still goes where it says, within the allowed folders; one in the folder of a desk's
   recording is refused, and so is one in a folder that takes no new file.
+- **When a recording starts.** Every file the switcher records (the program's, an input's own, a
+  mix's, one of what a stream sends; each part of a split one too) says when its first picture
+  was: `creation_time` (UTC) and a non-drop `timecode` `hh:mm:ss:ff` at the recording's frame
+  rate. Both come from the program frame that picture belongs to, not from when the file was
+  opened, so an editor that lines clips up by timecode has them as they were: two recordings'
+  timecodes differ by exactly the frames between their first pictures. An `.mp4` has the timecode as
+  a timecode track and also a `date` tag with the milliseconds (its `creation_time` holds whole
+  seconds); an `.mkv` has it as the tag `TIMECODE`, and `creation_time` as its date.
+  `POST /api/v1/recordings {"timecode": "time_of_day" | "utc"}` says what the timecode counts:
+  this machine's local time (the default) or UTC, from the next recording on; kept between runs, in the
+  state as `recordings.timecode`. At 29.97 and 59.94 the timecode counts whole frames, as non-drop does:
+  the first recording begins at the time of day, and the files begun while another goes on count
+  real frames from it. They stay in line with each other, and fall behind the clock by 3.6 s for each
+  hour the first of them has run; `creation_time` stays the clock's.
+- State: `streams[].start_utc` (`"2030-01-02T10:00:00.500Z"`) and `streams[].start_timecode`:
+  the same of a recording's first file. They come with its first picture, after `stream_add` and `iso_add`
+  answered: read them in the state (a client that waits for the state's changes is told).
+- **The inputs' own recordings give way first.** While the program can't keep up, the inputs' own
+  recordings (`iso_add`) take fewer pictures, so that the program's outputs, streams and recordings
+  (and the mixes') keep theirs. What counts, looked at each second: 3 or more of the program's frames
+  late, a stream or recording other than an input's own that skipped pictures, or a recording of the program
+  or a mix that waits more than a second for its disk. Once that has lasted 2 s they take every
+  second picture (`half`), and after 2 s more none (`paused`); once all has been well for 20 s they
+  go back a step, and 20 s later the next. The files keep their sound and their timing: a picture left
+  out leaves the one before it standing. One just begun takes every picture for 2 s. `POST /api/v1/recordings`
+  sets it, at once and kept between runs: `iso_gives_way` (default true),
+  `iso_gives_way_after_s` (0 to 60, default 2), `iso_back_after_s` (1 to 3600, default 20); in the
+  state under `recordings`. An input's own recording also has a quarter of the write buffer of the others
+  (`gateway.file_buffer_mb`, at least 16 MB; as set when it begins), so on a disk that stalls it is the
+  first with a gap.
+- State: `streams[].reduced`: `half` or `paused` while an input's own recording gives way.
+  `streams[].skipped_pictures` counts the pictures it went without, too.
 - `stream_add` with `file` (or `record`) and `iso_add` answer `file`, the full path written
   (" (2)" after a name taken), and `place` (`library`, `folder`, or null elsewhere). In the
   state a recording's file is `streams[].target`, its place `streams[].place`; the events
@@ -837,10 +906,13 @@ What a UI no longer works out for itself:
   failure of the item's (no `skipped`). `list_items` gives it up when the item isn't among the
   new ones; else the new items are taken once it is open.
 - A `file` input may be an address this side listens at (`tcp://0.0.0.0:9000?listen=1`):
-  `add_input` then answers only when a sender has come, and nothing ends that wait. Over the
-  push channel nothing else goes to that client meanwhile, and a program's own thread that
-  calls it stays there: ask over HTTP or from a thread you can leave, or use a `stream` input,
-  which answers at once. SRT that
+  `add_input` answers once it listens (within 2 s), or with an error when it can't (the port
+  is taken). The input is there with its id, its `source` `{"waiting": "waiting for its
+  sender"}`, and shows nothing until the sender comes; that is no problem, so none is said.
+  `remove_input`, another setup or the switcher's end stops the wait and frees the port. A
+  sender whose stream can't be played is said as `input_not_restored`, and the address is
+  listened at again within 30 s. It is saved like any input, so it waits again after a
+  restart or an undo. SRT that
   listens (`srt://…?mode=listener`) is a `stream` input, not a `file`: as a file it is given
   up after `IDN_MEDIA_OPEN_WAIT_S` (a program of your own: `idn_ffmpeg::set_address_wait`).
 - A `stream` input's sound is 48 kHz stereo unless `add_input` asks for more with
@@ -912,9 +984,10 @@ taken: `lock`; a musician's own IEM mix (`iem_mix`, a phone's `iem_playing`);
 `player_count_in`; not `player_patch`); and `recording_desk`, `peaks_make`, `moves`,
 `edit_get`, `edit_history`.
 
-`spectrum` is one for the whole desk: it listens to the channel asked for last. Asked for
-another channel meanwhile, the first request is refused (409 `conflict`): ask again, or show
-one channel's at a time.
+`spectrum` is a channel's analyser: up to 4 channels at once, each with its own samples and
+listened to until not asked for in 5 s. One more takes the place of the one asked for longest
+ago. A channel's first answer comes after about 0.2 s; one whose place was taken meanwhile is
+refused (409 `conflict`): ask again, or show at most 4 channels' at a time.
 
 Places in time are seconds in some commands and samples (at the recording's rate) in others:
 
@@ -930,7 +1003,8 @@ State, for drawing the desk without knowing its layout:
   headphones, DCAs), each `{kind, index, label, number, short, command, plugins, meter,
   bus_ext, outputs}`; `command` is the address to change it (`{"cmd": "group", "group": 2}`),
   `meter` where its levels are in `meters` (`{"ch": i}` or `{"out": [a, b], "bus_gr": k}`);
-  channels add `lead`, `linked`, `input`, `on_b`; DCAs `members`.
+  channels add `lead`, `linked`, `input`, `on_b`; DCAs `members`; channels and buses `learned`
+  and `learning` (noise suppression, below).
 - `desk_sizes` (aux, groups, matrices, fx, dca, mute_groups 8, buttons, eq_bands 8,
   geq_bands 31, …), `matrix_sources` (a matrix's `sources` in order: name, label, bus_strip).
 - Snapshots (saved desk states; "scenes" before 2026-11-18): `snapshots` (their names),
@@ -944,6 +1018,13 @@ State, for drawing the desk without knowing its layout:
   `Console::snapshot_save` and `preset_save` return). The desk asks again by itself, and
   until it works the plugin is in `plugins.errors`. A save or a deletion that can't be written
   to the desk's state folder is refused, and changes nothing.
+- Plugins on a silent strip sleep (they aren't run): `plugins.asleep` lists those strips,
+  named as in `plugins.errors`. Settings, kept with the desk: `plugins_sleep` (true by default)
+  and `plugins_sleep_after_s` (10; 1–3600 s without sound first, or the plugins' tails when
+  longer), set with `desk`. An insert's `sleep_when_silent` (`insert {"op": "sleep", "index",
+  "when_silent"}`): absent, it may sleep once the tail it reports is over, and always runs when
+  it reports none; true, it may also when it reports none; false, never. A strip's plugins
+  sleep only when all of them may.
 - Derived: `buttons_lit`, `any_solo`, `dsp_load_pct`, `latency_ms`, `pending_restart`
   with `restart_for` (`rate`, `block`).
 - Whether each source is locked to the desk's clock, in words to show beside it: `lock`
@@ -973,10 +1054,11 @@ State, for drawing the desk without knowing its layout:
   time) the rise is 4 ms and held for 20 minutes, then 8 ms and 40 minutes.
 - `held_silent`, beside `underruns` in the lanes, `cards.input` and `cards.output` (and in the
   switcher's `card` and lip-sync lane): times the sound card (or the desk's clock) came for a
-  block while the thread bringing the source's sound held the lane's buffer, and the two blocks
-  copied for that were used up. The lane is then silent for that block and goes on where it was,
-  that much later; the card never waits. It should stay 0; it counts on a machine too busy to
-  let that thread run.
+  block while the thread bringing the source's sound held the lane's buffer, and the blocks
+  copied for that were used up. The card then looks again for a moment (a tenth of its block,
+  0.2 ms at most, for all its lanes together) and never waits longer; still held, the lane is
+  silent for that block and goes on where it was, that much later. It should stay 0; it counts
+  on a machine too busy to let that thread run.
 - What a stall looks like there. The sender or the network: `jitter_ms` jumps by its length,
   `card_late_ms` doesn't. The receiving program: both jump. Its sound card alone:
   `card_late_ms` only. `target_ms` rises to `jitter_ms` and a fifth more once blocks were
@@ -1040,8 +1122,11 @@ controller connected?":
   `subscribed`, `unsubscribed` (asked, or not renewed).
 
 - **State** `waiting_for_node`: the desk started without the IDN Node whose encryption it
-  uses, so its IDN outputs take no receiver until it starts again with the Node running
-  (`--no-node`: without one, and unencrypted).
+  uses, so its IDN outputs take no receiver until the Node answers (`--no-node`: without
+  one, and unencrypted). They then take its encryption where they are; inputs from the
+  routing matrix and the site's clock and tokens come when the desk starts again. An
+  application that hosts the desk gives it the Node with `Console::take_encryption` while
+  `Console::waits_for_node()` is true.
 
 The desk's clock and its falling behind (spec §M.39), for an application that places
 things in desk time:
@@ -1106,7 +1191,8 @@ In-ear monitoring (spec §M.26; the wire format for phones: idn-iem.md):
   marked channel after its processing, before its fader and mute (the FOH fader never
   touches it). The desk mixes nothing: each phone mixes the flow itself.
 - **The flow:** an IDN audio source `HOST (<desk> IEM)` for wired listeners (labels `Name
-  (ch N)`), and an Opus copy for phones, multicast (UDP 29253) and unicast (UDP 29224).
+  (ch N)`; it stays while any channel is marked: another list of channels goes on over the
+  same connections, each block with its number of channels), and an Opus copy for phones, multicast (UDP 29253) and unicast (UDP 29224).
   `GET /api/v1/iem` → `{flow, layout, channels [{id, name, color, pair, side}],
   idn_source, multicast {group, port}, unicast {port, max_phones}, session, codec,
   latency}`; channel `id` = the desk channel's number.
@@ -1241,7 +1327,9 @@ inputs, `soundcheck_transport {"action": "play" | "pause" | "locate" | "loop", "
 `soundcheck_loop {"from": 30, "to": {"marker": 4}, "speed": 0.75}` loops a section
 (seconds or markers) at 0.5–1.5× with the pitch kept, every track on one timeline, until
 `{"on": false}` lets it go; the state's `soundcheck.position` stays in recording time and
-`soundcheck.section` shows the loop. Details: `media/idn-mixer/README.md`.
+`soundcheck.section` shows the loop. `soundcheck.underruns` counts the blocks not read from
+the disk in time, which play as silence; the problem `soundcheck_late` says so while it
+grows. Details: `media/idn-mixer/README.md`.
 
 **Markers in a recording** (spec §M.13). `record_marker {"name", "color", "kind", "data",
 "ago_ms"}` (all optional) places a marker in the recording being made, at the sample it
@@ -1267,8 +1355,22 @@ where they were lost, so what follows stays in time with pictures and other reco
 the state's `record.silence_s` says how much (beside `dropped_blocks`). One gap has at most
 `desk {"record_gap_max_s": 60}` seconds of silence (1–3600, 60 by default, from the next
 recording; kept with the desk): a longer one (the machine slept) ends the recording there,
-its files finished, with `record.error` and the event `recorder_failed` saying why;
-`record_stop` closes it. Markers are in `markers.json` beside `session.json`
+its files finished, with `record.error` and the event `recorder_failed` saying why.
+
+A recording that ends by itself, at such a gap or at an error of its files (a full disk, one
+pulled out), takes no more sound: the event `recorder_failed` has level `error`, and the
+state's `record` has `ended: true`, `error`, and `code` (as the event's). **The host then calls
+`record_stop`** to close it: until that the desk keeps it, so that the state shows its error
+and its last numbers, and a new `record_start` is refused. After an error `seconds` and `bytes`
+are what the files hold (as long as the shortest track; where the files can't be read any
+more, what was written to them), and the track files' headers say so at once, not only at the
+stop; while it records, up to 2 s of them may be on their way to the disk. `position_s` is
+where the recording is on the desk's clock, the place a marker set now gets: it moves with
+every block, also while `seconds` stands still behind a slow disk, so it is the one for a
+running clock and for lining markers up. `running_s` stops where it ended. `record_stop`'s answer has the same fields, `ended` there saying whether it had
+ended by itself before.
+
+Markers are in `markers.json` beside `session.json`
 (synced at each change: they survive a crash), and at the stop and after each change to a
 finished recording in each track WAV's `cue ` and `LIST`/`adtl` `labl` chunks, which
 other audio editors show. Hosted: `Console::record_marker`, `marker_add`, `marker_set`,
@@ -1308,9 +1410,10 @@ IDN source of that mix (nothing takes it in by itself). `render {recording?, fro
 what, format, loudness?, fades?, name?, tags?, chapters?}` (`Console::render`,
 `Command::Render`) makes an export in a new folder of the exports folder, faster than real
 time: `what` is one or a list of `"main"`, `{"bus": n}`, `"stems"`, `"tracks"`; `format`
-`"wav"`, `"mp3"`, `"opus"`, `"flac"` (the last three need the `ffmpeg` program, in IDN's
-programs folder or on the `PATH`: without it `render` is refused with `"code":
-"ffmpeg_not_found"` beside the `error`, as is an export's end when it went meanwhile); `from`/`to` are seconds or `{"marker": id}`. Progress: `GET
+`"wav"`, `"mp3"`, `"opus"`, `"flac"` (the last three are encoded by the media worker, FFmpeg in a
+process of its own, docs/HOSTING.md section 6; without one `render` is refused with `"code":
+"no_media_worker"` beside the `error`, as is an export's end when it went meanwhile, and
+where its FFmpeg has no such encoder, libmp3lame for MP3 or libopus for Opus, saying so); `from`/`to` are seconds or `{"marker": id}`. Progress: `GET
 /api/v1/render` or `Console::render_state()`; end: events `render_done` / `render_failed`;
 `render_cancel {id?}` gives one up: it is answered at once, and the progress's `running` has
 `cancelling: true` (`false` before) until the export has ended, which a disk that doesn't
@@ -1332,7 +1435,7 @@ An export the disk plainly has no room for ends at once with `render_failed`, sa
 much is needed at least and how much is free (`mp3`, `opus` and `flac` are only checked when
 `loudness` has the mix measured first).
 Where a mixdown goes is a choice, `store`
-(`Command::Render { store, .. }`): `"local"` (the default), a new folder of the desk's
+(`Command::Render(RenderAsk { store, .. })`): `"local"` (the default), a new folder of the desk's
 exports folder, on this machine only; or `"library"`, a new folder of the media library's
 `Exports/` named as the export (` (2)`… when taken), with its `export.json` as any export
 has it. Stored in the library, the mixdown is written there once, straight in: while it
@@ -1378,8 +1481,9 @@ changed for a minute (the library's rule for a stale mark), its tracks' headers 
 right where it lies (`idn_library::recording::finish_abandoned`): each track file's RIFF
 and data sizes (and a float file's sample count) rewritten in place to what the file
 holds, in whole frames, and the mark removed; the library does so in its periodic look
-for the recordings in its `Recordings/`, and a live desk when it opens a recording of its
-own recordings folder. Copies made after that (a backup, a mirror on another machine, a
+for the recordings in its `Recordings/`, and a live desk for those of its own recordings
+folder, as it starts (those whose mark is still fresh then, once more 65 s later) and when it
+opens one. Copies made after that (a backup, a mirror on another machine, a
 file manager's) are read right by any program. Only the recorder's own plain WAVs are
 touched: a file whose header agrees, or with chunks after its sound (a finished track's
 markers), is left as it is. A track the
@@ -1403,7 +1507,9 @@ the loaded recording's moves as the soundcheck plays and in its exports (`moves_
 {on}`, on by default); `moves_ignore {channel?, control?, on}` leaves a channel or a
 control to the hand; `moves_record {on}` writes changes made by hand while it plays into
 the recording's moves, replacing the old moves of each control touched over the time it
-was touched. The state's `moves` says what is loaded; `GET /api/v1/recordings` entries
+was touched. `moves_record {"on": false}` ends the touch and is answered at once: its moves
+are written after that (`moves.saving` true in the state until they are; what reads or
+changes the recording's moves, and an export, waits for them). The state's `moves` says what is loaded; `GET /api/v1/recordings` entries
 say `"moves": true` when a recording has them; failures are `moves_failed` events (a touch
 that couldn't be written is kept and tried again: a problem until it is).
 
@@ -1630,7 +1736,7 @@ found none), and the Node raises `offline_desk_discarded` for each. A folder not
 is refused, and so is the running desk's. One being sent, or whose desk is starting or ending,
 is waited for up to 5 s, then the request is refused with nothing removed: ask again. `unsent`
 doesn't say whether the recording is still in the library. That machine needs the `idn` program in IDN's programs folder (and `idn-plugin-host`
-for plugins, `ffmpeg` for MP3, Opus and FLAC exports). Its exports stored locally go in
+for plugins, `idn-codec` for MP3, Opus and FLAC exports). Its exports stored locally go in
 the Node's state folder (`offline-desk/exports`), never the media folder; when the media
 folder is the site's library the desk is started with it as its library, so `render`'s
 `store: "library"` writes a mixdown into the library's `Exports/`. Started beside a live desk it runs all the same, says `beside_live`,
@@ -1658,7 +1764,9 @@ places, each entry with `place` and `peaks`; `recording_move {"recording", "to":
 | "folder"}` moves a finished one (`recording_moved` / `recording_move_failed`); it is in
 the new place whole or not at all, and a move cut short by a crash can be done again. A move
 to a disk with plainly too little room fails before anything is copied, saying how much is
-needed and how much is free; one into the library leaves 2 GB free there. While a place's disk isn't there, nothing is made in its empty
+needed and how much is free; one into the library leaves 2 GB free there. It is copied only to
+another disk: on one disk a move the system refuses (on Windows, a file of the recording is open in
+another program) fails with that error and changes nothing. While a place's disk isn't there, nothing is made in its empty
 mount point: `record_start`, a `recording_move` to it and an export stored there are refused
 with `busy`. The library says so (`LIBRARY_AWAY`; its folder must be one that was opened as a
 library), and the refused recording is the problem `recorder_failed` until the disk is back.
@@ -1744,12 +1852,57 @@ kept); `snapshot_recall {name, scope: {…, parts: ["levels"|"sends"|"processing
 "inputs"|"names"]}, fade_s (0–10)}`; `snapshot_order {names}` (the state's `snapshots`
 in that order, the rest after by name). Each IEM mix in the state has `who`: the phones
 on it now (`{name, user}`).
-Also: `denoise_amount` (%), `insert_point` (`post` | `pre`), EQ band shape `veq` (a
+
+**Noise suppression** (`denoise`, `denoise_amount` 0–100 %, default 100, `denoise_kind`), on a
+channel (after its input delay) and on every bus (`bus`, `group`, `matrix`, `fx`: after its EQ,
+dynamics and plugins, before its fader; a stereo bus's two sides each on their own). Kinds:
+- `speech` (default): a network that knows speech; the most taken out, changing noise too; 20 ms
+  late (a few ms more at 44.1 and 96 kHz). The amount is how much of the cleaned sound is heard,
+  the rest the sound as it came.
+- `low_delay`: 5.3 ms late, for the room. It turns down steady noise (fans, hum, hiss) by up to
+  24 dB (the amount: how far) once it has heard it for a quarter of a second. Noise that gets up
+  to 12 dB louder is followed in about a second, a bigger rise by 6 dB a second after that.
+  **Learn the room before using it on music** (next point). Without that, a held sound with
+  harmonics (a sung vowel, a violin, an organ chord, a pad) is taken for noise after 2 to 3 s and
+  turned down by the full amount; only a single tone that stands alone stays (a whistle at
+  2 kHz; under about 1.5 kHz not beside a hum), and some of the noise around it comes back. Hum
+  below 400 Hz counts as noise when it is there from the start. With the room learned, every
+  sound that isn't the room's stays however long it is held:
+- **Learning the room** (`low_delay` only): `denoise_learn {channel | bus | group | matrix | fx,
+  step}` with `step` `"start"`, a few seconds of the room with nobody speaking or playing, then
+  `"stop"`. What was heard (at least half a second of sound) is then the noise, whistles too: used
+  at once, following the room's level by up to 6 dB either way, and kept in the strip's settings
+  as `denoise_print` (text; empty: none), so it survives a restart and goes with snapshots, a
+  recall's `processing`, presets and `copy_channel`. It works at any rate. A linked pair and a
+  stereo bus learn as one: the mean of both sides. `"clear"` takes it away, and gives up a
+  learning under way; so does turning the kind off. Refused with 409 `conflict`: on a strip whose
+  noise suppression isn't on with `low_delay` (`speech` has no use for it), on a parked channel or
+  one without an input, while the desk's clock isn't running, a stop without a start, and a stop
+  before half a second of sound was heard (learning goes on then). Each channel's and bus's entry
+  of the state's `strips` has `learned` and `learning` (true or false).
+- Delay: while a channel in use has it on, every channel waits as long as the slowest kind on
+  (`latency.denoise_ms`). A bus with it on is later by its own kind's delay **alone**: the
+  other buses and the room don't wait (`latency.bus_denoise_ms`, one a bus strip in the order of
+  `meters.bus_lufs`, and `denoise_ms` in each bus's entry of `strips`; not in `total_ms`). What
+  such a bus feeds has that delay too: its outputs, the headphones and matrix mixes that take
+  it, and for a group or an FX return its part of the main mix, where it is heard late against
+  a channel that also goes there directly. An export lines each bus up again by its own delay.
+- The desk tells its outputs' receivers how late each output is by its processing: the channels'
+  noise suppression, the plugins and the bus's own noise suppression (a matrix mix's: its latest
+  source's too), `latency.outputs_late_ms`, one a desk output. A switcher takes it off the delay it
+  holds the desk's sound back by (`audio` `delay_ms`), so the sound stays with the picture: nothing to
+  set by hand. Other receivers (sound cards, other desks, phones) play as before.
+- Switched on or off, or to the other kind, it crossfades over 10 ms with the sound as it came,
+  delayed as much; an amount's change is ramped. No gap, no click. Off, it takes no CPU. A bus or
+  channel getting later or sooner by it crossfades to its new place over 2 ms.
+- A `bus:` token doesn't change a bus's noise suppression, nor teach it the room.
+
+Also: `insert_point` (`post` | `pre`), EQ band shape `veq` (a
 bell whose width follows its gain); `channel_count {n}` (from the next start; the
 state's `channels_next`) and `restart {}` (under the IDN Node: saved and started again;
 the state's `restartable`); the routing view's `network: [{name, channels}]`.
 The round trip: the state's `latency {input_ms, block_ms, plugins_ms, denoise_ms,
-output_delay_ms, total_ms, measured}`; `latency_test {output, input}` sends a click out
+bus_denoise_ms, outputs_late_ms, output_delay_ms, total_ms, measured}`; `latency_test {output, input}` sends a click out
 of a desk output (silent otherwise while it runs) and listens for it on a desk input
 looped back to it (cable, card loopback or a network route), answering `{ms, samples}`
 within about 2 s.
@@ -1851,6 +2004,8 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
 - **A host's media library** (v2, idn-extensions.md §E.12.11.1). On this box:
   `let lib = LibraryServer::open(dir, "MyLibrary")?; let _ch =
   lib.serve(handle.join_own_site(member_dir, "MyLibrary", DeviceRole::App)?)?;`, optionally
+  `idn_common::media_worker::set_program(..)` (the program that makes what the library makes
+  itself, below),
   `lib.set_prober(Arc::new(move |p| idn_ffmpeg::media::library_facts(p, &ffmpeg)))`,
   `lib.make_previews(true)` and `lib.make_thumbnails(true)` (preview copies and
   thumbnails made by the library itself, below) and `lib.serve_links(listener,
@@ -1859,7 +2014,9 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
   hashes, copies, fetches or walks files, ends at its next step with `not_running: the library
   is closing`), and a host that first waits for its own threads calls `LibraryServer::stop()`
   before, which ends the same without waiting; a second `open` on a folder waits for the first's end; `Library::marked(holder)` and `LibraryServer::marked`
-  read a holder's marks without changing them; the usual endings are taken (mpg, m2ts,
+  read a holder's marks without changing them; `marks` (`idn.library.marks`) answers
+  `{"count", "unknown": [ids]}`, the ids no item of the library or its trash has: those are
+  passed over and the others marked; the usual endings are taken (mpg, m2ts,
   3gp, ogv, flv, tga, heif, jfif and others), and `library::take_endings(&["r3d"],
   "video")` adds a host's own.
   The host itself can also call `lib.import`, `lib.catalog`, `lib.delete`, `lib.marks`,
@@ -2223,12 +2380,13 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     `Item::proxy`: `null` (none known), or `{state: "making" | "ready" | "failed" |
     "none", size?, height?, error?}` (`ready`: its bytes and lines; `making`: the bytes
     made so far, once there are some; `failed`: why; a
-    refusal by ffmpeg is not tried again until the file changes, running out of time or
-    room is tried again after an hour, doubling to a day; a video ffprobe can't read, or
-    one looked at on a machine without FFmpeg's `ffmpeg` and `ffprobe` programs, is
-    `failed` saying so, and is looked at again once the programs are there; a video file
-    with sound alone gets none). It is made again when the item's file or the settings
-    change, and removed with the item. The copies use libx264 when the machine's ffmpeg
+    file FFmpeg refuses is not tried again until it changes, running out of time or
+    room is tried again after an hour, doubling to a day; a video FFmpeg can't read is
+    `failed` saying so; so is one looked at without a media worker, which is looked at again
+    once there is one; a video file with sound alone gets none). It is made again when the item's file or the settings
+    change, and removed with the item. They are made by the
+    media worker (a process of its own, one a copy; docs/HOSTING.md, section 6), on the CPU:
+    libx264 when its FFmpeg
     has it, else OpenH264 (the LGPL FFmpeg shipped with IDN). Low priority keeps them
     out of the desk's way only while the machine has free cores: on a machine held to a
     CPU quota (a VM or container capped by its cgroup), the copies take from the same
@@ -2244,15 +2402,21 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
   - A host serving a library of its own makes the copies itself once it calls
     `lib.make_previews(true)` (`false` stops making new ones): the same copies, rules and
     settings as above, one at a time on a thread of the library's, the copy under way
-    stopped when the library closes (and made again at its next start). Call
-    `idn_common::paths::set_programs_dir(dir)` at start: `ffmpeg` is used from IDN's
-    programs folder, else from the `PATH`. A video's facts come from `set_prober`; without
-    a prober the library reads them with `ffprobe` (and lists them in the catalog too).
-    When a program is missing, `make_previews(true)` returns an error naming it (an
-    `ffmpeg` without an H.264 encoder too); copies stay on, none is attempted until the
-    program is there (looked for again every 20 s), and `space()`'s `previews` says so:
-    `{"on", "height", "kbps", "made_here": true, "error"?, "code"?}` (`code`: `ffmpeg_not_found`; also in an
-    item's `proxy` that failed for it) (`lib.preview_maker()`: `None`
+    stopped when the library closes (and made again at its next start). The
+    media worker makes them, a process of its own for each, so a file that crashes a decoder
+    never ends the host, and the library links no FFmpeg. With `idn-codec` in IDN's programs folder
+    (`idn_common::paths::set_programs_dir(dir)` where that isn't the host's own) there is
+    nothing to give; a host that carries the worker itself names its program once, before
+    `make_previews` and `make_thumbnails`, as docs/HOSTING.md section 6 shows
+    (`idn_common::media_worker::set_program`). (`idn_library::proxy::make::set_tools` gives a
+    library other functions instead. `idn_ffmpeg::media::library`'s do the work in the host's
+    process: a crash inside a decoder then ends the host.) A video's facts come from `set_prober`; without
+    a prober the library reads them with the worker too (and lists them in the catalog).
+    With no worker, or one whose FFmpeg has no H.264 encoder, `make_previews(true)` returns
+    an error saying so; copies stay on, none is attempted until they can be made (looked at
+    again every 20 s), and `space()`'s `previews` says so:
+    `{"on", "height", "kbps", "made_here": true, "error"?, "code"?}` (`code`:
+    `no_media_worker`; also in an item's `proxy` that failed for it) (`lib.preview_maker()`: `None`
     not made here, `Some(Err(why))` waiting). The copies' states are kept with the
     prober's facts (`.library/facts.json`) and shown in `Item::proxy` as above. Without
     links served (below) such a library gives no play links: the host serves a copy
@@ -2265,24 +2429,23 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     `Library::proxy_fetch(id, to, progress)`: a fetch like an item's (resumed, checked
     whole), by the file id `libproxy:<id>`; "not found" while there is none. It works
     from any library, one with links too. An item IDN Data has looked at is left to IDN Data; the IDN Node never makes copies
-    itself. A video whose `ffprobe` runs out of time (30 s: a slow share, a disk spinning
-    up) is not kept without details: it is probed again after 20 s, then after longer
-    waits up to 10 minutes, as IDN Data does. Every `ffmpeg` and `ffprobe` the library
-    starts ends with the host's program, even killed or crashed (Linux: the parent-death
-    signal; Windows: a job that ends with it), so no copy goes on as an orphan.
+    itself. A video that can't be read in time (30 s: a slow share, a disk spinning
+    up) is not kept without details: it is read again after 20 s, then after longer
+    waits up to 10 minutes, as IDN Data does.
   - Thumbnails made by the host's library itself: `lib.make_thumbnails(true)` (`false`
     stops making new ones). The same thumbnails as IDN Data's: a JPEG 320 pixels wide of
     each video (a tenth of the way in, at most a minute), picture, and sound file with a
     cover, kept at `.library/thumbs/HASH.jpg` (`idn_library::thumb_file(dir, id)`),
     made one at a time with the library's background work once the item's facts are read
-    (from `set_prober`, else `ffprobe`), again when its file changes, removed with the
+    (from `set_prober`, else by the media worker), again when its file changes, removed with the
     item. A thumbnail that can't be made is tried again only when the file changes.
     `Item::thumb` says which items have one, and `idn.library.thumb` (`Library::thumbnail(id)`)
     answers the JPEG from then on, as from an IDN Node's library ("no thumbnail" while
-    there is none, with the program missing named after it when that is why). The host reads one itself from `lib.thumbnail_file(id)`. A program
-    missing: `make_thumbnails(true)` returns an error naming it, thumbnails stay on and
-    none is attempted until it is there (looked for again every 20 s), and `space()` says
-    so: `"thumbnails": {"made_here": true, "error"?, "code"?}` (absent while thumbnails aren't made
+    there is none, with the reason after it while there is no media worker). The host reads one
+    itself from `lib.thumbnail_file(id)`. With no
+    media worker `make_thumbnails(true)` returns an error saying so,
+    thumbnails stay on and none is attempted until there is one (looked for again every 20 s),
+    and `space()` says so: `"thumbnails": {"made_here": true, "error"?, "code"?}` (absent while thumbnails aren't made
     here; `lib.thumbnail_maker()`: `None` not made here, `Some(Err(why))` waiting). The
     states are kept with the prober's facts. An item IDN Data has looked at is left to
     IDN Data.
@@ -2302,8 +2465,9 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     (`AlreadyExists`), and a `base_url` that isn't `http://` or `https://` with a host
     (`InvalidInput`). The token is the key and the bytes aren't encrypted: bind it on the
     site's own network.
-  - **Archive tier.** A library can keep items' bytes in a bucket while the folder stays
-    its working store. The host gives it with `lib.set_archive(ArchiveSettings {
+  - **Archive tier.** A library can keep items' bytes in a bucket, beside the folder or in place
+    of it: as a second copy, as the place for what isn't used, or as its home, the folder being
+    only what is needed now. The host gives it with `lib.set_archive(ArchiveSettings {
     location, folder, library, after_days, recordings_after_days, restore_on_open,
     restore_on_open_max_mb, .. }, &storage)` (`lib.clear_archive()`: no archive any more;
     checked first, nothing asked of the location then). `location` is the id of a storage
@@ -2324,9 +2488,27 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     (`/`: the top) and `IDN_LIBRARY_ARCHIVE_NAME` (`library`). `lib.archive_settings()` gives
     the settings as said. A store of your own, or a test double, is given with
     `lib.set_archive_bucket(settings, Arc<dyn idn_library::Bucket>)`.
+    - **Where an item is.** Its bytes are in one of three places: only in the library's folder
+      (`local`), there and in the bucket, the same bytes (`both`), or only in the bucket
+      (`cloud`, what `archived: true` means). A recording counts by its sound files. Each item
+      has a `cloud` object (`Item::cloud`):
+      `{"state": "local" | "both" | "cloud", "moving": "up" | "down" | null, "done", "total",
+      "waiting", "failed": null | {"what": "copy" | "archive" | "restore", "error", "code"},
+      "verified": null | "sha256" | "md5" | … | "size"}`. `moving`: its bytes are on their way,
+      `done` of `total` of them; `waiting`: its job is in the queue, or held up by a bucket that
+      doesn't answer; `failed`: its last job failed and nothing is under way, until one works;
+      `verified`: how the object was checked. The catalog takes `"cloud": "local" | "both" |
+      "cloud"` for only the items so.
+    - `code`, in `failed`, in an `archive_failed` event and in each entry of a call's `skipped`,
+      is one of: `no_room` (the disk here), `sign_in_refused`, `store_full`, `store_unreachable`,
+      `copy_missing` (the object isn't in the bucket), `copy_differs` (it, or the file here,
+      isn't what was sent), `copy_unverified` (only its size could be checked), `in_use`,
+      `pinned`, `busy` (new bytes are coming in, or its SHA-256 isn't worked out yet),
+      `cancelled`, `refused_by_store` (the bucket's rules refuse it), `failed` (anything else;
+      `error` says it).
     - An archived item's object is at `LIBRARY/FOLDER/NAME (ID-RANDOM).EXT` (`LIBRARY`:
       `library`, else the library's name; `FOLDER/NAME.EXT`: its place when archived;
-      `RANDOM`: 8 hex digits, new for each time it is archived; the name is cut to 230
+      `RANDOM`: 8 hex digits, new for each time it is sent; the name is cut to 230
       bytes, the id, the random part and the ending kept), so no item takes another's
       object, nor does another library with the same item (one restored from the other's
       copy) archiving to the same place. Items archived before keep the key stored with
@@ -2340,7 +2522,11 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     - Recordings: a recording's sound files (its tracks, and any other sound in its
       folder) go to the bucket, each at `LIBRARY/PATH (ID-RANDOM)/FILE`, each checked as an
       item's file is; its manifest, markers, waveforms, edit lists, mix versions and
-      other small files stay in its folder, so it still lists and draws.
+      other small files stay in its folder, so it still lists and draws. The manifest,
+      markers, edit lists and mix versions go to the bucket too, as they are when the sound is
+      sent (a change made after isn't sent again): with its folder gone, a restore brings them
+      back with the sound. While the folder is there its own small files are left as they are.
+      With the manifest in neither place a restore fails, and the objects stay.
       `idn.library.recording` answers `"archived": true`, its facts as they were when it
       was archived (its length, tracks, format; its markers as they are now), and its
       files in the bucket listed with the others, each `"archived": true`. A track plays
@@ -2348,7 +2534,8 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       brings the recording back (below). Never archived: a recording being made or
       fetched, one with an edit list open (on this machine, or held by another), and one
       whose files were read within `recording_idle` (10 min: a machine following it, a mix
-      of it being exported, a play link asked for or a segment of it fetched), asked by hand or by the rule, with why. It follows the
+      of it being exported, a play link asked for or a segment of it fetched), asked by hand or
+      by the rule, with why. (A copy of it is sent all the same once it is whole.) It follows the
       archived lifecycle as an item: restored, moved, trashed with its small files, its
       objects deleted once the trash's days are up (but not those of one that came from a
       copy: below). Progress (`archive_progress`,
@@ -2367,30 +2554,74 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       `IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN_MAX_MB`) is refused with `archived: N MB …:
       restore it first`, for the application to ask the person, then call
       `archive_restore`; one whose restore failed lately is refused with `archived:
-      bringing it back failed: WHY`. While the bucket doesn't answer the refusal starts
+      bringing it back failed: WHY`. Its object is kept or not as `keep_copy_on_restore` says.
+      While the bucket doesn't answer the refusal starts
       `bucket unreachable` (never "no such file": the file channel carries the reason).
       Links and ranged reads keep reading from the bucket meanwhile. With it off, a fetch
       is served from a copy fetched first (a slower start; the copy kept an hour after its
       last use, `stage_keep`). What needs the file itself
       is refused with an error starting `archived` until the item is restored: a replace,
       a merge that would drop it, `LibraryServer::local_path(id)` (a desk playing it from
-      the folder), an IDN Node's `media_send` (error code `archived`). While the bucket
+      the folder: take a hold while the path is used, below), an IDN Node's `media_send` (error
+      code `archived`). While the bucket
       doesn't answer, a read fails saying `bucket unreachable`
       (a link answers `503`); items in the folder are not touched.
-    - Moving: `Library::archive(id)` / `archive_folder(folder)` (`idn.library.archive
-      {"id"} | {"folder"}`, `""` the whole library) and `archive_restore(id)` /
-      `archive_restore_folder(folder)` (`idn.library.archive_restore`) queue jobs and
-      answer `{"queued": [ids], "skipped": [{"id", "why"}]}`. Never archived: a
-      recording in use (above), an item of an indexed folder (`@NAME/…`), one whose SHA-256
-      isn't worked out yet, one whose new bytes are being uploaded. Before an item is sent its file's
-      SHA-256 is worked out again and checked against the index's; after, the object's
-      size is checked; only then is the file removed. A restore fetches the object
-      beside the library (carried on from where a stopped try left off), checks its size
-      and SHA-256, puts it back at the item's place with its time, and deletes the
-      object. One job at a time, at most `queue_max` (1000) waiting, within the
-      location's speed limit; `Library::archive_stop()`
-      (`idn.library.archive_stop`) stops the job under way and drops the rest:
-      `{"stopped", "dropped"}`. A bucket that doesn't answer is waited for: 5 s
+    - Moving. Each call takes `{"id"}` or `{"folder"}` (`""`: the whole library), queues jobs and
+      answers `{"queued": [ids], "skipped": [{"id", "why", "code"}]}`:
+      - `idn.library.archive_copy` (`Library::archive_copy`): a copy is sent, the file stays
+        (`both`). Also of an item that is pinned or in use.
+      - `idn.library.archive` (`archive(id)` / `archive_folder(folder)`): the item is only in the
+        bucket after it. One in both places is not sent again.
+      - `idn.library.archive_restore` (`archive_restore(id)` / `archive_restore_folder(folder)`,
+        `archive_restore_keeping`; `"keep"`): the file is brought back; with `keep` true the
+        object stays (`both`), with false it is deleted (`local`), left out:
+        `keep_copy_on_restore` (off by default).
+
+      `idn.library.archive_forget_copy` (`archive_forget_copy`) makes items in both places
+      `local` again, their objects deleted: `{"forgotten": [ids], "skipped"}`, nothing queued.
+
+      Never sent: an item of an indexed folder (`@NAME/…`), one whose SHA-256
+      isn't worked out yet, one whose new bytes are being uploaded, a recording being made or
+      fetched. **The file of an item that is used is never removed**: `archive` is refused, asked
+      by hand too, for one that is pinned (`pinned`), held (`in_use`; "Holds" below), read
+      through the library in the last `drop_idle` (60 s; `IDN_LIBRARY_ARCHIVE_DROP_IDLE_S`) or a
+      recording in use (above), or whose new bytes are coming in (`busy`). One that comes into
+      use while it is being sent stays, in both places.
+    - How an item is sent: its file's SHA-256 is worked out again and checked against the
+      index's; what the bucket has is checked after, by its content where it can be, which
+      `verified` names: an S3 store is given each object's SHA-256 to check and keep (one that
+      takes none: the MD5 its tag is), what is in a folder or on an SMB share is read back,
+      another service is asked for the hash it keeps; `size` where there is none. A file is
+      removed only in the job that has just compared it with what was sent (its size, its time
+      and, with `verify_before_drop`, on by default, its SHA-256) and looked at its object: a
+      changed one is sent again first; with the object gone (`copy_missing`) or another
+      (`copy_differs`) the item is `local`, that is said, and it is sent again. A copy checked by
+      its size alone keeps the file in its place (`copy_unverified`) unless
+      `drop_needs_content_check` is off. (`IDN_LIBRARY_ARCHIVE_KEEP_COPY_ON_RESTORE`,
+      `_VERIFY_BEFORE_DROP`, `_DROP_NEEDS_CONTENT_CHECK`.)
+    - A restore looks at the free space first (what is still to come, and 2 GB kept free): `no_room`
+      before anything is fetched. It fetches the object beside the library (carried on from where
+      a stopped try left off), checks its size and SHA-256, and puts it back at the item's place
+      with its time.
+    - A changed item (replaced, or its file written over in the folder) is `local` with its new
+      bytes in the same step, and the object of the old ones is deleted. Each time an item is sent
+      it gets a key of its own: nothing is written over.
+    - Two jobs at once at most, one each way, at most `queue_max` (1000) waiting, within the
+      location's speed limit. **Restores never wait for uploads**: an upload under way rests while
+      there are restores and goes on after them (an S3 store: from the parts it has; a recording:
+      from the file it was at; else begun again). The queue isn't kept over a restart: what a job
+      had done is, and a job asked for again goes on from it.
+      - `idn.library.archive_order {"ids"}` (`Library::archive_order`): the restores that wait, in
+        this order, before the others; one under way that isn't the first makes way, and goes on
+        later from what it has. Answers `{"order": [ids]}`, the next first.
+      - `idn.library.archive_cancel {"id"} | {"folder"}` (`archive_cancel`,
+        `archive_cancel_folder`): their jobs given up, `{"stopped": [ids], "dropped": [ids]}`
+        (those under way, and those that waited). The items stay as they were.
+        `idn.library.archive_stop` (`archive_stop`): every job.
+      - `idn.library.archive_hold_uploads {"on"}` (`archive_hold_uploads`): nothing is sent until
+        it is called with `false`, also over a restart (`uploads_held` in the status); restores,
+        and removals of files whose copy is there, go on.
+    - A bucket that doesn't answer is waited for: 5 s
       (`retry_min`), doubling to 5 min (`retry_max`), its job tried again first, under the
       key it began with. The wait ends early, within a second or so, once the location has
       another address or sign-in or comes to this machine, and once another use or a test of
@@ -2400,33 +2631,73 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       is wrong) is waited for the same way, deletes too. For a refused
       sign-in `last_error` says `bucket unreachable: the sign-in is refused: …` with the
       store's code, and `location_state` is `refused`.
-    - A file put by hand at an archived item's place in the folder: the next look at the folder
-      (`LibraryServer::rescan()`, the local request's op `rescan`, or the one every 20 s) takes it in as an item of its own there,
-      and the archived item is listed beside it, `NAME (2).EXT` (`changed` for it, `added` for
-      the file), with its id, its object, its title, tags, data, marks and sets;
-      `archive_restore` brings it back to that place. A folder made there moves it so too, and,
-      where the disk takes names that differ only in case for one, a file so named. A file of
-      the item's size is read whole first (40 MiB/s; the look waits for it): with the item's
-      own bytes it is that item again, archived no more (`restored`), and its object is deleted
-      from the location and folder it was put in, also when the archive has been set to another
-      since. While that location doesn't answer or isn't on the machine, or the library has no
-      archive set, the delete waits (`delete_waiting`), over restarts too; it is a use of the
-      location until then. Each is said in the log.
-    - The rule, off by default: `after_days` (`IDN_LIBRARY_ARCHIVE_AFTER_DAYS`) archives
-      the items not read and not changed for that many days, at least `min_bytes` big
-      (1 MiB; `IDN_LIBRARY_ARCHIVE_MIN_MB`), looked for every `rule_every` (1 h).
-      Recordings go by their own days, `recordings_after_days`
-      (`IDN_LIBRARY_ARCHIVE_RECORDINGS_AFTER_DAYS`; 0, the default: the rule never
-      archives a recording). It
-      leaves a pinned item and one held in use (marks). `Library::pin(id)` /
-      `unpin(id)` (`idn.library.pin`, `idn.library.unpin`) answer the item
-      (`pinned: true`); asked by hand, a pinned item is archived.
+    - **Holds.** The library knows of what is read through it, not of a program that opens an
+      item's file itself. Such a program (a player on the library's machine) takes a hold first,
+      and the file stays until the last hold on the item is released:
+      `LibraryServer::hold(id, why)` gives a `Hold`: `path()`, released when it is dropped.
+      `idn.library.hold {"id", "why"}` (`Library::hold`; the local request's op `hold`) answers
+      `{"hold", "path"}`, `idn.library.release {"hold"}` (`Library::release`) ends it. Refused
+      with no hold: `cloud` (the file isn't here: bring it back first), `busy` (its new bytes are
+      coming in), `no_such_item`. A program's holds end when it disconnects from the Node, those
+      of another machine once the library has heard nothing from it for 3 minutes. A hold is a use
+      of the item (`used`, kept to the hour) when it is given and as long as it lasts, so
+      `after_days` and `free_min_gb` count from its end. An item lists
+      them: `held_by`, `[{"why", "machine"}]`. A hold does not stop the item being deleted or
+      replaced: marks and protection do. IDN's switcher holds the files its inputs are made from
+      (a file, a list's items, a slideshow's and a title's pictures; of a recording's track the
+      recording) while the inputs are there, in the library its machine's Node serves; with no
+      Node it holds nothing.
+    - A file put by hand at an archived item's place in the folder, seen at the next look at it
+      (`LibraryServer::rescan()`, the local request's op `rescan`, or the one every 20 s): one of
+      the item's size is read whole first (40 MiB/s; the look waits for it), and with the item's
+      own bytes the item is in both places again, nothing fetched (`restored` with `"copy":
+      true`); so is a recording once all its sound files are back. A file with other bytes, once
+      it was left as it is for a minute, is a new item: the archived one stays `cloud` and moves
+      beside it, `NAME (2).EXT` (`changed`), with its object and all it has. So it does for a
+      folder made there, and, where the disk takes names that differ only in case for one, for a
+      file so named.
+    - The file of an item in both places gone from the folder: the item is only in the bucket
+      (`archived` with `"file_gone": true`), never "missing"; the status's `problems` says how
+      many once. Not while the library's disk, or one mounted in its folder that the file was on,
+      isn't there: nothing changes then.
+    - Objects needed no more are deleted from the location and folder they were put in, also when
+      the archive has been set to another since. While that location doesn't answer or isn't on
+      the machine, or the library has no archive set, the delete waits (`delete_waiting`), over
+      restarts too; it is a use of the location until then. What a program that ended half-way
+      left in the bucket or beside the library is cleared once nothing has come to it for a day.
+    - The rules, each a setting of its own and off by default. A host that chooses the items
+      itself needs none: it pins what must stay and calls the above.
+      - `after_days` (`IDN_LIBRARY_ARCHIVE_AFTER_DAYS`) archives the items not read and not
+        changed for that many days, at least `min_bytes` big
+        (1 MiB; `IDN_LIBRARY_ARCHIVE_MIN_MB`), looked for every `rule_every` (1 h). One in both
+        places costs no upload. Recordings go by their own days, `recordings_after_days`
+        (`IDN_LIBRARY_ARCHIVE_RECORDINGS_AFTER_DAYS`; 0, the default: the rule never archives a
+        recording).
+      - `copy_after_min` (`_COPY_AFTER_MIN`) sends a copy of each item that many minutes after it
+        came in or last changed, whatever its size, of the kinds in `copy_kinds` (`_COPY_KINDS`,
+        joined by commas; all but `recording` by default; a recording only once it is whole and
+        unread for `recording_idle`).
+      - `free_min_gb` (`_FREE_MIN_GB`): while the library's disk has fewer GiB free, items in
+        both places at least `min_bytes` big are archived, the longest unread first, until it
+        has. Nothing is ever sent for it.
+
+      No rule takes the file of a pinned item (`Library::pin(id)` / `unpin(id)`:
+      `idn.library.pin`, `idn.library.unpin`, answering the item with `pinned`), one in use or one
+      held in use (marks). An item whose job failed or was given up is left by them for
+      `rule_every`.
+
+      A small disk: `copy_after_min` 10, `keep_copy_on_restore` on, `free_min_gb` 20: what comes
+      in is safe ten minutes later, an item opened comes back and keeps its copy, and room is
+      made without uploads. A large one: `copy_after_min` 10 alone: everything in both places.
     - Deleting an archived item puts it in the trash with its object kept; once the
       trash's days are up the object is deleted, then the entry leaves the trash (an item
       that came from a cloud copy: its object is left, see below). A delete
       the bucket refuses (versions kept, a locked object) is tried `delete_tries` (3)
       times, then left in the bucket, counted (`delete_failed`) and said once in the log.
-    - Restored from a cloud copy (a new machine, or this one): the copy has no file of an
+    - Restored from a cloud copy (a new machine, or this one): an item that was in both places is
+      so again once its file is back, and only in the bucket when its file didn't come (the
+      backup has not got it, or the restore was cut short: run again it brings the files it still
+      owes). The copy has no file of an
       archived item, but its entry. The item is listed again at once, `archived: true`,
       with its id, title, tags, programs' data and sets; an archived recording once its
       small files are back. It plays and is brought back as any archived item when this
@@ -2436,8 +2707,13 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       `archive_restore` with `the library has no bucket set`.
     - The object of an item that came from a copy is never deleted by this library, not when
       the item is brought back and not when it leaves the trash: the library the copy was
-      made of may still run and have its item there. When that library is gone for good,
-      such objects stay in the bucket; delete them there by hand. Archived again, the item
+      made of may still run and have its item there. **When that library is gone for good** (its
+      machine died), an administrator calls `idn.library.archive_take_over {}`
+      (`Library::archive_take_over`, `LibraryServer::archive_take_over(by)`): the objects of all
+      such items are this library's own from then on, and deleted when it needs them no more;
+      `{"taken": N}` says how many items, and the log who asked. Never while the other library
+      still runs: it would lose its items' bytes as this one deletes its own. There is no undo.
+      Archived again, the item
       gets an object of its own, under a new key; no archived item is ever sent over an
       object that is in the bucket already.
     - Restored as of an older day, an item may be listed as archived whose object has been
@@ -2445,9 +2721,11 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       then fails with `its archived copy isn't in the bucket`.
     - `Library::archive_status()` (`idn.library.archive_status`; also `space()`'s
       `archive`): `{"location", "folder", "location_state",
-      "archived_items", "archived_bytes", "queued", "running": {"id", "what", "done",
-      "total"} | null, "waiting_s", "last_error", "delete_failed",
-      "delete_waiting"}` (`location_state`: how the location does, as "Storage locations" has
+      "archived_items", "archived_bytes", "totals": {"local": {"items", "bytes"}, "both",
+      "cloud", "droppable_bytes"}, "queued", "running": {"id", "what", "done",
+      "total"} | null, "up": {"queued", "running"}, "down": {"queued", "running"},
+      "uploads_held", "waiting_s", "last_error", "delete_failed",
+      "delete_waiting", "problems": [{"problem", "level", "text", …}]}` (`location_state`: how the location does, as "Storage locations" has
       it: `ok`, `failing`, `never_used`…, or
       `not_here`: the machine doesn't have it yet, and jobs wait for it;
       `archived_bytes`: a recording's sound files counted; `last_error`: null again once
@@ -2455,12 +2733,17 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       again or has another address or sign-in; `waiting_s`: how long jobs wait yet for a bucket
       that didn't answer, `null` when they don't, and as soon as the location is put right;
       `delete_failed`: deletes the bucket refused that were given up on, since the start;
-      `delete_waiting`: objects of items whose own files were put back by hand, still to be
-      deleted).
+      `delete_waiting`: objects needed no more, still to be deleted; `totals`: how many items
+      are where, and `droppable_bytes`, what archiving every item in both places that may be now
+      would free; `up`, `down`: the copies and archives, and the restores; `queued` and `running`
+      are of both, the restore first; `problems`: `files_gone` with `items`, how many items in
+      both places were found with their file gone from the folder since the library opened).
       Events on the changes feed:
-      `archived` (`{"key", "at"}`, a recording's with `"files"`), `restored`, `archive_progress` and
-      `restore_progress` (`{"done", "total"}`, every 2 s at most) and `archive_failed`
-      (`{"what": "archive" | "restore", "error"}`).
+      `copied` (now in both places) and `archived` (`{"key", "at"}`, a recording's with
+      `"files"`), `restored` (with `"copy": true` where the object is kept), `copy_forgotten`,
+      `archive_progress` and `restore_progress` (`{"done", "total"}`, every 2 s at most) and
+      `archive_failed` (`{"what": "copy" | "archive" | "restore", "error", "code"}`; `cancelled`
+      for a job under way that was given up).
     - The catalog takes `"archived"`, `"protected"` and `"pinned"` (`true` / `false`):
       only items so, or not so. Each item has `archived`, `archived_at`, `pinned` and
       `protected` (`{"by", "at"}` or none).
@@ -2572,7 +2855,7 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     - A host serving the library's links itself (as an IDN Node does on its own port)
       hands a request for a token it didn't give to `lib.play_answer(&request)`
       (`Some(answer)` when it is a recording's).
-  - **Transcripts.** A sound item's speech, a recording's mix's or one of its tracks',
+  - **Transcripts.** A sound item's or a video's speech, a recording's mix's or one of its tracks',
     written out with each part's times, made **on request only**: no rule, scan, import
     or recording ever makes one. The library queues the job, hands it to the
     transcriber its host gave it and keeps the result beside its subject, so the next
@@ -2589,7 +2872,10 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       making is refused with `transcripts are not available on this machine: …`; those
       kept are still read, searched and removed.
     - Make: `idn.library.transcribe {"id", "track"?, "language"?, "model"?, "again"?}`
-      (`Library::transcribe(&v)`). `track` is for a recording: a track's number (its
+      (`Library::transcribe(&v)`). `track` of a sound item or a video: which of its sound
+      tracks, a number from 0 in the file's order (its other streams not counted; the
+      item's `audio_tracks` says how many it has, `sound_tracks` their languages and
+      titles); none: the first, as `0`. Of a recording: a track's number (its
       place in the recording's manifest, as the player's and peaks' `track`; a number
       or a string of its digits) or `"mix"`
       (the default: the mix as the browser player plays it, the newest whole-length
@@ -2616,13 +2902,14 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       subject's transcripts in that language removed (no language: all of them) and its
       jobs that would make one cancelled, `cancelled` how many (a language: its jobs
       asked in it and those asked as `auto`; none: all its jobs). `"track": "all"`:
-      every part of a recording, every job of the recording cancelled, whether any of
-      its parts has a transcript kept or not. `"language": "auto"` removes nothing: it
+      every part of a recording, or every sound track of any other item, and every job of
+      it cancelled, whether any of its parts has a transcript kept or not. `"language": "auto"` removes nothing: it
       cancels the jobs asked as `auto` only.
     - Jobs: `idn.library.transcript_jobs {}` answers `{"available", "jobs", "waiting",
       "settings", "models": [{"name", "english_only"}]}`; a job is `{"job", "id",
       "track"?, "language", "model", "state" (queued, running, done, failed,
-      cancelled), "progress" (0 to 1), "text" (its end so far), "error", "by",
+      cancelled), "progress" (0 to 1), "text" (its end so far), "error", "code"? (the
+      error's, when it has one: `no_media_worker`, `unsupported`), "by",
       "queued_ms", "started_ms", "ended_ms"}`: those not ended in the order asked, then
       the 200 that ended last, the last first; jobs are not kept across a restart (the transcripts are). `idn.library.transcript_cancel
       {"job"}` answers `{"job"}`.
@@ -2639,10 +2926,27 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       rate) or Ogg Opus file (one or two channels, read a piece at a time: no size
       limit), mono; an archived one's read from the bucket by ranged reads when its turn
       comes. A recording's mix and tracks at 48 kHz,
-      read 10 s at a time. Refused, saying why: video, other sound formats (MP3, FLAC,
-      AAC, Ogg Vorbis, …: convert them first), other kinds, a recording still being
-      made (`growing`) or fetched, a track it hasn't.
-    - Kept: a sound item's in `.library/transcripts/ID.LANG.json`, a recording's in its
+      read 10 s at a time. **Every other sound file (MP3, M4A/AAC, FLAC, Ogg Vorbis, …) and
+      a video's sound track** (the one asked for, else the first; MP4, MOV, MKV, WebM, …) are decoded by the media
+      worker (docs/HOSTING.md, section 6) at 16 kHz, all channels mixed to one, as the
+      transcriber takes them: never the whole file in memory. So are a WAV or an Ogg file
+      the library doesn't read itself. Their times are from the file's start, also
+      where a video's sound starts later than its picture: they serve as captions as they
+      are. Without a media worker these are refused with `no_media_worker` and a text
+      naming the kind of file; WAV and Ogg Opus go on without one. Refused too, saying why:
+      a file known to have no sound (`the file has no sound`, `unsupported`; one not looked
+      at yet fails its job with that), an archived item the worker would have to read
+      (`archived`: restore it first), other kinds, a recording still being made (`growing`)
+      or fetched, a track it hasn't (`bad_request`; a file's: `track: no sound track 2 in
+      the file (it has 2, numbered from 0)`, one not looked at yet fails its job instead;
+      a WAV or Ogg Opus file the library reads itself has one).
+    - A host with a transcriber of its own work: `idn_common::media_worker::SoundReader::open(
+      &Listen {path, stream, from_ms, to_ms, rate}, limit, stop)` is any file's sound as an
+      `idn_voice_audio::transcribe::Pcm` (`stream`: which sound track, from 0; `length_ms()`
+      for the progress). Sample 0 is at `from_ms`: `Transcript::later(from_ms)` puts a
+      part's transcript on the file's own time.
+    - Kept: a sound item's or a video's in `.library/transcripts/ID.LANG.json` (its first
+      sound track's; another's in `ID.track-K.LANG.json`, `K` from 1), a recording's in its
       own folder, `Transcripts/mix.LANG.json` and `Transcripts/track-K.LANG.json`: they
       move, go into the trash, come back and are backed up with their subject. An
       item's go once it leaves the trash for good; one whose bytes change (replaced, or
@@ -2659,11 +2963,18 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       they were last read (the recording new in the library, back from the trash, moved,
       or its folder copied in with them), so they are listed and given at once.
     - The catalog: each item's `transcripts`, the languages it has one in (a
-      recording's: its mix's); a recording's facts (in the catalog and
+      recording's: its mix's; a file's with several sound tracks: its first's, each
+      track's in `sound_tracks[K].transcripts`); a recording's facts (in the catalog and
       `idn.library.recording`) have `transcripts` (its mix's) and each track's
       `tracks[K].transcripts`.
+    - An item's `sound_tracks`, `[{"language", "title", "transcripts"}]` (`Item::sound_tracks`):
+      its sound tracks in the file's order when it has more than one (`language` and
+      `title` as the file says them, `null` where it doesn't); `[]` for a file with one, or
+      one not looked at yet (then only as far as a track has a transcript). A file looked
+      at before the library read these has them without `language` and `title` until it
+      changes.
     - The changes feed: `transcript` events `{"id", "job", "track"?, "language",
-      "model", "state", "progress", "error", "by"}` as a job is queued, starts, goes
+      "model", "state", "progress", "error", "code"?, "by"}` as a job is queued, starts, goes
       on (at most every 2 s) and ends; a transcript made or removed is the item's
       `changed` with `"what": "transcripts"`.
     - Settings, for a host: `lib.set_transcript_settings(TranscriptSettings {..})`
@@ -3305,8 +3616,9 @@ WebSocket or protocol, unchanged. Nothing is stored; a link that drops ends its 
 - **`machine:NAME` is the machine that had that name when the services were set**, until they
   are set again, over a restart of the Site Manager too: another machine that takes the name
   doesn't get its streams. While two machines have the name and none was found for it yet, every
-  stream by that name is refused until one is renamed. Name the target by its fingerprint to be
-  sure of it.
+  stream by that name is refused (`conflict`), the answer naming the machines as
+  `NAME (start of the fingerprint)`: `STAGE-PC (3fa9c1)`. That form is taken as the target too
+  (`machine:STAGE-PC (3fa9c1)/service`, at least 6 digits), as is a whole fingerprint.
 
 ### Large files over the link (idn-link.md §L.9.2)
 
@@ -3590,7 +3902,11 @@ reads as holding no copy). What is under it is made as needed. A run is held bac
 the folder has no files at all while its copy has some, or, with 10 files or more in
 the copy, has none of them or lost more than `hold_back_percent` (0–100, default 50) of
 them: it fails, sends nothing and moves nothing away (a disk that isn't
-mounted looks like that). Files moved to other folders don't count. With 0, or a copy of
+mounted looks like that). Files moved to other folders don't count. Nor do a library's files that
+are in its bucket alone (`cloud`; the library's index in that folder says which): they go to
+`removed` as deleted ones do, the share is of the other files the copy has (of all it has, while
+the others are fewer than 10), and the error says how many were set apart. A library with every
+item in its bucket is no empty folder. With 0, or a copy of
 fewer than 10 files, only a folder with no files at all is held back. A run cut short may
 leave a file half sent: in a folder one named `NAME.XXXXXXXX.partial`, in an S3 store an
 upload in parts that was never ended; a changed file or one renamed there may be left as
@@ -3845,7 +4161,9 @@ item that is in the trash here comes back under its own id, and the trash entry 
 new one; in a `merge`, an item only moved here still comes in as a second item at its old
 place. After the files, the restore fetches the items' transcripts, thumbnails, preview
 copies and facts that aren't here. Items of this library whose files are in the archive tier
-are left alone, archived recordings too. The copy's archived items that aren't here come back
+are left alone, archived recordings too (but the files an earlier restore still owes, which come
+now). An item of the copy that was in both places is only in the archive's bucket when its file
+doesn't come. The copy's archived items that aren't here come back
 listed as archived, an archived recording with its small files. An archived item (not a
 recording) deleted here that is still in the trash with the same archived file stays there, in
 a `replace` too, and is named in `done`'s `left`: restore it from the trash before the trash's
@@ -4042,7 +4360,10 @@ sender's `<media>` transfer (`way="out"`, by `offer`) goes `offered` → `sent` 
 receiver fetched it all, `done` = `size`) or `failed: …`; the receiving machine's own
 (`way="in"`): `receiving` → `received` or `failed: …`.
 
-Media files in-process (`idn_ffmpeg::media`, rustdoc): `probe` (*added 2026-11-26:*
+Media files in-process (`idn_ffmpeg::media`, rustdoc; `SoundWriter` writes MP3, Opus and FLAC
+files, `library` makes a media library's facts, thumbnails and preview copies; a crash
+inside a decoder ends the process that calls any of this, and `media::worker` is the way to do
+those last two apart: docs/HOSTING.md, section 6): `probe` (*added 2026-11-26:*
 `VideoInfo::avg_frame_rate`, `base_frame_rate`, `variable_frame_rate`, `field_order`,
 `interlaced`, `bit_rate`; `MediaInfo::bit_rate`), `thumbnail`, `VideoReader`,
 `AudioReader`, and *new* `convert(input, output, &ConvertConfig, &ffmpeg, progress,
@@ -4291,11 +4612,12 @@ membership of the test's own. Several sites run side by side in one process.
   is shown without its sign-in and query. One bigger than `IDN_DATA_DOWNLOAD_MAX_GB` fails
   with `too big: …`, one that leaves less than `IDN_DATA_DOWNLOAD_KEEP_FREE_GB` free with `no
   room: …`; no download reaches this machine itself, wherever its link leads. It has no push
-  channel. The state's `problems` has an `ffmpeg_not_found` (`program`: which one) for
-  each of `ffmpeg` and `ffprobe` that is missing, and a download that failed for it has
-  that as its `code`; so has the `404` of `thumb` for an item that has no thumbnail
-  because of it (`{"ok": false, "error", "code": "ffmpeg_not_found"}`; an item that has
-  none anyway: no `code`). Its library is the Node's media folder with the Node's index (the same
+  channel. While yt-dlp is there, the state's `problems` has an `ffmpeg_not_found`
+  (`program`: which one) for each of `ffmpeg` and `ffprobe` that is missing (yt-dlp joins a
+  video and its sound with them; nothing else needs them), and a download that failed for it
+  has that as its `code`. With no media worker `problems` has a `no_media_worker`: new items
+  get no details, thumbnails or preview copies, and are looked at again once there is one; the
+  `404` of `thumb` for such an item has that `code`. Its library is the Node's media folder with the Node's index (the same
   lasting ids as `idn.library.*`): `thumb?id=`, `proxy?id=` and
   `lib_item`/`lib_move`/`lib_delete` take those ids; `GET proxy?id=` (and `HEAD`) is the
   item's preview copy (`video/mp4`) with byte ranges: a range asked for: `206` with `Content-Range`, at most

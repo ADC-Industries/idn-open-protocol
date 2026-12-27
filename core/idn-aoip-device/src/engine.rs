@@ -132,6 +132,8 @@ impl TxRun {
 /// A receive flow being received.
 pub struct RxRun {
     pub socket: UdpSocket,
+    /// The port it receives on (0: not known).
+    pub port: u16,
     /// Per slot, the RX channels (1-based) that take it.
     pub slots: Vec<Vec<usize>>,
     pub bytes: usize,
@@ -162,8 +164,10 @@ impl RxRun {
         let _ = socket.set_nonblocking(true);
         // Room for the packets that come between two reads, and a stall besides.
         let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(1 << 20);
+        let port = socket.local_addr().map_or(0, |a| a.port());
         RxRun {
             socket,
+            port,
             slots,
             bytes,
             latency,
@@ -296,17 +300,49 @@ impl Drop for Engine {
     }
 }
 
+/// The lists the system's batch calls take, kept between calls: filled anew for each one,
+/// every pointer with them (nothing is allocated at a wake once they have grown).
+#[derive(Default)]
+struct Room {
+    #[cfg(target_os = "linux")]
+    addrs: Vec<libc::sockaddr_in>,
+    #[cfg(target_os = "linux")]
+    iovs: Vec<libc::iovec>,
+    #[cfg(target_os = "linux")]
+    msgs: Vec<libc::mmsghdr>,
+}
+
+#[cfg(target_os = "linux")]
+impl Room {
+    /// The messages made for the addresses and buffers as they are now, one each: call it
+    /// when both have their final length, and leave them be until the call is done.
+    fn point(&mut self) {
+        debug_assert_eq!(self.addrs.len(), self.iovs.len());
+        let Room { addrs, iovs, msgs } = self;
+        msgs.clear();
+        msgs.extend(addrs.iter_mut().zip(iovs.iter_mut()).map(|(a, v)| {
+            // SAFETY: a zeroed mmsghdr is a valid empty one; its pointers are set next.
+            let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            m.msg_hdr.msg_name = a as *mut libc::sockaddr_in as *mut libc::c_void;
+            m.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            m.msg_hdr.msg_iov = v;
+            m.msg_hdr.msg_iovlen = 1;
+            m
+        }));
+    }
+}
+
 /// Sends `packets` (datagram, destination) from `s`: in one `sendmmsg` on Linux (as many
 /// calls as it takes for all), one by one elsewhere. How many went.
-fn send_all(s: &UdpSocket, packets: &[(Vec<u8>, SocketAddr)]) -> usize {
+fn send_all(s: &UdpSocket, packets: &[(Vec<u8>, SocketAddr)], room: &mut Room) -> usize {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        let mut addrs: Vec<libc::sockaddr_in> = Vec::with_capacity(packets.len());
-        let mut iovs: Vec<libc::iovec> = Vec::with_capacity(packets.len());
+        room.addrs.clear();
+        room.iovs.clear();
         for (d, to) in packets {
             let SocketAddr::V4(v4) = to else { continue };
-            addrs.push(libc::sockaddr_in {
+            room.addrs.push(libc::sockaddr_in {
                 sin_family: libc::AF_INET as libc::sa_family_t,
                 sin_port: v4.port().to_be(),
                 sin_addr: libc::in_addr {
@@ -314,25 +350,16 @@ fn send_all(s: &UdpSocket, packets: &[(Vec<u8>, SocketAddr)]) -> usize {
                 },
                 sin_zero: [0; 8],
             });
-            iovs.push(libc::iovec {
+            room.iovs.push(libc::iovec {
                 iov_base: d.as_ptr() as *mut libc::c_void,
                 iov_len: d.len(),
             });
         }
-        let mut msgs: Vec<libc::mmsghdr> = (0..iovs.len())
-            .map(|i| {
-                // SAFETY: a zeroed mmsghdr is a valid empty one; its pointers are set next.
-                let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
-                m.msg_hdr.msg_name = &mut addrs[i] as *mut libc::sockaddr_in as *mut libc::c_void;
-                m.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-                m.msg_hdr.msg_iov = &mut iovs[i];
-                m.msg_hdr.msg_iovlen = 1;
-                m
-            })
-            .collect();
+        room.point();
+        let msgs = &mut room.msgs;
         let (mut at, mut sent) = (0, 0);
         while at < msgs.len() {
-            // SAFETY: `msgs[at..]` point into `addrs` and `iovs`, which point into
+            // SAFETY: `msgs[at..]` point into the room's `addrs` and `iovs`, which point into
             // `packets`; all live for this call.
             let n = unsafe {
                 libc::sendmmsg(
@@ -368,6 +395,7 @@ fn send_all(s: &UdpSocket, packets: &[(Vec<u8>, SocketAddr)]) -> usize {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = room;
         packets
             .iter()
             .filter(|(d, to)| s.send_to(d, to).is_ok())
@@ -389,6 +417,7 @@ fn send_loop(
     // Datagrams of this wake, their buffers kept for the next.
     let mut out: Vec<(Vec<u8>, SocketAddr)> = Vec::new();
     let mut spare: Vec<Vec<u8>> = Vec::new();
+    let mut room = Room::default();
     let lead = audio::lead(rate);
     let mut keepalives_read = Instant::now();
     // Any datagram back counts (§5.6), whatever its size: a 64-byte buffer failed larger
@@ -405,7 +434,8 @@ fn send_loop(
             std::thread::sleep(Duration::from_millis(5));
             continue;
         };
-        let mut wait = Duration::from_millis(5);
+        // The first packet due after these.
+        let mut first: Option<u64> = None;
         {
             let mut flows = tx.lock_ok();
             // Keepalives (any datagram back counts, §5.6), now and then.
@@ -466,57 +496,68 @@ fn send_loop(
                     t += f.fpp;
                 }
                 f.next = Some(t);
-                let due = Duration::from_nanos((t - now) * 1_000_000_000 / u64::from(rate.max(1)));
-                wait = wait.min(due);
+                first = Some(first.map_or(t, |f| f.min(t)));
             }
         }
         if !out.is_empty() {
-            let n = send_all(socket, &out);
+            let n = send_all(socket, &out, &mut room);
             counts.sent.fetch_add(n as u64, Ordering::Relaxed);
             spare.extend(out.drain(..).map(|(p, _)| p));
         }
-        std::thread::sleep(wait.max(Duration::from_micros(100)));
+        // (From the time now, not the one read before the work: every packet went out late
+        // by the work of the wake before.)
+        std::thread::sleep(until(first, clock.now(), rate));
     }
 }
 
+/// How long the sending thread sleeps with the first packet due at media time `first` and
+/// the clock at `now`: 5 ms at most (for flows that come), and 100 µs at least, also when
+/// one is due already (a real-time thread that never sleeps is stopped by the system).
+fn until(first: Option<u64>, now: Option<u64>, rate: u32) -> Duration {
+    let most = Duration::from_millis(5);
+    let wait = match (first, now) {
+        (Some(t), Some(now)) => Duration::from_nanos(
+            t.saturating_sub(now).min(u64::from(rate)) * 1_000_000_000 / u64::from(rate.max(1)),
+        ),
+        _ => most,
+    };
+    wait.clamp(Duration::from_micros(100), most)
+}
+
 /// Reads up to [`BATCH`] datagrams from `s` into `bufs`: their lengths and sources.
-fn read_batch(s: &UdpSocket, bufs: &mut [Vec<u8>], got: &mut Vec<(usize, SocketAddr)>) {
+fn read_batch(
+    s: &UdpSocket,
+    bufs: &mut [Vec<u8>],
+    got: &mut Vec<(usize, SocketAddr)>,
+    room: &mut Room,
+) {
     got.clear();
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
         let n = bufs.len();
-        // SAFETY: zeroed sockaddr_in and mmsghdr are valid empty values.
-        let mut addrs: Vec<libc::sockaddr_in> = vec![unsafe { std::mem::zeroed() }; n];
-        let mut iovs: Vec<libc::iovec> = bufs
-            .iter_mut()
-            .map(|b| libc::iovec {
-                iov_base: b.as_mut_ptr() as *mut libc::c_void,
-                iov_len: b.len(),
-            })
-            .collect();
-        let mut msgs: Vec<libc::mmsghdr> = (0..n)
-            .map(|i| {
-                let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
-                m.msg_hdr.msg_name = &mut addrs[i] as *mut libc::sockaddr_in as *mut libc::c_void;
-                m.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-                m.msg_hdr.msg_iov = &mut iovs[i];
-                m.msg_hdr.msg_iovlen = 1;
-                m
-            })
-            .collect();
-        // SAFETY: every message points into `addrs`, `iovs` and `bufs`, live for the call.
+        room.addrs.clear();
+        // SAFETY: a zeroed sockaddr_in is a valid empty value.
+        room.addrs.resize(n, unsafe { std::mem::zeroed() });
+        room.iovs.clear();
+        room.iovs.extend(bufs.iter_mut().map(|b| libc::iovec {
+            iov_base: b.as_mut_ptr() as *mut libc::c_void,
+            iov_len: b.len(),
+        }));
+        room.point();
+        // SAFETY: every message points into the room's `addrs` and `iovs` and into `bufs`,
+        // live for the call.
         let r = unsafe {
             libc::recvmmsg(
                 s.as_raw_fd(),
-                msgs.as_mut_ptr(),
+                room.msgs.as_mut_ptr(),
                 n as libc::c_uint,
                 libc::MSG_DONTWAIT as _, // unsigned on musl, signed on glibc
                 std::ptr::null_mut(),
             )
         };
-        for (i, m) in msgs.iter().enumerate().take(r.max(0) as usize) {
-            let a = &addrs[i];
+        for (i, m) in room.msgs.iter().enumerate().take(r.max(0) as usize) {
+            let a = &room.addrs[i];
             let ip = Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr));
             got.push((
                 m.msg_len as usize,
@@ -526,6 +567,7 @@ fn read_batch(s: &UdpSocket, bufs: &mut [Vec<u8>], got: &mut Vec<(usize, SocketA
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = room;
         // Windows reports a receiver that went away (an ICMP "port unreachable" for a
         // packet sent from this socket) as "connection reset" on the next read: skipped,
         // the datagrams behind it still read.
@@ -600,22 +642,28 @@ fn raw_sock(s: &UdpSocket) -> RawSock {
     }
 }
 
+/// A socket in the list the system's wait call takes.
+#[cfg(target_os = "linux")]
+type PollFd = libc::pollfd;
+#[cfg(windows)]
+type PollFd = windows_sys::Win32::Networking::WinSock::WSAPOLLFD;
+#[cfg(not(any(target_os = "linux", windows)))]
+type PollFd = ();
+
 /// Waits up to `timeout` for any of the sockets `fds` to have a packet (Linux: `poll`;
 /// Windows: `WSAPoll`; elsewhere a short sleep); `ready[i]`: socket i may have one (all
-/// where the wait can't tell).
-fn wait_readable(fds: &[RawSock], timeout: Duration, ready: &mut Vec<bool>) {
+/// where the wait can't tell). `p`: the call's list, kept between calls.
+fn wait_readable(fds: &[RawSock], timeout: Duration, ready: &mut Vec<bool>, p: &mut Vec<PollFd>) {
     ready.clear();
     ready.resize(fds.len(), true);
     #[cfg(target_os = "linux")]
     {
-        let mut p: Vec<libc::pollfd> = fds
-            .iter()
-            .map(|&fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
+        p.clear();
+        p.extend(fds.iter().map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }));
         // SAFETY: `p` holds `p.len()` valid pollfd entries (a descriptor closed meanwhile
         // comes back as POLLNVAL, harmless).
         let r = unsafe {
@@ -627,7 +675,7 @@ fn wait_readable(fds: &[RawSock], timeout: Duration, ready: &mut Vec<bool>) {
         };
         // Only what poll said (an error or a hang-up is read too: the read says what).
         if r >= 0 {
-            for (r, q) in ready.iter_mut().zip(&p) {
+            for (r, q) in ready.iter_mut().zip(p.iter()) {
                 *r = q.revents != 0;
             }
         }
@@ -635,14 +683,12 @@ fn wait_readable(fds: &[RawSock], timeout: Duration, ready: &mut Vec<bool>) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
-        let mut p: Vec<WSAPOLLFD> = fds
-            .iter()
-            .map(|&fd| WSAPOLLFD {
-                fd: fd as usize,
-                events: POLLRDNORM,
-                revents: 0,
-            })
-            .collect();
+        p.clear();
+        p.extend(fds.iter().map(|&fd| WSAPOLLFD {
+            fd: fd as usize,
+            events: POLLRDNORM,
+            revents: 0,
+        }));
         // SAFETY: `p` holds `p.len()` valid entries for open sockets (one closed meanwhile
         // is reported in `revents`, harmless); a failure is a plain return.
         let r = unsafe {
@@ -655,14 +701,14 @@ fn wait_readable(fds: &[RawSock], timeout: Duration, ready: &mut Vec<bool>) {
         if r < 0 {
             std::thread::sleep(timeout.min(Duration::from_micros(500)));
         } else {
-            for (r, q) in ready.iter_mut().zip(&p) {
+            for (r, q) in ready.iter_mut().zip(p.iter()) {
                 *r = q.revents != 0;
             }
         }
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = fds;
+        let _ = (fds, p);
         std::thread::sleep(timeout.min(Duration::from_micros(500)));
     }
 }
@@ -670,6 +716,10 @@ fn wait_readable(fds: &[RawSock], timeout: Duration, ready: &mut Vec<bool>) {
 /// The least time between two reads of the receive sockets: packets wait in their
 /// buffers meanwhile, so a wake takes several flows' packets (well inside the latency).
 const RX_WAKE_EVERY: Duration = Duration::from_micros(500);
+/// The receiving thread sleeps this long at every wake at least: packets that come faster
+/// than they are read never keep it running (the system stops a real-time thread that
+/// doesn't sleep); they wait in their sockets' buffers.
+const RX_SLEEP_LEAST: Duration = Duration::from_micros(100);
 
 /// What is done with a packet that came on a receive flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,13 +781,17 @@ fn receive_loop(
     // The flows waited on, in `fds`' order, and which of them have packets.
     let mut ids: Vec<u16> = Vec::new();
     let mut ready: Vec<bool> = Vec::new();
+    let mut polled: Vec<PollFd> = Vec::new();
+    let mut room = Room::default();
     let mut last_wake = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         // Until a packet comes on any flow (or 5 ms, for keepalives and new flows), and
         // no sooner than RX_WAKE_EVERY after the last wake.
-        if let Some(w) = RX_WAKE_EVERY.checked_sub(last_wake.elapsed()) {
-            std::thread::sleep(w);
-        }
+        std::thread::sleep(
+            RX_WAKE_EVERY
+                .saturating_sub(last_wake.elapsed())
+                .max(RX_SLEEP_LEAST),
+        );
         let any = {
             let flows = rx.lock_ok();
             fds.clear();
@@ -752,10 +806,12 @@ fn receive_loop(
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
-        wait_readable(&fds, Duration::from_millis(5), &mut ready);
+        wait_readable(&fds, Duration::from_millis(5), &mut ready, &mut polled);
         last_wake = Instant::now();
-        let now = clock.now();
+        // (The time once the flows are held: read before, a wait for them dropped sound that
+        // had come in time.)
         let mut flows = rx.lock_ok();
+        let now = clock.now();
         for (id, f) in flows.iter_mut() {
             // Only the sockets with packets (a read of the others would come back empty: a
             // system call each, about a quarter of the reads at 32-sample packets, profile
@@ -769,7 +825,7 @@ fn receive_loop(
                 if !has {
                     break;
                 }
-                read_batch(&f.socket, &mut bufs, &mut got);
+                read_batch(&f.socket, &mut bufs, &mut got, &mut room);
                 if got.is_empty() {
                     break;
                 }
@@ -861,6 +917,18 @@ mod tests {
         for now in [next - 96_000, next - 481, next + 481, next + 96_000] {
             assert_eq!(on_from(next, now, 48), audio::align(now, 48), "{now}");
         }
+    }
+
+    /// The sending thread sleeps until its next packet by the clock as it is, 5 ms at most,
+    /// and always a little.
+    #[test]
+    fn the_sleep_ends_at_the_next_packet() {
+        let us = Duration::from_micros;
+        assert_eq!(until(Some(48_096), Some(48_000), 48_000), us(2000));
+        assert_eq!(until(Some(48_000), Some(48_050), 48_000), us(100), "due");
+        assert_eq!(until(Some(480_000), Some(48_000), 48_000), us(5000));
+        assert_eq!(until(None, Some(48_000), 48_000), us(5000), "no flow");
+        assert_eq!(until(Some(48_096), None, 48_000), us(5000), "no clock");
     }
 
     /// A clock that runs at 48 kHz from a start.

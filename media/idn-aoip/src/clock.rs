@@ -81,6 +81,33 @@ impl SiteClock {
         Some(m.site(idn_open_protocol::ptp::mono_ns()))
     }
 
+    /// The media time now and the moment (monotonic, ns) its sample began: what a block's
+    /// own moment is counted from. `None` without a usable clock.
+    pub fn sample_now(&self) -> Option<(u64, i64)> {
+        if self.lost.load(Ordering::Relaxed) {
+            return None;
+        }
+        let m = (*self.mapping.read().ok()?)?;
+        let mono = idn_open_protocol::ptp::mono_ns();
+        let site = m.site(mono);
+        let at = media_at(site);
+        let began = i128::from(at) * 1_000_000_000 / i128::from(rate());
+        Some((at, mono - (site - began).clamp(0, 1_000_000) as i64))
+    }
+
+    /// The clock as the Node says it now, written only when it changed: the sound threads
+    /// read it at every wake.
+    fn set(&self, mapping: Mapping, leader: Option<[u8; 8]>) {
+        let same = self.mapping.read().is_ok_and(|m| *m == Some(mapping));
+        if !same && let Ok(mut w) = self.mapping.write() {
+            *w = Some(mapping);
+        }
+        let same = self.leader.read().is_ok_and(|l| *l == leader);
+        if !same && let Ok(mut l) = self.leader.write() {
+            *l = leader;
+        }
+    }
+
     /// Whether the clock is usable and the Node still says it (what other equipment is
     /// told of this device's clock).
     pub fn followed(&self) -> bool {
@@ -125,13 +152,11 @@ impl SiteClock {
                     }
                     if let Some(h) = heard.filter(|_| held != Hold::None) {
                         last_usable = Instant::now();
-                        if let Ok(mut w) = me.mapping.write() {
-                            *w = Some(h.mapping);
-                        }
-                        if let Ok(mut l) = me.leader.write() {
-                            *l = idn_open_protocol::node::clock::ptp_grandmaster()
-                                .and_then(|gm| clock_identity(&gm));
-                        }
+                        me.set(
+                            h.mapping,
+                            idn_open_protocol::node::clock::ptp_grandmaster()
+                                .and_then(|gm| clock_identity(&gm)),
+                        );
                         if me.lost.swap(false, Ordering::Relaxed) {
                             println!("site clock: back; sound on again");
                         }
@@ -206,6 +231,28 @@ mod tests {
         assert_eq!(hold(Some(30 * s)), Hold::Unheard);
         assert_eq!(hold(Some(599 * s)), Hold::Unheard);
         assert_eq!(hold(Some(600 * s)), Hold::None);
+    }
+
+    /// The sample playing now began at most a sample ago, whatever the clock's rate and
+    /// place; none without a clock.
+    #[test]
+    fn the_sample_now_and_when_it_began() {
+        let c = SiteClock::default();
+        assert_eq!(c.sample_now(), None);
+        let mapping = Mapping {
+            mono_ns: idn_open_protocol::ptp::mono_ns(),
+            site_ns: 1_700_000_000_123_456_789,
+            rate: 1.000_05,
+        };
+        c.set(mapping, None);
+        let before = idn_open_protocol::ptp::mono_ns();
+        let (at, began) = c.sample_now().unwrap();
+        let after = idn_open_protocol::ptp::mono_ns();
+        assert!(began >= before - 22_700 && began <= after);
+        // A nanosecond's rounding aside, that sample is the one of the moment it began.
+        assert_eq!(media_at(mapping.site(began + 10)), at);
+        c.lost.store(true, Ordering::Relaxed);
+        assert_eq!(c.sample_now(), None);
     }
 
     #[test]

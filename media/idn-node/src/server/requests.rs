@@ -162,7 +162,13 @@ impl NodeCore {
                 "the media folder's index can't be opened (the Node's log says why)",
             );
         };
-        match index.local(&v) {
+        // (By its connection: what it holds is let go of as it goes, [`Core::serve`].)
+        let answer = index.local_of(rq.cid, &v);
+        // (It went while it was asking: nothing it was given is kept for it.)
+        if !self.clients.lock_ok().contains_key(&rq.cid) {
+            index.program_gone(rq.cid);
+        }
+        match answer {
             Ok(r) => rq.ok().with_attr("json", &r.to_string()),
             Err(e) => rq.refused(e),
         }

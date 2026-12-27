@@ -67,7 +67,7 @@ impl Play {
             // two forms would switch at every loop's cut frames).
             let mono = self.astream.as_ref().is_some_and(|s| s.channels == 1);
             self.last_audio_t = self.last_audio_t.max(t);
-            self.queue.insert(
+            self.due.put(
                 (t, 1),
                 Item::Audio(
                     AudioBlock::new(48_000, if mono { vec![l] } else { vec![l, r] }),

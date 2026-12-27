@@ -8,6 +8,8 @@ mod levels;
 mod processing;
 mod resting;
 mod routing;
+mod sleep;
+mod suppress;
 
 fn sine(freq: f32, amp: f32, start: usize) -> Vec<f32> {
     (0..BLOCK)

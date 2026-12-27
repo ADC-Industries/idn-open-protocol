@@ -29,9 +29,10 @@ use super::{Console, Shared};
 use crate::record::Session;
 use crate::record::edit::{Lane as EditLane, Lengths};
 use crate::record::markers::{Marker, MarkerList};
-use crate::render::finish::{self, Chapter, Plan, RawWriter, Stream, Watch};
+use crate::render::finish::{self, Chapter, Plan, RawWriter, Stream};
 use crate::render::{Format, Pos, Spec, Store, What, plain_name, to_plain_name};
-use idn_common::ffmpeg::{Program, with_code};
+use idn_common::code::with_code;
+use idn_common::media_worker;
 use idn_common::sync::LockOk as _;
 use idn_library::index::EXPORTS;
 use idn_library::recording::touched_within;
@@ -361,8 +362,8 @@ impl Console {
                 )
             })?;
         }
-        if spec.format.encoded() {
-            Program::Ffmpeg.find()?;
+        if let Some(f) = spec.format.encoder() {
+            media_worker::can_make(f)?;
         }
         let root = self.export_root(spec.store)?;
         // (Told when asked, for a name given: one made up is checked when it is made.)
@@ -445,11 +446,12 @@ impl Console {
     /// The exports: `{"running": {id, recording, what, format, done, speed, cancelling} |
     /// null, "queued": [...], "last": {id, ok, …} | null}`; `done` 0 to 1, `speed` in times
     /// real time, `cancelling` true once it is given up, until it has ended (a disk that
-    /// doesn't answer can hold that up). One that failed has its `error`, and a `code` when FFmpeg's program was
-    /// missing ([`idn_common::ffmpeg::NOT_FOUND`]). Done, `store` says where it went; one stored in the library has
-    /// `library`: `{"folder", "items": [{"what", "file", "path"}]}` (library paths). One
-    /// the desk stopped in the middle of (a crash) is the next start's `last`, with
-    /// `interrupted: true` and the `folder` of what it had written.
+    /// doesn't answer can hold that up). One that failed has its `error`, and
+    /// `code: "no_media_worker"` when there was no media worker for it. Done, `store` says
+    /// where it went; one stored in the library has `library`: `{"folder", "items": [{"what",
+    /// "file", "path"}]}` (library paths). One the desk stopped in the middle of (a crash) is
+    /// the next start's `last`, with `interrupted: true` and the `folder` of what it had
+    /// written.
     pub fn render_state(&self) -> Value {
         self.shared.render.state()
     }
@@ -722,17 +724,17 @@ struct Lane {
 
 impl Lane {
     /// Its part of the block written.
-    fn write(&mut self, silent: &[f32]) -> Result<(), String> {
+    fn write(&mut self, silent: &[f32], cancel: &AtomicBool) -> Result<(), String> {
         let sides = self.src.channels();
         let (mut gap, n) = self.part;
         while gap > 0 {
             let n = gap.min(silent.len() as u64) as usize;
-            put(&mut self.out, &[&silent[..n]; 2][..sides], n)?;
+            put(&mut self.out, &[&silent[..n]; 2][..sides], n, cancel)?;
             gap -= n as u64;
         }
         if n > 0 {
             let [a, b] = &self.sound;
-            put(&mut self.out, &[&a[..], &b[..]][..sides], n)?;
+            put(&mut self.out, &[&a[..], &b[..]][..sides], n, cancel)?;
         }
         self.next += self.part.0 + n as u64;
         self.part = (0, 0);
@@ -741,9 +743,9 @@ impl Lane {
 }
 
 /// `n` frames of `ch` written to `out`.
-fn put(out: &mut Out, ch: &[&[f32]], n: usize) -> Result<(), String> {
+fn put(out: &mut Out, ch: &[&[f32]], n: usize, cancel: &AtomicBool) -> Result<(), String> {
     match out {
-        Out::Stream(s) => s.write(ch, n),
+        Out::Stream(s) => s.write(ch, n, cancel),
         Out::Raw(w) => w.write(ch, n).map_err(|e| e.to_string()),
     }
 }
@@ -973,7 +975,15 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
     sh.render.inner.lock_ok().folder = Some(dir.clone());
     keep(sh);
     let missing = session.missing();
-    let r = fill(sh, job, &mut session, (a, b), &chapters, &dir).and_then(|files| {
+    let made = fill(sh, job, &mut session, (a, b), &chapters, &dir).map_err(|e| {
+        // (What a cancel cuts short may fail with an error of its own.)
+        if sh.render.cancel.load(Ordering::Relaxed) {
+            "cancelled".to_owned()
+        } else {
+            e
+        }
+    });
+    let r = made.and_then(|files| {
         // The folder it ends in (in the library, kept for it now: its name is known).
         let at = if library {
             disks.there(&job.root)?;
@@ -1069,61 +1079,26 @@ fn answered(d: &crate::desk::Desk, f: &crate::desk::Fetched, first: bool) -> Res
     }
 }
 
-/// The files of one export made in `dir`: each as `{"what", "file", …}`. Its encoders are
-/// watched meanwhile: a cancel or the desk's stop ends one that hangs.
+/// The files of one export made in `dir`: each as `{"what", "file", …}`. A cancel, or the
+/// desk's stop, ends its encoders with it, one that hangs too.
 fn fill(
-    sh: &Shared,
-    job: &Job,
-    session: &mut Session,
-    range: (u64, u64),
-    chapters: &[Chapter],
-    dir: &Path,
-) -> Result<Vec<Value>, String> {
-    let watch = Watch::default();
-    let cancel = &sh.render.cancel;
-    let made = std::thread::scope(|s| {
-        // (Dropped however this ends: the scope waits for the watch's thread.)
-        let _end = watch.ending();
-        std::thread::Builder::new()
-            .name("idn-mixer-export-watch".into())
-            .spawn_scoped(s, || watch.run(cancel))
-            .map_err(|e| e.to_string())?;
-        fill_watched(sh, job, session, range, chapters, dir, &watch)
-    });
-    // (An encoder stopped by the cancel fails with an error of its own.)
-    made.map_err(|e| {
-        if cancel.load(Ordering::Relaxed) {
-            "cancelled".to_owned()
-        } else {
-            e
-        }
-    })
-}
-
-fn fill_watched(
     sh: &Shared,
     job: &Job,
     session: &mut Session,
     (a, b): (u64, u64),
     chapters: &[Chapter],
     dir: &Path,
-    watch: &Watch,
 ) -> Result<Vec<Value>, String> {
     let spec = &job.spec;
     let r = &sh.render;
     let rate = session.rate;
     let frames = b - a;
-    let ffmpeg = if spec.format.encoded() {
-        // (Looked for again: it was there when the export was asked for.)
-        Some(Program::Ffmpeg.find()?)
-    } else {
-        None
-    };
+    if let Some(f) = spec.format.encoder() {
+        // (Asked again: there was a worker when the export was asked for.)
+        media_worker::can_make(f)?;
+    }
     let ext = spec.format.ext();
-    let (bs, inputs, outputs, settings) = {
-        let d = sh.desk.lock_ok();
-        (d.block(), d.io().0, d.io().1, d.settings_arc())
-    };
+    let (bs, (inputs, outputs), settings) = (sh.said.block(), sh.said.io(), sh.said.settings());
     // (A track whose file isn't there feeds nothing: no stem or track of silence is made
     // for it; the end says it, `missing`.)
     let gone = session.missing_inputs();
@@ -1207,9 +1182,8 @@ fn fill_watched(
                 format: spec.format,
                 tags: &spec.tags,
                 chapters: if what.is_mix() { chapters } else { &[] },
-                ffmpeg: ffmpeg.as_deref(),
             };
-            Out::Stream(Stream::open(&dst, rate, channels, frames, &j, watch)?)
+            Out::Stream(Stream::open(&dst, rate, channels, frames, &j)?)
         };
         lanes.push(Lane {
             what,
@@ -1283,7 +1257,8 @@ fn fill_watched(
             let (stems_late, buses_late) = d.export_latency();
             for l in lanes.iter_mut().filter(|l| l.next < b) {
                 let late = match l.src {
-                    Src::Buses(_) => buses_late,
+                    // (Its own noise suppression too.)
+                    Src::Buses(j) => buses_late + d.export_bus_denoise(j),
                     Src::Stem(_) => stems_late,
                     Src::Track(_) => 0,
                 };
@@ -1301,7 +1276,7 @@ fn fill_watched(
             }
             drop(d);
             for l in &mut lanes {
-                l.write(&silent)?;
+                l.write(&silent, &r.cancel)?;
             }
             pos += bs as u64;
             // The pass is the first nine tenths; the finishing the rest.
@@ -1321,7 +1296,7 @@ fn fill_watched(
     for (k, l) in lanes.into_iter().enumerate() {
         let mut about = json!({"what": l.what.json(), "file": l.file});
         match l.out {
-            Out::Stream(s) => s.close()?,
+            Out::Stream(s) => s.close(&r.cancel)?,
             Out::Raw(w) => {
                 let raw = w.done().map_err(|e| e.to_string())?;
                 let made = (|| {
@@ -1346,7 +1321,6 @@ fn fill_watched(
                         format: spec.format,
                         tags: &spec.tags,
                         chapters,
-                        ffmpeg: ffmpeg.as_deref(),
                     };
                     finish::finish(&raw, &dir.join(&l.file), &j, &r.cancel, &|p| {
                         let done = 900.0 + 100.0 * (k as f32 + p) / count;

@@ -50,61 +50,25 @@ impl Enrollment {
         // brings them ([`Enrollment::reload_crl`]), no connection to an authority.
         let with_server = !cfg.discovery_server.trim().is_empty();
         let options_path = cfg.state_dir.join("options.xml");
-        let e = Arc::new(Enrollment {
-            node: None,
-            node_interface: None,
-            open_identity: std::sync::OnceLock::new(),
-            endpoint: Mutex::new(None),
-            directory: Mutex::new(None),
-            site_devices: Mutex::new(None),
-            site_txs: Mutex::new((Vec::new(), None)),
-            trust_writer: Mutex::new(None),
-            cfg,
-            key,
-            site: RwLock::new(site),
-            creds: RwLock::new(None),
-            state: Mutex::new(TrustState::Starting),
-            lookup_error: Mutex::new(None),
-            creds_unread: Mutex::new(None),
-            events: Default::default(),
-            sessions: Mutex::new(Vec::new()),
-            stop: AtomicBool::new(false),
-            me: Default::default(),
-            options: Mutex::new(Arc::new(
-                // (One that can't be read is set aside and said; the site sends its
-                // options again once connected.)
-                idn_common::fsutil::load_saved(&options_path, |b| {
-                    super::super::options::SiteOptions::from_xml(std::str::from_utf8(b).ok()?)
-                })
-                .unwrap_or_else(|why| {
-                    crate::log::log(&format!("site options: {why}"));
-                    None
-                })
-                .unwrap_or_default(),
-            )),
-            options_ca: Mutex::new(
-                std::fs::read_to_string(options_path.with_extension("ca"))
-                    .map(|t| t.trim().to_owned())
-                    .unwrap_or_default(),
-            ),
-            options_cv: Condvar::new(),
-            key_answers: Mutex::new((1, Default::default())),
-            pairing_codes: Default::default(),
-            key_code_wrong: Default::default(),
-            kick: AtomicBool::new(false),
-            node_require: AtomicBool::new(false),
-            node_sets: Default::default(),
-            pairs: Default::default(),
-            pair_uses: Default::default(),
-            pair_sessions: Default::default(),
-            confirm_codes: AtomicBool::new(confirm),
-            confirmation: Default::default(),
-            typed_code: Mutex::new(None),
-            code_in_use: Mutex::new(None),
-            code_tried: AtomicBool::new(false),
-            site_mode: Mutex::new(None),
-            lan: Default::default(),
+        let mut e = Enrollment::empty(cfg, key);
+        e.site = RwLock::new(site);
+        // (One that can't be read is set aside and said; the site sends its options again
+        // once connected.)
+        let options = idn_common::fsutil::load_saved(&options_path, |b| {
+            super::super::options::SiteOptions::from_xml(std::str::from_utf8(b).ok()?)
+        })
+        .unwrap_or_else(|why| {
+            crate::log::log(&format!("site options: {why}"));
+            None
         });
+        e.options = Mutex::new(Arc::new(options.unwrap_or_default()));
+        e.options_ca = Mutex::new(
+            std::fs::read_to_string(options_path.with_extension("ca"))
+                .map(|t| t.trim().to_owned())
+                .unwrap_or_default(),
+        );
+        e.confirm_codes = AtomicBool::new(confirm);
+        let e = Arc::new(e);
         let _ = e.me.set(Arc::downgrade(&e));
         e.load_creds();
         if with_server {
@@ -277,6 +241,11 @@ const RECONNECT_JITTER: f64 = 2.0 / 3.0;
 /// answers, is in its site seconds later.)
 const LOOKUP_AGAIN: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(60));
 
+/// How long until a server that answered no join is asked again: from the first to the
+/// longest. (A fixed 30 s: a Site Manager that took over 2 s to answer once, its disk busy,
+/// left the machine out of its site for half a minute.)
+const NO_AUTHORITY_AGAIN: (Duration, Duration) = (Duration::from_secs(3), Duration::from_secs(30));
+
 fn run(weak: std::sync::Weak<Enrollment>) {
     // (Every machine of a site came back the same two seconds after its Site Manager
     // started again, all in one instant.)
@@ -285,6 +254,7 @@ fn run(weak: std::sync::Weak<Enrollment>) {
     // again by itself from then on).
     let mut known: Option<SocketAddr> = None;
     let mut lookups = Backoff::new(LOOKUP_AGAIN.0, LOOKUP_AGAIN.1);
+    let mut no_authority = Backoff::new(NO_AUTHORITY_AGAIN.0, NO_AUTHORITY_AGAIN.1);
     loop {
         let Some(e) = weak.upgrade() else { return };
         if e.stop.load(Ordering::Relaxed) {
@@ -344,8 +314,12 @@ fn run(weak: std::sync::Weak<Enrollment>) {
                 Duration::ZERO
             }
             None => match e.join_once(server) {
-                Ok(JoinOutcome::Enrolled) => Duration::ZERO,
+                Ok(JoinOutcome::Enrolled) => {
+                    no_authority.reset();
+                    Duration::ZERO
+                }
                 Ok(JoinOutcome::Closed) => {
+                    no_authority.reset();
                     e.set(TrustState::WaitingForPairing);
                     Duration::from_secs(3)
                 }
@@ -358,7 +332,7 @@ fn run(weak: std::sync::Weak<Enrollment>) {
                 }
                 Ok(JoinOutcome::NoAuthority) => {
                     e.set(TrustState::NoAuthority);
-                    Duration::from_secs(30)
+                    no_authority.next()
                 }
                 // The join ends (idn-node.md §N.11): asked for again only by the person
                 // (Try again, `retry_now`).
@@ -432,5 +406,21 @@ fn look_for_certificate(weak: std::sync::Weak<Enrollment>) {
             return;
         }
         e.set(TrustState::Error(e.no_certificate()));
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    /// A server that answered no join is asked again soon at first, then less often, and
+    /// soon again after it has answered.
+    #[test]
+    fn no_authority_is_asked_again_soon_then_slower() {
+        let mut b = Backoff::new(NO_AUTHORITY_AGAIN.0, NO_AUTHORITY_AGAIN.1);
+        let waits: Vec<u64> = (0..6).map(|_| b.next().as_secs()).collect();
+        assert_eq!(waits, [3, 6, 12, 24, 30, 30]);
+        b.reset();
+        assert_eq!(b.next().as_secs(), 3);
     }
 }

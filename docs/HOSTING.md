@@ -546,7 +546,9 @@ pairings. It shows as `DeviceHealth::relay`.
   database was let go of by the end (the same folder or schema can be opened again at once),
   not whether everything was written, which `late` says. A Postgres that is stopped (it refuses
   connections) and one that doesn't answer both give `{closed: true, late: ["files"]}`, within
-  about 2 to 4 s.
+  about 2 to 4 s. On a very slow disk it waits for them until 9 s after the call; `closed:
+  false` after that has a line in the log that names what was still open (the Site Manager
+  itself, `site store`, `broker`, `Voice`).
 - A stop ends every wait for a machine's answer at once (a machine being named, an
   update being sent): none keeps the site's files open after it.
 - A `Handle` that is only dropped stops the same way, **without** that wait. Call
@@ -779,6 +781,18 @@ Console::start(cfg)?` the new one starts while the old one still runs.
 The desk owns its clock thread and its other threads. Dropping the `Console` stops them
 (joined), saves the desk and withdraws its output.
 
+Ask `state()`, `meters()` and `settings()` as often as your panels need, from any thread:
+they read values the desk publishes (the settings and the plugins' latency as each change
+is made, the meters each block) and don't hold the desk for them, which the clock thread
+takes every block. A state still asks the desk which channels are in use, for a moment. On
+Linux a thread that holds the desk while the clock waits for it runs at the clock's priority
+until it lets go. The same values are there for a `Desk` run without a `Console`:
+`Desk::said()`.
+
+Unix: a program that sets file-size limits (`ulimit -f`) must ignore SIGXFSZ itself
+(`idn_open_protocol::shutdown::file_size_limit_is_an_error()` does), or a recording that
+reaches the limit ends the program; the `idn mixer` program does.
+
 ### Commands
 
 | Call | Checks |
@@ -788,8 +802,12 @@ The desk owns its clock thread and its other threads. Dropping the `Console` sto
 | `command_as(&idn_web::Who, cmd, &json)` | Checks the caller's scope and the lock (a locked desk takes only `lock`; a musician's own IEM mix: `iem_mix`, `iem_playing`; `identify_input`, `identify_receiver` (without a tone), `latency_test`, `osc_clients`; the markers: `record_marker`, `marker_add`, `marker_set`, `marker_delete`; the track player: `player_load`, `player_play`, `player_pause`, `player_stop`, `player_next`, `player_jump`, `player_loop`, `player_count_in`, not `player_patch`; and `recording_desk`, `peaks_make`, `moves`, `edit_get`, `edit_history`), and writes the audit. |
 | `command_answer_as(…)` | As `command_as`, with the answer HTTP gives: the new one's `id` (`iem_mix_add`, `endpoint_add`, `render`), the recording's name (`record_start`) and how it went (`record_stop`), the marker, the moves or the edit list, the measurement (`latency_test`); `{}` for a command without one. |
 
-A field added to a command breaks a program that builds that `Command` variant, at its next
-compile. `command(cmd, &json)` with only the fields you set doesn't.
+Commands with many keys take a struct you build with `..Default::default()`, so a key added
+later doesn't break your program: `Command::Desk(DeskPatch { block: Some(64),
+..Default::default() })`, and `TalkbackPatch`, `RenderAsk` and `EditStep` (all in
+`idn_mixer::engine::typed`). A `match` on a `Command` needs a `_` arm. A key added to one of
+the other commands still breaks a program that builds that variant, at its next compile:
+`command(cmd, &json)` with only the keys you set is the form that never does.
 
 `idn_web::Who::host(user)` is the hosting program's own caller (full control, audited as
 `user`). Helpers on `Console` cover common live changes: `set_fader`, `set_mute`,
@@ -895,21 +913,41 @@ desk.command("route", &json!({
 - Every strip has a plugin chain: an `insert` command (`Command::Insert`) names it with one
   key, `{"channel": N}`, `{"bus": "main" | 1–16 | "stream" | "headphones"}`,
   `{"group": N}`, `{"matrix": N}` or `{"fx": N}`, and an `op`: `add` (`key` from the plugin
-  list, optional `name`, `at`), `remove` (`index`), `move` (`index`, `to`) or `bypass`
-  (`index`, `on`). Places count from 0. `plugin_set` takes the same strip key with
+  list, optional `name`, `at`), `remove` (`index`), `move` (`index`, `to`), `bypass`
+  (`index`, `on`) or `sleep` (`index`, `when_silent`: true, false or null, below). Places count from 0. `plugin_set` takes the same strip key with
   `index`, `param` and `value`; `plugin_window` takes it with `index` to open or close the
   plugin's own window (`open`, absent: the other way round; `parent`: `x11:ID` or
   `hwnd:ID`, the application's window to show it in).
 - A plugin that can't be loaded leaves its strip without its plugins (the sound passes dry)
   and is in the state's `plugins.errors`, the `plugin_failed` event and problem:
-  `{strip, error, index, name, key}` (`index` from 0; the last three only where one plugin is
-  known; one entry a plugin). It is tried again by itself: whenever the plugin host is started
+  `{strip, error, index, name, key, scope}` (`index` from 0; `index`, `name` and `key` only where
+  one plugin is known; one entry a plugin). `scope` is `strip` then: the whole strip is without
+  its plugins; `plugin` where that one alone is out and the strip's others run (one left out by
+  the setting below, one bypassed as it crashed the host, one that couldn't be started again);
+  absent where all still run. It is tried again by itself: whenever the plugin host is started
   again, and after 5 s, then twice as long each time up to a minute
   (`ConsoleConfig::plugin_retry`), so a file put back is loaded without an edit. Two are not
   tried in a running host, as the other strips would lose their plugins: one whose loading
   crashed the host or never ended is tried once more, with a later start of the host (at least a
   minute on), and after a second time in a row not until the strip's plugins change (bypass and
   back is a change); one that crashed the host or hung while it played waits for a change.
+- `desk {"plugins_run_without_failed": true}` (`Settings::plugins_run_without_failed`, false by
+  default; kept with the desk, not in snapshots) has the strip play with its other plugins while
+  one can't be loaded: that one alone is out (`scope` `plugin`), its place passes the sound, its
+  settings are kept, and `plugin_params`, `plugin_set` and `plugin_window` refuse it. It is tried
+  again as above and joins the strip while the others play on. A plugin whose loading crashes the
+  host or never ends when the strip is built keeps the whole strip out with the setting on too,
+  and one just added that can't be loaded is still refused. The setting works at once both ways.
+- A plugin comes in and goes out (bypass, a plugin that joins, one that comes back after
+  it was started again) over 20 ms, not from one sample to the next. One with latency has the passing sound delayed by as
+  much for the change, so it takes that much longer.
+- Plugins on a silent strip sleep: they aren't run once the strip has been silent for
+  `desk {"plugins_sleep_after_s": 10}` (1–3600 s) and the plugins' tails are over, and run again
+  from the first block with sound, in its place in time. Only where every plugin of the strip
+  may: by the tail it reports, or marked with `insert`'s `sleep` (`Insert::sleep_when_silent`).
+  A plugin that reports no tail always runs unless marked `true`; `false` keeps one always
+  running. `desk {"plugins_sleep": false}` turns it off. The state's `plugins.asleep` lists the
+  strips asleep now. Both settings are kept with the desk, not in snapshots.
 - FX buses: `to_main` sends the return into the main bus after its fader (on for a new
   desk's FX and group buses). `aux_sends` are the return's sends into aux 1–16, after its
   fader (16 places of `{on, level}`): an effect in a monitor mix.
@@ -921,7 +959,7 @@ desk.command("route", &json!({
 ### Calls that wait
 
 `wait_change` waits up to its timeout. `latency_test` waits for its click, about 2 s at
-most. `spectrum(n)` sleeps briefly the first time a channel is chosen. `routing()` and
+most. `spectrum(n)` sleeps briefly when it starts listening to a channel. `routing()` and
 `route` ask the Node. Dropping the `Console` joins its threads.
 
 ## 3. Hosting the IDN Node
@@ -1045,7 +1083,7 @@ that hosts the Site Manager (`site.link()` → `serve_library(&library)`). Its c
 A library kept on another machine: that machine calls `link().serve_library(&library)`,
 and the Site Manager's program `serve_library_on(Some("MACHINE"))`.
 
-A library's archive tier (items' bytes kept in a bucket, the folder its working store)
+A library's archive tier (items' bytes kept in a bucket, beside its folder or in place of it)
 and its listened-to log are the host's to set on the `LibraryServer` it opens:
 `set_archive(ArchiveSettings { location, folder, .. }, &storage)` (`clear_archive()`: none
 any more) and `set_listened(on, keep_days)`; MEDIA-API.md, "Archive tier". Where the bucket
@@ -1062,6 +1100,29 @@ the Site Manager that it is used here, and it comes, with its sign-in, within ab
 (`location_state` is `not_here` until then). A machine is sent no location it doesn't use, and
 one it no longer uses is taken from it.
 
+There are two ways to run it. **The host decides**, per item: `archive_copy` sends a copy and
+keeps the file, `archive` leaves the item only in the bucket (with no upload when it has its
+copy), `archive_restore` with `keep` brings the file back and keeps the copy, `pin` keeps the
+file here; `archive_order` says which restores come first, `archive_hold_uploads` keeps the line
+free during a service. **Or the library does**, by settings that are all off by default:
+`copy_after_min` (with `copy_kinds`), `after_days` and `free_min_gb`, with `keep_copy_on_restore`.
+Each item says where it is (`Item::cloud`), and `archive_status()` how many are where (`totals`).
+
+A host that plays an item's file from its path tells the library: `let hold = lib.hold(&id,
+"on air")?`, play `hold.path()`, and drop `hold` when done. The library can't see a file opened
+by another, and `local_path(id)` alone promises nothing: without a hold the file may be archived
+under the player once nothing was read through the library for `drop_idle` (60 s). While there is
+a hold the file stays; for an item only in the bucket the call is refused with `cloud`:
+`archive_restore` it first. A host that serves local programs of its own gives each a number:
+`local_of(program, &request)` for its requests, `program_gone(program)` when it disconnects, which
+ends its holds (the Node does this for its own). The switcher takes holds itself through the
+machine's Node; a host that runs it with no Node, beside a library of its own, holds what it gives
+the switcher to play.
+
+On a new machine after the old one died: restore the library from its backup, set the archive to
+the same location and folder, and once it is certain that the old library will never run again
+call `archive_take_over(by)`. Until then the restored items' objects are read, never deleted.
+
 Recordings go into the tier too: their sound files move to the bucket, their small files
 (manifest, markers, waveforms, edit lists) stay, and a recording in use (being made or
 fetched, an edit list open, its files read in the last `recording_idle`) is left. The rule
@@ -1074,7 +1135,9 @@ TOTAL bytes …` until it is back, so a player retries.
 The Node's own library takes them from the environment (`IDN_LIBRARY_ARCHIVE_LOCATION`, the
 id of one of the machine's storage locations, those the site sends it included;
 `IDN_LIBRARY_ARCHIVE_FOLDER` (`/`: the location's top), `_NAME`, `_AFTER_DAYS`,
-`_RECORDINGS_AFTER_DAYS`, `_MIN_MB`, `_RESTORE_ON_OPEN`, `_RESTORE_ON_OPEN_MAX_MB`,
+`_RECORDINGS_AFTER_DAYS`, `_MIN_MB`, `_COPY_AFTER_MIN`, `_COPY_KINDS`, `_FREE_MIN_GB`,
+`_DROP_IDLE_S`, `_KEEP_COPY_ON_RESTORE`, `_VERIFY_BEFORE_DROP`, `_DROP_NEEDS_CONTENT_CHECK`,
+`_RESTORE_ON_OPEN`, `_RESTORE_ON_OPEN_MAX_MB`,
 `IDN_LIBRARY_LISTENED`, `IDN_LIBRARY_LISTENED_KEEP_DAYS`); a setting it refuses is said in
 the log and the library runs without an archive. A program that embeds the Node reaches that
 library with `idn_node::media::index_of(folder)` (its `archive_status()`, `set_archive` and
@@ -1247,6 +1310,7 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_API_KEY` | `link::api_key`. |
 | `IDN_TUNNEL`, `IDN_TUNNEL_TOKEN`, `IDN_TUNNEL_HOST`, `IDN_CLOUDFLARED` | The tunnel, through `link_from_env` and the remote access setting. |
 | `IDN_PLUGIN_HOST`, `IDN_DESK_BLOCK` | The desk's plugin host; its default block size. |
+| `IDN_MEDIA_WORKER` | The program that reads and makes media files, started with `media-worker` (§6). |
 | `IDN_NODE` | The Node's endpoint that IDN's programs and `running_node()` look at. |
 | `IDN_MALLOC_TUNE`, `IDN_MALLOC_ARENAS`, `IDN_MALLOC_MMAP_KB` | What `idn_common::memory::tune()` sets on Linux ("Memory over days" below): `off` leaves glibc's own behaviour; the most arenas (default 4, 1 to 64); the mmap threshold in KiB (default 256, 16 to 32768). |
 | `IDN_VAAPI_DEVICE` | The render node VA-API uses, on a machine with more than one GPU. |
@@ -1258,7 +1322,8 @@ On/off switches take `0`, `off`, `false` or `no` (any case) as off.
 
 **IDN's programs beside yours.** Some parts start one of IDN's own programs rather than
 run in your process: IDN Voice's channels as sources (`voice-out`, phone talkback to the
-desk) and its IEM feeds, and the Site Manager's site media, run `idn-codec`; a storage
+desk) and its IEM feeds, and the Site Manager's site media, run `idn-codec`, and so do a
+library's thumbnails and preview copies and the desk's encoded exports (section 6); a storage
 location that is a Google Drive, an SMB share or a raw rclone remote runs rclone
 (`IDN_RCLONE`, else `rclone` in the programs folder; only the version IDN pins is run).
 A location that is a folder or an S3 store is written
@@ -1357,7 +1422,7 @@ fn main() -> std::process::ExitCode {
 | `idn-switcher` | `idn_switcher::program::main_with(args)` |
 | `idn-display` | `idn_display::main_with(args)` |
 | `idn-aoip` | `idn_aoip::main_with(args)` |
-| `idn` | `idn_cli::main_at(3)`: its tools read the process's own arguments, so it takes how many come before `idn`'s (the program, your one flag and the name: 3) |
+| `idn` | `idn_cli::main_at(3)`: its tools read the process's own arguments, so it takes how many come before `idn`'s (the program, your one flag and the name: 3). It links no FFmpeg |
 | `idn-node` | `idn_node::program::main_at(3)`: the same, for the Node program (its service with `run` or `service`, its commands, the SQL module's worker with `sql-worker`, the polkit rule's `polkit-check`) |
 
 A whole program of this kind, with a Node in it, is
@@ -1367,6 +1432,54 @@ Each call returns the helper's exit code. `IDN_PLUGIN_HOST`, or a desk's own
 `plugin_host` path, still names the plugin host program to run as it is.
 
 `idn-codec` stays a program of its own: ship it as the component guides say.
+
+### The media worker
+
+A library's file details, thumbnails and preview copies, the sound for its transcripts of
+videos and of sound files other than WAV and Ogg Opus, and the desk's MP3, Opus and FLAC
+exports, are made with FFmpeg in a process of their own, the media worker: one process a
+job, at the lowest priority, killed at its time limit or when the job is given up, and
+ended by itself when the program that asked dies. A file that crashes a decoder is a failed
+file, never the end of your program. `idn-library`, `idn-data` and `idn-mixer` link no
+FFmpeg for it; only the program that holds the worker's call does.
+
+The program is looked for anew for each job, the first there is of:
+
+1. the one `IDN_MEDIA_WORKER` names, started with the argument `media-worker`;
+2. the one your program gave with `idn_common::media_worker::set_program(program, before)`,
+   started with `before` and nothing more;
+3. `idn-codec` in IDN's programs folder (never on the `PATH`), with `media-worker`.
+
+**A host that already builds and ships `idn-codec` has the worker, with nothing more to do.**
+(A program that carries IDN's helpers doesn't carry `idn-codec`: it is looked for in the
+programs folder there too.) To carry the worker yourself instead, in your own executable or a
+small one beside it, link `idn-ffmpeg` there with `default-features = false`:
+
+```rust
+use idn_ffmpeg::media::worker;
+
+fn main() -> std::process::ExitCode {
+    // The worker first, before any thread is started.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--media-worker") {
+        return worker::main_with(args);
+    }
+    let me = std::env::current_exe().expect("this program");
+    worker::set_program(me, vec!["--media-worker".into()]);
+    // … then start the parts of IDN.
+    std::process::ExitCode::SUCCESS
+}
+```
+
+A program without FFmpeg gives the small one's path the same way
+(`idn_common::media_worker::set_program(path, vec![])` for one whose `main` is
+`worker::main()`). What `set_program` gives counts for your process alone; helpers of yours
+that make exports or previews (`idn` as the offline desk) find theirs by 1 or 3.
+
+With no worker, or a program that isn't one, these are refused with the code
+`no_media_worker` and the reason; WAV exports, transcripts of WAV and Ogg Opus files and of
+recordings, and everything else go on, and nothing is ever
+done in your process instead. `idn_common::media_worker::ready()` says whether there is one.
 
 The captions worker is not started by name. With a helper program set, the captions
 engine starts that program as its worker (with the worker's own first argument, not

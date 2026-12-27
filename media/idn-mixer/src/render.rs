@@ -1,11 +1,12 @@
 //! Export (§M.33): what a render is asked to make ([`Spec`]) and how its sound is finished
 //! into files ([`finish`]): one gain to a loudness target, fades, a limiter only where the
-//! true peak asks for one, then a WAV, or MP3, Opus or FLAC through the `ffmpeg` program,
-//! with tags and the markers as chapters.
+//! true peak asks for one, then a WAV, or MP3, Opus or FLAC through the media worker
+//! (`idn_common::media_worker`), with tags and the markers as chapters.
 //!
 //! The desk's part (running the recording through an offline desk faster than real time)
 //! is the engine's; nothing here touches a desk.
 
+use idn_common::media_worker::SoundFormat;
 use serde_json::{Value, json};
 
 pub mod finish;
@@ -159,9 +160,14 @@ impl Format {
         }
     }
 
-    /// Whether the `ffmpeg` program makes it.
-    pub fn encoded(self) -> bool {
-        !matches!(self, Format::Wav { .. })
+    /// What the media worker makes of it (`None`: a WAV, written without one).
+    pub fn encoder(self) -> Option<SoundFormat> {
+        match self {
+            Format::Wav { .. } => None,
+            Format::Mp3 { kbps } => Some(SoundFormat::Mp3 { kbps }),
+            Format::Opus { kbps } => Some(SoundFormat::Opus { kbps }),
+            Format::Flac => Some(SoundFormat::Flac),
+        }
     }
 
     /// The room kept under a true-peak target, dB: a lossy coder's own overshoot (its

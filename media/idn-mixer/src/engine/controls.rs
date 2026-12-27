@@ -41,6 +41,11 @@ fn options(list: &[(Value, &str)]) -> Value {
     )
 }
 
+/// The kinds of noise suppression.
+fn denoise_kind() -> Value {
+    json!({"options": options(&[(json!("speech"), "Speech (20 ms)"), (json!("low_delay"), "Low delay (5 ms)")]), "default": "speech"})
+}
+
 fn gate() -> Value {
     let d = Gate::default();
     json!({
@@ -194,6 +199,7 @@ pub fn controls() -> Value {
             "hpf": {"min": 20.0, "max": 400.0, "step": 1.0, "default": 0.0, "off": 0.0, "on_default": HPF_DEFAULT, "unit": "Hz", "scale": "log"},
             "lpf": {"min": 1000.0, "max": 20_000.0, "step": 10.0, "default": 0.0, "off": 0.0, "on_default": LPF_DEFAULT, "unit": "Hz", "scale": "log"},
             "denoise_amount": ctl(0.0, 100.0, 1.0, 100.0, "%", "lin"),
+            "denoise_kind": denoise_kind(),
             "insert_point": {"options": options(&[(json!("post"), "After the processing"), (json!("pre"), "Before the processing")]), "default": "post"},
             "hpf_slope": {"options": options(&[(json!(6), "6 dB/oct"), (json!(12), "12 dB/oct"), (json!(18), "18 dB/oct"), (json!(24), "24 dB/oct"), (json!(36), "36 dB/oct"), (json!(48), "48 dB/oct")]), "default": 12, "unit": "dB/oct"},
             "lpf_slope": {"options": options(&[(json!(6), "6 dB/oct"), (json!(12), "12 dB/oct"), (json!(18), "18 dB/oct"), (json!(24), "24 dB/oct"), (json!(36), "36 dB/oct"), (json!(48), "48 dB/oct")]), "default": 12, "unit": "dB/oct"},
@@ -220,6 +226,8 @@ pub fn controls() -> Value {
         "bus": {
             "fader": level(0.0, 10.0),
             "dim_db": ctl(-60.0, 0.0, 1.0, -20.0, "dB", "lin"),
+            "denoise_amount": ctl(0.0, 100.0, 1.0, 100.0, "%", "lin"),
+            "denoise_kind": denoise_kind(),
             "eq": eq(),
             "comp": comp(),
             "limiter": limiter(),
@@ -337,6 +345,15 @@ pub fn controls() -> Value {
         "s",
         "lin",
     );
+    // How long a strip is silent before its plugins sleep.
+    v["desk"]["plugins_sleep_after_s"] = ctl(
+        f64::from(crate::desk::PLUGINS_SLEEP_MIN_S),
+        f64::from(crate::desk::PLUGINS_SLEEP_MAX_S),
+        1.0,
+        f64::from(crate::desk::PLUGINS_SLEEP_AFTER_S),
+        "s",
+        "lin",
+    );
     // Feedback detection (§M.31): each bus's mode, the desk's thresholds and notches.
     v["bus"]["feedback"] = json!({"options": options(&[(json!("off"), "Off"), (json!("detect"), "Detect"), (json!("notch"), "Detect and notch")]),
         "default": "off", "about": "the aux buses are on detect on a new desk"});
@@ -442,6 +459,28 @@ mod tests {
                 );
             }
         }
+        // Each kind of noise suppression is one a channel and a bus take, the default a new
+        // desk's.
+        for place in ["channel", "bus"] {
+            let kind = &t[place]["denoise_kind"];
+            let new = serde_json::to_value(&Settings::new(1).main).unwrap();
+            assert_eq!(kind["default"], new["denoise_kind"], "{place}");
+            for k in kind["options"].as_array().unwrap() {
+                let patch = json!({"denoise_kind": k["value"], "denoise_amount": 300.0});
+                c.channel(1, &patch).unwrap();
+                c.command(
+                    "bus",
+                    &json!({"bus": "stream", "denoise_kind": k["value"], "denoise_amount": 300.0}),
+                )
+                .unwrap();
+                let s = serde_json::to_value(c.settings()).unwrap();
+                for strip in [&s["channels"][0], &s["stream"]] {
+                    assert_eq!(strip["denoise_kind"], k["value"]);
+                    assert_eq!(strip["denoise_amount"], 100.0);
+                }
+            }
+        }
+        assert!(c.channel(1, &json!({"denoise_kind": "nope"})).is_err());
         // Every EQ shape and effect kind is taken.
         for s in t["channel"]["eq"]["shape"]["options"].as_array().unwrap() {
             c.channel(1, &json!({"eq": [{"shape": s["value"]}]}))

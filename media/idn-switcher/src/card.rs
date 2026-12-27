@@ -4,10 +4,11 @@
 
 use idn_audio::{Capture, CaptureConfig, Playback, PlaybackConfig};
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::api::Samples;
 use idn_open_protocol::audio::Lane;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +28,55 @@ fn opened<T>(rx: &Receiver<Result<T, String>>, limit: Duration) -> Result<T, Str
             Err(format!("it didn't open within {} s", limit.as_secs()))
         }
         Err(RecvTimeoutError::Disconnected) => Err("its thread stopped".into()),
+    }
+}
+
+/// Blocks a card brought waiting for their lane, at most (10 ms each): more are dropped and
+/// counted.
+const WAITING: usize = 16;
+
+/// A card's block: its rate, left and right.
+type Pair = (u32, [Samples; 2]);
+
+/// The way from a card's callback to its lane: a thread of its own pushes there, and may
+/// wait for the lane's lock, which the frame clock takes too. (The callback pushed itself:
+/// a frame clock put aside by a busy machine with the lock held kept the card waiting.)
+#[derive(Clone)]
+struct Inlet {
+    tx: SyncSender<Pair>,
+    lost: Arc<AtomicU64>,
+}
+
+impl Inlet {
+    fn new() -> (Inlet, Receiver<Pair>) {
+        let (tx, rx) = sync_channel(WAITING);
+        let lost = Arc::new(AtomicU64::new(0));
+        (Inlet { tx, lost }, rx)
+    }
+
+    /// One into `lane`, until every copy of it is dropped.
+    fn into_lane(lane: Arc<Lane>) -> std::io::Result<Inlet> {
+        let (inlet, rx) = Inlet::new();
+        std::thread::Builder::new()
+            .name("idn-switcher-card-in".into())
+            .spawn(move || {
+                idn_common::rt::audio_this_thread_quick();
+                for (rate, sides) in rx {
+                    lane.push(rate, &sides, &[(0, 0), (1, 1)]);
+                }
+            })?;
+        Ok(inlet)
+    }
+
+    /// A block from the card's callback: never waits, and allocates nothing.
+    fn give(&self, rate: u32, left: &Samples, right: &Samples) {
+        if self
+            .tx
+            .try_send((rate, [left.clone(), right.clone()]))
+            .is_err()
+        {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -69,9 +119,17 @@ impl CardIn {
                     // How many inputs the card really has (0: not known yet): a card
                     // with fewer than asked gives silence for the rest.
                     let real = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let inlet = match Inlet::into_lane(lane) {
+                        Ok(i) => i,
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                    let lost_blocks = inlet.lost.clone();
                     // Opened (and again when lost: the same lane).
                     let open = || {
-                        let (lane, seen) = (lane.clone(), real.clone());
+                        let (inlet, seen) = (inlet.clone(), real.clone());
                         Capture::start(&cfg, move |block, _timecode, _age| {
                             // Inputs `first` and the next; the last one alone on both
                             // sides (it took the card's first instead).
@@ -82,7 +140,9 @@ impl CardIn {
                             .max(1);
                             let l = (first as usize).min(n - 1);
                             let r = if l + 1 < n { l + 1 } else { l };
-                            lane.push(block.sample_rate, &block.channels, &[(l, 0), (r, 1)]);
+                            if let (Some(left), Some(right)) = (block.channels.get(l), block.channels.get(r)) {
+                                inlet.give(block.sample_rate, left, right);
+                            }
                         })
                         .inspect(|c| real.store(c.stats().device_channels as usize, Ordering::Relaxed))
                     };
@@ -129,6 +189,7 @@ impl CardIn {
                                 // clock, faster than its rate and paced here.)
                                 json!({"device": s.device, "channels": s.device_channels,
                                     "correction_ppm": s.correction_ppm, "errors": s.errors, "resyncs": s.resyncs,
+                                    "dropped": lost_blocks.load(Ordering::Relaxed),
                                     "error": s.problem})
                             }
                             None => json!({"error": "lost: opening it again"}),
@@ -277,6 +338,22 @@ impl CardOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lane whose lock is held, its thread waiting there: the card's callback isn't held up;
+    /// what doesn't fit is dropped and counted, what fits comes in order.
+    #[test]
+    fn a_card_never_waits_for_its_lane() {
+        let (inlet, rx) = Inlet::new();
+        for k in 0..WAITING as u32 + 4 {
+            let s = Samples::from(vec![k as f32; 8]);
+            inlet.give(48_000, &s, &s);
+        }
+        assert_eq!(inlet.lost.load(Ordering::Relaxed), 4);
+        drop(inlet);
+        let got: Vec<f32> = rx.iter().map(|(_, sides)| sides[1][0]).collect();
+        assert_eq!(got.len(), WAITING);
+        assert!(got.iter().enumerate().all(|(k, v)| *v == k as f32));
+    }
 
     /// A card that hangs on opening is refused after the limit; one that answers is taken,
     /// and its own error given.

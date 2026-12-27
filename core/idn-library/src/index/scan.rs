@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// still to be read (the oldest let go first).
 const GONE_WAITED_MAX: usize = 10 * GONE_KEPT_MAX;
 
+/// How long (seconds) a file with other bytes at an archived item's place must have been left as
+/// it is to be taken for another file, not the item's own still being copied there.
+const SETTLED_S: u64 = 60;
+
 impl Index {
     /// Looks at the folder again: new files get ids (or keep that of the item they were,
     /// moved or renamed, where size, time and name say which), files gone are removed,
@@ -46,6 +50,9 @@ impl Index {
             mounts,
         } = look;
         self.folders = folders;
+        // (First: one let go of may be an item again, only in the bucket.)
+        let now = idn_common::epoch::secs();
+        self.let_go_of_gone(now);
         // (A folder indexed in place no longer: its files not taken in.)
         found.retain(|p, _| {
             !p.starts_with('@')
@@ -54,6 +61,14 @@ impl Index {
                     .is_some_and(|(n, _)| self.roots.contains_key(n))
         });
         let mut changed = self.make_way(&found, &others);
+        // (Items with a copy in the bucket whose files this look found: which disk each is on
+        // is kept with the copy.)
+        let with_copy: Vec<String> = self
+            .items
+            .values()
+            .filter(|e| e.copy.is_some() && found.contains_key(&e.path))
+            .map(|e| e.id.clone())
+            .collect();
         for (name, m) in mounts {
             if let Some(r) = self.roots.get_mut(&name).filter(|r| r.mount.is_none()) {
                 r.mount = Some(m);
@@ -94,8 +109,6 @@ impl Index {
                 kind_for(path)
             })
         };
-        let now = idn_common::epoch::secs();
-        self.let_go_of_gone(now);
         // Gone: their paths no longer there.
         let gone_ids: Vec<String> = self
             .items
@@ -117,13 +130,20 @@ impl Index {
             }
         }
         let mut known = self.recognised(&found, &recordings, &ends, &mut went);
+        // (Recordings with a copy in the bucket whose folders changed.)
+        let mut to_look_at = Vec::new();
         for (path, (size, mtime)) in found {
             // (By the path lookup kept with the items: a map of every item was made here
             // at each rescan.)
             let id = self.paths.get(&path).and_then(|ids| ids.first()).cloned();
             // (A file where a recording was, or the other way: its kind as found now.)
             if let Some(id) = &id
-                && let Some(k) = self.items.get(id).and_then(|e| kind_now(&path, &e.kind))
+                && let Some(k) = self
+                    .items
+                    .get(id)
+                    // (A recording only in the bucket may have no folder here.)
+                    .filter(|e| e.archived.is_none())
+                    .and_then(|e| kind_now(&path, &e.kind))
             {
                 if let Some(e) = self.items.get_mut(id) {
                     e.kind = k;
@@ -142,7 +162,12 @@ impl Index {
                     }
                     // (Rewritten in place: itself, never an item come back by its bytes.)
                     (e.unsettled, e.sha_here) = (false, false);
+                    // (Nor is its copy in the bucket of these bytes.)
+                    self.drop_stale_copy(&id);
                     self.note("changed", &id);
+                    if recordings.contains(&path) {
+                        to_look_at.push(id);
+                    }
                     changed = true;
                 }
                 continue;
@@ -163,6 +188,7 @@ impl Index {
                 }
                 let id = e.id.clone();
                 self.put(e);
+                self.drop_stale_copy(&id);
                 self.note(how, &id);
             } else {
                 let id = new_id();
@@ -182,10 +208,31 @@ impl Index {
         // The rest gone (told in the order they were found gone), kept aside a while: a
         // file that comes back is that item again.
         for e in went {
+            // (One with a copy in the bucket isn't lost: only there now; as it was while its
+            // disk is away, or it can't be told.)
+            if e.copy.is_some() {
+                if self.known_gone(&e) {
+                    self.put_as_cloud(e);
+                    changed = true;
+                } else {
+                    self.put(e);
+                }
+                continue;
+            }
             self.note("removed", &e.id);
             self.gone.push_back((e, now, false));
             changed = true;
         }
+        // (One whose sound is gone from its folder: only in the bucket now, as any item.)
+        for id in to_look_at {
+            let gone = self.items.get(&id).is_some_and(|e| {
+                e.copy.is_some() && e.kind == crate::recording::KIND && self.known_gone(e)
+            });
+            if gone && let Some(e) = self.take(&id) {
+                self.put_as_cloud(e);
+            }
+        }
+        changed |= self.note_disks(&with_copy);
         self.trim_gone();
         // A recording in one file begun, or written whole: what is worked out of its file
         // waits for that, and so do those who show it.
@@ -207,11 +254,16 @@ impl Index {
     /// it ("NAME (2).EXT", as [`free_place_for`](Self::free_place_for) gives): a file with
     /// other bytes, a folder, or one whose name differs only in case where that is the same
     /// place. `found`: the files a look found; `others`: those at an archived item's place
-    /// read to have other bytes than it, each as it was then. (The file was passed over, with
-    /// no item, for as long as the archived one was listed there.) Such an item keeps its id
-    /// and all it has, its object too. A file of the item's size that was not read is left
-    /// for the look that has. Not recordings: the folder at one's place is its own. Whether
-    /// any was moved.
+    /// read to have other bytes than it, each as it was then. Such an item keeps its id and
+    /// all it has, its object too: that may be the only one with its bytes, so nothing found
+    /// in the folder lets go of it. The file is a new item.
+    ///
+    /// A file with other bytes only once it was left as it is for [`SETTLED_S`]: the item's
+    /// own, copied back by hand, has other bytes until it is whole. (Taken in at the first
+    /// look, it was a second item with the archived one's bytes.) One of the item's size that
+    /// was not read is left for the look that has.
+    ///
+    /// Not recordings: the folder at one's place is its own. Whether any was moved.
     fn make_way(
         &mut self,
         found: &BTreeMap<String, (u64, u64)>,
@@ -219,6 +271,7 @@ impl Index {
     ) -> bool {
         let mut lower: Option<HashSet<String>> = None;
         let mut taken = Vec::new();
+        let now = idn_common::epoch::secs();
         for e in self.items.values() {
             if e.archived.is_none() || e.kind == crate::recording::KIND {
                 continue;
@@ -247,7 +300,8 @@ impl Index {
                 && at.0 == e.size
                 && e.sha256.is_some()
                 && others.get(&e.path) != Some(&at);
-            if !may_be_its_own {
+            let settled = !file || !m.is_file() || now.abs_diff(at.1) >= SETTLED_S;
+            if !may_be_its_own && settled {
                 taken.push(e.id.clone());
             }
         }
@@ -301,25 +355,25 @@ impl Index {
     }
 
     /// The file of `x`, read to have the bytes of the archived item at its place, is that
-    /// item's again: archived no more. Where its bytes were kept, for its object to be
-    /// deleted; `None` when the item or the file changed since.
-    pub(crate) fn back_by_hand(&mut self, x: &Checked) -> Option<Archived> {
-        let e = self.items.get(&x.id)?;
-        let a = e.archived.clone()?;
+    /// item's again: in both places, nothing fetched. `false` when the item or the file changed
+    /// since.
+    pub(crate) fn back_by_hand(&mut self, x: &Checked) -> bool {
+        let Some(e) = self.items.get(&x.id).filter(|e| e.archived.is_some()) else {
+            return false;
+        };
         let same = e.path == x.path && e.size == x.at.0 && e.sha256.as_ref() == Some(&x.was);
         let there = self
             .full(&x.path)
             .and_then(|f| std::fs::metadata(f).ok())
             .is_some_and(|m| m.is_file() && (m.len(), mtime_of(&m)) == x.at);
-        if !same || !there {
-            return None;
+        if !same || !there || !self.back_as_both(&x.id, x.at.1) {
+            return false;
         }
-        self.back_from_archive(&x.id, x.at.1);
         idn_open_protocol::log::log(&format!(
-            "library: {}: this archived item's own file is at its place again: the item ({}) is archived no more",
+            "library: {}: this archived item's own file is at its place again: the item ({}) is in both places",
             x.path, x.id
         ));
-        Some(a)
+        true
     }
 
     /// Item `id` archived no more: its file, read to have its bytes, is at its place with
@@ -369,6 +423,7 @@ impl Index {
         if waited_over + others_over == 0 {
             return;
         }
+        let mut let_go = Vec::new();
         self.gone.retain(|(e, _, back)| {
             if *back {
                 return true;
@@ -382,8 +437,12 @@ impl Index {
                 return true;
             }
             *over -= 1;
+            let_go.extend(e.copy.is_some().then(|| e.clone()));
             false
         });
+        for e in let_go {
+            self.let_go_of(e);
+        }
     }
 
     /// The sizes of the items whose files are still to be read to say which items they are
@@ -411,14 +470,56 @@ impl Index {
             self.gone_kept_s
         };
         // (One expected back from a copy: for as long as a large restore may take.)
+        let mut let_go = Vec::new();
         self.gone.retain(|(e, at, back)| {
             let keep = if *back {
                 keep.max(super::EXPECTED_KEPT_S)
             } else {
                 keep
             };
-            now.saturating_sub(*at) < keep || waited_for(e, &sizes)
+            let stays = now.saturating_sub(*at) < keep || waited_for(e, &sizes);
+            if !stays && e.copy.is_some() {
+                let_go.push(e.clone());
+            }
+            stays
         });
+        for e in let_go {
+            self.let_go_of(e);
+        }
+    }
+
+    /// The disk each of the items `ids` has its file on now kept with its copy in the bucket
+    /// ([`Archived::disk`]). Whether any is another than was known.
+    fn note_disks(&mut self, ids: &[String]) -> bool {
+        let mut seen: HashMap<String, Option<OnDisk>> = HashMap::new();
+        let mut any = false;
+        for id in ids {
+            let Some(e) = self.items.get(id).filter(|e| e.copy.is_some()) else {
+                continue;
+            };
+            let recording = e.kind == crate::recording::KIND;
+            let folder = if recording {
+                e.path.clone()
+            } else {
+                e.path.rsplit_once('/').map_or("", |(f, _)| f).to_owned()
+            };
+            let now = match seen.get(&folder) {
+                Some(d) => d.clone(),
+                None => {
+                    let d = self.disk_of(&folder);
+                    seen.insert(folder, d.clone());
+                    d
+                }
+            };
+            if let Some(a) = self.items.get_mut(id).and_then(|e| e.copy.as_mut())
+                && now.is_some()
+                && a.disk != now
+            {
+                a.disk = now;
+                any = true;
+            }
+        }
+        any
     }
 
     /// The items that files of `found` with no item yet are, by path, each with how it is
@@ -783,6 +884,7 @@ impl Index {
             (old.size, old.mtime) = (new.size, new.mtime);
             (old.sha256, old.unsettled, old.ends) = (Some(sha), false, None);
             old.sha_here = true;
+            old.copy_at_its_time();
             given_meanwhile(&mut old, new);
             let old_id = old.id.clone();
             self.put(old);
@@ -827,6 +929,7 @@ impl Index {
         (e.path, e.size, e.mtime) = (path, size, mtime);
         (e.sha256, e.unsettled, e.ends) = (Some(sha.to_owned()), false, None);
         e.sha_here = true;
+        e.copy_at_its_time();
         let id = e.id.clone();
         self.put(e);
         (id, known)
@@ -1159,15 +1262,14 @@ impl Index {
             return Err(format!("at most {MAX_HOLDERS} holders"));
         }
         // (An alias marks the item it answers as.)
-        let aside: HashSet<&str> = self.gone.iter().map(|(e, ..)| e.id.as_str()).collect();
+        let there = self.can_be_marked();
         let known: Vec<String> = ids
             .iter()
             .map(|id| self.resolve(id))
-            .filter(|id| {
-                self.items.contains_key(*id) || self.trash.contains_key(*id) || aside.contains(id)
-            })
+            .filter(|id| there(id))
             .map(str::to_owned)
             .collect();
+        drop(there);
         // Checked before the holder is made (a refused request left an
         // empty holder, and 256 of them shut real holders out).
         let room = {
@@ -1208,6 +1310,24 @@ impl Index {
         Ok(n)
     }
 
+    /// Whether an id (an item's own, not an alias) may be marked: of an item here, in the
+    /// trash or kept aside.
+    fn can_be_marked(&self) -> impl Fn(&str) -> bool + '_ {
+        let aside: HashSet<&str> = self.gone.iter().map(|(e, ..)| e.id.as_str()).collect();
+        move |id| self.items.contains_key(id) || self.trash.contains_key(id) || aside.contains(id)
+    }
+
+    /// The ones of `ids` that [`mark`](Self::mark) passes over: no item has them. (With
+    /// `how` `remove`, not one `holder` has a mark on: that mark goes.)
+    pub fn unknown_marks(&self, holder: &str, how: &str, ids: &[String]) -> Vec<String> {
+        let there = self.can_be_marked();
+        let held = self.marks.get(holder).filter(|_| how == "remove");
+        ids.iter()
+            .filter(|id| !there(self.resolve(id)) && !held.is_some_and(|h| h.contains(*id)))
+            .cloned()
+            .collect()
+    }
+
     /// The items `holder` holds in use (by id, in order); none: not a holder.
     pub fn marked_by(&self, holder: &str) -> Vec<String> {
         self.marks
@@ -1227,6 +1347,18 @@ impl Index {
             None => Some(self.dir.join(path)),
         }
     }
+}
+
+/// A recording only in the bucket whose sound files seem to be back in its folder
+/// ([`Index::sound_there`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SoundBack {
+    pub(crate) id: String,
+    /// Its objects' ([`Archived::key`]).
+    pub(crate) key: String,
+    pub(crate) dir: PathBuf,
+    /// Its files as they are kept in the bucket, each with the time the one here has.
+    pub(crate) files: Vec<ArchivedFile>,
 }
 
 /// An item whose file a check of the library read ([`Index::put_right`]).

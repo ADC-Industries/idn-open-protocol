@@ -448,23 +448,69 @@ fn connect_node(wait: Duration) -> std::io::Result<idn_open_protocol::node::Node
 }
 
 /// The encryption of a desk whose Node didn't answer: its connections are refused, not
-/// left unencrypted (`engine::waiting_config`), and it is said once when the Node answers.
+/// left unencrypted (`engine::waiting_config`), until it does ([`take_encryption_later`]).
 /// `None` (unencrypted) where the Node is turned off for the program.
 fn without_node() -> Option<idn_open_protocol::secure::SecureConfig> {
     if idn_open_protocol::node::endpoints().is_empty() {
         return None;
     }
     eprintln!(
-        "idn-mixer: its outputs take no receiver until the desk starts again with the IDN \
-         Node running (--no-node: without one, and unencrypted)"
+        "idn-mixer: its outputs take no receiver until the IDN Node answers (--no-node: \
+         without one, and unencrypted)"
     );
-    let _ = std::thread::Builder::new()
-        .name("idn-mixer-node-wait".into())
-        .spawn(|| {
-            while connect_node(Duration::from_secs(3600)).is_err() {}
-            eprintln!("idn-mixer: the IDN Node answers now: start the desk again to use it");
-        });
     Some(crate::engine::waiting_config())
+}
+
+/// How often a Node that wasn't running at the start is looked for.
+const NODE_RETRY: Duration = Duration::from_secs(5);
+
+/// How often a Node that answered and refused this program is asked again (each try is a
+/// line in its log), and one whose encryption an output couldn't take.
+const NODE_REFUSED_RETRY: Duration = Duration::from_secs(60);
+
+/// Looks for the machine's Node on a thread of its own until it answers, and gives the
+/// outputs of a desk that waits for it its encryption ([`Console::take_encryption`]).
+fn take_encryption_later(console: Arc<Console>) {
+    use std::io::ErrorKind::{PermissionDenied, Unsupported};
+    let spawned = std::thread::Builder::new()
+        .name("idn-mixer-node-wait".into())
+        .spawn(move || {
+            let (mut wait, mut said) = (NODE_RETRY, None);
+            while console.waits_for_node() {
+                std::thread::sleep(wait);
+                let e = match idn_open_protocol::node::Node::connect("idn-mixer") {
+                    Ok(n) => match console.take_encryption(Arc::new(n)) {
+                        Ok(()) => {
+                            eprintln!(
+                                "idn-mixer: the IDN Node answers now: the outputs take receivers, \
+                                 with its encryption (inputs from the routing matrix and the \
+                                 site's clock and tokens: once the desk starts again)"
+                            );
+                            return;
+                        }
+                        Err(e) => e,
+                    },
+                    Err(e) if !matches!(e.kind(), Unsupported | PermissionDenied) => {
+                        wait = NODE_RETRY;
+                        continue;
+                    }
+                    Err(e) => e,
+                };
+                wait = NODE_REFUSED_RETRY;
+                let text = e.to_string();
+                if said.as_ref() != Some(&text) {
+                    eprintln!(
+                        "idn-mixer: its outputs still take no receiver: {text} (trying again \
+                         every {} s)",
+                        wait.as_secs()
+                    );
+                    said = Some(text);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("idn-mixer: the IDN Node isn't looked for again ({e})");
+    }
 }
 
 /// The desk's settings as the program completes them: the Node (and its trust), the state
@@ -695,6 +741,9 @@ pub fn main() {
     let Some(mut args) = parse_args() else {
         return;
     };
+    // (A recording's file at the program's size limit is an error of that recording: the
+    // whole desk ended there.)
+    idn_open_protocol::shutdown::file_size_limit_is_an_error();
     let port = args.port;
     // The API's port before anything starts: taken, the program ends cleanly here.
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
@@ -743,6 +792,9 @@ pub fn main() {
         eprintln!("idn-mixer: {e}");
         std::process::exit(1)
     }));
+    if console.waits_for_node() {
+        take_encryption_later(console.clone());
+    }
     if let Some(name) = surface {
         keep_surface(console.clone(), name);
     }

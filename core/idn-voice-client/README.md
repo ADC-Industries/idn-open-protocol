@@ -378,7 +378,8 @@ A truck drives into a dead zone while its driver talks. Nothing of the talk is l
 
 - **Held**: while the link is down the microphone's packets are kept, in order with the
   talk's start and end (a driver who lets go meanwhile ends the talk after them), up to
-  `hold_mic_s` (30 s); past it the oldest go, counted (`Stats::mic_dropped`;
+  `hold_mic_s` (30 s) and 5 s more, the time a reconnect takes after an outage that
+  long; past it the oldest go, counted (`Stats::mic_dropped`;
   `mic_held` is what waits). With `hold_mic_s` 0 nothing is held while the link is down.
 - **Confirmed**: a cellular link can die without a word, and what was written into it
   then never arrives. So every packet is kept after it is sent until a `pong` confirms

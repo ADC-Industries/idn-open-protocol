@@ -1,6 +1,4 @@
 use super::*;
-use idn_common::cmd::RunWithin as _;
-use std::process::Stdio;
 
 /// What a video needs for its preview copy: one when higher than a copy; none when
 /// small already; nothing while its facts are for another file, its height or length
@@ -25,15 +23,10 @@ fn what_a_video_needs_for_its_preview_copy() {
         copy_need(&facts(Value::Null), file, &off, true, 5000),
         CopyNeed::Nothing
     );
-    // No picture: sound alone. Not looked at without FFmpeg's programs, or nothing
-    // found by the probe: it can't be made.
+    // No picture: sound alone. Nothing found by the probe: it can't be made.
     assert_eq!(
         need(&json!({"size": 40_000_000, "modified": 1000, "duration": 60.0})),
         CopyNeed::None
-    );
-    assert_eq!(
-        need(&json!({"size": 40_000_000, "modified": 1000, "unprobed": "no ffmpeg"})),
-        CopyNeed::Cannot("no ffmpeg".into())
     );
     assert!(matches!(
         need(&json!({"size": 40_000_000, "modified": 1000})),
@@ -161,204 +154,147 @@ fn a_ready_copy_not_there_is_made_again() {
     assert_eq!(c.forget_gone(&store, &mut known), 0);
 }
 
-/// The H.264 encoder picked from ffmpeg's list: libx264 first, else libopenh264.
-#[test]
-fn the_h264_encoder_picked() {
-    let x264 = " V....D libx264              libx264 H.264\n V....D libx264rgb  x";
-    let open = " V....D libopenh264          OpenH264 H.264\n V....D h264_vaapi  x";
-    assert_eq!(pick_h264(x264), Some("libx264"));
-    assert_eq!(pick_h264(open), Some("libopenh264"));
-    assert_eq!(pick_h264(&format!("{open}\n{x264}")), Some("libx264"));
-    assert_eq!(pick_h264(" V....D h264_nvenc  NVIDIA"), None);
-}
+/// Tools that make nothing but say what they were asked, or fail as their file's name says.
+const STAND_INS: MediaTools = MediaTools {
+    facts: |path, limit, _| {
+        assert_eq!(limit, PROBE_LIMIT);
+        fails_as_named(path)?;
+        Ok(json!({"height": 360}))
+    },
+    thumbnail: |path, at, limit, _| {
+        assert_eq!(limit, PROBE_LIMIT);
+        fails_as_named(path)?;
+        Ok(format!("jpeg at {} ms", at.as_millis()).into_bytes())
+    },
+    can_copy: || Ok(()),
+    copy: |from, to, height, kbps, sound_kbps, limit, _| {
+        std::fs::write(to, b"part of it")?;
+        fails_as_named(from)?;
+        let s = limit.as_secs();
+        std::fs::write(to, format!("{height} {kbps} {sound_kbps} {s}"))
+    },
+    listen: |_, _, _| Ok(Box::new(|_: &mut [f32]| Ok(0))),
+};
 
-/// A copy that failed for want of ffmpeg says so in the catalog with its code; one
-/// ffmpeg refused has no code.
-#[test]
-fn a_missing_program_has_its_code_in_the_catalog() {
-    let of = |e: String| {
-        let kept = json!({"state": "failed", "error": e, "tries": 1, "retry_at": null});
-        crate::proxy::Proxy::from_json(&kept).unwrap().to_json()
+fn fails_as_named(path: &Path) -> io::Result<()> {
+    let (kind, said) = match path.file_stem().and_then(|n| n.to_str()) {
+        Some("slow") => (io::ErrorKind::TimedOut, "ffmpeg didn't finish"),
+        Some("stopped") => (io::ErrorKind::Interrupted, "ffmpeg: stopped"),
+        Some("nowhere") => return Err(idn_common::code::Code::NoMediaWorker.io("no worker")),
+        Some("bad") => (io::ErrorKind::Other, "opening it: Invalid data"),
+        _ => return Ok(()),
     };
-    let v = of(Program::Ffmpeg.missing().to_string());
-    assert_eq!(v["code"], idn_common::ffmpeg::NOT_FOUND, "{v}");
-    let v = of("ffmpeg: Invalid data found when processing input".into());
-    assert!(v.get("code").is_none(), "{v}");
+    Err(io::Error::new(kind, said))
 }
 
-/// A program that runs too long, or is told to stop, is stopped at once; its errors'
-/// text is kept when it ends by itself.
-#[cfg(unix)]
+/// What a copy is asked to be, and its failures: a file nothing can be made of isn't tried
+/// again until it changes; one out of time, stopped or gone is.
 #[test]
-fn a_copy_is_stopped_when_told() {
-    let stop = AtomicBool::new(false);
-    let mut c = Command::new("sh");
-    c.args(["-c", "echo said; echo why >&2; exit 3"]);
-    let r = run_until(&mut c, Duration::from_secs(10), &stop).unwrap();
-    assert_eq!(
-        (r.status.code(), r.out.as_slice(), r.err.trim()),
-        (Some(3), &b"said\n"[..], "why")
-    );
-    let t0 = Instant::now();
-    let e = run_until(
-        Command::new("sleep").arg("30"),
-        Duration::from_millis(200),
-        &stop,
-    )
-    .unwrap_err();
-    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
-    stop.store(true, Ordering::Relaxed);
-    let e = run_until(
-        Command::new("sleep").arg("30"),
-        Duration::from_secs(60),
-        &stop,
-    )
-    .unwrap_err();
-    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
-    assert!(t0.elapsed() < Duration::from_secs(5));
-}
-
-/// FFmpeg's programs open nothing but files, whatever a media file names inside, and take no
-/// block of memory without a limit; all three commands begin so. What one says beyond the
-/// limit is an error, not a buffer that grows with it.
-#[cfg(unix)]
-#[test]
-fn a_hostile_file_is_read_within_limits() {
-    let c = reading(PathBuf::from("ffmpeg"));
-    let args: Vec<_> = c.get_args().map(|a| a.to_str().unwrap()).collect();
-    assert_eq!(
-        args,
-        ["-protocol_whitelist", "file", "-max_alloc", BLOCK_MOST]
-    );
-    let made = include_str!("../make.rs");
-    assert_eq!(made.matches("let mut c = reading(").count(), 3);
-    assert_eq!(made.matches("\"-i\"").count(), 2, "every input after it");
-    let mut c = Command::new("sh");
-    c.args(["-c", "while :; do echo more of the same text || exit; done"]);
-    let e = run_until(&mut c, Duration::from_secs(60), &AtomicBool::new(false)).unwrap_err();
-    assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
-}
-
-/// With ffmpeg here (and its H.264 encoder): a real copy of a short test video, 360
-/// lines from 720, H.264 with its sound; a file that isn't a video refused with
-/// ffmpeg's reason, not to be tried again.
-#[test]
-fn a_real_copy_with_ffmpeg() {
-    let Ok(ff) = Program::Ffmpeg.find() else {
-        idn_common::testing::skip("ffmpeg", "no ffmpeg here");
-        return;
-    };
-    let dir = idn_common::testing::TempDir::new("lib-copy-real");
-    let src = dir.join("in.mp4");
-    let made = Command::new(ff)
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg("testsrc2=size=1280x720:rate=25:duration=3")
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=3"])
-        .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-c:a",
-            "aac",
-            "-shortest",
-        ])
-        .arg(&src)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status_within(Duration::from_secs(60))
-        .is_ok_and(|s| s.success());
-    if !made {
-        // (Copies can't be made here either.)
-        idn_common::testing::skip("ffmpeg", "no H.264 encoder in this ffmpeg");
-        return;
-    }
+fn a_copy_is_made_as_planned() {
+    let dir = idn_common::testing::TempDir::new("lib-copy-tools");
     let plan = CopyPlan {
         height: 360,
         kbps: 500,
         limit: Duration::from_secs(120),
     };
     let stop = AtomicBool::new(false);
-    let to = dir.join("out.mp4");
-    make_copy(&src, &to, &plan, &stop).unwrap();
-    match probe(&to) {
-        Some(p) => assert_eq!(
-            (
-                p["width"].as_u64(),
-                p["height"].as_u64(),
-                p["codec"].as_str(),
-                p["audio_tracks"].as_u64()
-            ),
-            (Some(640), Some(360), Some("h264"), Some(1)),
-            "{p}"
-        ),
-        None => assert!(std::fs::metadata(&to).unwrap().len() > 1000),
+    let to = dir.join("out.part");
+    let copy = |name: &str| copy_with(&STAND_INS, &dir.join(name), &to, &plan, &stop);
+    for name in [
+        "good.mp4",
+        "bad.mp4",
+        "slow.mp4",
+        "stopped.mp4",
+        "nowhere.mp4",
+    ] {
+        std::fs::write(dir.join(name), b"x").unwrap();
     }
-    std::fs::write(dir.join("bad.mp4"), b"not a video").unwrap();
-    let e = make_copy(&dir.join("bad.mp4"), &dir.join("bad-out.mp4"), &plan, &stop).unwrap_err();
-    assert!(!e.again && e.error.starts_with("ffmpeg"), "{e:?}");
-    // Its thumbnail: a JPEG 320 wide, in a folder made for it; none of a file that
-    // isn't media.
-    let thumb = dir.join("thumbs/t.jpg");
-    assert!(thumbnail(&src, "video", Some(3.0), &thumb, &stop));
-    let jpeg = std::fs::read(&thumb).unwrap();
-    assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
-    assert!(!thumbnail(
-        &dir.join("bad.mp4"),
-        "video",
-        None,
-        &dir.join("thumbs/bad.jpg"),
-        &stop
-    ));
+    copy("good.mp4").unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), b"360 500 128 120");
+    let failed = |error: &str, again: bool| -> Result<(), CopyFailed> {
+        Err(CopyFailed {
+            error: error.into(),
+            again,
+        })
+    };
+    assert_eq!(
+        copy("bad.mp4"),
+        failed("ffmpeg: opening it: Invalid data", false)
+    );
+    assert_eq!(copy("slow.mp4"), failed("ffmpeg didn't finish", true));
+    assert_eq!(copy("stopped.mp4"), failed("ffmpeg: stopped", true));
+    assert_eq!(copy("nowhere.mp4"), failed("no worker", true));
+    std::fs::remove_file(dir.join("bad.mp4")).unwrap();
+    assert!(copy("bad.mp4").is_err_and(|e| e.again), "its file is away");
+    let without = MediaTools {
+        can_copy: || Err("no H.264 encoder".into()),
+        ..STAND_INS
+    };
+    assert_eq!(
+        copy_with(&without, &dir.join("good.mp4"), &to, &plan, &stop),
+        failed("no H.264 encoder", true)
+    );
 }
 
-/// With ffmpeg here: the thumbnail of a BT.709 video has the video's colours, as a viewer
-/// (BT.601 for every JPEG) shows it.
+/// A thumbnail's place in a video, its folder made for it; none written of a file it can't
+/// be made of; later for one out of time or away. A probe out of time says so.
 #[test]
-fn a_thumbnail_keeps_an_hd_videos_colours() {
-    let Ok(ff) = Program::Ffmpeg.find() else {
-        idn_common::testing::skip("ffmpeg", "no ffmpeg here");
-        return;
-    };
-    let dir = idn_common::testing::TempDir::new("lib-thumb-colour");
-    let run = |c: &mut Command| {
-        c.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status_within(Duration::from_secs(60))
-            .is_ok_and(|s| s.success())
-    };
-    let src = dir.join("in.mp4");
-    let made = run(Command::new(&ff)
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg("color=c=0xCC2222:s=1280x720:r=25:d=2")
-        .args(["-vf", "scale=out_color_matrix=bt709,format=yuv420p"])
-        .args(["-colorspace", "bt709", "-color_range", "tv"])
-        .args(["-c:v", "libx264", "-preset", "ultrafast"])
-        .arg(&src));
-    if !made {
-        idn_common::testing::skip("ffmpeg", "no H.264 encoder in this ffmpeg");
-        return;
-    }
-    let thumb = dir.join("t.jpg");
+fn a_thumbnail_is_made_from_a_tenth_of_the_way_in() {
+    let dir = idn_common::testing::TempDir::new("lib-thumb-tools");
+    let to = dir.join("thumbs/t.jpg");
     let stop = AtomicBool::new(false);
-    assert!(thumbnail(&src, "video", Some(2.0), &thumb, &stop));
-    let raw = dir.join("t.rgb");
-    assert!(run(Command::new(&ff)
-        .args(["-v", "error", "-y", "-i"])
-        .arg(&thumb)
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
-        .arg(&raw)));
-    let rgb = std::fs::read(&raw).unwrap();
-    let mid = (90 * 320 + 160) * 3;
-    let px = &rgb[mid..mid + 3];
-    assert!(
-        px.iter()
-            .zip([204u8, 34, 34])
-            .all(|(a, b)| a.abs_diff(b) <= 5),
-        "{px:?}"
-    );
+    let make = |name: &str, kind: &str, duration: Option<f64>| {
+        thumbnail_with(&STAND_INS, &dir.join(name), kind, duration, &to, &stop)
+    };
+    for name in ["a.mp4", "bad.mp4", "slow.mp4", "nowhere.mp4"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    for (kind, duration, at) in [
+        ("video", Some(30.0), "jpeg at 3000 ms"),
+        ("video", Some(7200.0), "jpeg at 60000 ms"),
+        ("video", None, "jpeg at 1000 ms"),
+        ("picture", Some(30.0), "jpeg at 0 ms"),
+        ("sound", Some(30.0), "jpeg at 0 ms"),
+    ] {
+        assert_eq!(make("a.mp4", kind, duration), Thumb::Made);
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), at);
+    }
+    std::fs::remove_file(&to).unwrap();
+    assert_eq!(make("bad.mp4", "video", None), Thumb::Refused);
+    assert_eq!(make("slow.mp4", "video", None), Thumb::Later);
+    assert_eq!(make("nowhere.mp4", "video", None), Thumb::Later);
+    std::fs::remove_file(dir.join("bad.mp4")).unwrap();
+    assert_eq!(make("bad.mp4", "video", None), Thumb::Later);
+    assert!(!to.exists());
+
+    let probe = |name: &str| probe_with(&STAND_INS, &dir.join(name));
+    assert_eq!(probe("a.mp4").unwrap()["height"], 360);
+    assert!(probe("slow.mp4").is_none() && probe_timed_out());
+    assert!(probe("bad.mp4").is_none() && !probe_timed_out());
+    assert!(probe("nowhere.mp4").is_none() && probe_timed_out());
+}
+
+/// An item looked at without a media worker says so where its thumbnail or copy is asked
+/// for; any other has none, and no more is said.
+#[test]
+fn an_item_not_looked_at_says_why() {
+    let dir = idn_common::testing::TempDir::new("lib-thumb-why");
+    let meta = dir.join(crate::META_DIR);
+    std::fs::create_dir_all(&meta).unwrap();
+    let why = "no media worker: this program was given none";
+    let items = json!({"items": {"a": {"unprobed": why}, "b": {"unprobed": null}}});
+    std::fs::write(meta.join(crate::META_FILE), items.to_string()).unwrap();
+    let said = no_thumbnail(&dir, "a");
+    assert_eq!(said, format!("no thumbnail: {why}"));
+    let code = idn_common::code::Refusal::from(said).code;
+    assert_eq!(code, idn_common::code::Code::NoMediaWorker);
+    for id in ["b", "c"] {
+        assert_eq!(no_thumbnail(&dir, id), "no thumbnail");
+    }
+    let set = Previews::default();
+    let m = json!({"size": 5, "modified": 1, "unprobed": why});
+    let need = copy_need(&m, (5, 1), &set, true, 5000);
+    assert_eq!(need, CopyNeed::Cannot(why.into()));
 }
 
 /// A probe that keeps running out of time waits for the next look, then longer each
@@ -400,89 +336,4 @@ fn what_gets_a_thumbnail() {
     assert!(wants_thumb("sound", &json!({"picture": true})));
     assert!(!wants_thumb("font", &none));
     assert!(!wants_thumb("recording", &none));
-}
-
-/// An item without a thumbnail: the programs missing are named, each, with their code, only
-/// when it was looked at without them; never for one that has none of its own.
-#[test]
-fn no_thumbnail_names_the_programs_missing() {
-    use idn_common::ffmpeg::{NOT_FOUND, code_of};
-    let d = idn_common::testing::TempDir::new("lib-no-thumb");
-    std::fs::create_dir_all(d.join(crate::META_DIR)).unwrap();
-    let facts = json!({"items": {
-        "aa": {"unprobed": "ffprobe not found"},
-        "bb": {"unprobed": null, "thumb": false},
-    }});
-    let at = d.join(crate::META_DIR).join(crate::META_FILE);
-    std::fs::write(at, facts.to_string()).unwrap();
-    let both = [Program::Ffmpeg.missing(), Program::Ffprobe.missing()];
-    let said = no_thumbnail(&d, "aa", &both);
-    assert!(said.starts_with("no thumbnail: ffmpeg not found"), "{said}");
-    assert!(said.contains("; ffprobe not found"), "{said}");
-    assert_eq!(code_of(&said), Some(NOT_FOUND));
-    // Looked at with them, unknown, or the programs there again.
-    assert_eq!(no_thumbnail(&d, "bb", &both), NO_THUMB);
-    assert_eq!(no_thumbnail(&d, "cc", &both), NO_THUMB);
-    assert_eq!(no_thumbnail(&d, "aa", &[]), NO_THUMB);
-}
-
-/// The program the next test runs as (`IDN_LIB_ORPHAN_CHILD` set, the PID file in it):
-/// a long `sleep` started as the library starts its programs, its PID written.
-#[cfg(target_os = "linux")]
-#[test]
-fn orphan_child_runner() {
-    let Some(at) = std::env::var_os("IDN_LIB_ORPHAN_CHILD") else {
-        return;
-    };
-    let at = PathBuf::from(at);
-    let mut c = Command::new("sh");
-    c.arg("-c")
-        .arg(format!("echo $$ > '{}'; exec sleep 60", at.display()));
-    let _ = run_until(&mut c, Duration::from_secs(60), &NEVER);
-}
-
-/// A program the library started ends with the library's program, killed: not left
-/// running as an orphan (a copy under way finished and left its part file).
-#[cfg(target_os = "linux")]
-#[test]
-fn a_child_ends_when_its_program_is_killed() {
-    let dir = idn_common::testing::TempDir::new("lib-orphan");
-    let at = dir.join("pid");
-    let mut runner = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "proxy::make::tests::orphan_child_runner",
-            "--nocapture",
-            "--test-threads",
-            "1",
-        ])
-        .env("IDN_LIB_ORPHAN_CHILD", &at)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let pid = |at: &Path| {
-        std::fs::read_to_string(at)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-    };
-    assert!(
-        idn_common::testing::wait_until(Duration::from_secs(20), || pid(&at).is_some()),
-        "the runner never started its program"
-    );
-    let child = pid(&at).unwrap();
-    // (Gone, or a zombie not yet taken by whoever adopted it.)
-    let alive = |p: u32| {
-        std::fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|s| {
-            s.rsplit_once(')')
-                .is_some_and(|(_, r)| !r.trim_start().starts_with('Z'))
-        })
-    };
-    assert!(alive(child));
-    runner.kill().unwrap();
-    let _ = runner.wait();
-    assert!(
-        idn_common::testing::wait_until(Duration::from_secs(5), || !alive(child)),
-        "its program outlived it"
-    );
 }

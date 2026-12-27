@@ -973,3 +973,116 @@ mod refusal_tests {
         assert_eq!(gone.status().as_u16(), 500);
     }
 }
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+    use crate::link::client::{LinkConfig, runtime};
+    use std::io::{Read as _, Write as _};
+
+    /// The start of a request to `at` and of its answer, the connection kept: a header of
+    /// its own in `more`.
+    fn ask(
+        at: SocketAddr,
+        method: &str,
+        path: &str,
+        token: &str,
+        more: &str,
+        body: &str,
+    ) -> (u16, std::net::TcpStream) {
+        let mut s = std::net::TcpStream::connect(at).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: {at}\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n{more}\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        // `HTTP/1.1 ` and the status.
+        let mut start = [0u8; 12];
+        s.read_exact(&mut start).unwrap();
+        let status = std::str::from_utf8(&start[9..]).unwrap().parse().unwrap();
+        (status, s)
+    }
+
+    /// Who the local API lets in: nobody whose address it doesn't know, for the Node's own
+    /// values no program, and for the desktop worker's channel its own token, which opens
+    /// nothing else, one worker at a time.
+    #[test]
+    fn each_caller_gets_its_own_part_of_the_local_api() {
+        let d = idn_common::testing::TempDir::new("local-api-callers");
+        let node = LinkClient::start(LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "callers".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let sup = crate::link::modules::Supervisor::start(node.clone(), d.to_path_buf());
+        let token = "an-api-token-of-a-test";
+        let listen = |known: bool| {
+            let commands = tokio::sync::mpsc::channel(1).1;
+            let r = router_with(node.clone(), token.into(), commands, Some(sup.clone()));
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            let at = l.local_addr().unwrap();
+            runtime().spawn(async move {
+                let l = tokio::net::TcpListener::from_std(l).unwrap();
+                let _ = match known {
+                    true => serve(l, r, std::future::pending()).await,
+                    // (Without the peers' addresses, as a program serving it by itself.)
+                    false => axum::serve(l, r).await,
+                };
+            });
+            at
+        };
+        let close = "Connection: close\r\n";
+        let own = r#"[{"name":"plc/speed","value":1}]"#;
+        let unknown = listen(false);
+        assert_eq!(ask(unknown, "POST", "/values", token, close, own).0, 403);
+
+        let at = listen(true);
+        let values = |token: &str, name: &str| {
+            let body =
+                format!(r#"[{{"name":"plc/speed","value":1}},{{"name":"{name}","value":1}}]"#);
+            ask(at, "POST", "/values", token, close, &body).0
+        };
+        for name in ["node/update", "node/name", "health/disk"] {
+            assert_eq!(values(token, name), 403, "{name}");
+        }
+        for name in ["plc/node/speed", "nodes/one"] {
+            let status = values(token, name);
+            assert!(!matches!(status, 401 | 403), "{name}: {status}");
+        }
+
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                       Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        let worker = |token: &str| ask(at, "GET", "/remote/worker", token, upgrade, "");
+        let own_token = worker_token_of(token);
+        assert_eq!(
+            values(&own_token, "plc/x"),
+            401,
+            "the worker's opens no more"
+        );
+        assert_eq!(worker("another").0, 401);
+        assert_eq!(worker("").0, 401);
+        if cfg!(windows) {
+            // (There the service hands its worker a secret of its own.)
+            assert_eq!(worker(&own_token).0, 401);
+        } else {
+            let (status, first) = worker(&own_token);
+            assert_eq!(status, 101);
+            let has = || sup.remote().has_worker();
+            idn_common::testing::wait_for("the worker", Duration::from_secs(10), has);
+            assert_eq!(worker(&own_token).0, 409, "one at a time");
+            assert_eq!(worker(token).0, 409);
+            drop(first);
+            idn_common::testing::wait_for("its end", Duration::from_secs(10), || !has());
+        }
+        sup.stop();
+        node.stop();
+    }
+}

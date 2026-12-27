@@ -196,12 +196,7 @@ impl Desk {
                     x1[k] = y1;
                 }
                 for (side, x) in [(i, &*x0), (i + 1, &*x1)] {
-                    if self.metering.analyze == Some(side) {
-                        for &v in x.iter() {
-                            self.metering.scope[self.metering.scope_at] = v;
-                            self.metering.scope_at = (self.metering.scope_at + 1) % SCOPE;
-                        }
-                    }
+                    self.metering.analyzers.take(side, x);
                 }
                 let faded = st0.dyn_mix;
                 for st in [&mut *st0, &mut *st1] {
@@ -330,13 +325,8 @@ impl Desk {
                 }
                 *v = y;
             }
-            // The analyzer's channel: its processed sound kept for the spectrum.
-            if self.metering.analyze == Some(i) {
-                for &v in x.iter() {
-                    self.metering.scope[self.metering.scope_at] = v;
-                    self.metering.scope_at = (self.metering.scope_at + 1) % SCOPE;
-                }
-            }
+            // An analyzer's channel: its processed sound kept for the spectrum.
+            self.metering.analyzers.take(i, x);
             // A stage switched off reduces nothing, and starts afresh when on again (its
             // meter used to stay where it was).
             if !c.gate.on && st.dyn_mix[0] == 0.0 {

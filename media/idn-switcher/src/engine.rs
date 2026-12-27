@@ -20,31 +20,42 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod chroma_choice;
+mod desk_sound;
 mod ending;
 mod frame_clock;
+#[cfg(feature = "gpu")]
+mod gpu_again;
 mod hdr_sender;
 mod inputs;
+mod iso_sound;
 mod mixes;
 mod mixing;
 mod preview;
 mod program_sound;
 mod slides;
 mod tallies;
+mod tap_level;
 mod titling;
 mod triggering;
 mod usage;
 mod views;
 use chroma_choice::*;
+use desk_sound::*;
 pub(crate) use ending::Alive;
 pub use ending::EngineEnd;
 use frame_clock::*;
+#[cfg(feature = "gpu")]
+use gpu_again::{Again, NewGpu, gpu_label};
 use inputs::*;
+use iso_sound::*;
 use mixes::*;
 use mixing::*;
 use preview::*;
 use program_sound::*;
 use slides::*;
 use tallies::*;
+pub use tap_level::TapLevel;
+use tap_level::TapState;
 use titling::*;
 use triggering::*;
 use usage::*;
@@ -148,6 +159,13 @@ pub struct SwitcherConfig {
     /// switcher's shaders on such a device ahead of the first start.
     #[cfg(feature = "gpu")]
     pub gpu_device: Option<(wgpu::Device, wgpu::Queue)>,
+    /// How long after the compositor's GPU failed it is tried again, and the longest such
+    /// wait: each try that fails doubles it. The switcher composes on the CPU meanwhile, and
+    /// goes back to the GPU between two frames once it has composed a picture there; the
+    /// program is then a frame later, as it always is on the GPU. The outputs, the preview
+    /// output and the inputs go on from memory until the switcher starts again. A first
+    /// wait of zero: never tried again. Default 60 s and 30 minutes.
+    pub gpu_retry: (Duration, Duration),
     /// The program in HDR (roadmap R.24 stage 1): `Pq` or `Hlg`, BT.2100, 16-bit with its
     /// colour described; SDR inputs and graphics mapped in as BT.2408 does (white at 203
     /// nits). `Sdr` (the default): BT.709 as always. The preview, the multiview, the
@@ -295,6 +313,7 @@ pub struct InputTap {
     shared: std::sync::Weak<Shared>,
     input: u32,
     id: u64,
+    state: Arc<TapState>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -424,8 +443,14 @@ type TileCache = (u64, (usize, usize), Arc<Frame>);
 /// What a source was last told: on program, on preview, the size asked for (`None`: full).
 type Told = (bool, bool, Option<(u32, u32)>);
 
-/// An ISO recording's tap: its id, where its pictures go, the sound it couldn't take yet.
-type IsoTap = (u64, std::sync::mpsc::SyncSender<IsoItem>, Vec<Vec<f32>>);
+/// An ISO recording's tap: its id, where its pictures go, the sound it couldn't take yet,
+/// its level.
+type IsoTap = (
+    u64,
+    std::sync::mpsc::SyncSender<IsoItem>,
+    Vec<Vec<f32>>,
+    Arc<TapState>,
+);
 
 /// A desk on the network: the connection its feeds come on, and when it was last heard.
 type DeskLink = (Arc<idn_open_protocol::input::Input>, Option<Instant>);
@@ -435,7 +460,7 @@ type DeskLink = (Arc<idn_open_protocol::input::Input>, Option<Instant>);
 ///
 /// Its locks are taken after the switcher's `inputs` (see [`Shared`]'s lock order). Held
 /// together now, the outer first: `sound.lane` before `sound.audio_tail`; `rec.iso` before
-/// `rec.iso_audio`; `rec.iso`, `pics.fitted`, `pics.fitted_420`, `pics.tile` and
+/// `rec.sound`; `rec.iso`, `pics.fitted`, `pics.fitted_420`, `pics.tile` and
 /// `pics.tile_small` each before `pics.latest`; and in the state as the API reads it,
 /// `label`, `on_air_snapshot`, `status.last_error`, `status.lost`, `link.input`,
 /// `pics.filters` in that order.
@@ -609,6 +634,9 @@ struct SlotSound {
     /// its sound delay above zero, added. Every lane of its sound has this latency over
     /// the sound buffer's.
     audio_offset_ms: std::sync::atomic::AtomicU32,
+    /// How late its source, a desk, says it has the sound (µs): held back that much less
+    /// ([`input_lined_up`]).
+    desk_late_us: std::sync::atomic::AtomicU32,
     /// Its sound into sound-track recordings ([`Switcher::tap_sound_tracks`]): per tap, a
     /// lane on that track's mixer and the latency it was last set to.
     track_lanes: Mutex<Vec<(u64, Lane, u32)>>,
@@ -621,13 +649,12 @@ struct SlotSound {
 }
 
 /// An input's ISO recording (`Slot::rec`): the taps its pictures go to each program frame
-/// ([`Switcher::tap_input`]), and its own sound since the last frame (with its rate).
+/// ([`Switcher::tap_input`]), and its own sound on its way to them.
 struct SlotIso {
     /// Each tap with the sound it couldn't take yet (its queue was full), sent with its
     /// next picture.
     iso: Mutex<Vec<IsoTap>>,
-    iso_audio: Mutex<Vec<Vec<f32>>>,
-    iso_rate: std::sync::atomic::AtomicU32,
+    sound: Mutex<IsoSound>,
 }
 
 /// Told when a stinger starts (its slot, 1–8).
@@ -835,10 +862,18 @@ struct GpuParts {
     gpu_hand: Mutex<Option<idn_open_protocol::gpu::GpuHandIn>>,
     /// The first compositor's device, for one made again (the frame clock restarted after
     /// a panic, a lab check): the inputs' GPU pictures are on it. `Err`: no GPU (none at
-    /// the start, or it failed and was given up): a restarted clock stays on the CPU rather
-    /// than open a device the inputs' pictures aren't on.
+    /// the start, or it failed): a restarted clock stays on the CPU rather than open a
+    /// device the inputs' pictures aren't on (`gpu_again` makes the next one).
     #[cfg(feature = "gpu")]
     gpu_seed: Mutex<Option<Result<crate::gpu::GpuSeed, String>>>,
+    /// The tries to make it again after it failed (the frame clock's; here so that they go
+    /// on when it is restarted).
+    #[cfg(feature = "gpu")]
+    gpu_again: Mutex<Again<NewGpu>>,
+    /// The GPU has failed since the start. One made again composes; the outputs and the
+    /// inputs stay in memory.
+    #[cfg(feature = "gpu")]
+    gpu_lost: AtomicBool,
     /// Inputs' filters on the compositor's GPU (§S.23), once it has one; each input holds
     /// it too (its `Slot`'s `pics`).
     #[cfg(feature = "gpu")]
@@ -883,9 +918,8 @@ struct RoutingParts {
     /// Routed sound: a lane per transmitter while it is the audio source.
     routed: Arc<Mutex<RoutedLanes>>,
     routed_on: Arc<AtomicBool>,
-    /// The stream's delay (ms) its routed lanes are made with: with one, they hold it
-    /// rather than adapting (an adapting lane came back down from it, a minute at a time).
-    routed_delay: Arc<std::sync::atomic::AtomicU32>,
+    /// How late each routed desk says it has its channels ([`parse_late`]).
+    desk_late: Arc<Mutex<DeskLate>>,
     router: Mutex<Option<idn_open_protocol::node::routing::Router>>,
     /// The routable receiver (its routes say which mixes have a feed of their own), and
     /// its sound: the program's pair, then each mix slot's (§S.26).

@@ -2,11 +2,11 @@
 //! The folder is the Node's media folder; the Node keeps its index (media library v2,
 //! `idn_library::index`: lasting ids, titles and tags, items held in use,
 //! the trash) and serves it to the site when its library is on (idn-node.md §N.26).
-//! Here: what is found of each item (length, size in pixels, codec through `ffprobe`; a
-//! thumbnail through `ffmpeg`) in `.library/library.json` by its lasting id; a preview
-//! copy of each video that isn't small already (`ffmpeg`, on a thread of its own); all by
-//! the library's own makers ([`idn_library::proxy::make`]), as a library a program serves
-//! itself makes them; the downloads programs ask for
+//! Here: what is found of each item (length, size in pixels, codec; a thumbnail) in
+//! `.library/library.json` by its lasting id; a preview copy of each video that isn't
+//! small already (on a thread of its own); all by the library's own makers
+//! ([`idn_library::proxy::make`]), as a library a program serves itself makes them, in the
+//! media worker ([`idn_common::media_worker`]: no FFmpeg here); the downloads programs ask for
 //! (`.library/requests/`), done into the library and their state written back; and the
 //! API's changes (titles, tags, moves, deletes, uploads), made through the Node
 //! ([`Keeper`]) so ids last and an item in use isn't moved or deleted by mistake. Folders
@@ -17,7 +17,7 @@ use idn_common::fsutil::{Saved, read_saved};
 use idn_common::sync::LockOk as _;
 use idn_library::index::Index;
 use idn_library::proxy::make::{
-    self, Copies, ProbeWaits, Thumb, ffmpeg_here, probe, try_thumbnail, wants_thumb,
+    self, Copies, ProbeWaits, Thumb, probe, try_thumbnail, wants_thumb,
 };
 use idn_library::server::{UPLOADS_DIR, room_for};
 use idn_library::{self as lib, META_DIR, META_FILE};
@@ -59,10 +59,10 @@ const WHOLE_EVERY: Duration = Duration::from_secs(300);
 
 /// What a refresh went by: the size and time of each of the library's files (the index's
 /// snapshot and journal, [`META_FILE`]; each by itself, as one may get an older time than
-/// another had), whether FFmpeg's programs were there, and when.
+/// another had), whether there was a media worker, and when.
 struct Round {
     files: [Option<(u64, SystemTime)>; 3],
-    ffmpeg: bool,
+    worker: bool,
     at: Instant,
 }
 
@@ -121,9 +121,11 @@ pub struct Library {
     /// What was found of items and couldn't be written into [`META_FILE`], and why, for the
     /// next refresh to write.
     unkept: Mutex<(BTreeMap<String, Value>, Option<String>)>,
-    /// Items whose `ffprobe` ran out of time: not probed again until their wait is over
+    /// Items whose probe ran out of time: not probed again until their wait is over
     /// (growing while it keeps running out), or their file changes.
     probe_waits: Mutex<ProbeWaits>,
+    /// Why nothing can be found of items now (no media worker), as the last look had it.
+    no_worker: Mutex<Option<String>>,
     /// The videos to look at for a preview copy, as the last refresh found them, made on
     /// a thread of their own ([`Copies::next`]; the state in [`META_FILE`]).
     copies: Copies,
@@ -144,6 +146,7 @@ impl Library {
             ended: Mutex::new(BTreeMap::new()),
             unkept: Mutex::default(),
             probe_waits: Mutex::new(ProbeWaits::default()),
+            no_worker: Mutex::new(None),
             stop,
         })
     }
@@ -155,7 +158,7 @@ impl Library {
     /// Keeps it going: metadata for new and changed items looked for every 20 s, programs'
     /// download requests every second, abandoned uploads removed at start and each hour,
     /// preview copies one at a time. The requests on a thread of their own: a long
-    /// refresh (`ffprobe` and a thumbnail an item at a time) held them up for minutes; the
+    /// refresh (a probe and a thumbnail an item at a time) held them up for minutes; the
     /// copies on another (each takes minutes).
     pub fn start(self: &Arc<Self>) {
         let me = self.clone();
@@ -230,7 +233,7 @@ impl Library {
             .map_err(|e| e.to_string())
     }
 
-    /// What is found of each item made new where its file changed: `ffprobe`, a
+    /// What is found of each item made new where its file changed: its facts, a
     /// thumbnail (its preview copy goes, made again on the copies' thread). Items gone
     /// (and out of the trash) are forgotten, their thumbnails and copies too. The copies'
     /// thread is given the videos to look at.
@@ -242,8 +245,9 @@ impl Library {
 
     /// [`refresh`](Self::refresh), but no item is looked at while there is nothing new: the
     /// library's files as at `last`, nothing found that is still to be written, no item whose
-    /// probe is to be tried again, FFmpeg's programs as before. Every [`WHOLE_EVERY`] all the
-    /// same. (The whole index was read every 20 s.) Whether they were looked at.
+    /// probe is to be tried again, a media worker there or not as before. Every
+    /// [`WHOLE_EVERY`] all the same. (The whole index was read every 20 s.) Whether they
+    /// were looked at.
     fn refresh_if_changed(&self, last: &mut Option<Round>) -> bool {
         let _ = self.keep(json!({"op": "rescan"}));
         let meta = self.dir.join(META_DIR);
@@ -253,12 +257,12 @@ impl Library {
                 let m = std::fs::metadata(meta.join(f)).ok()?;
                 Some((m.len(), m.modified().ok()?))
             }),
-            ffmpeg: ffmpeg_here().is_ok(),
+            worker: make::can_thumb().is_ok(),
             at: Instant::now(),
         };
         let waits = !self.unkept.lock_ok().0.is_empty() || !self.probe_waits.lock_ok().is_empty();
         let same = |l: &Round| {
-            l.files == now.files && l.ffmpeg == now.ffmpeg && l.at.elapsed() < WHOLE_EVERY
+            l.files == now.files && l.worker == now.worker && l.at.elapsed() < WHOLE_EVERY
         };
         if !waits && last.as_ref().is_some_and(same) {
             return false;
@@ -267,8 +271,16 @@ impl Library {
         true
     }
 
+    /// Why nothing can be found of items now, nor thumbnails or copies made: there is no
+    /// media worker. `None`: there is one.
+    pub fn no_worker(&self) -> Option<String> {
+        self.no_worker.lock_ok().clone()
+    }
+
     /// [`refresh`](Self::refresh)'s look at every item; `false`: the index can't be read now.
     fn look_through(&self) -> bool {
+        let missing = make::can_thumb().err();
+        self.no_worker.lock_ok().clone_from(&missing);
         let Ok(ix) = Index::load(&self.dir) else {
             return false;
         };
@@ -276,7 +288,6 @@ impl Library {
         let null = Value::Null;
         // (Found before and not written yet: not looked for in the same files again.)
         let mut fresh = std::mem::take(&mut self.unkept.lock_ok().0);
-        let missing = ffmpeg_here().err().map(|m| m.to_string());
         for e in ix.items() {
             // (A recording is a folder of tracks: its facts are the library's own.)
             // (One still being written: once it is whole.)
@@ -284,7 +295,7 @@ impl Library {
                 continue;
             }
             let k = fresh.get(&e.id).or(known.get(&e.id)).unwrap_or(&null);
-            // (One looked at without FFmpeg's programs: again once they are there.)
+            // (One looked at without a media worker: again once there is one.)
             if k["size"].as_u64() == Some(e.size)
                 && k["modified"].as_u64() == Some(e.mtime)
                 && !(missing.is_none() && k["unprobed"].is_string())
@@ -300,21 +311,25 @@ impl Library {
             if self.probe_waits.lock_ok().waiting(&e.id, file) {
                 continue;
             }
-            let p = probe(&path);
-            if p.is_none() && make::probe_timed_out() {
+            // (Without a media worker: kept as an item not looked at.)
+            let p = match missing {
+                Some(_) => None,
+                None => probe(&path),
+            };
+            if p.is_none() && missing.is_none() && make::probe_timed_out() {
                 self.probe_waits.lock_ok().timed_out(&e.id, file);
                 continue;
             }
             let p = p.unwrap_or_default();
             // A sound file's thumbnail is its cover, when it has one.
-            let thumb = if wants_thumb(kind, &p) {
+            let thumb = if missing.is_none() && wants_thumb(kind, &p) {
                 let to = lib::thumb_file(&self.dir, &e.id);
                 try_thumbnail(&path, kind, p["duration"].as_f64(), &to, &self.stop)
             } else {
                 Thumb::Refused
             };
-            // (Not made for now, with FFmpeg here: looked at again after a wait.)
-            if thumb == Thumb::Later && missing.is_none() {
+            // (Not made for now: looked at again after a wait.)
+            if thumb == Thumb::Later {
                 self.probe_waits.lock_ok().timed_out(&e.id, file);
                 continue;
             }
@@ -326,7 +341,7 @@ impl Library {
                     "size": e.size, "modified": e.mtime,
                     "duration": p["duration"], "width": p["width"], "height": p["height"],
                     "codec": p["codec"], "thumb": thumb, "alpha": p["alpha"],
-                    "audio_tracks": p["audio_tracks"],
+                    "audio_tracks": p["audio_tracks"], "sound_tracks": p["sound_tracks"],
                     "unprobed": missing,
                 }),
             );
@@ -529,11 +544,9 @@ impl Library {
             .max(ms(meta.join(META_FILE)))
     }
 
-    /// Item `id`'s thumbnail; why there is none, naming the FFmpeg programs missing when
-    /// they are what it waits for.
+    /// Item `id`'s thumbnail; else why it has none, when that is for want of a media worker.
     pub fn thumb(&self, id: &str) -> Result<Vec<u8>, String> {
-        std::fs::read(lib::thumb_file(&self.dir, id))
-            .map_err(|_| make::no_thumbnail(&self.dir, id, &make::ffmpeg_missing()))
+        std::fs::read(lib::thumb_file(&self.dir, id)).map_err(|_| make::no_thumbnail(&self.dir, id))
     }
 
     /// Item `id`'s preview copy (MP4), when it has one.
@@ -668,7 +681,7 @@ impl Library {
                 "upload: expected the piece at {have}, not {offset}"
             ));
         }
-        let free = idn_open_protocol::diag::free_space(&self.dir).map(|(f, _)| f);
+        let free = idn_open_protocol::diag::free_room(&self.dir);
         room_for(free, data.len() as u64)?;
         use std::io::Write;
         std::fs::OpenOptions::new()

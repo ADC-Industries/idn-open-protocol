@@ -1250,13 +1250,20 @@ impl Service {
     pub(super) fn run_step(&self, cmd: &str, body: &Value) -> Result<Value, String> {
         match cmd {
             "restore_input" => {
-                // (One still to be made waits again, as it did.)
-                let id = if body["waiting"] == true {
+                // (One still to be made waits again, as it did; one this side listens for
+                // waits for its next sender, not the undo.)
+                let listens = MediaFiles::listens(&body["input"]);
+                let id = if body["waiting"] == true || listens {
+                    let why = if listens {
+                        WAITS_FOR_SENDER
+                    } else {
+                        NOT_ANSWERED
+                    };
                     // (Not while one is added: a try from before it was removed, just then
                     // adding it, took this place for its own, and it went for good.)
                     let id = {
                         let _restoring = self.restoring.lock_ok();
-                        self.hold_place(body["input"].clone(), NOT_ANSWERED.to_owned())
+                        self.hold_place(body["input"].clone(), why.to_owned())
                     };
                     self.ask_retry();
                     id

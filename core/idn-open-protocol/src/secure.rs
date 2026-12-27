@@ -115,11 +115,8 @@ fn hkdf32(psk: &[u8; 32], info: &str) -> [u8; 32] {
 /// as the issuer name, while signing with its own key.)
 #[doc(hidden)]
 pub fn ed25519_public_key(cert_der: &[u8]) -> Option<[u8; 32]> {
-    let (rest, c) = x509_parser::parse_x509_certificate(cert_der).ok()?;
-    if !rest.is_empty() {
-        return None;
-    }
-    crate::trust::pki::public_from_spki(c.public_key().raw)
+    let spki = crate::trust::pki::certificate_spki(cert_der, true).ok()?;
+    crate::trust::pki::public_from_spki(&spki)
 }
 
 impl SiteKey {
@@ -286,28 +283,60 @@ impl SiteKey {
     #[doc(hidden)]
     pub fn client_config(self: &Arc<Self>) -> io::Result<rustls::ClientConfig> {
         let provider = crate::secure::crypto_provider();
-        let mut c = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(io::Error::other)?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SiteVerifier::new(self.clone(), &provider)))
-            .with_client_cert_resolver(self.certified(&provider)?);
-        c.alpn_protocols = vec![CONTROL_ALPN.to_vec()];
-        Ok(c)
+        tls13_client(
+            &provider,
+            Arc::new(SiteVerifier::new(self.clone(), &provider)),
+            self.certified(&provider)?,
+            CONTROL_ALPN,
+        )
     }
 
     /// TLS server configuration for the sender side; client certificates are required.
     #[doc(hidden)]
     pub fn server_config(self: &Arc<Self>) -> io::Result<rustls::ServerConfig> {
         let provider = crate::secure::crypto_provider();
-        let mut c = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(io::Error::other)?
-            .with_client_cert_verifier(Arc::new(SiteVerifier::new(self.clone(), &provider)))
-            .with_cert_resolver(self.certified(&provider)?);
-        c.alpn_protocols = vec![CONTROL_ALPN.to_vec()];
-        Ok(c)
+        tls13_server(
+            &provider,
+            Arc::new(SiteVerifier::new(self.clone(), &provider)),
+            self.certified(&provider)?,
+            CONTROL_ALPN,
+        )
     }
+}
+
+/// A client's TLS between IDN's own programs: TLS 1.3 alone, the server checked by `check`,
+/// `cert` shown to it, one ALPN. (One way it is set up, for site certificates, the passphrase's
+/// and linked computers'.)
+pub(crate) fn tls13_client(
+    provider: &Arc<CryptoProvider>,
+    check: Arc<dyn ServerCertVerifier>,
+    cert: Arc<dyn rustls::client::ResolvesClientCert>,
+    alpn: &[u8],
+) -> io::Result<rustls::ClientConfig> {
+    let mut c = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .dangerous()
+        .with_custom_certificate_verifier(check)
+        .with_client_cert_resolver(cert);
+    c.alpn_protocols = vec![alpn.to_vec()];
+    Ok(c)
+}
+
+/// The server's side of [`tls13_client`]: the client checked by `check`.
+pub(crate) fn tls13_server(
+    provider: &Arc<CryptoProvider>,
+    check: Arc<dyn ClientCertVerifier>,
+    cert: Arc<dyn rustls::server::ResolvesServerCert>,
+    alpn: &[u8],
+) -> io::Result<rustls::ServerConfig> {
+    let mut c = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_client_cert_verifier(check)
+        .with_cert_resolver(cert);
+    c.alpn_protocols = vec![alpn.to_vec()];
+    Ok(c)
 }
 
 /// The TLS crypto provider every IDN connection and client uses (idn-pin's, shared with

@@ -126,6 +126,7 @@ mod tests {
             data: vec![0; bytes],
             pts,
             key: false,
+            stamp: 0,
         })
     }
 

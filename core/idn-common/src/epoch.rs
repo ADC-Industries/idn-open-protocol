@@ -1,6 +1,7 @@
 //! The time now as the time since 1970 (the system's clock): one call for what had been
 //! written out sixty times; a day since 1970 as a calendar date ([`civil_from_days`]) and
-//! back ([`days_from_civil`]); and a time as others write it ([`rfc3339`]).
+//! back ([`days_from_civil`]); and a time as others write it ([`rfc3339`]), read and
+//! written ([`rfc3339_text`]).
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -107,8 +108,36 @@ pub fn rfc3339(s: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + h * 3600 + mi * 60 + sec - offset).ok()
 }
 
+/// `at` (since 1970) as an RFC 3339 time in UTC with `places` digits of the second (up to 9):
+/// `2026-12-21T10:00:00.123Z` with 3. What is past them is cut off.
+pub fn rfc3339_text(at: Duration, places: usize) -> String {
+    let s = at.as_secs();
+    let (y, mo, d) = civil_from_days((s / 86_400) as i64);
+    let (h, mi, sec) = (s / 3600 % 24, s / 60 % 60, s % 60);
+    let mut out = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{sec:02}");
+    let places = places.min(9);
+    if places > 0 {
+        out.push('.');
+        out.push_str(&format!("{:09}", at.subsec_nanos())[..places]);
+    }
+    out.push('Z');
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn times_written_are_read_again() {
+        use super::{rfc3339, rfc3339_text};
+        use std::time::Duration;
+        let at = Duration::new(1_893_542_405, 123_456_789);
+        assert_eq!(rfc3339_text(at, 3), "2030-01-02T00:00:05.123Z");
+        assert_eq!(rfc3339_text(at, 6), "2030-01-02T00:00:05.123456Z");
+        assert_eq!(rfc3339_text(at, 0), "2030-01-02T00:00:05Z");
+        assert_eq!(rfc3339(&rfc3339_text(at, 9)), Some(at.as_secs()));
+        assert_eq!(rfc3339_text(Duration::ZERO, 3), "1970-01-01T00:00:00.000Z");
+    }
+
     #[test]
     fn dates_as_days_and_back() {
         use super::{civil_from_days, days_from_civil};

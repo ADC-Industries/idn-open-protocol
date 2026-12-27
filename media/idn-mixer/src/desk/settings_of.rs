@@ -37,6 +37,13 @@ pub const BEHIND_MS_MAX: f32 = 50.0;
 pub const RECORD_GAP_MAX_S: u64 = 60;
 /// The largest [`Settings::record_gap_max_s`], seconds (the smallest is 1).
 pub const RECORD_GAP_LIMIT_S: u64 = 3600;
+/// How long a strip is silent before its plugins sleep by default
+/// ([`Settings::plugins_sleep_after_s`]), seconds.
+pub const PLUGINS_SLEEP_AFTER_S: f32 = 10.0;
+/// The smallest [`Settings::plugins_sleep_after_s`], seconds.
+pub const PLUGINS_SLEEP_MIN_S: f32 = 1.0;
+/// The largest [`Settings::plugins_sleep_after_s`], seconds.
+pub const PLUGINS_SLEEP_MAX_S: f32 = 3600.0;
 /// The longest [`Settings::clock_device`] (a transmitter's name, `HOST (name)`), in
 /// characters.
 pub const MAX_CLOCK_DEVICE: usize = 256;
@@ -318,6 +325,9 @@ impl Settings {
             osc_client_keep_s: OSC_CLIENT_KEEP_S,
             behind_ms: BEHIND_MS,
             record_gap_max_s: RECORD_GAP_MAX_S,
+            plugins_run_without_failed: false,
+            plugins_sleep: true,
+            plugins_sleep_after_s: PLUGINS_SLEEP_AFTER_S,
             // The buses of before 2026-11-08 on the first outputs as they were; those
             // added since (aux 9–16, matrix 5–8, FX 5–8) on none: outputs left free for a
             // switcher's feed or a patch (a new desk had none free).
@@ -352,11 +362,7 @@ impl Settings {
             c.fx_sends.resize(FX, SendTo::default());
             c.mute_groups.resize(MUTE_GROUPS, false);
             c.delay = c.delay.clamp(0.0, 250.0);
-            c.denoise_amount = if c.denoise_amount.is_finite() {
-                c.denoise_amount.clamp(0.0, 100.0)
-            } else {
-                100.0
-            };
+            c.denoise_amount = percent(c.denoise_amount);
             c.trim = c.trim.clamp(-20.0, 40.0);
             // (The sound was held to the edges already; the setting kept what it was
             // sent, and the panel showed 50: a lab check.)
@@ -475,6 +481,7 @@ impl Settings {
             .chain(&mut self.fx)
         {
             b.fader = fader(b.fader);
+            b.denoise_amount = percent(b.denoise_amount);
             b.dim_db = if b.dim_db.is_finite() {
                 b.dim_db.clamp(-60.0, 0.0)
             } else {
@@ -518,6 +525,12 @@ impl Settings {
             BEHIND_MS
         };
         self.record_gap_max_s = self.record_gap_max_s.clamp(1, RECORD_GAP_LIMIT_S);
+        self.plugins_sleep_after_s = if self.plugins_sleep_after_s.is_finite() {
+            self.plugins_sleep_after_s
+                .clamp(PLUGINS_SLEEP_MIN_S, PLUGINS_SLEEP_MAX_S)
+        } else {
+            PLUGINS_SLEEP_AFTER_S
+        };
         for d in &mut self.dca {
             d.fader = fader(d.fader);
             colour(&mut d.color);
@@ -691,6 +704,15 @@ impl Settings {
         l.push(format!("{} L", self.stream.name));
         l.push(format!("{} R", self.stream.name));
         l
+    }
+}
+
+/// A noise suppression amount, 0–100 (not a number: all of it).
+fn percent(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 100.0)
+    } else {
+        100.0
     }
 }
 

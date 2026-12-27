@@ -86,24 +86,32 @@ impl Enrollment {
                 .creds()
                 .map(|c| c.anchor.ca_fp.clone())
                 .unwrap_or_default();
-            let mut cur = self.options.lock_ok();
-            let mut from = self.options_ca.lock_ok();
-            // Another site's (or of a site not known before): taken whatever its version.
-            let new_site = !ca.is_empty() && *from != ca;
-            if o.version > cur.version || new_site {
-                if self.node.is_none() {
-                    // (Whole: the authority sends them again at each connection anyway.)
-                    let _ = idn_common::fsutil::write(self.path("options.xml"), o.to_xml());
-                    if new_site {
-                        let _ = idn_common::fsutil::write(self.path("options.ca"), ca.as_bytes());
-                    }
+            let taken = Arc::new(o);
+            let new_site = {
+                let mut cur = self.options.lock_ok();
+                let mut from = self.options_ca.lock_ok();
+                // Another site's (or of a site not known before): taken whatever its version.
+                let new_site = !ca.is_empty() && *from != ca;
+                if taken.version <= cur.version && !new_site {
+                    return;
                 }
                 if new_site {
-                    *from = ca;
+                    from.clone_from(&ca);
                 }
-                *cur = Arc::new(o);
+                *cur = taken.clone();
                 self.options_cv.notify_all();
+                new_site
+            };
+            // Kept with the options let go: whoever reads them doesn't wait for the disk.
+            // (One after the other: only the trust connection's thread writes them. Whole:
+            // the authority sends them again at each connection anyway.)
+            if self.node.is_none() {
+                let _ = idn_common::fsutil::write(self.path("options.xml"), taken.to_xml());
+                if new_site {
+                    let _ = idn_common::fsutil::write(self.path("options.ca"), ca.as_bytes());
+                }
             }
+            taken.warn_unknown();
         }
     }
 

@@ -7,8 +7,8 @@ use idn_common::text::{UrlMask, url_masked};
 use std::ffi::{CString, c_int, c_void};
 use std::io;
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The longest hole in the sound filled with silence, seconds: further behind, the clock
@@ -298,19 +298,82 @@ impl AacEncoder {
 struct Deadline {
     epoch: Instant,
     at_ms: AtomicU64,
+    /// Ends whatever is waited for or written, once set ([`Muxer::stop_when`]).
+    stop: OnceLock<Arc<AtomicBool>>,
 }
 
 unsafe extern "C" fn interrupt(opaque: *mut c_void) -> c_int {
     // SAFETY: `opaque` is the Muxer's Arc'd Deadline, alive as long as the context that
     // calls this.
     let d = unsafe { &*(opaque as *const Deadline) };
-    c_int::from(d.epoch.elapsed().as_millis() as u64 > d.at_ms.load(Ordering::Relaxed))
+    c_int::from(
+        d.epoch.elapsed().as_millis() as u64 > d.at_ms.load(Ordering::Relaxed)
+            || d.stop.get().is_some_and(|s| s.load(Ordering::Relaxed)),
+    )
 }
 
 /// A stream to describe to a muxer: its parameters and packet time base.
 pub struct StreamSpec<'a> {
     pub params: &'a Params,
     pub time_base: (i32, i32),
+    /// Pictures: their rate, said in the file (a timecode counts in it). `None`: not said.
+    pub frame_rate: Option<(u32, u32)>,
+}
+
+pub use idn_common::media_worker::SoundChapter as Chapter;
+
+/// What a file says of itself beside its streams ([`Muxer::open_described`]).
+#[derive(Default)]
+pub struct About<'a> {
+    /// Its tags (`title`, `artist`, …).
+    pub tags: &'a [(String, String)],
+    /// The tags on its first stream as well (Ogg keeps them there).
+    pub on_stream: bool,
+    /// Its chapters, in the container's own way (one that has none leaves them out).
+    pub chapters: &'a [Chapter],
+    /// Ends whatever is waited for or written once set, opening the file too.
+    pub stop: Option<Arc<AtomicBool>>,
+}
+
+/// `key` = `value` put in a dictionary of FFmpeg's (a NUL in either is left out).
+fn set_tag(d: &mut *mut ff::AVDictionary, key: &str, value: &str) -> io::Result<()> {
+    let c = |s: &str| CString::new(s.replace('\0', "")).map_err(io::Error::other);
+    let (k, v) = (c(key)?, c(value)?);
+    // SAFETY: a dictionary (or null, made then) of the caller's; both strings are copied.
+    check(
+        unsafe { ff::av_dict_set(d, k.as_ptr(), v.as_ptr(), 0) },
+        "tags",
+    )
+    .map(|_| ())
+}
+
+/// `chapters` given to `oc`, which owns them from then on.
+///
+/// # Safety
+/// `oc` is a live output context without chapters, its header not written yet.
+unsafe fn set_chapters(oc: *mut ff::AVFormatContext, chapters: &[Chapter]) -> io::Result<()> {
+    if chapters.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: FFmpeg's own zeroed allocations, checked for null; the list has room for all
+    // of them, and `nb_chapters` counts only those in it: `avformat_free_context` frees
+    // them, their tags and the list.
+    unsafe {
+        let room = chapters.len() * size_of::<*mut ff::AVChapter>();
+        (*oc).chapters = crate::ffi::oom(ff::av_mallocz(room))? as *mut *mut ff::AVChapter;
+        for (i, c) in chapters.iter().enumerate() {
+            let made = crate::ffi::oom(ff::av_mallocz(size_of::<ff::AVChapter>()))?;
+            let made = made as *mut ff::AVChapter;
+            *(*oc).chapters.add(i) = made;
+            (*oc).nb_chapters += 1;
+            (*made).id = i as _;
+            (*made).time_base = ff::AVRational { num: 1, den: 1000 };
+            (*made).start = c.start_ms;
+            (*made).end = c.end_ms;
+            set_tag(&mut (*made).metadata, "title", &c.name)?;
+        }
+    }
+    Ok(())
 }
 
 /// An open muxer writing to a file or a network URL.
@@ -346,13 +409,27 @@ impl Drop for Muxer {
 
 impl Muxer {
     /// Opens `url` as `format` (`flv`, `mpegts`, `mp4`, `matroska`) with these streams
-    /// and options, writing the header; network operations wait at most `timeout`.
+    /// and options, writing the header with `tags` (the file's own metadata, by FFmpeg's
+    /// names); network operations wait at most `timeout`.
+    #[cfg(test)]
     pub fn open(
         format: &str,
         url: &str,
         streams: &[StreamSpec],
         options: &[(&str, &str)],
         timeout: Duration,
+    ) -> io::Result<Self> {
+        Muxer::open_described(format, url, streams, options, timeout, &About::default())
+    }
+
+    /// As [`open`](Self::open), for a file with tags and chapters.
+    pub fn open_described(
+        format: &str,
+        url: &str,
+        streams: &[StreamSpec],
+        options: &[(&str, &str)],
+        timeout: Duration,
+        about: &About,
     ) -> io::Result<Self> {
         let (f, u) = (
             CString::new(format).unwrap(),
@@ -369,6 +446,7 @@ impl Muxer {
         let deadline = Arc::new(Deadline {
             epoch: Instant::now(),
             at_ms: AtomicU64::new(0),
+            stop: OnceLock::new(),
         });
         // (Checked: an unchecked one was used as a null packet when out of memory.)
         let pkt = match Packet::checked() {
@@ -387,6 +465,9 @@ impl Muxer {
             header: false,
         };
         m.extend(timeout);
+        if let Some(stop) = &about.stop {
+            m.stop_when(stop.clone());
+        }
         // SAFETY: `oc` allocated above and owned by `m` (freed on every early return); the
         // interrupt's opaque is `m.deadline`, kept with it; streams indexed below `nb_streams`.
         unsafe {
@@ -407,8 +488,22 @@ impl Muxer {
                     num: s.time_base.0,
                     den: s.time_base.1,
                 };
+                (*st).sample_aspect_ratio = (*(*st).codecpar).sample_aspect_ratio;
+                if let Some((num, den)) = s.frame_rate {
+                    (*st).avg_frame_rate = ff::AVRational {
+                        num: num as c_int,
+                        den: den as c_int,
+                    };
+                }
                 m.time_bases.push((*st).time_base);
             }
+            for (k, v) in about.tags {
+                set_tag(&mut (*oc).metadata, k, v)?;
+                if about.on_stream && !streams.is_empty() {
+                    set_tag(&mut (**(*oc).streams).metadata, k, v)?;
+                }
+            }
+            set_chapters(oc, about.chapters)?;
             let mut opts: *mut ff::AVDictionary = ptr::null_mut();
             for (k, v) in options {
                 let (k, v) = (CString::new(*k).unwrap(), CString::new(*v).unwrap());
@@ -437,6 +532,17 @@ impl Muxer {
         }
         m.header = true;
         Ok(m)
+    }
+
+    /// From now on its writing ends once `stop` is set (a write or the trailer under way
+    /// too, `+faststart`'s rewrite of the whole file with it): an error.
+    pub fn stop_when(&self, stop: Arc<AtomicBool>) {
+        let _ = self.deadline.stop.set(stop);
+    }
+
+    /// The file given up: closed as it is, no trailer written.
+    pub fn give_up(mut self) {
+        self.header = false;
     }
 
     fn extend(&self, by: Duration) {
@@ -486,6 +592,32 @@ impl Muxer {
             // Takes the packet's data.
             let r = ff::av_interleaved_write_frame(self.oc, p);
             check(r, "writing")?;
+        }
+        Ok(())
+    }
+
+    /// Writes an encoder's packet of stream `index` as it is, its times in `tb` units: what
+    /// it carries beside its data (how much of the last frame is padding, a header made
+    /// again at the end) goes with it. The packet is empty after.
+    pub(crate) fn write_packet(
+        &mut self,
+        index: usize,
+        pkt: &mut Packet,
+        tb: (i32, i32),
+        timeout: Duration,
+    ) -> io::Result<()> {
+        self.extend(timeout);
+        let from = ff::AVRational {
+            num: tb.0,
+            den: tb.1,
+        };
+        let to = self.time_bases[index];
+        // SAFETY: the caller's packet, on our open muxer, which takes its reference; `index`
+        // is one of our streams (checked by `time_bases[index]`).
+        unsafe {
+            (*pkt.0).stream_index = index as c_int;
+            ff::av_packet_rescale_ts(pkt.0, from, to);
+            check(ff::av_interleaved_write_frame(self.oc, pkt.0), "writing")?;
         }
         Ok(())
     }

@@ -21,6 +21,21 @@ pub(crate) fn sound_files(dir: &Path) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// Why the recording in `dir` isn't whole now: being made, being fetched, or left so by the
+/// desk that made it (`None`: it is).
+pub(super) fn unfinished(dir: &Path) -> Option<String> {
+    if !dir.join(rec::LOCK).is_file() {
+        return None;
+    }
+    Some(if rec::growing(dir) {
+        "being recorded (stop the recording first)".into()
+    } else if rec::whole_seconds(dir).is_some() {
+        "being fetched (a copy of it coming in)".into()
+    } else {
+        "left unfinished by its desk (put right shortly): try again then".into()
+    })
+}
+
 impl LibraryServer {
     /// Why recording `id` (its folder `dir`) is in use now (`None`: it isn't): being made
     /// or fetched, an edit list of it open (on this machine, or held by another), or its
@@ -32,14 +47,8 @@ impl LibraryServer {
         busy: &Busy,
         idle: Duration,
     ) -> Option<String> {
-        if dir.join(rec::LOCK).is_file() {
-            return Some(if rec::growing(dir) {
-                "being recorded (stop the recording first)".into()
-            } else if rec::whole_seconds(dir).is_some() {
-                "being fetched (a copy of it coming in)".into()
-            } else {
-                "left unfinished by its desk (put right shortly): try again then".into()
-            });
+        if let Some(why) = unfinished(dir) {
+            return Some(why);
         }
         if let Some(by) = busy.edits.get(id) {
             return Some(format!("an edit list of it is open on {by}"));

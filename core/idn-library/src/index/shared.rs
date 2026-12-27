@@ -562,6 +562,7 @@ impl Index {
             p.trash_days = self.trash_days;
             p.previews = self.previews;
             p.switcher_recordings_out = self.switcher_recordings_out;
+            p.uploads_held = self.uploads_held;
             p.roots = self.roots.clone();
             p.top_sets = self.top_sets.clone();
             p.gone = self.gone.clone();

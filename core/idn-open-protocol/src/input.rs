@@ -126,7 +126,10 @@ struct Queue {
     sound_cap: Duration,
     /// [`InputConfig::keep_media`]: only decoded pictures are dropped, past `cap` of them.
     keep: bool,
+    /// (`via` in them stays empty: it is made from [`Queue::via`].)
     stats: Mutex<InputStats>,
+    /// Messages counted by kind and transport.
+    via: Via,
     /// An H.264/HEVC frame was dropped here: the worker must wait for a keyframe.
     hx_broken: AtomicBool,
     /// Encrypted multicast datagrams and messages refused (§E.17).
@@ -180,6 +183,46 @@ impl std::ops::Deref for Waiting {
     }
 }
 
+/// Messages counted by kind and transport ([`InputStats::via`]) with nothing allocated for
+/// one, and its lock held for a few comparisons only: the thread that takes the sound counts
+/// each message here.
+#[derive(Default)]
+struct Via(Mutex<[Option<Counted>; Via::KINDS]>);
+
+/// A kind, a transport, and the messages of them so far.
+type Counted = (&'static str, &'static str, usize);
+
+impl Via {
+    /// More than the kinds and transports there are.
+    const KINDS: usize = 32;
+
+    fn add(&self, what: &'static str, via: &'static str) {
+        for e in self.0.lock_ok().iter_mut() {
+            match e {
+                Some((w, v, n)) if *w == what && *v == via => {
+                    *n += 1;
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    *e = Some((what, via, 1));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The counts by `"video via quic"`.
+    fn named(&self) -> BTreeMap<String, usize> {
+        let counted = *self.0.lock_ok();
+        counted
+            .iter()
+            .flatten()
+            .map(|(what, via, n)| (format!("{what} via {via}"), *n))
+            .collect()
+    }
+}
+
 /// [`Queue::identify`].
 #[derive(Default)]
 struct IdentifyCell {
@@ -204,6 +247,7 @@ impl Queue {
     /// The counters now, those kept outside [`Queue::stats`] with them.
     fn stats_now(&self) -> InputStats {
         let mut st = self.stats.lock_ok().clone();
+        st.via = self.via.named();
         st.mc_rejected = self.mc_rejected.load(Ordering::Relaxed);
         (st.video_lost, st.audio_lost) = self.media_lost.get();
         st
@@ -358,6 +402,11 @@ enum Incoming {
     /// (§E.26), from the watcher of the rings taken `epoch`-th (a watcher of rings since
     /// let go may still pass on what it was woken for: ignored).
     Machine(u64, bool, u64),
+    /// The source's port refused a connection while its link was silent ([`Quiet`]): the
+    /// control connection it was asked for, and what the link had heard by then.
+    ///
+    /// [`Quiet`]: session::Quiet
+    Gone(u32, u64),
 }
 
 /// The rings of a source on this machine (§E.26), and their watcher (stopped when this
@@ -412,6 +461,19 @@ const ROUTER_STEADY: Duration = Duration::from_secs(10);
 
 /// How often a running TCP session may try to move to the link (§E.11.3).
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a link may be silent before its source's port is asked whether anything still
+/// listens there (§E.11.6): both ends send a keep-alive about every second, so a source
+/// that lives is heard within it.
+const LINK_QUIET: Duration = Duration::from_millis(1500);
+
+/// How often a link's silence is looked at, and how often a silent source is asked.
+const LINK_LOOK: Duration = Duration::from_millis(250);
+const LINK_ASK: Duration = Duration::from_secs(1);
+
+/// How long a silent source has to answer (a closed port takes about 2 s to be told on
+/// Windows, which tries it three times).
+const LINK_ASK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// After a link attempt to an address failed while TCP to it worked, how long TCP is
 /// used straight away (§E.11.3).

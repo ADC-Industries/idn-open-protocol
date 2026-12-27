@@ -6,7 +6,7 @@
 
 use super::{
     CLIP_UPLOADS, MESSAGES, META, Message, PEAKS, SOS_LOG, SosRecord, TRANSMISSIONS, Transmission,
-    db_err, message_key, meta_u64,
+    db_err, messages::message_key, meta_u64,
 };
 use idn_common::backoff::Backoff;
 use idn_common::fsutil;

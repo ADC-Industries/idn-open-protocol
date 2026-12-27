@@ -266,4 +266,119 @@ mod tests {
         // Nobody talks into it after that.
         assert!(h.talk_start(ann, Target::Call(call), 6).is_err());
     }
+
+    /// A hub of its own, kept with its folder.
+    fn hub(name: &str) -> (Arc<Hub>, idn_common::testing::TempDir) {
+        let dir = idn_common::testing::TempDir::new(name);
+        let store = Store::open(dir.path(), None).unwrap();
+        let host = Arc::new(Events::default());
+        let h = Hub::new(store, dir.path().to_path_buf(), host, None).unwrap();
+        (h, dir)
+    }
+
+    /// A user's session, and what it is told.
+    fn session(h: &Arc<Hub>, name: &str) -> (Sid, tokio::sync::mpsc::UnboundedReceiver<Out>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let who = Who {
+            name: name.into(),
+            user: true,
+            ..Default::default()
+        };
+        (h.connect(who, tx).unwrap().0, rx)
+    }
+
+    /// The `call` messages told since the last look.
+    fn told(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Out>) -> Vec<Value> {
+        let mut all = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Out::Json(v) = m
+                && v["t"] == "call"
+            {
+                all.push(v);
+            }
+        }
+        all
+    }
+
+    /// A call turned down ends for both, as no missed call; somebody it isn't for can
+    /// neither take it nor turn it down.
+    #[test]
+    fn a_call_is_declined_by_the_one_called_alone() {
+        let (h, _dir) = hub("voice-call-declined");
+        let (ann, mut ann_rx) = session(&h, "ann");
+        let (bob, mut bob_rx) = session(&h, "bob");
+        let (dan, _dan_rx) = session(&h, "dan");
+        let call = h.call(ann, "bob").unwrap();
+        for accept in [true, false] {
+            let e = h.answer(dan, call, accept).unwrap_err();
+            assert_eq!(e.code, Code::NotAllowed, "{accept}");
+        }
+        assert_eq!(told(&mut ann_rx).last().unwrap()["state"], "ringing");
+        h.answer(bob, call, false).unwrap();
+        for (rx, with) in [(&mut ann_rx, "bob"), (&mut bob_rx, "ann")] {
+            assert_eq!(
+                told(rx),
+                [json!({
+                    "t": "call", "call": call, "state": "ended", "why": "declined",
+                    "with": with, "missed": false,
+                })]
+            );
+        }
+        // Over: nobody takes it any more.
+        let e = h.answer(bob, call, true).unwrap_err();
+        assert_eq!(e.code, Code::NotFound);
+    }
+
+    /// A call answered on one of a user's sessions isn't taken by another, which is told.
+    #[test]
+    fn a_call_is_answered_once() {
+        let (h, _dir) = hub("voice-call-once");
+        let (ann, _ann_rx) = session(&h, "ann");
+        let (desk, _desk_rx) = session(&h, "bob");
+        let (phone, mut phone_rx) = session(&h, "bob");
+        let call = h.call(ann, "bob").unwrap();
+        h.answer(desk, call, true).unwrap();
+        let heard = told(&mut phone_rx);
+        assert_eq!(heard.last().unwrap()["state"], "answered elsewhere");
+        let e = h.answer(phone, call, true).unwrap_err();
+        assert_eq!(e.code, Code::NotAllowed);
+    }
+
+    /// A call nobody answers rings for 30 s, then ends for both as a missed one; an
+    /// answered call goes on however long it lasts.
+    #[test]
+    fn a_call_not_answered_is_missed_after_thirty_seconds() {
+        let (h, _dir) = hub("voice-call-missed");
+        let (ann, mut ann_rx) = session(&h, "ann");
+        let (_bob, mut bob_rx) = session(&h, "bob");
+        let (dan, mut dan_rx) = session(&h, "dan");
+        let (eve, _eve_rx) = session(&h, "eve");
+        let missed = h.call(ann, "bob").unwrap();
+        let taken = h.call(eve, "dan").unwrap();
+        h.answer(dan, taken, true).unwrap();
+        let back = |by: u64| {
+            for c in h.st.lock_ok().calls.values_mut() {
+                c.since = Instant::now().checked_sub(Duration::from_secs(by)).unwrap();
+            }
+        };
+        back(20);
+        told(&mut ann_rx);
+        told(&mut bob_rx);
+        told(&mut dan_rx);
+        h.tick();
+        assert!(told(&mut ann_rx).is_empty());
+        back(31);
+        h.tick();
+        for (rx, with) in [(&mut ann_rx, "bob"), (&mut bob_rx, "ann")] {
+            assert_eq!(
+                told(rx),
+                [json!({
+                    "t": "call", "call": missed, "state": "ended", "why": "no answer",
+                    "with": with, "missed": true,
+                })]
+            );
+        }
+        assert!(told(&mut dan_rx).is_empty());
+        assert!(h.st.lock_ok().calls.contains_key(&taken));
+    }
 }

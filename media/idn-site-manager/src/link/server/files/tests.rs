@@ -178,6 +178,91 @@ async fn one_machines_promises_leave_room_for_the_others() {
     sm.shutdown().await;
 }
 
+/// A file's id is its first holder's: a machine can't take one another machine offers or
+/// sent, one the application uploaded or is uploading; nor can the application take a
+/// machine's. An id that leads elsewhere is no id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_id_in_use_is_nobody_elses() {
+    let d = idn_common::testing::TempDir::new("idn-sm-files-ids");
+    let sm = SiteManager::start(Config {
+        data_dir: d.path().to_owned(),
+        off_site: OffSite {
+            stun: Vec::new(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let offer = |fp: &str, id: &str| {
+        let o = Offer {
+            id: id.to_owned(),
+            name: "x.bin".into(),
+            size: 5,
+            sha256: "cd".repeat(32),
+        };
+        let body = serde_json::to_vec(&o).unwrap();
+        sm.keep_offer(fp, &Item::new(wire::OP_FILE, lf::KIND, body))
+    };
+    let upload = async |id: &str, bytes: &'static [u8]| {
+        let body = futures::stream::iter([Ok::<_, io::Error>(bytes)]);
+        sm.put_file(id, "app.bin", Some(bytes.len() as u64), body)
+            .await
+    };
+    // Offered by A, not here yet.
+    assert_eq!(offer(&a, "of-a"), (wire::ST_OK, true));
+    assert_eq!(offer(&b, "of-a"), (wire::ST_REFUSED, false));
+    let taken = upload("of-a", b"other").await;
+    assert!(matches!(taken, Err(FileRefused::Taken)), "{taken:?}");
+    assert_eq!(sm.0.files.pending("of-a").unwrap().fp, a, "still A's");
+    // The application's: replaced by itself alone.
+    upload("of-app", b"first").await.unwrap();
+    assert_eq!(offer(&a, "of-app"), (wire::ST_REFUSED, false));
+    let (path, info) = sm.file("of-app").unwrap();
+    assert_eq!(info.from, None);
+    assert_eq!(std::fs::read(path).unwrap(), b"first");
+    let again = upload("of-app", b"second").await.unwrap();
+    assert_eq!(again.size, 6);
+    // One being uploaded.
+    let (tx, rx) = futures::channel::mpsc::unbounded::<Result<Vec<u8>, io::Error>>();
+    let me = sm.clone();
+    let under_way = tokio::spawn(async move { me.put_file("under-way", "x.bin", None, rx).await });
+    let until = Instant::now() + Duration::from_secs(20);
+    while !sm.0.files.uploads.lock_ok().contains_key("under-way") {
+        assert!(Instant::now() < until, "the upload began");
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(offer(&a, "under-way"), (wire::ST_REFUSED, false));
+    tx.unbounded_send(Ok(b"whole".to_vec())).unwrap();
+    drop(tx);
+    assert_eq!(under_way.await.unwrap().unwrap().size, 5);
+    // One a machine sent, held here.
+    let st = &sm.0.files;
+    let tmp = st.folder.dir().join("sent.up.part");
+    std::fs::write(&tmp, b"machine").unwrap();
+    let info = FileInfo {
+        id: "sent".into(),
+        name: "x.bin".into(),
+        size: 7,
+        sha256: "cd".repeat(32),
+        from: Some(a.clone()),
+        time_ms: 1,
+    };
+    st.folder.put(&tmp, &info).unwrap();
+    st.index.touched("sent");
+    assert_eq!(offer(&b, "sent"), (wire::ST_REFUSED, false));
+    assert_eq!(offer(&a, "sent"), (wire::ST_DUPLICATE, false), "sent again");
+    let taken = upload("sent", b"other").await;
+    assert!(matches!(taken, Err(FileRefused::Taken)), "{taken:?}");
+    // No id at all.
+    for id in ["", "../of-app", "a/b", "a.b", "a b"] {
+        assert_eq!(offer(&a, id), (wire::ST_REFUSED, false), "{id:?}");
+        assert!(upload(id, b"other").await.is_err(), "{id:?}");
+    }
+    sm.shutdown().await;
+}
+
 /// A machine's files here count against its share too, until they are deleted; and the room
 /// kept for a machine long away is let go, its offers kept, and asked for again when it is
 /// back.

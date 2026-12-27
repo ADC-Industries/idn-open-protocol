@@ -308,6 +308,8 @@ impl NodeCore {
         // Its hold on the auto-switch ends with it (§N.43.5): after its entry is gone, so
         // a hold request still running finds no program and sets none.
         self.release_site_hold(cid);
+        self.sync_needs_gone(cid);
+        self.media.program_gone(cid);
         drop(tx);
         let _ = writer.await;
         result

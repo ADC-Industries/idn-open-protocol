@@ -542,6 +542,7 @@ mod tests {
             trying: Arc::default(),
             asking: Arc::default(),
             opening: Arc::default(),
+            held: Default::default(),
         };
         let v = json!({"folder": d.path()});
         let names = |paths: Vec<String>| -> Vec<String> {

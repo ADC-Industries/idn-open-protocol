@@ -27,6 +27,14 @@ impl Streams {
         v
     }
 
+    /// A gateway for a recording or stream of its own, its files' timecodes counted as those of
+    /// all the switcher's recordings are.
+    #[cfg(feature = "ffmpeg")]
+    fn new_gateway(&self) -> Arc<idn_ffmpeg::gateway::Gateway> {
+        let (ff, starts) = (self.ff.clone(), self.starts.clone());
+        Arc::new(idn_ffmpeg::gateway::Gateway::with_start_clock(ff, starts))
+    }
+
     /// Ends every recording and stream, all at once and within `within`: files finished,
     /// connections closed. A file that couldn't be finished is said (the log and
     /// `stream_failed`), and so is one still being written, whose mark stays: it isn't whole
@@ -82,6 +90,11 @@ impl Streams {
             v["file"] = json!(d.target);
             v["place"] = json!(self.recorded.lock_ok().get(&d.id).and_then(|r| r.place));
         }
+        // (The input recorded on its own.)
+        if let Some((input, label, _)) = self.iso_of(d.id) {
+            v["iso"] = json!(input);
+            v["input_label"] = json!(label);
+        }
         if let (Some(m), Value::Object(x)) = (v.as_object_mut(), extra) {
             m.extend(x);
         }
@@ -134,6 +147,18 @@ impl Streams {
         v
     }
 
+    /// A destination's health ([`health`]). An input's own recording that takes no pictures for
+    /// now isn't one with nothing to send.
+    #[cfg(feature = "ffmpeg")]
+    fn health_of(&self, d: &idn_ffmpeg::gateway::DestinationStatus) -> (&'static str, String) {
+        if self.iso_of(d.id).is_some() && self.iso_reduced().is_some() {
+            let mut d = d.clone();
+            d.paused = true;
+            return health(&d);
+        }
+        health(d)
+    }
+
     #[cfg(feature = "ffmpeg")]
     pub(super) fn dest_json(
         &self,
@@ -147,7 +172,7 @@ impl Streams {
             State::Retrying(e) | State::Failed(e) => e.clone(),
             _ => String::new(),
         };
-        let (level, why) = health(d);
+        let (level, why) = self.health_of(d);
         // The platform's answer typed (§S.37): `auth_expired`; and the encoder not keeping
         // up.
         let reason = super::problems::stream_reason(&error);
@@ -195,7 +220,11 @@ impl Streams {
             bytes: d.bytes,
             reconnects: d.reconnects as u64,
             dropped: d.dropped,
-            skipped_pictures: d.skipped_pictures,
+            skipped_pictures: d.skipped_pictures + self.iso_of(d.id).map_or(0, |i| i.2),
+            reduced: iso
+                .filter(|_| state == "live")
+                .and_then(|_| self.iso_reduced())
+                .map(str::to_owned),
             disk_cuts: d.disk_cuts as u64,
             paused: d.paused,
             adaptive: d.adaptive,
@@ -218,6 +247,12 @@ impl Streams {
             saved: self.saved.lock_ok().get(&d.id).cloned(),
             iso,
             mix,
+            start_utc: d.start.as_ref().map(|s| s.utc(3)),
+            start_timecode: d
+                .start
+                .as_ref()
+                .map(|s| s.timecode.clone())
+                .filter(|t| !t.is_empty()),
             sent_history: Vec::new(),
         })
         .unwrap_or_default()
@@ -367,7 +402,7 @@ impl Streams {
             w.retain(|id, _| ds.iter().any(|d| d.0.id == *id));
             for (d, _, _) in &ds {
                 let name = self.name_of(d.id, &d.target);
-                let (level, why) = health(d);
+                let (level, why) = self.health_of(d);
                 let e = w.entry(d.id).or_insert_with(problems::Watched::new);
                 let lowered = d.adaptive && d.video_kbps < d.target_kbps;
                 out.extend(e.health(&name, level, &why, lowered, now));
@@ -553,7 +588,10 @@ impl Streams {
                 // one that can't be is said, not lost with the gateway.
                 if let Some(i) = &iso {
                     self.stopped.lock_ok().push(Stopped {
+                        dest: i.dest,
                         input: i.input,
+                        label: i.label.clone(),
+                        skipped: i.tap.skipped(),
                         mix: i.mix,
                         gateway: i.gateway.clone(),
                     });
@@ -588,7 +626,7 @@ impl Streams {
         tracks: &[u32],
         v: &Value,
     ) -> Result<(u64, Value), String> {
-        use idn_ffmpeg::gateway::{Gateway, StreamSettings};
+        use idn_ffmpeg::gateway::StreamSettings;
         // (Checked before the destination is opened with that many tracks; the tap
         // refuses more, too late for that.)
         if tracks.len() > 7 {
@@ -601,7 +639,7 @@ impl Streams {
             audio_tracks: 1 + tracks.len() as u8,
             ..settings_of(site_settings(sw), v)?
         };
-        let gateway = Arc::new(Gateway::new(self.ff.clone()));
+        let gateway = self.new_gateway();
         // The program's sound, at the switcher's rate.
         gateway.set_rate(sw.rate());
         let id = gateway
@@ -635,6 +673,7 @@ impl Streams {
             id,
             Iso {
                 input: None,
+                label: String::new(),
                 mix: None,
                 mix_name: None,
                 gateway,
@@ -691,12 +730,11 @@ impl Streams {
         mix: u32,
         v: &Value,
     ) -> Result<u64, String> {
-        use idn_ffmpeg::gateway::Gateway;
         // (Before its file or connection is opened.)
         if !sw.mix_names().iter().any(|(m, _)| *m == mix) {
             return Err(format!("no mix {mix}"));
         }
-        let gateway = Arc::new(Gateway::new(self.ff.clone()));
+        let gateway = self.new_gateway();
         // A mix's sound is at the switcher's rate.
         gateway.set_rate(sw.rate());
         let settings = settings_of(site_settings(sw), v)?;
@@ -723,6 +761,7 @@ impl Streams {
             id,
             Iso {
                 input: None,
+                label: String::new(),
                 mix: Some(mix),
                 mix_name,
                 gateway,
@@ -807,26 +846,24 @@ impl Streams {
     pub(super) fn iso_add(&self, sw: &Switcher, v: &Value) -> Result<Value, String> {
         #[cfg(feature = "ffmpeg")]
         {
-            use idn_ffmpeg::gateway::{Destination, Gateway};
+            use idn_ffmpeg::gateway::Destination;
             // (Out of range is an error, not another input.)
             let input = u32::try_from(v["input"].as_u64().ok_or("input: an input id")?)
                 .map_err(|_| "input: no such input")?;
             let f = v["file"].as_str().ok_or("file: a .mp4 or .mkv path")?;
             // (Before its file is made.)
-            if sw.label_of(input).is_none() {
-                return Err("input: no such input".into());
-            }
+            let label = sw.label_of(input).ok_or("input: no such input")?;
             // The file written (" (2)" after a name already taken; in the recordings
             // folder without one of its own; only in the allowed folders, §S.17a).
             let made = self.new_recording(f)?;
             let path = made.path().to_path_buf();
-            let gateway = Arc::new(Gateway::new(self.ff.clone()));
+            let gateway = self.new_gateway();
+            let mut settings = site_settings(sw);
+            if self.settings.lock_ok().iso_gives_way {
+                settings.file_buffer_mb = super::give_way::iso_buffer_mb(settings.file_buffer_mb);
+            }
             let dest = gateway
-                .add_with(
-                    Destination::File(path, container_of(f)),
-                    site_settings(sw),
-                    false,
-                )
+                .add_with(Destination::File(path, container_of(f)), settings, false)
                 .map_err(|e| e.to_string())?;
             let (split_s, split_mb) = (
                 v["split_s"].as_u64().unwrap_or(0),
@@ -837,7 +874,7 @@ impl Streams {
             }
             let g = gateway.clone();
             let tap = match sw.tap_input(input, move |f| g.send(f)) {
-                Ok(t) => IsoTaps::Input { _tap: t },
+                Ok(t) => IsoTaps::Input { tap: t },
                 Err(e) => {
                     gateway.remove(dest);
                     return Err(e);
@@ -847,6 +884,7 @@ impl Streams {
                 dest,
                 Iso {
                     input: Some(input),
+                    label,
                     mix: None,
                     mix_name: None,
                     gateway,

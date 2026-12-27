@@ -8,7 +8,9 @@ mod routing;
 mod switchers;
 pub(super) use clock::{Behind, WorstLate, run};
 use routing::*;
-pub(super) use routing::{feed_outputs, send_feeds, send_routes, update_routed};
+pub(super) use routing::{
+    feed_outputs, outputs_late_ms, say_late, send_feeds, send_routes, update_routed,
+};
 use switchers::*;
 pub(super) use switchers::{watch_switcher, watch_switcher_outputs};
 
@@ -84,6 +86,8 @@ pub(super) struct Watched {
     restart_wait: Duration,
     /// A rate to run at already said in the log (run by hand: said once).
     rate_said: u32,
+    /// How late the outputs were last said to be, and when.
+    late_said: Option<(Instant, Vec<f64>)>,
     saved: SavedDesk,
 }
 
@@ -98,6 +102,7 @@ impl Watched {
             ),
             restart_wait: Duration::ZERO,
             rate_said: 0,
+            late_said: None,
             saved: SavedDesk {
                 bytes: sh
                     .cfg
@@ -122,11 +127,14 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
         restarts,
         restart_wait,
         rate_said,
+        late_said,
         saved,
     } = st;
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
         *tick += 1;
+        // (First: a plugin loading below may take its time.)
+        say_late(sh, late_said);
         // A chain stuck for 10 s: set aside, the host started again without it. (Not while
         // an export runs: it waits longer for its plugins, and says so itself.)
         if !sh.render.running()
@@ -148,7 +156,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
         if sh.plugins.stopped() || sh.plugins.host_missing() {
             let old = sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
             drop(old);
-            let wanted = crate::plugins::any_wanted(&sh.desk.lock_ok().settings_arc());
+            let wanted = crate::plugins::any_wanted(&sh.said.settings());
             // Not more than once in 5 s, then 10, 20 … up to a minute (a plugin that
             // crashes as it loads). The rest of the round runs meanwhile: routing, saving,
             // the failure watch (all waited out the wait).
@@ -207,8 +215,9 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
         if sh.plugins.latency_due(Instant::now()) && sh.plugins.poll_latency() {
             let chains = sh.plugins.chains();
             idn_open_protocol::log::log(&format!("mixer: plugin latency now {chains:?}"));
-            sh.desk.lock_ok().set_chains(chains);
+            set_chains(sh, chains);
         }
+        tell_sleepers(sh);
         update_routed(sh);
     }
     // Stopping: the last changes kept.
@@ -223,7 +232,7 @@ fn rate_wanted(sh: &Shared) -> u32 {
     sh.cfg
         .rate
         .filter(valid)
-        .or(sh.desk.lock_ok().settings().rate.filter(valid))
+        .or(sh.said.settings().rate.filter(valid))
         .or(sh.cfg.machine_rate.filter(valid))
         .unwrap_or_else(idn_open_protocol::node::rate::machine)
 }
@@ -283,13 +292,12 @@ pub(super) fn file_known(sh: &Shared, file: &'static str) -> Result<(), String> 
     sh.files.note(dir, file);
     let read = match file {
         SNAPSHOTS_FILE => {
-            let (n, outputs) = sh.desk.lock_ok().shape();
+            let (n, outputs) = sh.said.shape();
             load_snapshots(dir, n, outputs).map(|v| *sh.snapshots.lock_ok() = v)
         }
         SNAPSHOT_ORDER_FILE => load_state(dir, file, |b| serde_json::from_slice(b).ok())
             .map(|v| *sh.snapshot_order.lock_ok() = v),
-        PRESETS_FILE => load_state(dir, file, |b| serde_json::from_slice(b).ok())
-            .map(|v| *sh.presets.lock_ok() = v),
+        PRESETS_FILE => load_presets(dir).map(|v| *sh.presets.lock_ok() = v),
         _ => return Err(why),
     };
     match read {
@@ -456,7 +464,7 @@ pub(super) fn store_states(
 /// `recall`: after a whole-desk load (its plugin states loaded over ones just read).
 pub(super) fn sync_plugins(sh: &Shared, recall: bool) {
     let _turn = sh.syncing.lock_ok();
-    let s = sh.desk.lock_ok().settings_arc();
+    let s = sh.said.settings();
     // (Nothing of the plugins changed, as with nearly every change of the desk: the
     // host and the desk have what they need.)
     if !recall && sh.plugins.as_applied(&s) {
@@ -464,8 +472,32 @@ pub(super) fn sync_plugins(sh: &Shared, recall: bool) {
     }
     let (io, chains) = sh.plugins.apply(&s, recall);
     // (The host before dropped with the desk let go: its last drop stops its process.)
-    let old = sh.desk.lock_ok().set_plugins(io, chains);
-    drop(old);
+    let mut rings = rings_for(sh, &chains);
+    let old = sh.desk.lock_ok().set_plugins_in(io, chains, &mut rings);
+    drop((old, rings));
+    tell_sleepers(sh);
+}
+
+/// Which chains may sleep now, told to the desk; those whose plugins changed run again.
+pub(super) fn tell_sleepers(sh: &Shared) {
+    let (tails, changed) = sh.plugins.sleepers();
+    sh.desk.lock_ok().set_sleepers(&tails, &changed);
+}
+
+/// The rings the desk's delay lines need for `chains`, made with the desk let go.
+fn rings_for(sh: &Shared, chains: &BTreeMap<u32, u32>) -> crate::desk::Rings {
+    let mut rings = crate::desk::Rings::new();
+    sh.desk.lock_ok().rings_wanted(chains, &mut rings);
+    rings.make();
+    rings
+}
+
+/// The chains' latencies as they are now, told to the desk: the strips line up again. What
+/// that takes is made, and what it replaces freed, with the desk let go.
+pub(super) fn set_chains(sh: &Shared, chains: BTreeMap<u32, u32>) {
+    let mut rings = rings_for(sh, &chains);
+    sh.desk.lock_ok().set_chains_in(chains, &mut rings);
+    drop(rings);
 }
 
 /// Changes the desk's settings: `f` on a copy, normalised, then swapped in. Only the swap
@@ -483,10 +515,7 @@ pub(super) fn change_settings(
     if sh.render.running() && !super::moves::replaying() {
         return Err(super::render::BUSY.into());
     }
-    let (now, (n, outputs)) = {
-        let d = sh.desk.lock_ok();
-        (d.settings_arc(), d.shape())
-    };
+    let (now, (n, outputs)) = (sh.said.settings(), sh.said.shape());
     let mut s = (*now).clone();
     f(&mut s)?;
     let s = s.normalised(n, outputs);

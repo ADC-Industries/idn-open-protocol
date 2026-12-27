@@ -349,7 +349,7 @@ export interface VoiceClientOptions {
   reconnectDelay?: (failures: number) => number;
   /** A try with no `hello` after this is given up, ms (default 10000). */
   connectTimeoutMs?: number;
-  /** Microphone packets held while a talk waits for the server or the link, at most, s (default 30). */
+  /** Microphone packets held while a talk waits for the server or the link, at most, s (default 30; 5 s more are kept, so an outage of that length loses none). */
   holdMicS?: number;
   /** A command not sent after this is dropped, s (default 30). */
   holdCmdS?: number;

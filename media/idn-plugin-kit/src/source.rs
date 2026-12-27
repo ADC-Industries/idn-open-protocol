@@ -1,6 +1,6 @@
-//! The source side: a network source (IDN or NDI-Compatible) received on a thread of its
-//! own, its pictures and sound handed to the host's [`SourceSink`], and the host's tally
-//! sent back to the sender.
+//! The source side: a network source (IDN or NDI-Compatible) received on threads of its
+//! own, its pictures handed to the host's [`SourceSink`] and its sound to the
+//! [`SoundSink`], and the host's tally sent back to the sender.
 
 use crate::frame::{AudioFrame, FrameFormat, ToneMap, VideoFrame};
 use crate::settings::SourceSettings;
@@ -12,17 +12,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod pictures;
 mod receiving;
 
-/// Where a source's pictures and sound go: the host's layer. Called on the source's
-/// receiving thread; each call copies what it needs before returning.
+/// Where a source's pictures go: the host's layer. Called on the source's picture thread;
+/// each call copies what it needs before returning.
 pub trait SourceSink: Send + 'static {
     /// A picture as samples: its planes, or RGBA when tone-mapped here. The timestamp is
     /// IDN's, in nanoseconds.
     fn video(&mut self, frame: &VideoFrame<'_>);
 
-    /// A block of sound (at least one channel, the first not empty).
-    fn audio(&mut self, audio: &AudioFrame<'_>);
+    /// Where the source's sound goes. Asked once, when the source starts; called on
+    /// another thread than the pictures, at the same time as them.
+    fn sound(&self) -> Box<dyn SoundSink>;
 
     /// For a host that draws pictures from GPU textures: the device they go to (a source
     /// on this machine's GPU hands its pictures over there, §E.27). Asked once, when the
@@ -47,6 +49,14 @@ pub trait SourceSink: Send + 'static {
     }
 }
 
+/// Where a source's sound goes ([`SourceSink::sound`]). Called on the thread that receives,
+/// so the work on a picture never holds it up; each call copies what it needs before
+/// returning, and is quick.
+pub trait SoundSink: Send + 'static {
+    /// A block of sound (at least one channel, the first not empty).
+    fn audio(&mut self, audio: &AudioFrame<'_>);
+}
+
 /// A source's tally: on air (in the host's program) and cued (in its preview).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Tally {
@@ -54,13 +64,15 @@ pub struct Tally {
     pub preview: bool,
 }
 
-/// Shared with the receiving thread: stop, the picture size for the host, and the tally
+/// Shared with the source's threads: stop, the picture size for the host, and the tally
 /// the host reports.
 struct Shared {
     stop: AtomicBool,
-    /// What the receiving thread is doing ([`STEPS`]), for the log when stopping it takes
+    /// What the picture thread is doing ([`STEPS`]), for the log when stopping it takes
     /// long (a host's exit waited for ever on some source).
     step: AtomicU8,
+    /// The receiving thread is handing the host sound, for the same line.
+    in_sound: AtomicBool,
     width: AtomicU32,
     height: AtomicU32,
     program: AtomicBool,
@@ -68,15 +80,13 @@ struct Shared {
     tally_changed: AtomicBool,
 }
 
-/// The receiving thread's steps, as `Shared::step` holds them.
-const STEPS: [&str; 8] = [
+/// The picture thread's steps, as `Shared::step` holds them.
+const STEPS: [&str; 6] = [
     "starting",
     "connecting to the IDN Node",
     "opening the input",
     "waiting for media",
     "handing the host a picture",
-    "handing the host sound",
-    "setting the host's timing",
     "closing the input",
 ];
 
@@ -89,6 +99,7 @@ impl Shared {
         Arc::new(Shared {
             stop: AtomicBool::new(false),
             step: AtomicU8::new(0),
+            in_sound: AtomicBool::new(false),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
             program: AtomicBool::new(program),
@@ -107,8 +118,8 @@ impl Shared {
     }
 }
 
-/// The tally of one running receiving thread, for the host's tally list: set from any
-/// thread, sent to the sender by the receiving thread.
+/// The tally of one running source, for the host's tally list: set from any thread, sent
+/// to the sender by the receiving thread.
 #[derive(Clone)]
 pub struct TallyHandle(Arc<Shared>);
 
@@ -197,8 +208,8 @@ impl SourceSide {
         TallyHandle(shared)
     }
 
-    /// Stops the receiving thread and waits for it (said in the log when it takes long,
-    /// with where the thread is).
+    /// Stops the source's threads and waits for them (said in the log when it takes long,
+    /// with where they are).
     pub fn stop(&self) {
         self.shared().stop.store(true, Ordering::Relaxed);
         let t = self.thread.lock_ok().take();
@@ -209,9 +220,14 @@ impl SourceSide {
             while !t.is_finished() {
                 if t0.elapsed() >= next {
                     crate::warn(&format!(
-                        "source: its receiving thread is still busy after {} s: {}",
+                        "source: its threads are still busy after {} s: {}{}",
                         t0.elapsed().as_secs(),
-                        STEPS[(shared.step.load(Ordering::Relaxed) as usize).min(STEPS.len() - 1)]
+                        STEPS[(shared.step.load(Ordering::Relaxed) as usize).min(STEPS.len() - 1)],
+                        if shared.in_sound.load(Ordering::Relaxed) {
+                            ", handing the host sound"
+                        } else {
+                            ""
+                        }
                     ));
                     next += Duration::from_secs(5);
                 }

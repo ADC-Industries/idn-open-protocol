@@ -610,6 +610,23 @@ impl FrameRef {
         }
     }
 
+    /// How far the picture itself says it is to be turned counter-clockwise to show it
+    /// upright, 0, 90, 180 or 270 (a photo's orientation); `None`: it doesn't say.
+    pub fn rotation(&self) -> Option<u16> {
+        // SAFETY: a live frame (as above) and its side data; a display matrix is read only
+        // when FFmpeg gives one of at least its 9 × 4 bytes.
+        unsafe {
+            let sd = ff::av_frame_get_side_data(
+                self.0,
+                ff::AVFrameSideDataType::AV_FRAME_DATA_DISPLAYMATRIX,
+            );
+            if sd.is_null() || (*sd).size < 36 || (*sd).data.is_null() {
+                return None;
+            }
+            Some(super::demux::quarter_turns((*sd).data))
+        }
+    }
+
     /// Its pixel format carries alpha.
     pub fn has_alpha(&self) -> bool {
         self.format_flags() & ff::AV_PIX_FMT_FLAG_ALPHA as u64 != 0

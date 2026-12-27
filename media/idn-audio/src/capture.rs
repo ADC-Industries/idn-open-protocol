@@ -1,11 +1,17 @@
 //! A sound card's input, as planar f32 blocks for an IDN output.
 
-use cpal::Sample;
+mod pacer;
+mod work;
+
+pub(crate) use pacer::Verdict;
+pub(crate) use work::Work;
+
 use cpal::traits::{DeviceTrait, StreamTrait};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::AudioBlock;
-use idn_open_protocol::audio::resample::{Rate, deinterleave};
+use idn_open_protocol::audio::resample::Rate;
 use idn_open_protocol::audio::servo::Servo;
+use pacer::too_fast_text;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -393,12 +399,13 @@ impl Capture {
                 faults.tell(e);
             };
             let w = work.clone();
-            let mut called = crate::playback::Called::new(&timing);
+            let mut called = crate::playback::Called::new(&timing, dev_rate);
+            let ch = usize::from(dev_ch.max(1));
             let r = match fmt {
                 cpal::SampleFormat::I16 => device.build_input_stream::<i16, _, _>(
                     config,
                     move |d, _| {
-                        let began = called.begin();
+                        let began = called.begin(d.len() / ch);
                         w.lock_ok().feed(d);
                         called.end(began);
                     },
@@ -408,7 +415,7 @@ impl Capture {
                 cpal::SampleFormat::I32 => device.build_input_stream::<i32, _, _>(
                     config,
                     move |d, _| {
-                        let began = called.begin();
+                        let began = called.begin(d.len() / ch);
                         w.lock_ok().feed(d);
                         called.end(began);
                     },
@@ -418,7 +425,7 @@ impl Capture {
                 cpal::SampleFormat::U16 => device.build_input_stream::<u16, _, _>(
                     config,
                     move |d, _| {
-                        let began = called.begin();
+                        let began = called.begin(d.len() / ch);
                         w.lock_ok().feed(d);
                         called.end(began);
                     },
@@ -428,7 +435,7 @@ impl Capture {
                 _ => device.build_input_stream::<f32, _, _>(
                     config,
                     move |d, _| {
-                        let began = called.begin();
+                        let began = called.begin(d.len() / ch);
                         w.lock_ok().feed(d);
                         called.end(began);
                     },
@@ -643,363 +650,6 @@ pub(crate) fn nearest_pow2(frames: u32) -> u32 {
     let up = f.next_power_of_two();
     let down = up / 2;
     if f - down < up - f { down } else { up }
-}
-
-/// The audio thread's state.
-pub(crate) struct Work {
-    rate: Rate,
-    servo: Servo,
-    planar: Vec<Vec<f32>>,
-    /// A device's integer samples as f32, reused (no allocation on the audio thread).
-    conv: Vec<f32>,
-    dev_ch: usize,
-    out_rate: u32,
-    /// Frames produced at the output rate.
-    out_frames: u64,
-    /// The clock the captured sound is fitted to: the site's time while
-    /// this machine's site clock is usable, so what is sent keeps the site's rate (a desk
-    /// on the site clock then finds nothing to correct), else this machine's own.
-    clock: idn_open_protocol::audio::pace::SiteRate,
-    /// On that clock, seconds: when the first samples came, and the last.
-    start: Option<f64>,
-    last: Option<f64>,
-    /// The lead's standing offset (buffering), averaged over the second and third
-    /// seconds and subtracted from later readings; the servo runs from then.
-    baseline: Option<f64>,
-    baseline_acc: (f64, u32),
-    /// The largest lead seen (ms, as `baseline`): a callback on time with nothing left
-    /// over in the resampler. The blocks' times are counted from it: the device
-    /// delivers in its own size and the blocks go out in ours, so what waits for the
-    /// next block goes up and down, and the mean lead is half a block late on it.
-    head: f64,
-    /// The timecode of the first sample sent (100 ns since the epoch); later blocks
-    /// count samples from it.
-    base_tc: Option<i64>,
-    /// The block handed to the sink, its channels from `pool` (code review; shared buffers):
-    /// a sink that only reads it allocates nothing (the buffers come
-    /// straight back), and one that sends it on (`std::mem::take`) neither copies nor
-    /// allocates: the buffers come back when the last receiver has sent them.
-    block: AudioBlock,
-    pool: idn_open_protocol::api::SamplePool,
-    sink: BlockSink,
-    state: Arc<State>,
-    /// Whether the device delivers faster than its rate, and the waits holding it there.
-    pacer: Pacer,
-}
-
-impl Work {
-    pub(crate) fn new(
-        rate: Rate,
-        servo: Servo,
-        dev_ch: usize,
-        send_ch: usize,
-        out_rate: u32,
-        sink: BlockSink,
-        state: Arc<State>,
-    ) -> Self {
-        // (The device's rate as its opener set it; 0 in tests: nothing paced.)
-        let pacer = Pacer::new(state.stats.lock_ok().device_rate);
-        Work {
-            pacer,
-            rate,
-            servo,
-            planar: vec![Vec::new(); send_ch],
-            conv: Vec::new(),
-            dev_ch,
-            out_rate,
-            out_frames: 0,
-            clock: idn_open_protocol::audio::pace::SiteRate::new(),
-            start: None,
-            last: None,
-            baseline: None,
-            baseline_acc: (0.0, 0),
-            head: f64::NEG_INFINITY,
-            base_tc: None,
-            block: AudioBlock::new(out_rate, vec![Vec::new(); send_ch]),
-            // (A few blocks' worth: receivers hold a block until it is sent.)
-            pool: idn_open_protocol::api::SamplePool::new(8 * send_ch.max(1)),
-            sink,
-            state,
-        }
-    }
-
-    /// The device's own clock calls [`feed`](Self::feed) (an ASIO driver's buffer switch,
-    /// Windows' low-latency mode): it never waits there, however fast the device is found.
-    /// (A wait held up the driver, and what it plays with it.)
-    pub(crate) fn never_waits(&mut self) {
-        self.pacer.waits = false;
-    }
-
-    pub(crate) fn feed<T: cpal::SizedSample + 'static>(&mut self, data: &[T])
-    where
-        f32: cpal::FromSample<T>,
-    {
-        // A device faster than its rate held to it: the wait here, before the block goes
-        // out (as a card's comes at its period's end). Only sound far ahead of real time
-        // waits ([`MAX_AHEAD_S`]), or a device found too fast ([`TOO_FAST`]): a device
-        // whose clock is right never does, so its real-time callback is never held up.
-        // (One with no clock delivers from the reading thread itself, as ALSA's `null`
-        // in cpal's own loop: the wait reads it more slowly.)
-        let frames = data.len() / self.dev_ch.max(1);
-        let mono = idn_open_protocol::ptp::mono_ns() as f64 / 1e9;
-        let (wait, verdict) = self.pacer.block(frames, mono);
-        if let Some(v) = verdict {
-            crate::said::rate(&self.state, v, self.pacer.waits);
-        }
-        if wait > 0.0 {
-            std::thread::sleep(std::time::Duration::from_secs_f64(wait));
-        }
-        let now = self.clock.elapsed().as_secs_f64();
-        self.feed_at(data, now);
-    }
-
-    /// [`feed`](Self::feed) with the time the samples came, in seconds on the clock they
-    /// are fitted to (the tests' own clock).
-    fn feed_at<T: cpal::SizedSample + 'static>(&mut self, data: &[T], now: f64)
-    where
-        f32: cpal::FromSample<T>,
-    {
-        let start = *self.start.get_or_insert(now);
-        let base_tc = *self
-            .base_tc
-            .get_or_insert_with(|| (idn_common::epoch::now().as_nanos() / 100) as i64);
-        let frames = data.len() / self.dev_ch.max(1);
-        // Device samples → planar f32, the channels we send.
-        for p in &mut self.planar {
-            p.clear();
-        }
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
-            // SAFETY: T is f32 (checked just above); same size and alignment.
-            let d = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const f32, data.len()) };
-            deinterleave(d, self.dev_ch, &mut self.planar);
-        } else {
-            self.conv.clear();
-            self.conv.extend(data.iter().map(|s| f32::from_sample(*s)));
-            deinterleave(&self.conv, self.dev_ch, &mut self.planar);
-        }
-        for p in &mut self.planar {
-            p.resize(frames, 0.0); // channels the device lacks: silence
-        }
-        self.rate.push(&self.planar);
-        let (out_rate, mut produced, mut block_n) = (self.out_rate, 0u64, 0usize);
-        let (sink, block, pool) = (&mut self.sink, &mut self.block, &self.pool);
-        let st = &self.state;
-        let sent = self.out_frames;
-        // When a block's first sample was taken, on the line the servo holds the
-        // samples to (the clock less the standing lead): how long before now. Not the
-        // moment it is delivered, which moves by milliseconds when the device's
-        // delivery does while no sound was lost or gained. Before the line is known
-        // (the first seconds): the block's length ago.
-        let elapsed = now - start;
-        let baseline = self.baseline.map(|b| b.max(self.head));
-        let r = self.rate.pull(|planar, n| {
-            let tc = base_tc + ((sent + produced) as i128 * 10_000_000 / out_rate as i128) as i64;
-            let age = match baseline {
-                Some(base) => elapsed + base / 1000.0 - (sent + produced) as f64 / out_rate as f64,
-                None => n as f64 / out_rate as f64,
-            };
-            let age = Duration::from_secs_f64(age.clamp(0.0, 1.0));
-            produced += n as u64;
-            block_n = block_n.max(n);
-            block.sample_rate = out_rate;
-            block.channels.resize_with(planar.len(), Default::default);
-            for (b, c) in block.channels.iter_mut().zip(planar) {
-                // (The last block's buffer let go first, so that it is the one taken.)
-                *b = Default::default();
-                let mut v = pool.take(n);
-                v.copy_from_slice(&c[..n]);
-                *b = pool.share(v);
-            }
-            st.live.blocks_out.fetch_add(1, Ordering::Relaxed);
-            sink(block, tc, age);
-        });
-        if r.is_err() {
-            st.error();
-        }
-        self.out_frames += produced;
-        // The drift servo: produced samples against the clock, after a second of settling.
-        let lead_ms = (self.out_frames as f64 / out_rate as f64 - elapsed) * 1000.0;
-        if (1.0..3.0).contains(&elapsed) && self.baseline.is_none() {
-            self.baseline_acc.0 += lead_ms;
-            self.baseline_acc.1 += 1;
-            self.head = self.head.max(lead_ms);
-        } else if elapsed >= 3.0 {
-            let (sum, n) = self.baseline_acc;
-            let mut base =
-                *self
-                    .baseline
-                    .get_or_insert(if n > 0 { sum / n as f64 } else { lead_ms });
-            if (lead_ms - base).abs() > RESYNC_MS {
-                // The timecodes moved on by the sound lost (or back by what came late),
-                // so they stay with the clock (behind it by every gap, for
-                // as long as the capture ran).
-                if let Some(tc) = &mut self.base_tc {
-                    *tc += ((base - lead_ms) * 10_000.0) as i64;
-                }
-                base = lead_ms;
-                self.baseline = Some(base);
-                self.head = base;
-                self.servo.reset();
-                st.live.resyncs.fetch_add(1, Ordering::Relaxed);
-            }
-            // (Never ahead of the servo's line by more than a block: a reading beyond
-            // that is the clock's, not sound taken early.)
-            let most = base + block_n as f64 * 1000.0 / out_rate as f64;
-            self.head = self.head.max(lead_ms.min(most));
-            let dt = self.last.map_or(0.0, |l| now - l);
-            let rel = self.servo.update(lead_ms - base, dt);
-            self.rate.set_relative(rel);
-        }
-        self.last = Some(now);
-        let l = &st.live;
-        l.frames_in.fetch_add(frames as u64, Ordering::Relaxed);
-        l.correction_ppm
-            .store(self.servo.ppm().to_bits(), Ordering::Relaxed);
-        l.lead_ms
-            .store(self.servo.lead_ms().to_bits(), Ordering::Relaxed);
-    }
-}
-
-/// What [`Pacer::block`] found at a window's end.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Verdict {
-    /// The device delivers this many times its rate (over 1 + [`TOO_FAST`]).
-    Fast(f64),
-    /// Within its rate again.
-    Back,
-}
-
-/// Whether a capture delivers faster than its rate ([`TOO_FAST`] over two whole
-/// [`FAST_WINDOW_S`] in a row, the first after [`FAST_SETTLE_S`]), and the waits that hold what is
-/// sent to the rate: none while it is within it (unless [`MAX_AHEAD_S`] ahead), and every
-/// block's own length, from the moment it is found too fast. Nothing is dropped: the
-/// device is read more slowly. Pure: the caller gives the times (monotonic, seconds) and
-/// waits what it is told.
-pub(crate) struct Pacer {
-    /// The device's rate (0: nothing done).
-    rate: f64,
-    /// Frames delivered so far.
-    total: u64,
-    /// When the first sound came.
-    first: Option<f64>,
-    /// Where the pace counts from: a time and the frames delivered by then; later frames
-    /// are due at the rate from it.
-    anchor: (f64, u64),
-    /// The window being judged: its start, the frames delivered after it, and the waits
-    /// asked in it (time the device didn't spend delivering: a device with no clock
-    /// stays found out while it is paced), less what its blocks came late while held.
-    window: Option<(f64, u64, f64)>,
-    /// The last window was over the limit, and found too fast (two in a row).
-    over: bool,
-    fast: bool,
-    /// Whether blocks are held to the rate at all, or only judged
-    /// ([`Work::never_waits`]).
-    waits: bool,
-}
-
-impl Pacer {
-    pub(crate) fn new(rate: u32) -> Self {
-        Pacer {
-            rate: rate as f64,
-            total: 0,
-            first: None,
-            anchor: (0.0, 0),
-            window: None,
-            over: false,
-            fast: false,
-            waits: true,
-        }
-    }
-
-    /// A block of `frames` delivered at `now`: how long to wait before it goes out
-    /// (seconds), and a change of verdict when a window ended.
-    pub(crate) fn block(&mut self, frames: usize, now: f64) -> (f64, Option<Verdict>) {
-        if self.rate <= 0.0 {
-            return (0.0, None);
-        }
-        self.total += frames as u64;
-        let Some(first) = self.first else {
-            // (The first block's sound came before it: the pace counts from after it.)
-            self.first = Some(now);
-            self.anchor = (now, self.total);
-            return (0.0, None);
-        };
-        let mut verdict = None;
-        let mut ratio = None;
-        if let Some((start, n, waited)) = &mut self.window {
-            *n += frames as u64;
-            let span = now - *start;
-            if span >= FAST_WINDOW_S {
-                // The time the device took to deliver: the window less the waits.
-                ratio = Some(*n as f64 / self.rate / (span - *waited).max(1e-6));
-            }
-        }
-        if let Some(r) = ratio {
-            let too = r > 1.0 + TOO_FAST;
-            // Two windows in a row, or not at all: a device that stalled just as a window
-            // began brings what it kept in it, and is over the limit that once.
-            let fast = too && (self.over || self.fast);
-            self.over = too;
-            verdict = match (fast, self.fast) {
-                (true, false) => Some(Verdict::Fast(r)),
-                (false, true) => Some(Verdict::Back),
-                _ => None,
-            };
-            // The pace counts afresh from here when the device is within its rate (one a
-            // few hundred ppm fast never gets ahead) or was just found too fast (held to
-            // its rate from now).
-            if !too || verdict.is_some() {
-                self.anchor = (now, self.total);
-            }
-            self.fast = fast;
-            self.window = Some((now, 0, 0.0));
-        } else if self.window.is_none() && now - first >= FAST_SETTLE_S {
-            self.window = Some((now, 0, 0.0));
-        }
-        if !self.waits {
-            return (0.0, verdict);
-        }
-        let due = self.anchor.0 + (self.total - self.anchor.1) as f64 / self.rate;
-        let late = (now - due).max(0.0);
-        let slack = if self.fast { 0.0 } else { MAX_AHEAD_S };
-        let wait = if late > MAX_AHEAD_S {
-            // Far behind (the device stalled): counted afresh, the gap not sent at once.
-            self.anchor = (now, self.total);
-            0.0
-        } else {
-            (due - now - slack).max(0.0)
-        };
-        // While it is held to its rate, a block late for its pace counts against the
-        // waits: a device with a clock, its blocks a little early (waited for) and a
-        // little late, comes out at its rate, and is said to be back.
-        let held = if self.fast { wait - late } else { wait };
-        if let Some((_, _, waited)) = &mut self.window {
-            *waited += held;
-        }
-        (wait, verdict)
-    }
-}
-
-/// How much faster than its rate, for people: "37 times", "3%".
-fn faster(ratio: f64) -> String {
-    if ratio >= 1.95 {
-        format!("{ratio:.0} times")
-    } else {
-        format!("{:.0}%", (ratio - 1.0) * 100.0)
-    }
-}
-
-/// The problem said of a device found too fast.
-fn too_fast_text(device: &str, ratio: f64, rate: u32, held: bool) -> String {
-    let what = if held {
-        format!("(no clock?): paced to {rate} Hz here")
-    } else {
-        format!("of {rate} Hz: open it again at the rate it has")
-    };
-    format!(
-        "the device '{device}' delivers sound {} faster than its rate {what}",
-        faster(ratio)
-    )
 }
 
 #[cfg(test)]

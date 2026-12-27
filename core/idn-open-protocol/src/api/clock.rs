@@ -115,17 +115,21 @@ fn system_100ns() -> i64 {
 /// [`timestamp_now`]): the site clock's tag (`<x_idn_clock gm="…"/>`,
 /// spec/extensions/idn-clock.md §C.3) while the machine's site clock is usable, so
 /// receivers on the same grandmaster take its timestamp as their own site time (§C.4,
-/// §E.14.3); else `None`. The tag's text is built once per grandmaster: each frame gets
-/// a copy of it.
+/// §E.14.3); else `None`. The tag's text is built once per grandmaster, the clock's lock
+/// taken only then: each frame gets a copy of it.
 pub(super) fn clock_tag() -> Option<String> {
-    static TAG: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
-    crate::node::clock::with_grandmaster(|gm| {
-        let mut t = TAG.lock_ok();
-        if t.0 != gm {
-            *t = (gm.to_owned(), crate::ext::clock_metadata(gm));
-        }
-        t.1.clone()
-    })
+    use crate::node::clock::{gm_mark, grandmaster, usable_gm_mark};
+    static TAG: Mutex<Option<(u64, String)>> = Mutex::new(None);
+    let mark = usable_gm_mark()?;
+    if let Some((of, tag)) = &*TAG.lock_ok()
+        && *of == mark
+    {
+        return Some(tag.clone());
+    }
+    let gm = grandmaster()?;
+    let tag = crate::ext::clock_metadata(&gm);
+    *TAG.lock_ok() = Some((gm_mark(&gm), tag.clone()));
+    Some(tag)
 }
 
 /// An output's clock: what the timecodes the library makes for its pictures and sound

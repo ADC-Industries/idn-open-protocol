@@ -890,7 +890,17 @@ async fn run_one(
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok())
                     .unwrap_or(0);
-                hub.talk_start(sid, to, n)
+                // (One to a person reads the store, who takes instant calls: off the
+                // runtime's threads. Waited for: the sound that follows is this talk's.)
+                let started = if matches!(to, Target::User(_)) {
+                    let h = hub.clone();
+                    tokio::task::spawn_blocking(move || h.talk_start(sid, to, n))
+                        .await
+                        .unwrap_or_else(|_| Err(Code::Internal.why("the talk couldn't start")))
+                } else {
+                    hub.talk_start(sid, to, n)
+                };
+                started
                     .err()
                     .filter(|e| e.code != Code::Busy)
                     .map(|e| err("talk", &e))

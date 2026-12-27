@@ -5,15 +5,68 @@
 //! same place.
 
 pub use idn_common::log::{log, log_as, named_line, set_logger, to_stderr};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, OnceLock};
 
 /// Lines of sound threads waiting for the logger, at most: more are lost, and counted.
 const WAITING: usize = 64;
 
-static LATER: OnceLock<SyncSender<String>> = OnceLock::new();
+static LATER: OnceLock<SyncSender<Later>> = OnceLock::new();
 static LOST: AtomicU64 = AtomicU64::new(0);
+
+/// What a sound thread leaves for the log.
+enum Later {
+    Line(String),
+    Clock(ClockLine),
+}
+
+/// What a program's clock has to say, as it is: its words are made by the thread that
+/// writes them (a line made on the clock's own thread allocated there).
+pub(crate) enum ClockLine {
+    /// Site time stepped, `back` or forward by `ms`.
+    Stepped {
+        what: &'static str,
+        back: bool,
+        ms: f64,
+    },
+    /// Another source followed.
+    Follows {
+        what: &'static str,
+        now: Followed,
+        was: Followed,
+    },
+}
+
+/// A clock's source, for the log: a device with its name.
+pub(crate) struct Followed {
+    pub by: &'static str,
+    pub device: Option<Arc<str>>,
+}
+
+impl std::fmt::Display for Followed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.device {
+            Some(name) => write!(f, "device {name}"),
+            None => f.write_str(self.by),
+        }
+    }
+}
+
+impl std::fmt::Display for ClockLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClockLine::Stepped { what, back, ms } => write!(
+                f,
+                "{what} clock: its time stepped {} {ms:.0} ms; on from now",
+                if *back { "back" } else { "forward" }
+            ),
+            ClockLine::Follows { what, now, was } => {
+                write!(f, "{what} clock follows {now} (was {was})")
+            }
+        }
+    }
+}
 
 /// Starts the thread that writes [`log_later`]'s lines, once a process: called where a
 /// sound thread is started, not on one.
@@ -31,17 +84,22 @@ pub(crate) fn later_ready() {
 /// for. A program's logger may write to a pipe nobody reads or to a slow disk (a clock
 /// used to wait for it, at its worst moments: what it follows changed).
 pub(crate) fn log_later(line: String) {
-    give(LATER.get(), line);
+    give(LATER.get(), Later::Line(line));
 }
 
-fn give(to: Option<&SyncSender<String>>, line: String) {
+/// [`log_later`] for a clock's own words: nothing is allocated or formatted here.
+pub(crate) fn clock_later(line: ClockLine) {
+    give(LATER.get(), Later::Clock(line));
+}
+
+fn give(to: Option<&SyncSender<Later>>, line: Later) {
     if to.is_none_or(|t| t.try_send(line).is_err()) {
         LOST.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// Each line to `log`, and how many were lost before it.
-fn write_later(lines: &Receiver<String>, log: impl Fn(&str)) {
+fn write_later(lines: &Receiver<Later>, log: impl Fn(&str)) {
     for line in lines {
         let lost = LOST.swap(0, Ordering::Relaxed);
         if lost > 0 {
@@ -49,7 +107,10 @@ fn write_later(lines: &Receiver<String>, log: impl Fn(&str)) {
                 "sound: {lost} lines of the sound threads lost: the log didn't keep up"
             ));
         }
-        log(&line);
+        match line {
+            Later::Line(l) => log(&l),
+            Later::Clock(c) => log(&c.to_string()),
+        }
     }
 }
 
@@ -222,7 +283,7 @@ mod tests {
     fn a_full_log_is_not_waited_for() {
         let (tx, rx) = sync_channel(2);
         for k in 0..5 {
-            give(Some(&tx), format!("line {k}"));
+            give(Some(&tx), Later::Line(format!("line {k}")));
         }
         drop(tx);
         let got = std::cell::RefCell::new(Vec::new());
@@ -230,6 +291,39 @@ mod tests {
         let got = got.into_inner();
         assert!(got[0].ends_with("the log didn't keep up"), "{got:?}");
         assert_eq!(got[1..], ["line 0", "line 1"]);
+    }
+
+    /// A clock's records in words, a device by its name.
+    #[test]
+    fn a_clocks_records_become_lines() {
+        let follows = ClockLine::Follows {
+            what: "desk",
+            now: Followed {
+                by: "device",
+                device: Some("USB card".into()),
+            },
+            was: Followed {
+                by: "own",
+                device: None,
+            },
+        };
+        assert_eq!(
+            follows.to_string(),
+            "desk clock follows device USB card (was own)"
+        );
+        let stepped = |back| ClockLine::Stepped {
+            what: "desk",
+            back,
+            ms: 1500.4,
+        };
+        assert_eq!(
+            stepped(true).to_string(),
+            "desk clock: its time stepped back 1500 ms; on from now"
+        );
+        assert_eq!(
+            stepped(false).to_string(),
+            "desk clock: its time stepped forward 1500 ms; on from now"
+        );
     }
 
     #[test]

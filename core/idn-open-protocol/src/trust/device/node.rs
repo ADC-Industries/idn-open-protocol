@@ -86,52 +86,17 @@ impl Enrollment {
             .attr("device_open_cert")
             .and_then(unb64)
             .map(|c| crate::link::Identity::remote(key.clone(), c));
-        let e = Arc::new(Enrollment {
-            node: Some(conn.clone()),
-            node_interface: identity.attr("interface").and_then(|i| i.parse().ok()),
-            open_identity: std::sync::OnceLock::new(),
-            endpoint: Mutex::new(None),
-            directory: Mutex::new(None),
-            site_devices: Mutex::new(None),
-            site_txs: Mutex::new((Vec::new(), None)),
-            trust_writer: Mutex::new(None),
-            cfg: EnrollmentConfig {
-                discovery_server: identity.attr("server").unwrap_or("").to_owned(),
-                state_dir: PathBuf::new(),
-                name: identity.attr("name").unwrap_or("").to_owned(),
-                role: DeviceRole::App,
-                passphrase: None,
-            },
-            key,
-            site: RwLock::new(None),
-            creds: RwLock::new(None),
-            state: Mutex::new(TrustState::Starting),
-            lookup_error: Mutex::new(None),
-            creds_unread: Mutex::new(None),
-            events: Default::default(),
-            sessions: Mutex::new(Vec::new()),
-            stop: AtomicBool::new(false),
-            me: Default::default(),
-            options: Mutex::new(Arc::new(Default::default())),
-            options_ca: Mutex::new(String::new()),
-            options_cv: Condvar::new(),
-            key_answers: Mutex::new((1, Default::default())),
-            pairing_codes: Default::default(),
-            key_code_wrong: Default::default(),
-            kick: AtomicBool::new(false),
-            node_require: AtomicBool::new(false),
-            node_sets: Default::default(),
-            pairs: Default::default(),
-            pair_uses: Default::default(),
-            pair_sessions: Default::default(),
-            confirm_codes: AtomicBool::new(false),
-            confirmation: Default::default(),
-            typed_code: Mutex::new(None),
-            code_in_use: Mutex::new(None),
-            code_tried: AtomicBool::new(false),
-            site_mode: Mutex::new(None),
-            lan: Default::default(),
-        });
+        let cfg = EnrollmentConfig {
+            discovery_server: identity.attr("server").unwrap_or("").to_owned(),
+            state_dir: PathBuf::new(),
+            name: identity.attr("name").unwrap_or("").to_owned(),
+            role: DeviceRole::App,
+            passphrase: None,
+        };
+        let mut e = Enrollment::empty(cfg, key);
+        e.node = Some(conn.clone());
+        e.node_interface = identity.attr("interface").and_then(|i| i.parse().ok());
+        let e = Arc::new(e);
         if let Some(o) = open {
             let _ = e.open_identity.set(o);
         }
@@ -270,29 +235,7 @@ impl Enrollment {
             ));
         }
         let server = crate::discovery::ds::server_addr(&self.cfg.discovery_server)?;
-        let Some((mut s, ca_der)) = self.hello(server)? else {
-            return Err(err("authority not answering"));
-        };
-        if crate::trust::pki::fingerprint(&Anchor::new(ca_der)?.ca_der_spki()?)
-            != creds.anchor.ca_fp
-        {
-            return Err(err(
-                "this Discovery Server hosts a different site authority",
-            ));
-        }
-        proto::send(&mut s, r#"<idn_starttls stream="true"/>"#)?;
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        match proto::recv_into(&mut s, &mut Vec::new(), proto::MAX_PLAIN)? {
-            Some(m) if m.name == "idn_starttls_ok" => {}
-            _ => return Err(err("authority did not accept idn_starttls")),
-        }
-        s.set_read_timeout(None)?;
-        let conn = rustls::ClientConnection::new(
-            Arc::new(creds.client_config_for(proto::TRUST_ALPN, Some("authority"))?),
-            "idn-site".try_into().map_err(err)?,
-        )
-        .map_err(err)?;
-        let mut tls = crate::secure::wrap(s, rustls::Connection::Client(conn))?;
+        let mut tls = self.open_session(server, &creds, true)?;
         tls.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
         proto::send(&mut tls, &first.to_xml())?;
         tls.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -476,7 +419,9 @@ fn run_node(
                 crate::node::clock::heard(&m);
                 asking.heard("clock");
             }
+            "sync_floors" => crate::node::sync_groups::heard(&node, &m),
             "node_lost" => {
+                crate::node::sync_groups::lost(&node);
                 asking = Asking::of(&[]);
                 crate::log::log("IDN Node: connection lost; reconnecting");
                 // Sessions go on; new handshakes wait for the Node (it signs them).
@@ -484,6 +429,7 @@ fn run_node(
             }
             "node_connected" => {
                 crate::log::log("IDN Node: connected again");
+                crate::node::sync_groups::ask(&node);
                 asking = Asking::of(&ASKED);
                 asking.turn(&e, &node);
                 if let Some(m) = e.endpoint_announcement("endpoint") {

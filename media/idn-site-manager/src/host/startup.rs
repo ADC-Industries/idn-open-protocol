@@ -639,14 +639,14 @@ pub(crate) fn open_authority(
         dir,
         machine
             .as_ref()
-            .map(|(spki, _)| idn_open_protocol::trust::pki::fingerprint(spki))
+            .map(|(spki, _)| idn_open_protocol::trust::pki::key_fingerprint(spki))
             .as_deref(),
     )?;
     // A host that named this machine: in the site from its first start, as the site's
     // own (never again by itself once it was in: one that left or was revoked stays so).
     let first = host.is_some()
         && machine.as_ref().is_some_and(|(spki, _)| {
-            !a.ever_enrolled(&idn_open_protocol::trust::pki::fingerprint(spki))
+            !a.ever_enrolled(&idn_open_protocol::trust::pki::key_fingerprint(spki))
         });
     // The site's CA beside it at every start of a host that named this machine: its Node
     // finds the site by it, and takes this start's address for it.

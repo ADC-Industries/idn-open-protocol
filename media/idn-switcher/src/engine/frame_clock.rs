@@ -79,12 +79,18 @@ struct Clock {
     /// `IDN_CLOCK_CRASH_TEST` (read once: a lookup in the environment every block or frame
     /// otherwise).
     crash_test: bool,
+    /// `IDN_SWITCHER_GPU_FAIL_TEST`, read once as `crash_test` is.
+    #[cfg(feature = "gpu")]
+    gpu_fail_test: bool,
     /// `IDN_SWITCHER_RING_READ`, read once as `crash_test` is.
     #[cfg(feature = "gpu")]
     ring_read: bool,
     /// A frame too large for the GPU has been said in the log (once a run of the clock).
     #[cfg(feature = "gpu")]
     said_too_large: bool,
+    /// What the state says composites once the GPU, tried again, has given its first frame.
+    #[cfg(feature = "gpu")]
+    gpu_back: Option<String>,
     /// The frame due next.
     k: u64,
     /// The program's size.
@@ -110,6 +116,8 @@ impl Clock {
         let crash_test = idn_common::switches::on("IDN_CLOCK_CRASH_TEST");
         #[cfg(feature = "gpu")]
         let ring_read = idn_common::switches::on("IDN_SWITCHER_RING_READ");
+        #[cfg(feature = "gpu")]
+        let gpu_fail_test = idn_common::switches::on("IDN_SWITCHER_GPU_FAIL_TEST");
         let samples_sent: u64 = 0;
         let sound = ProgramSound::default();
         drop_earlier_lanes(sh);
@@ -127,10 +135,7 @@ impl Clock {
         {
             scene_drawer.gpu = Some(g.scene_drawer());
             worker_drawer.gpu = Some(g.scene_drawer());
-            sh.comp
-                .compositor
-                .lock_ok()
-                .push_str(" · scenes on the GPU");
+            *sh.comp.compositor.lock_ok() = gpu_label(g, true);
         }
         // The preview output's pictures too, by a drawer of its thread's own, and encoded
         // there (`IDN_SWITCHER_GPU_PREVIEW=0`: on the CPU, to compare).
@@ -138,8 +143,10 @@ impl Clock {
         let mut preview_drawer = SceneDrawer::default();
         #[cfg(feature = "gpu")]
         if let Some(po) = &sh.outs.preview_out {
+            // (Not on one made after a failure: the outputs stay in memory then.)
             let on = idn_common::switches::on("IDN_SWITCHER_GPU_PREVIEW")
-                && !idn_common::switches::on("IDN_SWITCHER_SCENES_CPU");
+                && !idn_common::switches::on("IDN_SWITCHER_SCENES_CPU")
+                && !sh.comp.gpu_lost.load(Ordering::Relaxed);
             let g = gpu.as_ref().filter(|_| on);
             po.use_gpu(g.map(|g| g.hand_in()));
             preview_drawer.gpu = g.map(|g| g.scene_drawer());
@@ -202,9 +209,13 @@ impl Clock {
             k,
             crash_test,
             #[cfg(feature = "gpu")]
+            gpu_fail_test,
+            #[cfg(feature = "gpu")]
             ring_read,
             #[cfg(feature = "gpu")]
             said_too_large: false,
+            #[cfg(feature = "gpu")]
+            gpu_back: None,
             samples_sent,
             sound,
             #[cfg(feature = "gpu")]
@@ -232,6 +243,10 @@ impl Clock {
     /// One turn of the clock: waits for the frame due, then composes, sounds and sends it,
     /// and notes how long that took.
     fn tick(&mut self, sh: &Arc<Shared>) {
+        #[cfg(feature = "gpu")]
+        if self.gpu.is_none() {
+            self.gpu_again(sh);
+        }
         let Some(due) = self.wait_for_frame(sh) else {
             return;
         };
@@ -314,7 +329,7 @@ impl Clock {
         }
         // The preview's picture goes to its own thread: whatever it waits for there (the GPU
         // too), no frame does. This frame's stamps, as the mixes'.
-        self.send_preview(sh, &s, &rs, &inputs, &scene_defs, n, now.0);
+        self.send_preview(sh, &s, &rs, &inputs, &scene_defs, n, now);
         // The mixes and the ISO taps are made from this frame's pictures: this frame's
         // stamps, not the held program's (a frame early on the GPU).
         self.mixes.frame(
@@ -323,9 +338,9 @@ impl Clock {
             &inputs,
             &scene_defs,
             &mut self.scene_drawer,
-            (due, now.0),
+            (due, now),
         );
-        iso_frame(&inputs, now.0, sh.rate());
+        iso_frame(&inputs, now, sh.rate());
         tally(&inputs, &usage);
         let took = note_frame_parts(sh, t0, t_compose, t_mv, t_send);
         self.note_input_rates(&inputs);
@@ -419,6 +434,55 @@ impl Clock {
         Some(due)
     }
 
+    /// The GPU failed earlier: tried again when it is time, on a thread of its own, and
+    /// taken into use here, between two frames, once it has composed a picture. (The CPU
+    /// composed until the switcher started again.) The frame it starts with comes out with
+    /// the next, as at the start: a frame later, its sound with it, none lost.
+    #[cfg(feature = "gpu")]
+    fn gpu_again(&mut self, sh: &Arc<Shared>) {
+        // (Never failed, only none at the start: nothing is due.)
+        if !sh.comp.gpu_lost.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        let new = {
+            let mut again = sh.comp.gpu_again.lock_ok();
+            if again.due(now) {
+                again.making(gpu_again::begin(sh));
+            }
+            match again.made(now) {
+                Some(Ok(new)) => new,
+                Some(Err(e)) => {
+                    let wait = again.failed(now);
+                    drop(again);
+                    log_gpu_try(&format!("the GPU still fails ({e})"), wait);
+                    return;
+                }
+                None => return,
+            }
+        };
+        let NewGpu {
+            gpu,
+            scenes,
+            filters,
+        } = new;
+        self.gpu_back = Some(gpu_label(&gpu, scenes.is_some()));
+        // (A clock started again after a panic composes on this one.)
+        *sh.comp.gpu_seed.lock_ok() = Some(Ok(gpu.seed()));
+        sh.comp.gpu_filters.install(filters);
+        if let Some((own, workers)) = scenes {
+            self.scene_drawer.gpu = Some(own);
+            // (The worker with the old one ends as it sees this one.)
+            let drawer = SceneDrawer {
+                gpu: Some(workers),
+                ..SceneDrawer::default()
+            };
+            spawn_scene_worker(sh, drawer);
+        }
+        self.held_direct = None;
+        self.gpu = Some(gpu);
+    }
+
     /// The program composed on the GPU: this frame goes in, the one before comes out
     /// (`Some`: the GPU's answer, a frame or none yet). `None` without a GPU, or when it
     /// failed this frame: then it is given up for the CPU.
@@ -442,7 +506,11 @@ impl Clock {
         let multiview_idle = sh.mv.multiview_out.lock_ok().is_none()
             && Instant::now() >= *sh.mv.multiview_wanted.lock_ok();
         // (An HDR program always: it is made HDR from its samples.)
-        let wanted = sh.outs.program_out.samples_wanted() || sh.outs.program_hdr.is_some();
+        // (And always once the GPU has failed: the output has no GPU then, and what would
+        // take pictures there takes them from memory.)
+        let in_memory = sh.comp.gpu_lost.load(Ordering::Relaxed);
+        let wanted =
+            in_memory || sh.outs.program_out.samples_wanted() || sh.outs.program_hdr.is_some();
         // (Not only while it is shared there: with nothing taking it at all, a 2160p
         // program was read back each frame for nobody, 6-12 ms of the frame.)
         // The multiview takes its program tile shrunk on the GPU (`program_small_on_gpu`):
@@ -459,6 +527,7 @@ impl Clock {
         // Not while a recorder takes the program on the GPU: read into the ring on one
         // memory, the program is neither there nor in this memory for it.
         let ring_only = wanted
+            && !in_memory
             && sh.outs.program_hdr.is_none()
             && multiview_idle
             && !sh.outs.program_out.samples_wanted_off_ring()
@@ -525,8 +594,25 @@ impl Clock {
                 })
             }
         };
+        // For trying the way back to the GPU (lab): one failure about 5 s in.
+        let made = if self.gpu_fail_test && !in_memory && self.k >= 5 * self.num / self.den {
+            Err("IDN_SWITCHER_GPU_FAIL_TEST: failed, as asked".into())
+        } else {
+            made
+        };
         match made {
-            Ok(out) => Some(out),
+            Ok(out) => {
+                // Tried again after a failure, and its first frame is here.
+                if out.is_some()
+                    && let Some(label) = self.gpu_back.take()
+                {
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: compositing on the GPU again ({label})"
+                    ));
+                    *sh.comp.compositor.lock_ok() = label;
+                }
+                Some(out)
+            }
             // One frame's pictures too large for the GPU's buffers together: that frame
             // on the CPU, the GPU kept (off it for good), said once.
             Err(e) if e.starts_with(crate::TOO_LARGE) => {
@@ -555,15 +641,22 @@ impl Clock {
                 Some(prev)
             }
             Err(e) => {
-                idn_open_protocol::log::log(&format!(
-                    "switcher: the GPU failed ({e}); compositing on the CPU"
-                ));
+                sh.comp.gpu_lost.store(true, Ordering::Relaxed);
+                let wait = sh.comp.gpu_again.lock_ok().failed(Instant::now());
+                log_gpu_try(
+                    &format!("the GPU failed ({e}); compositing on the CPU"),
+                    wait,
+                );
+                self.gpu_back = None;
                 *sh.comp.compositor.lock_ok() = format!("CPU (the GPU failed: {e})");
                 sh.outs.program_out.use_gpu(None);
                 for o in sh.outs.mix_outs.lock_ok().values() {
                     o.use_gpu(None);
                 }
                 self.mixes.gpu.clear();
+                // (Not drawn on it by the frame clock either: a device that hangs held each
+                // frame up for seconds.)
+                self.scene_drawer.gpu = None;
                 if let Some(o) = &sh.outs.preview_out {
                     o.use_gpu(None);
                 }
@@ -628,14 +721,11 @@ fn start_gpu(sh: &Shared) -> Option<crate::gpu::Gpu> {
             // The program's pictures shared GPU to GPU with receivers on this machine
             // on the same GPU (the monitor, display outputs: §E.27).
             // (Not an HDR program: it is made HDR from its samples, in memory.)
-            if sh.outs.program_hdr.is_none() {
+            // (Nor on a GPU made after one failed: the outputs stay in memory then.)
+            if sh.outs.program_hdr.is_none() && !sh.comp.gpu_lost.load(Ordering::Relaxed) {
                 sh.outs.program_out.use_gpu(Some(g.hand_in()));
             }
-            *sh.comp.compositor.lock_ok() = if gpu_pictures() {
-                format!("GPU: {} (SpeedHQ in {:?})", g.name, g.precision())
-            } else {
-                format!("GPU: {} (SpeedHQ decoded on the CPU)", g.name)
-            };
+            *sh.comp.compositor.lock_ok() = gpu_label(&g, false);
             Some(g)
         }
         Err(e) => {
@@ -647,9 +737,18 @@ fn start_gpu(sh: &Shared) -> Option<crate::gpu::Gpu> {
     }
 }
 
-/// The scene worker started for this run of the clock (one more after each restart): the
-/// scene worker of an earlier run stops when it sees a later one (else each restart left
-/// one more drawing).
+/// What became of the GPU, said in the log with the wait until it is tried again.
+#[cfg(feature = "gpu")]
+fn log_gpu_try(what: &str, wait: Option<Duration>) {
+    let next = wait.map_or(String::new(), |w| {
+        format!("; tried again in {} s", w.as_secs_f64().round())
+    });
+    idn_open_protocol::log::log(&format!("switcher: {what}{next}"));
+}
+
+/// The scene worker started for this run of the clock (one more after each restart, and
+/// with a GPU made again after a failure): the scene worker of an earlier run stops when it
+/// sees a later one (else each restart left one more drawing).
 fn spawn_scene_worker(sh: &Arc<Shared>, drawer: SceneDrawer) {
     let run = sh.clock.clock_runs.fetch_add(1, Ordering::Relaxed) + 1;
     let shared = Arc::downgrade(sh);

@@ -875,6 +875,7 @@ mod tests {
                 &[
                     "recording_finished",
                     "recording_desk_unread",
+                    "soundcheck_late",
                     "edit_stored",
                     "mix_stored",
                     "moves_failed",
@@ -961,6 +962,11 @@ mod tests {
             by_engine("desk", &["clock_device_missing"], &json!({"device": "x"})),
             by_engine("desk", &["behind"], &json!({"now": true, "count": 1})),
             by_engine("desk", &["plugins_missing"], &json!({"plugins": []})),
+            by_engine(
+                "switcher",
+                &["iso_reduced", "iso_restored"],
+                &json!({"level": "half", "why": "late", "ids": [1]}),
+            ),
             by_engine(
                 "Node",
                 &["join_denied", "join_code_expired", "join_code_burned"],

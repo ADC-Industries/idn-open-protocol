@@ -1,7 +1,8 @@
-//! The archive's settings: where it is kept, its rule and its limits, and the keys its
+//! The archive's settings: where it is kept, its rules and its limits, and the keys its
 //! objects get by them.
 
 use super::ARCHIVE_FOLDER;
+use crate::filekinds::KINDS;
 use crate::index::ObjectPlace;
 use idn_rclone::path::is_path;
 use serde_json::{Value, json};
@@ -24,8 +25,19 @@ pub struct ArchiveSettings {
     /// for this many days (0, the default: the rule never archives a recording; at most
     /// 3650).
     pub recordings_after_days: u32,
-    /// The rule leaves smaller items in the folder (default 1 MiB).
+    /// The rules that archive items leave smaller ones in the folder (default 1 MiB). A copy is
+    /// sent of any.
     pub min_bytes: u64,
+    /// A copy of each item is sent to the bucket this many minutes after it came in or last
+    /// changed, its file kept (0, the default: never by itself; at most 525 600, a year).
+    pub copy_after_min: u32,
+    /// The kinds of item `copy_after_min` sends (default [`crate::filekinds::KINDS`]: all but
+    /// `recording`; a recording only once it is whole and unread for `recording_idle`).
+    pub copy_kinds: Vec<String>,
+    /// While the library's disk has fewer GiB free than this, items in both places are
+    /// archived, the longest unread first, until it has (0, the default: never; at most
+    /// 1 048 576).
+    pub free_min_gb: u32,
     /// The most jobs waiting (default 1000; 1 to 100 000).
     pub queue_max: usize,
     /// The first wait after the bucket didn't answer, doubling up to `retry_max`
@@ -55,6 +67,18 @@ pub struct ArchiveSettings {
     /// refused with [`ARCHIVED`](super::ARCHIVED), for the application to ask first and then restore it
     /// (0, the default: no limit; at most 16 TiB).
     pub restore_on_open_max_mb: u64,
+    /// A restore keeps the item's object, the item in both places then, where the call doesn't
+    /// say (off by default: the object is deleted). Also of a restore an open starts by itself.
+    pub keep_copy_on_restore: bool,
+    /// Before the file of an item in both places is removed its SHA-256 is worked out again,
+    /// always (on, the default), or only when its size or time isn't what was sent (off).
+    pub verify_before_drop: bool,
+    /// The file of an item whose copy could be checked by its size alone is not removed (on by
+    /// default).
+    pub drop_needs_content_check: bool,
+    /// How long an item's file must have gone unread through the library (played by a link,
+    /// fetched) before it is archived (default 60 s; at most 1 day).
+    pub drop_idle: Duration,
 }
 
 impl Default for ArchiveSettings {
@@ -66,6 +90,9 @@ impl Default for ArchiveSettings {
             after_days: 0,
             recordings_after_days: 0,
             min_bytes: 1 << 20,
+            copy_after_min: 0,
+            copy_kinds: KINDS.map(str::to_owned).to_vec(),
+            free_min_gb: 0,
             queue_max: 1000,
             retry_min: Duration::from_secs(5),
             retry_max: Duration::from_secs(300),
@@ -76,6 +103,10 @@ impl Default for ArchiveSettings {
             recording_idle: Duration::from_secs(600),
             restore_on_open: true,
             restore_on_open_max_mb: 0,
+            keep_copy_on_restore: false,
+            verify_before_drop: true,
+            drop_needs_content_check: true,
+            drop_idle: Duration::from_secs(60),
         }
     }
 }
@@ -118,6 +149,16 @@ impl ArchiveSettings {
             3650,
         )?;
         within("min_bytes", self.min_bytes, 0, 1 << 40)?;
+        within("copy_after_min", u64::from(self.copy_after_min), 0, 525_600)?;
+        within("free_min_gb", u64::from(self.free_min_gb), 0, 1 << 20)?;
+        let known = |k: &String| k == crate::recording::KIND || KINDS.contains(&k.as_str());
+        if let Some(k) = self.copy_kinds.iter().find(|k| !known(k)) {
+            return Err(format!(
+                "archive: copy_kinds: {k:?}: of {}, {}",
+                KINDS.join(", "),
+                crate::recording::KIND
+            ));
+        }
         within("queue_max", self.queue_max as u64, 1, 100_000)?;
         within("retry_min (seconds)", self.retry_min.as_secs(), 1, 3600)?;
         within(
@@ -146,6 +187,7 @@ impl ArchiveSettings {
             60,
             86_400,
         )?;
+        within("drop_idle (seconds)", self.drop_idle.as_secs(), 0, 86_400)?;
         within(
             "restore_on_open_max_mb",
             self.restore_on_open_max_mb,
@@ -167,20 +209,29 @@ impl ArchiveSettings {
             "after_days": self.after_days,
             "recordings_after_days": self.recordings_after_days,
             "min_bytes": self.min_bytes, "queue_max": self.queue_max,
+            "copy_after_min": self.copy_after_min, "copy_kinds": self.copy_kinds,
+            "free_min_gb": self.free_min_gb,
             "retry_min_s": self.retry_min.as_secs(), "retry_max_s": self.retry_max.as_secs(),
             "delete_tries": self.delete_tries, "cache_ranges": self.cache_ranges,
             "rule_every_s": self.rule_every.as_secs(), "stage_keep_s": self.stage_keep.as_secs(),
             "recording_idle_s": self.recording_idle.as_secs(),
             "restore_on_open": self.restore_on_open,
-            "restore_on_open_max_mb": self.restore_on_open_max_mb})
+            "restore_on_open_max_mb": self.restore_on_open_max_mb,
+            "keep_copy_on_restore": self.keep_copy_on_restore,
+            "verify_before_drop": self.verify_before_drop,
+            "drop_needs_content_check": self.drop_needs_content_check,
+            "drop_idle_s": self.drop_idle.as_secs()})
     }
 
     /// These settings from the environment, for a library a program opens on its own (the
     /// IDN Node's): `IDN_LIBRARY_ARCHIVE_LOCATION` (the storage location's id; not set: no
     /// archive, `None`), `IDN_LIBRARY_ARCHIVE_FOLDER` (the folder in it; default
     /// [`ARCHIVE_FOLDER`], `/`: its top) and `_NAME` (the library's part of the keys); the
-    /// rule's `_AFTER_DAYS`, `_RECORDINGS_AFTER_DAYS` and `_MIN_MB`; bringing items back on
-    /// open: `_RESTORE_ON_OPEN` (`off`: not) and `_RESTORE_ON_OPEN_MAX_MB`. A number that
+    /// rules' `_AFTER_DAYS`, `_RECORDINGS_AFTER_DAYS`, `_MIN_MB`, `_COPY_AFTER_MIN`,
+    /// `_COPY_KINDS` (joined by commas) and `_FREE_MIN_GB`; bringing items back on
+    /// open: `_RESTORE_ON_OPEN` (`off`: not) and `_RESTORE_ON_OPEN_MAX_MB`; items in both
+    /// places: `_KEEP_COPY_ON_RESTORE` (`on`), `_VERIFY_BEFORE_DROP` (`off`: not),
+    /// `_DROP_NEEDS_CONTENT_CHECK` (`off`: not) and `_DROP_IDLE_S`. A number that
     /// can't be read is refused naming its variable; the rest is checked by
     /// [`check`](Self::check).
     pub fn from_env() -> Result<Option<ArchiveSettings>, String> {
@@ -214,9 +265,27 @@ impl ArchiveSettings {
         if let Some(n) = number("IDN_LIBRARY_ARCHIVE_MIN_MB")? {
             s.min_bytes = n.saturating_mul(1 << 20);
         }
+        if let Some(n) = number("IDN_LIBRARY_ARCHIVE_COPY_AFTER_MIN")? {
+            s.copy_after_min = u32::try_from(n).unwrap_or(u32::MAX);
+        }
+        if let Some(kinds) = text("IDN_LIBRARY_ARCHIVE_COPY_KINDS") {
+            let kinds = kinds.split(',').map(str::trim).filter(|k| !k.is_empty());
+            s.copy_kinds = kinds.map(str::to_owned).collect();
+        }
+        if let Some(n) = number("IDN_LIBRARY_ARCHIVE_FREE_MIN_GB")? {
+            s.free_min_gb = u32::try_from(n).unwrap_or(u32::MAX);
+        }
         s.restore_on_open = idn_common::switches::on("IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN");
         if let Some(n) = number("IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN_MAX_MB")? {
             s.restore_on_open_max_mb = n;
+        }
+        s.keep_copy_on_restore =
+            idn_common::switches::on("IDN_LIBRARY_ARCHIVE_KEEP_COPY_ON_RESTORE");
+        s.verify_before_drop = idn_common::switches::on("IDN_LIBRARY_ARCHIVE_VERIFY_BEFORE_DROP");
+        s.drop_needs_content_check =
+            idn_common::switches::on("IDN_LIBRARY_ARCHIVE_DROP_NEEDS_CONTENT_CHECK");
+        if let Some(n) = number("IDN_LIBRARY_ARCHIVE_DROP_IDLE_S")? {
+            s.drop_idle = Duration::from_secs(n);
         }
         s.check()?;
         Ok(Some(s))
@@ -227,6 +296,12 @@ impl ArchiveSettings {
     /// of a `recording` (a folder: its name has no ending) `LIBRARY/PATH (ID)`.
     pub(crate) fn key_for(&self, name: &str, path: &str, id: &str, recording: bool) -> String {
         let path = with_id(path, id, recording);
+        format!("{}/{path}", self.library_folder(name))
+    }
+
+    /// The folder in the archive's of a library named `name`, unless the settings name another
+    /// ([`library`](Self::library)).
+    pub(crate) fn library_folder(&self, name: &str) -> String {
         let lib = if self.library.trim().is_empty() {
             name
         } else {
@@ -242,12 +317,11 @@ impl ArchiveSettings {
                 }
             })
             .collect();
-        let lib = if !is_path(lib.trim()) {
+        if !is_path(lib.trim()) {
             "library".to_owned()
         } else {
             lib.trim().to_owned()
-        };
-        format!("{lib}/{path}")
+        }
     }
 }
 

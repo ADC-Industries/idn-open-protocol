@@ -52,6 +52,16 @@ pub mod alert {
     pub const KIND: &str = "idn.link.alert";
 }
 
+/// A machine's crash reports over the link (idn-node.md §N.16), for a machine with no
+/// trust connection to its site.
+pub mod crash {
+    /// A machine's request (op [`OP_LINK`](crate::wire::OP_LINK)): one crash report, its
+    /// payload the `<idn_node_crash …>` of the trust connection (1 MiB at most). Answered
+    /// [`ST_OK`](crate::wire::ST_OK) once it is kept (one kept before too),
+    /// [`ST_LATER`](crate::wire::ST_LATER) over the machine's rate of notices.
+    pub const KIND: &str = "idn.link.crash";
+}
+
 /// Updates over the link (idn-site-manager.md §SM.9.3).
 pub mod update {
     /// The command offering a machine a release (JSON `{"manifest", "signature",

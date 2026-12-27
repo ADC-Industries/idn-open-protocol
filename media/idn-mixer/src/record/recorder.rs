@@ -100,15 +100,21 @@ pub struct Recorder {
     /// skipped): written as silence ahead of the next block, so what follows stays where
     /// it was played.
     pub(super) owed: AtomicU64,
+    /// `queued` and `owed` together, as one number for whoever asks where the recording is
+    /// (read apart, a look between the two changes of one block stepped back).
+    pub(super) at: AtomicU64,
     /// The most samples owed for one gap, and whether one was longer: nothing more is
     /// taken, and the writer ends once it has written what is queued.
     pub(super) gap_max: u64,
     pub(super) over: Arc<AtomicBool>,
     /// All the samples written as silence for lost ones.
     pub(super) filled: Arc<AtomicU64>,
-    pub(super) error: Arc<Mutex<Option<String>>>,
-    /// The writer ended (at an error): set before it lets go of the queues.
+    pub(super) error: Arc<Mutex<Option<Failure>>>,
+    /// The writer ended (at an error): set before it lets go of the queues, its numbers and
+    /// its files' headers put right.
     pub(super) ended: Arc<AtomicBool>,
+    /// When it took its last sound: at the error or the gap that ended it, or its stop.
+    pub(super) ended_at: Arc<OnceLock<Instant>>,
     /// Samples lost after the last block, for the writer to put as silence at the end.
     pub(super) tail: Arc<AtomicU64>,
     /// Moves with each thing the writer has done on the disk: a stop waits while it does.
@@ -128,16 +134,21 @@ const SYNC_EVERY: Duration = Duration::from_secs(2);
 
 /// Says that the writer ended, however it does: a panic is an error as any other (the
 /// recording was shown as going on, with nothing written).
-struct Ended(Arc<AtomicBool>, Arc<Mutex<Option<String>>>);
+struct Ended {
+    ended: Arc<AtomicBool>,
+    at: Arc<OnceLock<Instant>>,
+    error: Arc<Mutex<Option<Failure>>>,
+}
 
 impl Drop for Ended {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.1
-                .lock_ok()
-                .get_or_insert_with(|| "its writer stopped at an internal error".to_owned());
+            self.error.lock_ok().get_or_insert_with(|| {
+                Failure::new(Cause::Other, "its writer stopped at an internal error")
+            });
         }
-        self.0.store(true, Ordering::Release);
+        let _ = self.at.set(Instant::now());
+        self.ended.store(true, Ordering::Release);
     }
 }
 
@@ -275,22 +286,28 @@ impl Recorder {
         let frames = Arc::new(AtomicU64::new(0));
         let error = Arc::new(Mutex::new(None));
         let ended = Arc::new(AtomicBool::new(false));
+        let ended_at = Arc::new(OnceLock::new());
         let filled = Arc::new(AtomicU64::new(0));
         let over = Arc::new(AtomicBool::new(false));
         let (fr, er, en, format) = (frames.clone(), error.clone(), ended.clone(), setup.format);
-        let (fi, ov) = (filled.clone(), over.clone());
+        let (fi, ov, at) = (filled.clone(), over.clone(), ended_at.clone());
         let (tail, beat) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let (ta, be) = (tail.clone(), beat.clone());
         let thread = std::thread::Builder::new()
             .name("idn-mixer-record".into())
             .spawn(move || {
-                let _ended = Ended(en.clone(), er.clone());
+                let _ended = Ended {
+                    ended: en.clone(),
+                    at: at.clone(),
+                    error: er.clone(),
+                };
                 let mut peaks = peaks;
                 let files = Files {
                     outs,
                     peaks: &mut peaks,
                     rate,
                     format,
+                    failing: None,
                 };
                 write_loop(
                     rx,
@@ -298,7 +315,7 @@ impl Recorder {
                     files,
                     (&fr, &fi, &ta, &be),
                     &er,
-                    (&en, &ov),
+                    (&en, &ov, &at),
                     Some(note_start),
                 );
                 peaks
@@ -317,6 +334,7 @@ impl Recorder {
             site_start,
             dropped: Arc::new(AtomicU64::new(0)),
             owed: AtomicU64::new(0),
+            at: AtomicU64::new(0),
             gap_max: setup
                 .gap_max_s
                 .unwrap_or(crate::desk::RECORD_GAP_MAX_S)
@@ -325,6 +343,7 @@ impl Recorder {
             filled,
             error,
             ended,
+            ended_at,
             tail,
             beat,
             disk_wait: DISK_WAIT,
@@ -402,6 +421,14 @@ impl Recorder {
             }
             Err(TrySendError::Disconnected(_)) => {}
         }
+        self.note_place();
+    }
+
+    /// Where the recording is, for its readers: what is queued and what is owed (silence
+    /// that goes ahead of the next block).
+    fn note_place(&self) {
+        let at = self.queued.load(Ordering::Relaxed) + self.owed.load(Ordering::Relaxed);
+        self.at.store(at, Ordering::Relaxed);
     }
 
     /// `frames` samples that never came (blocks the desk's clock skipped after a stall,
@@ -420,9 +447,11 @@ impl Recorder {
         let gap = self.owed.load(Ordering::Relaxed).saturating_add(frames);
         if gap <= self.gap_max {
             self.owed.store(gap, Ordering::Relaxed);
+            self.note_place();
             return;
         }
         self.owed.store(0, Ordering::Relaxed);
+        self.note_place();
         let rate = f64::from(self.rate.max(1));
         let why = format!(
             "ended at {:.1} s: {:.1} s of sound was lost in one go (the machine slept, or \
@@ -437,19 +466,21 @@ impl Recorder {
             // writer stays.
             let mut error = self.error.lock_ok();
             if !self.ended.load(Ordering::Acquire) {
-                *error = Some(match error.take() {
-                    Some(before) => format!("{why}; before that: {before}"),
-                    None => why,
-                });
+                let before = error.take();
+                *error = Some(Failure::new(Cause::GapTooLong, why).after(before));
             }
         }
+        let _ = self.ended_at.set(Instant::now());
         self.over.store(true, Ordering::Release);
     }
 
-    /// The sample the recording is at: the frames handed to its writer (a marker placed
-    /// now goes here).
+    /// The sample the recording is at: the frames handed to its writer and those lost
+    /// since (dropped with its queue full, skipped by the clock), which are written as
+    /// silence ahead of the next block. A marker placed now goes here. (The queued ones
+    /// alone stood still for as long as blocks were dropped: seconds behind a slow disk,
+    /// and a marker set then was that much too early.)
     pub fn position(&self) -> u64 {
-        self.queued.load(Ordering::Relaxed)
+        self.at.load(Ordering::Relaxed)
     }
 
     pub fn rate(&self) -> u32 {
@@ -468,6 +499,11 @@ impl Recorder {
     /// [`writing`](Self::writing), an error it goes on after (part of it may not be on the
     /// disk).
     pub fn error(&self) -> Option<String> {
+        self.failure().map(|f| f.text)
+    }
+
+    /// [`error`](Self::error) with the word a program goes by.
+    pub fn failure(&self) -> Option<Failure> {
         self.error.lock_ok().clone()
     }
 
@@ -476,7 +512,10 @@ impl Recorder {
         !self.ended.load(Ordering::Acquire) && !self.over.load(Ordering::Acquire)
     }
 
-    /// Where it is: its folder, length, size, blocks dropped and any error.
+    /// Where it is: its folder, length, size, blocks dropped and any error. `seconds` and
+    /// `bytes` are what its writer has given the files while it goes on (up to
+    /// two seconds of it may be on its way to the disk); after an error, what every
+    /// track's files hold. `running_s` ends with it.
     pub fn status(&self) -> Value {
         self.status_later()()
     }
@@ -485,15 +524,19 @@ impl Recorder {
     /// recorder first (the desk's clock takes it every block, and the list of markers,
     /// up to thousands, is copied and turned into JSON in the making).
     pub fn status_later(&self) -> impl FnOnce() -> Value + use<> {
+        // (Before the numbers: those of one that ended are its last.)
+        let ended = !self.writing();
         let frames = self.frames.load(Ordering::Relaxed);
+        let position = self.position();
         let dir = self.dir.clone();
         let rate = f64::from(self.rate);
-        let running_s = self.started.elapsed().as_secs_f64();
+        let until = self.ended_at.get().copied().unwrap_or_else(Instant::now);
+        let running_s = until.saturating_duration_since(self.started).as_secs_f64();
         let bytes = frames * self.format.bytes() * self.tracks.len() as u64;
         let (format, tracks) = (self.format.name(), self.tracks.len());
         let dropped = self.dropped.load(Ordering::Relaxed);
         let filled = self.filled.load(Ordering::Relaxed);
-        let error = self.error.lock_ok().clone();
+        let failure = self.failure();
         let start_site_ns = self.start_site_ns();
         let markers = self.markers.clone();
         move || {
@@ -501,13 +544,16 @@ impl Recorder {
                 "folder": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
                 "path": dir.to_string_lossy(),
                 "seconds": frames as f64 / rate,
+                "position_s": position as f64 / rate,
                 "running_s": running_s,
+                "ended": ended,
                 "bytes": bytes,
                 "format": format,
                 "tracks": tracks,
                 "dropped_blocks": dropped,
                 "silence_s": filled as f64 / rate,
-                "error": error,
+                "code": failure.as_ref().map(|f| f.code.as_str()),
+                "error": failure.map(|f| f.text),
                 "start_site_ns": start_site_ns,
                 "markers": markers.markers(),
             })
@@ -523,12 +569,16 @@ impl Recorder {
     /// desk's settings now) as [`DESK_END`], and the growing mark let go last. The status
     /// at the end. A disk that takes nothing more is not waited for beyond a time: the
     /// status' `error` says so, and the recording stays marked as being made until the disk
-    /// answers and its files are finished.
+    /// answers and its files are finished. `ended` says whether it had ended by itself
+    /// before.
     pub fn stop_with(mut self, desk_end: Option<&[u8]>) -> Value {
-        let Some(peaks) = self.finish() else {
-            return self.status();
-        };
+        let by_itself = !self.writing();
+        let peaks = self.finish();
         let mut st = self.status();
+        st["ended"] = json!(by_itself);
+        let Some(peaks) = peaks else {
+            return st;
+        };
         if let Err(e) = markers::finish(&self.markers, self.error().is_some()) {
             st["markers_error"] = json!(e.to_string());
             markers::owe(&self.dir);
@@ -551,11 +601,13 @@ impl Recorder {
     /// writer was left to it (a stop waited for ever, and the desk's close with it).
     pub(super) fn finish(&mut self) -> Option<PeaksOut> {
         if let Some(tx) = self.tx.take() {
+            let _ = self.ended_at.set(Instant::now());
             let gap = self.owed.swap(0, Ordering::Relaxed);
             if gap > 0 && !self.ended.load(Ordering::Acquire) {
                 self.tail.store(gap, Ordering::Release);
                 self.queued.fetch_add(gap, Ordering::Relaxed);
             }
+            self.note_place();
             // (The writer ends once it has written what is queued, then the tail.)
             drop(tx);
         }
@@ -584,10 +636,8 @@ impl Recorder {
                    files are finished once it does";
         {
             let mut error = self.error.lock_ok();
-            *error = Some(match error.take() {
-                Some(before) => format!("{why}; before that: {before}"),
-                None => why.to_owned(),
-            });
+            let before = error.take();
+            *error = Some(Failure::new(Cause::DiskGone, why).after(before));
         }
         let (dir, markers) = (self.dir.clone(), self.markers.clone());
         let name = "idn-mixer-record-end".to_owned();
@@ -674,6 +724,8 @@ pub(super) struct Files<'a> {
     pub(super) peaks: &'a mut PeaksOut,
     pub(super) rate: u32,
     pub(super) format: Format,
+    /// The track whose WAV took no more ([`Files::write`]).
+    pub(super) failing: Option<usize>,
 }
 
 impl Files<'_> {
@@ -709,9 +761,11 @@ impl Files<'_> {
                 if let Err(e) = w.sync() {
                     fail(e);
                 }
-                *part += 1;
-                match wav_out(&part_path(path, *part), rate, format) {
-                    Ok(n) => *w = n,
+                match wav_out(&part_path(path, *part + 1), rate, format) {
+                    Ok(n) => {
+                        *w = n;
+                        *part += 1;
+                    }
                     Err(e) => {
                         fail(e);
                         return false;
@@ -719,6 +773,7 @@ impl Files<'_> {
                 }
             }
             if let Err(e) = w.write(samples) {
+                self.failing = Some(i);
                 fail(e);
                 return false;
             }
@@ -738,7 +793,10 @@ impl Files<'_> {
 /// up to date and the file synced every 2 s, a new part near 4 GB; `first` once the first
 /// block is written. It ends when the recording is stopped (then `tail`, the samples lost
 /// after the last block, as silence), at an error, and once `over` is set and the queue is
-/// empty; then `ended` is set. `beat` moves with each thing done.
+/// empty; then `ended` is set. `beat` moves with each thing done. After an error the files'
+/// headers and `frames` are put right to what the files hold before that (a program that
+/// ended with the recording not stopped left headers saying less, and the numbers counted
+/// what never reached the disk).
 ///
 /// The files are synced one at a time between the blocks, never for more than half of the
 /// time: with all of them in a row, a disk slow to sync filled the queue of blocks behind
@@ -748,12 +806,17 @@ pub(super) fn write_loop(
     back: SyncSender<Vec<Vec<f32>>>,
     files: Files<'_>,
     (frames, filled, tail, beat): (&AtomicU64, &AtomicU64, &AtomicU64, &AtomicU64),
-    error: &Mutex<Option<String>>,
-    (ended, over): (&AtomicBool, &AtomicBool),
+    error: &Mutex<Option<Failure>>,
+    (ended, over, ended_at): (&AtomicBool, &AtomicBool, &OnceLock<Instant>),
     mut first: Option<Box<dyn FnOnce() + Send>>,
 ) {
+    let format = files.format;
     let mut files = files;
-    let fail = |e: io::Error| *error.lock_ok() = Some(e.to_string());
+    let failed = std::cell::Cell::new(false);
+    let fail = |e: io::Error| {
+        failed.set(true);
+        *error.lock_ok() = Some(Failure::from(&e));
+    };
     let did = || {
         beat.fetch_add(1, Ordering::Relaxed);
     };
@@ -809,16 +872,61 @@ pub(super) fn write_loop(
         }
     }
     let gap = tail.load(Ordering::Acquire);
-    if !stopped && files.silence(gap, &silence, &fail, &did) {
-        filled.fetch_add(gap, Ordering::Relaxed);
-        frames.fetch_add(gap, Ordering::Relaxed);
+    if !stopped {
+        stopped = !files.silence(gap, &silence, &fail, &did);
+        if !stopped {
+            filled.fetch_add(gap, Ordering::Relaxed);
+            frames.fetch_add(gap, Ordering::Relaxed);
+        }
     }
-    for (_, w, _) in &mut files.outs {
-        if let Err(e) = w.sync() {
-            fail(e);
+    if stopped {
+        let _ = ended_at.set(Instant::now());
+    }
+    let Files { outs, failing, .. } = files;
+    let mut written = Vec::with_capacity(outs.len());
+    for (i, (path, mut w, part)) in outs.into_iter().enumerate() {
+        // (The others' last sound still goes to the disk if it can: the recording is as
+        // long as its shortest track.)
+        let mut cut = failing == Some(i);
+        if !cut && let Err(e) = w.sync() {
+            // (What ended it stays said.)
+            if !stopped {
+                fail(e);
+            }
+            cut = true;
+        }
+        if cut {
+            // (Where it can't be, a stop tries again.)
+            let _ = w.cut();
         }
         did();
+        written.push((path, part));
+    }
+    if failed.get()
+        && let Some(n) = frames_held(&written, format)
+    {
+        frames.store(n, Ordering::Relaxed);
     }
     // (Before the queues go, with the function's end: the clock sees it first.)
     ended.store(true, Ordering::Release);
+}
+
+/// The frames every one of the tracks `written` has in its files (its first part and the
+/// part it is on), by the files' lengths: no markers are in them yet. `None` when a file
+/// can't be looked at.
+fn frames_held(written: &[(PathBuf, u32)], format: Format) -> Option<u64> {
+    let head = idn_common::wav::header(format.pcm(), 1, 48_000, 0).len() as u64;
+    let held = |p: &Path| {
+        let len = std::fs::metadata(p).ok()?.len();
+        Some(len.saturating_sub(head) / format.bytes())
+    };
+    let mut least = None;
+    for (path, parts) in written {
+        let mut n = held(path)?;
+        for k in 2..=*parts {
+            n += held(&part_path(path, k))?;
+        }
+        least = Some(least.map_or(n, |l: u64| l.min(n)));
+    }
+    least
 }

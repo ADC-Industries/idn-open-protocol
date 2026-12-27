@@ -752,12 +752,29 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         split_mb: Option<u64>,
     },
-    /// Where recordings go from the next one on; answers `recordings_place` and
-    /// `recordings_dir`.
+    /// Where recordings go and how they are made; what isn't given stays. Answers
+    /// `recordings_place`, `recordings_dir` and, in `recordings`, the settings.
     Recordings {
         /// `library`: under `Recordings` of the media library on this machine, while there
-        /// is one (else the switcher's own folder); `folder`: the switcher's own folder.
-        recordings_place: String,
+        /// is one (else the switcher's own folder); `folder`: the switcher's own folder. From
+        /// the next recording on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recordings_place: Option<String>,
+        /// What the files' timecode says: `time_of_day` (this machine's local time) or `utc`.
+        /// From the next recording on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timecode: Option<String>,
+        /// The inputs' own recordings take fewer pictures while the program's outputs,
+        /// streams and recordings can't keep up (default true).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iso_gives_way: Option<bool>,
+        /// How long that has to last for a step (every second picture, then none), seconds:
+        /// 0 to 60 (default 2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iso_gives_way_after_s: Option<f64>,
+        /// How long all has to be well for a step back, seconds: 1 to 3600 (default 20).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iso_back_after_s: Option<f64>,
     },
     /// Answers an address the state shows masked (a stream key, a camera's password) whole,
     /// as `address`: give one of input, destination, stream, cue or template. An

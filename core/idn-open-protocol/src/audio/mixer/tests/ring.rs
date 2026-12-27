@@ -209,6 +209,15 @@ fn a_backlog_burst_costs_one_cut() {
 /// and a ring with none yet (a routed lane before its first route) keeps its frames of
 /// silence, so the lane's level doesn't drop when the route comes.
 #[test]
+fn a_ring_keeps_its_room_when_it_gets_columns() {
+    let mut r = Ring::new(1000);
+    r.add_cols(&[0, 1]);
+    assert!(r.capacity() >= 1000);
+    r.add_cols(&(0..16).collect::<Vec<_>>());
+    assert!(r.capacity() >= 100 * 16);
+}
+
+#[test]
 fn a_ring_keeps_its_frames_when_it_gets_columns() {
     let mut r = Ring::new(16);
     r.extend(std::iter::repeat_n(0.0, 10));
@@ -480,6 +489,93 @@ fn a_ring_held_past_the_copy_is_silence_not_a_wait() {
     let out = block(64);
     assert_eq!(out[63 * 2..], left(512, 1)[..]);
     assert_eq!(block(64), left(513, 64));
+    assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
+}
+
+/// The copy short of the block and the ring held for a moment only: the callback looks
+/// again, for as long as its patience lasts, and plays the ring's sound whole (it was
+/// silent for the block's end at once: a dip in a lane with sound in its ring, each time
+/// a callback met the pushing side on a lane holding under two blocks). With the copy
+/// covering the block it doesn't look again; with no patience left, or the ring held
+/// past it, silence as before, and no longer a wait than that.
+#[test]
+fn a_ring_held_for_a_moment_is_looked_at_again() {
+    assert_eq!(Patience::of_block(240, 48000).left_ns, 200_000);
+    assert_eq!(Patience::of_block(64, 48000).left_ns, 133_333);
+    let (shared, _inner, _cfg, _stats) = rig(10);
+    let shared = Arc::new(shared);
+    {
+        let mut r = shared.ring.lock_ok();
+        r.add_cols(&[0, 1]);
+        // Frame i: (i + 1, -(i + 1)), never silent.
+        r.extend((1..=2000).flat_map(|i| [i as f32, -(i as f32)]));
+    }
+    shared.ready.store(true, Ordering::Relaxed);
+    let take = |frames: usize, patience: &mut Patience| {
+        let mut out = vec![0f32; frames * 2];
+        shared.take_into(&mut Mix::Interleaved(&mut out), patience);
+        out
+    };
+    let left = |from: usize, n: usize| -> Vec<f32> {
+        (from..from + n)
+            .flat_map(|i| [i as f32, -(i as f32)])
+            .collect()
+    };
+    let silent = || shared.held_silent.load(Ordering::Relaxed);
+    // Held until `let_go` is dropped or sent to, or for `ms` if that is given.
+    let hold = |ms: Option<u64>| {
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (go, let_go) = std::sync::mpsc::channel::<()>();
+        let s = shared.clone();
+        let t = std::thread::spawn(move || {
+            let _r = s.ring.lock_ok();
+            held.send(()).unwrap();
+            match ms {
+                Some(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                None => drop(let_go.recv()),
+            }
+        });
+        is_held.recv().unwrap();
+        move || {
+            drop(go);
+            t.join().unwrap();
+        }
+    };
+    const LONG: i64 = 2_000_000_000;
+    let mut patience = Patience { left_ns: LONG };
+    // (The first block: two blocks of 64 copied after it.)
+    assert_eq!(take(64, &mut patience), left(1, 64));
+    assert_eq!(patience.left_ns, LONG, "free: nothing to wait for");
+    // A block of 200 with 128 copied, the ring let go 5 ms on: all of it, from the ring.
+    let free = hold(Some(5));
+    assert_eq!(take(200, &mut patience), left(65, 200));
+    free();
+    assert_eq!(silent(), 0);
+    assert!(patience.left_ns > LONG / 2, "{} ns left", patience.left_ns);
+    // The copy covers the next block (400 frames were copied): played from it at once.
+    let free = hold(None);
+    let before = patience.left_ns;
+    assert_eq!(take(64, &mut patience), left(265, 64));
+    assert_eq!(patience.left_ns, before, "not looked at again");
+    assert_eq!(silent(), 0);
+    // Short of the next, and nothing left to wait: what there is, then silence.
+    let mut none = Patience { left_ns: 0 };
+    let out = take(400, &mut none);
+    assert_eq!(out[..64 * 2], left(329, 64)[..]);
+    assert!(out[336 * 2..].iter().all(|&v| v == 0.0));
+    assert_eq!(silent(), 1);
+    // Held past what is left to wait: that long and no longer, then silence.
+    let mut some = Patience { left_ns: 3_000_000 };
+    let t = Instant::now();
+    assert_eq!(take(64, &mut some), vec![0.0; 128]);
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(3), "{took:?}");
+    assert!(took < Duration::from_millis(500), "waited: {took:?}");
+    assert_eq!((some.left_ns, silent()), (0, 2));
+    free();
+    // On where it was, faded in.
+    let out = take(64, &mut patience);
+    assert_eq!(out[63 * 2..], left(728, 1)[..]);
     assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
 }
 

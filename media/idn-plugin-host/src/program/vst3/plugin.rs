@@ -505,6 +505,14 @@ impl Plugin for Vst3 {
         unsafe { self.processor.getLatencySamples() }
     }
 
+    fn tail(&mut self) -> Option<u32> {
+        // SAFETY: as the latency.
+        let samples = unsafe { self.processor.getTailSamples() };
+        // (0 is VST3's "no tail", which is also what a plugin that never thought of it
+        // says.)
+        (samples > 0).then_some(samples)
+    }
+
     fn params(&mut self) -> Vec<Param> {
         let Some(c) = &self.controller else {
             return Vec::new();

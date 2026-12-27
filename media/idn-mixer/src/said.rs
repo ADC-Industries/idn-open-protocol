@@ -9,7 +9,39 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 /// Lines waiting for the logger, at most: more are lost, and counted.
 const WAITING: usize = 64;
 
-static TO_LOG: OnceLock<SyncSender<String>> = OnceLock::new();
+/// What a sound thread leaves for the log: words made beforehand, or numbers whose words
+/// the thread that writes them makes (a line made on the desk's clock allocated there).
+pub(crate) enum Said {
+    Line(&'static str),
+    /// Network audio's writing further ahead by this many ms from now on.
+    NetFurther(usize),
+    /// Network audio's writing back to this many ms ahead of the usual.
+    NetCloser(usize),
+}
+
+impl From<&'static str> for Said {
+    fn from(line: &'static str) -> Said {
+        Said::Line(line)
+    }
+}
+
+impl std::fmt::Display for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Said::Line(l) => f.write_str(l),
+            Said::NetFurther(ms) => write!(
+                f,
+                "mixer: network audio: a block reached the device late; writing {ms} ms further ahead from now on"
+            ),
+            Said::NetCloser(ms) => write!(
+                f,
+                "mixer: network audio: no late block for 10 minutes; writing {ms} ms ahead of the usual now"
+            ),
+        }
+    }
+}
+
+static TO_LOG: OnceLock<SyncSender<Said>> = OnceLock::new();
 static LOST: AtomicU64 = AtomicU64::new(0);
 
 /// The thread that writes them, started once: called where a sound thread is started, not
@@ -24,19 +56,19 @@ pub(crate) fn ready() {
     });
 }
 
-/// `line` for the log, from a sound thread: never waits.
-pub(crate) fn say(line: String) {
-    give(TO_LOG.get(), line);
+/// `what` for the log, from a sound thread: never waits, and formats and allocates nothing.
+pub(crate) fn say(what: impl Into<Said>) {
+    give(TO_LOG.get(), what.into());
 }
 
-fn give(to: Option<&SyncSender<String>>, line: String) {
-    if to.is_none_or(|t| t.try_send(line).is_err()) {
+fn give(to: Option<&SyncSender<Said>>, what: Said) {
+    if to.is_none_or(|t| t.try_send(what).is_err()) {
         LOST.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// Each line to `log`, and how many were lost before it.
-fn write(lines: &Receiver<String>, log: impl Fn(&str)) {
+fn write(lines: &Receiver<Said>, log: impl Fn(&str)) {
     for line in lines {
         let lost = LOST.swap(0, Ordering::Relaxed);
         if lost > 0 {
@@ -44,7 +76,10 @@ fn write(lines: &Receiver<String>, log: impl Fn(&str)) {
                 "mixer: {lost} lines of the sound threads lost: the log didn't keep up"
             ));
         }
-        log(&line);
+        match line {
+            Said::Line(l) => log(l),
+            said => log(&said.to_string()),
+        }
     }
 }
 
@@ -58,13 +93,15 @@ mod tests {
     fn a_full_log_is_not_waited_for() {
         let (tx, rx) = sync_channel(2);
         for k in 0..5 {
-            give(Some(&tx), format!("line {k}"));
+            give(Some(&tx), Said::NetFurther(k));
         }
         drop(tx);
         let got = RefCell::new(Vec::new());
         write(&rx, |l| got.borrow_mut().push(l.to_owned()));
         let got = got.into_inner();
         assert!(got[0].contains("3 lines"), "{got:?}");
-        assert_eq!(got[1..], ["line 0", "line 1"]);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[1].contains("writing 0 ms further ahead"), "{got:?}");
+        assert!(got[2].contains("writing 1 ms further ahead"), "{got:?}");
     }
 }

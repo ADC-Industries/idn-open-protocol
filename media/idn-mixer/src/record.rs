@@ -33,7 +33,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub mod edit;
@@ -48,6 +48,7 @@ mod section_tests;
 #[cfg(test)]
 mod setup_tests;
 
+mod failure;
 mod listed;
 mod reader;
 mod recorder;
@@ -55,6 +56,7 @@ mod session;
 mod soundcheck;
 mod turns;
 mod wav;
+pub use failure::{Cause, Failure};
 pub use listed::recordings_by_time;
 use reader::*;
 pub use recorder::{Recorder, Setup, Track, made_here};

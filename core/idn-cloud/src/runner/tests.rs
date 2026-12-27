@@ -752,6 +752,45 @@ fn a_librarys_settings_say_what_its_copy_leaves_out() {
     }
 }
 
+/// A library's files that are in its bucket alone are told to its copy, as its index has them:
+/// of a recording its sound; none of an item in both places, or of a folder indexed in place.
+#[test]
+fn a_librarys_copy_is_told_what_is_in_the_bucket_alone() {
+    let h = Here::new("idn-cloud-runner-in-bucket");
+    let dir = h.d.join("library");
+    let sha = "ab".repeat(32);
+    let own = |file: &str| json!([{"file": file, "size": 8, "mtime": JAN2, "sha256": sha}]);
+    let item = |n: u8, path: &str, kind: &str| {
+        json!({"id": format!("{n:016x}"), "path": path, "size": 5, "mtime": JAN2,
+            "sha256": sha, "kind": kind})
+    };
+    let mut items = [
+        item(1, "a/here.mp4", "video"),
+        item(2, "a/both.mp4", "video"),
+        item(3, "a/away.mp4", "video"),
+        item(4, "Recordings/Easter", "recording"),
+    ];
+    items[1]["copy"] = json!({"at": 5, "key": "Lib/both", "files": own("")});
+    items[2]["archived"] = json!({"at": 5, "key": "Lib/away"});
+    items[3]["archived"] = json!({"at": 5, "key": "Lib/Easter", "files": own("01 Vox.wav")});
+    let index = json!({"items": items}).to_string();
+    put(&dir, ".library/index.json", index.as_bytes(), JAN2);
+    let job = Folder::library(dir).job;
+    let left = before_run(&h.d.join("state"), h.program.clone())(&job).unwrap();
+    let mut told = left.in_bucket;
+    told.sort_by(|a, b| a.path.cmp(&b.path));
+    let file = |path: &str, size| Entry {
+        path: path.into(),
+        size,
+        modified: JAN2,
+    };
+    let want = [
+        file("Recordings/Easter/01 Vox.wav", 8),
+        file("a/away.mp4", 5),
+    ];
+    assert_eq!(told, want);
+}
+
 /// What a restore did is forgotten with the site it was for, over a restart too.
 #[test]
 fn the_last_restore_can_be_forgotten() {

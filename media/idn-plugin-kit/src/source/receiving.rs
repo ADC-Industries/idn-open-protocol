@@ -1,6 +1,8 @@
-//! The receiving thread: pictures and sound handed to the host, tally sent back, and the
-//! notes it logs (formats, tone mapping, levels).
+//! A source's two threads: the one that receives hands the host its sound and sends the
+//! tally back; the other works on the pictures and hands them over. And the notes they log
+//! (formats, tone mapping, levels).
 
+use super::pictures::Pictures;
 use super::*;
 use crate::frame::{
     ColorSpace, MAX_PLANES, PlaneRef, Range, frame_for, gpu_tone_map, levels, timestamp_ns,
@@ -14,8 +16,8 @@ use idn_open_protocol::input::{AudioIn, Input, InputConfig, InputEvent, VideoIn}
 use idn_shq_gpu::idct::Precision;
 use std::time::Instant;
 
-/// The receiving thread: one `Input` for the settings' lifetime, pictures and sound
-/// handed to the host as they come, tally sent when the host changes it.
+/// The picture thread, which starts the receiving one ([`take_in`]) and ends after it: one
+/// `Input` for the settings' lifetime, pictures handed to the host as they come.
 pub(super) fn receive(cfg: SourceSettings, shared: Arc<Shared>, mut sink: Box<dyn SourceSink>) {
     crate::apply_threads(cfg.threads);
     shared.step(1);
@@ -58,33 +60,38 @@ pub(super) fn receive(cfg: SourceSettings, shared: Arc<Shared>, mut sink: Box<dy
         gpu: gpu.is_some(),
         input: &input,
     };
-    let mut seen = Receiving::new();
-    while !shared.stop.load(Ordering::Relaxed) {
-        seen.report_holds(&cfg);
-        if shared.tally_changed.swap(false, Ordering::Relaxed) {
-            input.set_tally(
-                shared.program.load(Ordering::Relaxed),
-                shared.preview.load(Ordering::Relaxed),
-            );
+    let mut sound = sink.sound();
+    let pictures = Pictures::new();
+    std::thread::scope(|s| {
+        let _ends = pictures.until_end();
+        let taking = std::thread::Builder::new()
+            .name("idn-kit-receive".into())
+            .spawn_scoped(s, || take_in(&cx, &pictures, &mut *sound));
+        if let Err(e) = taking {
+            warn(&format!(
+                "source {:?}: its receiving thread: {e}",
+                cfg.source
+            ));
+            return;
         }
-        shared.step(3);
-        let Some(ev) = input.recv(Duration::from_millis(100)) else {
-            continue;
-        };
-        match ev {
-            InputEvent::Video(v) => seen.video(&cx, &mut shq, &mut *sink, v),
-            InputEvent::Audio(a) => audio(&a, &shared, &mut *sink),
-            InputEvent::State(idn_open_protocol::input::ConnectionState::Lost(_)) => {
+        let mut seen = Receiving::new();
+        while !shared.stop.load(Ordering::Relaxed) && !pictures.ended() {
+            seen.report_holds(&cfg);
+            shared.step(3);
+            let next = pictures.next(Duration::from_millis(100));
+            if pictures.take_lost() {
                 seen.timing_said = false;
             }
-            InputEvent::Error(e) => warn(&format!("source {:?}: {e}", cfg.source)),
-            InputEvent::Log(m) => info(&format!("source {:?}: {m}", cfg.source)),
-            _ => {}
+            if let Some(v) = next {
+                seen.video(&cx, &mut shq, &mut *sink, v);
+            }
         }
-    }
+    });
+    let left_out = pictures.dropped();
+    drop(pictures);
     let st = input.stats();
     info(&format!(
-        "source {:?}: stopped after {} pictures, {} audio blocks, {} errors, {} keyframes received, {} asked for, {} pictures discarded waiting for one",
+        "source {:?}: stopped after {} pictures ({left_out} left out, the host being behind), {} audio blocks, {} errors, {} keyframes received, {} asked for, {} pictures discarded waiting for one",
         cfg.source,
         st.video,
         st.audio,
@@ -93,8 +100,41 @@ pub(super) fn receive(cfg: SourceSettings, shared: Arc<Shared>, mut sink: Box<dy
         st.hx_key_requests,
         st.hx_discarded
     ));
-    shared.step(7);
+    shared.step(5);
     drop(input);
+}
+
+/// The receiving thread: sound handed to the host as it comes, pictures to the picture
+/// thread, tally sent when the host changes it.
+fn take_in(cx: &Ctx, pictures: &Pictures<VideoIn>, sound: &mut dyn SoundSink) {
+    let _ends = pictures.until_end();
+    let (cfg, shared, input) = (cx.cfg, cx.shared, cx.input);
+    while !shared.stop.load(Ordering::Relaxed) && !pictures.ended() {
+        if shared.tally_changed.swap(false, Ordering::Relaxed) {
+            input.set_tally(
+                shared.program.load(Ordering::Relaxed),
+                shared.preview.load(Ordering::Relaxed),
+            );
+        }
+        let Some(ev) = input.recv(Duration::from_millis(100)) else {
+            continue;
+        };
+        match ev {
+            InputEvent::Video(v) => {
+                if let Some(old) = pictures.put(v) {
+                    // (Its memory back to the decoder.)
+                    old.picture.recycle();
+                }
+            }
+            InputEvent::Audio(a) => audio(&a, shared, sound),
+            InputEvent::State(idn_open_protocol::input::ConnectionState::Lost(_)) => {
+                pictures.session_lost();
+            }
+            InputEvent::Error(e) => warn(&format!("source {:?}: {e}", cfg.source)),
+            InputEvent::Log(m) => info(&format!("source {:?}: {m}", cfg.source)),
+            _ => {}
+        }
+    }
 }
 
 /// The source's input. Tried again while it can't open (the source stayed empty until its
@@ -141,7 +181,7 @@ fn open_input(
     Some(input)
 }
 
-/// What the receiving thread works with: its settings, the source's shared state, whether
+/// What the source's threads work with: its settings, the source's shared state, whether
 /// the host draws from GPU textures, and the input.
 struct Ctx<'a> {
     cfg: &'a SourceSettings,
@@ -315,7 +355,7 @@ impl ShqDecode {
 /// shape, and a word for it.
 type Arriving = ([u8; 4], u32, u32, u32, u32, &'static str);
 
-/// What the receiving thread keeps from one picture to the next.
+/// What the picture thread keeps from one picture to the next.
 struct Receiving {
     /// The colour space and range last handed over (said in the log on a change).
     last_color: Option<(ColorSpace, Range)>,
@@ -549,7 +589,7 @@ impl Receiving {
 }
 
 /// A block of sound handed to the host.
-fn audio(a: &AudioIn, shared: &Shared, sink: &mut dyn SourceSink) {
+fn audio(a: &AudioIn, shared: &Shared, sink: &mut dyn SoundSink) {
     if a.channels.is_empty() || a.channels[0].is_empty() {
         return;
     }
@@ -558,6 +598,7 @@ fn audio(a: &AudioIn, shared: &Shared, sink: &mut dyn SourceSink) {
         timestamp_ns: timestamp_ns(a.header.timestamp),
         channels: &a.channels[..],
     };
-    shared.step(5);
+    shared.in_sound.store(true, Ordering::Relaxed);
     sink.audio(&frame);
+    shared.in_sound.store(false, Ordering::Relaxed);
 }

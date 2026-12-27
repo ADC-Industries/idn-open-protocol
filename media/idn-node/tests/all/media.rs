@@ -460,9 +460,12 @@ fn library_v2(
     );
     // In use: a delete refused (naming the holder) unless its name is typed back.
     assert_eq!(
-        lib.marks("mediaapp", "set", std::slice::from_ref(&uid))
+        lib.marks("mediaapp", "set", &[uid.clone(), "made-up".into()])
             .unwrap(),
-        1
+        idn_library::Marks {
+            count: 1,
+            unknown: vec!["made-up".into()]
+        }
     );
     // Read without changing them.
     assert_eq!(lib.marked("mediaapp").unwrap(), vec![uid.clone()]);

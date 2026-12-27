@@ -269,7 +269,10 @@ impl Receiving {
             .collect();
         for n in lost {
             if let Some(f) = self.flows.remove(&n) {
-                engine.rx.lock_ok().remove(&n);
+                // (Its socket closed with the engine's lock let go: the sound thread
+                // waited for that.)
+                let gone = engine.rx.lock_ok().remove(&n);
+                drop(gone);
                 self.resolved
                     .retain(|(d, _), (_, info, _)| *d != f.device || !in_flow(info.as_ref(), &f));
                 self.placed.retain(|_, ((of, _), _)| *of != n);
@@ -441,20 +444,17 @@ impl Receiving {
         for f in self.flows.values() {
             let (slots, _) = flow_slots(plan, f.number, f.slots.len().max(1));
             // Channels that came to share a slot since the flow began (§7.3).
+            // (Copied before the lock and the old ones let go after it.)
+            let mut taken = slots.clone();
+            let mut own_port = 0;
             if let Some(run) = engine.rx.lock_ok().get_mut(&f.number) {
-                run.slots = slots.clone();
+                std::mem::swap(&mut run.slots, &mut taken);
+                own_port = run.port;
             }
+            drop(taken);
             let (port, group) = match &f.kind {
                 Kind::Multicast { group, port, .. } => (*port, Some(*group)),
-                Kind::Unicast { .. } => (
-                    engine
-                        .rx
-                        .lock_ok()
-                        .get(&f.number)
-                        .and_then(|r| r.socket.local_addr().ok())
-                        .map_or(0, |a| a.port()),
-                    None,
-                ),
+                Kind::Unicast { .. } => (own_port, None),
             };
             rx_flows.push(RxFlow {
                 number: f.number,
@@ -605,7 +605,9 @@ impl Pass<'_> {
         let Some(f) = self.flows.remove(&number) else {
             return;
         };
-        self.sub.engine.rx.lock_ok().remove(&number);
+        // (Its socket closed with the engine's lock let go.)
+        let gone = self.sub.engine.rx.lock_ok().remove(&number);
+        drop(gone);
         if let Kind::Unicast {
             flowctl,
             handle: Some(h),

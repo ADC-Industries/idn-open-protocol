@@ -24,7 +24,7 @@ pub(super) type Certificate = (Arc<rustls::ServerConfig>, String);
 /// Voice's certificate, made once in its folder `dir`.
 pub(super) fn certificate(dir: &Path) -> io::Result<Certificate> {
     let (tls, fp) = idn_web::self_signed(dir, "IDN Site Manager (Voice)")?;
-    let pin = idn_voice::model::fingerprint_text(&fp)
+    let pin = idn_voice::model::cert_fingerprint_text(&fp)
         .ok_or_else(|| io::Error::other("the certificate's SHA-256 isn't one"))?;
     Ok((tls, pin))
 }

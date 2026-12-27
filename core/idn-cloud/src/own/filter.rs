@@ -1,5 +1,7 @@
 //! What a job leaves out ([`Filter`]): its rules, written as rclone writes exclude
-//! rules, read by this crate's own code.
+//! rules, read by this crate's own code; and the files gone from its folder on purpose.
+
+use idn_rclone::place::Entry;
 
 /// A job's exclude rules. A rule is a path pattern, parts separated by `/`:
 /// - one that starts with `/` is matched from the top of the folder copied; any other at
@@ -15,6 +17,7 @@
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Filter {
     rules: Vec<Rule>,
+    in_bucket: Vec<Entry>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +51,21 @@ impl Filter {
     pub(crate) fn new<S: AsRef<str>>(rules: &[S]) -> Filter {
         Filter {
             rules: rules.iter().filter_map(|r| rule(r.as_ref())).collect(),
+            in_bucket: Vec::new(),
         }
+    }
+
+    /// With the files `files` known to be gone from the folder on purpose, each as it was
+    /// there: a library's whose bytes are in its bucket alone. They go from the copy as any
+    /// deleted file does, but aren't taken for lost ([`super::held_back`]).
+    pub(crate) fn with_in_bucket(mut self, files: Vec<Entry>) -> Filter {
+        self.in_bucket = files;
+        self
+    }
+
+    /// The files gone on purpose ([`with_in_bucket`](Self::with_in_bucket)).
+    pub(crate) fn in_bucket(&self) -> &[Entry] {
+        &self.in_bucket
     }
 
     /// Whether the file at `path` (from the top of the folder copied, no `/` in front)

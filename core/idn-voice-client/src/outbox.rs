@@ -48,6 +48,10 @@ use tokio::time::Instant;
 const PACE_SPEED: u32 = 4;
 /// Talk waiting up to which it goes at once (live talk), not paced, ms.
 const LIVE_MS: u64 = 40;
+/// Kept beyond `hold_mic_s`, seconds: the time a reconnect takes after the outage itself,
+/// so that an outage as long as the hold loses nothing of the talk (without it the oldest
+/// half second went while the link came back).
+const HOLD_MARGIN_S: u64 = 5;
 /// Talk waiting kept at least, whatever `hold_mic_s`, ms (a second of live talk).
 const KEEP_AT_LEAST_MS: u64 = 1_000;
 /// Sent talk kept unconfirmed at most, ms (a link stalled that long without dropping);
@@ -237,6 +241,15 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
+    /// The seconds of talk to hold for a configured `hold_mic_s`: a margin more for the
+    /// reconnect (0 stays 0: nothing held).
+    pub fn held_for(hold_mic_s: u64) -> u64 {
+        match hold_mic_s {
+            0 => 0,
+            s => s.saturating_add(HOLD_MARGIN_S),
+        }
+    }
+
     /// Holding `hold_mic_s` of packets of `frame_ms`.
     pub fn new(hold_mic_s: u64, frame_ms: u32) -> Outbox {
         let mut o = Outbox {

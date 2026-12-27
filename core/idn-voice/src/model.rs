@@ -1239,22 +1239,10 @@ impl Person {
 
 /// A certificate's SHA-256 as `AA:BB:…` (64 hex digits, colons or not, either case);
 /// `None` if it isn't one.
-pub fn fingerprint_text(s: &str) -> Option<String> {
-    let hex: String = s
-        .chars()
-        .filter(|c| *c != ':' && !c.is_whitespace())
-        .collect();
-    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let up = hex.to_ascii_uppercase();
-    Some(
-        up.as_bytes()
-            .chunks(2)
-            .map(|p| String::from_utf8_lossy(p).into_owned())
-            .collect::<Vec<_>>()
-            .join(":"),
-    )
+pub fn cert_fingerprint_text(s: &str) -> Option<String> {
+    // (Any white space between the digits, more than idn-pin's own reading passes over.)
+    let s: String = s.split_whitespace().collect();
+    idn_pin::CertFingerprint::parse(&s).map(|f| f.to_string())
 }
 
 /// Whether a valid name (a channel's, a guest's, a handset's, a person's, a role's): 1–64
@@ -1691,9 +1679,9 @@ mod tests {
     #[test]
     fn fingerprints_are_written_one_way() {
         let hex = "ab".repeat(32);
-        let fp = fingerprint_text(&hex).unwrap();
+        let fp = cert_fingerprint_text(&hex).unwrap();
         assert!(fp.starts_with("AB:AB:") && fp.len() == 95);
-        assert_eq!(fingerprint_text(&fp).as_deref(), Some(fp.as_str()));
-        assert!(fingerprint_text("abc").is_none());
+        assert_eq!(cert_fingerprint_text(&fp).as_deref(), Some(fp.as_str()));
+        assert!(cert_fingerprint_text("abc").is_none());
     }
 }

@@ -16,6 +16,13 @@
 //! - [`convert`]: a file made into an MP4 every player takes (H.264 or HEVC, 8-bit
 //!   4:2:0, a constant frame rate, AAC at 48 kHz), faster than real time, with progress
 //!   and cancelling.
+//! - [`library`]: what a media library asks of its files (their facts, thumbnails and
+//!   preview copies), each on a thread of its own within a time limit; [`SoundWriter`]:
+//!   sound encoded into an MP3, Opus or FLAC file. In the calling process: a crash inside a
+//!   decoder or encoder ends it.
+//! - [`worker`]: the same in a process of their own, which is how IDN's libraries and
+//!   programs use them: the call a host puts in an executable of its own, and the asking
+//!   side.
 //!
 //! ```no_run
 //! # fn run() -> std::io::Result<()> {
@@ -39,13 +46,19 @@ use ffmpeg_sys_next as ff;
 use std::ffi::{CStr, c_int};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 mod audio;
 mod convert;
+mod hear;
+pub mod library;
+mod sound;
 mod video;
+pub mod worker;
 pub use audio::{AudioReader, AudioReaderConfig};
 pub use convert::{ConvertConfig, ConvertProgress, ConvertResult, Deinterlace, convert};
+pub use sound::{SoundAbout, SoundChapter, SoundFormat, SoundWriter, can_make_sound};
 pub use video::{Decoding, VideoReader, VideoReaderConfig};
 
 /// How a picture's samples are laid out ([`VideoFrame::planes`]).
@@ -305,6 +318,15 @@ pub(crate) fn rate_of((num, den): (i32, i32)) -> f64 {
     }
 }
 
+/// The greatest common divisor (at least 1).
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a.max(1) } else { gcd(b, a % b) }
+}
+
+/// The most pixels of a picture decoded for a library's own work (its thumbnails and
+/// preview copies), from a file anyone may have made: 8K is a quarter of it.
+pub(crate) const MOST_PIXELS: i64 = 128 << 20;
+
 /// Both rates known and more than 1 % apart.
 pub(crate) fn rates_differ(avg: f64, base: f64) -> bool {
     avg > 0.0 && base > 0.0 && ((avg - base).abs() / base) > 0.01
@@ -439,8 +461,9 @@ pub fn thumbnail(path: impl AsRef<Path>, at: Duration, max_width: usize) -> io::
         .iter()
         .find(|s| s.video)
         .ok_or_else(|| io::Error::other("no video in the file"))?;
-    let (index, tb, w, h) = (s.index, s.time_base, s.width.max(1), s.height.max(1));
-    let mut dec = FileDecoder::open(s, None)?;
+    let (w, h) = (s.width.max(1), s.height.max(1));
+    let from = Shown::of(s);
+    let dec = FileDecoder::open(s, None)?;
     let (tw, th) = if w > max_width.max(16) {
         let tw = max_width.max(16) & !1;
         (tw, ((h * tw / w).max(2)) & !1)
@@ -449,16 +472,67 @@ pub fn thumbnail(path: impl AsRef<Path>, at: Duration, max_width: usize) -> io::
     };
     let fmt = PixelFormat::Rgba;
     let info = Picture::of(s, fmt, Some((tw, th)));
+    let (f, t) = picture_at(&mut d, dec, from, at, &AtomicBool::new(false))?;
+    // Its time in the file (the timeline is the file's own, from 0).
+    info.convert(f.as_ref(), &mut None, t, Duration::ZERO, t, 0)
+}
+
+/// The stream a picture is taken from ([`picture_at`]).
+#[derive(Clone, Copy)]
+struct Shown {
+    index: usize,
+    tb: (i32, i32),
+    /// It is one picture, attached to the file (a sound file's cover).
+    single: bool,
+}
+
+impl Shown {
+    fn of(s: &StreamInfo) -> Shown {
+        Shown {
+            index: s.index,
+            tb: s.time_base,
+            single: s.attached_picture,
+        }
+    }
+}
+
+/// The picture showing at `at` of the stream `from` of the file `d`, decoded by `dec` (past
+/// the end, the last), and its own time. An `Interrupted` error once `stop` is set.
+fn picture_at(
+    d: &mut Demuxer,
+    mut dec: FileDecoder,
+    from: Shown,
+    at: Duration,
+    stop: &AtomicBool,
+) -> io::Result<(Frame, Duration)> {
     let start_us = d.start_us;
-    let _ = seek_before(&mut d, at);
-    let mut scaler = None;
+    // (Past the file's end the seek goes to its end: one past it finds no picture at all,
+    // where the last is meant.)
+    let length = d
+        .duration_us
+        .map(|us| Duration::from_micros(us.max(0) as u64));
+    let to = length.map_or(at, |l| at.min(l));
+    // (From the start there is nothing to seek: a picture file can't.)
+    if !to.is_zero() {
+        let _ = seek_before(d, to);
+    }
     let mut best: Option<(Frame, Duration)> = None;
     let mut done = false;
     let mut eof = false;
     while !done {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
         if !eof {
             match d.read()? {
-                Some(p) if p.stream == index => dec.send_or_skip(&p)?,
+                Some(p) if p.stream == from.index => {
+                    dec.send_or_skip(&p)?;
+                    if from.single {
+                        // (No more of it comes: the rest of the file isn't read for it.)
+                        eof = true;
+                        dec.drain();
+                    }
+                }
                 Some(_) => continue,
                 None => {
                     eof = true;
@@ -469,7 +543,7 @@ pub fn thumbnail(path: impl AsRef<Path>, at: Duration, max_width: usize) -> io::
         let mut got = false;
         while let Some((f, ts)) = dec.receive_or_skip()? {
             got = true;
-            let t = file_time(ts.unwrap_or(0), tb, start_us);
+            let t = file_time(ts.unwrap_or(0), from.tb, start_us);
             if t > at && best.is_some() {
                 done = true;
                 break;
@@ -484,9 +558,7 @@ pub fn thumbnail(path: impl AsRef<Path>, at: Duration, max_width: usize) -> io::
             break;
         }
     }
-    let (f, t) = best.ok_or_else(|| io::Error::other("no picture decoded"))?;
-    // Its time in the file (the timeline is the file's own, from 0).
-    info.convert(f.as_ref(), &mut scaler, t, Duration::ZERO, t, 0)
+    best.ok_or_else(|| io::Error::other("no picture decoded"))
 }
 
 /// Where to seek the demuxer to decode from `t` exactly (microseconds): half a second

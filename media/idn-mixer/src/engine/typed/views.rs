@@ -5,7 +5,6 @@
 use super::Console;
 use crate::desk::{BUS_STRIPS, bus_strip_name};
 use crate::dsp::to_db;
-use idn_common::sync::LockOk as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// A value that may be null in the JSON, as its default.
@@ -292,8 +291,7 @@ impl Console {
 
     /// The meters as typed values: what [`Console::meters`] gives as JSON, not rounded.
     pub fn meters_view(&self) -> MetersView {
-        // Copied out, the desk let go before anything is built.
-        let m = self.shared.desk.lock_ok().meters().clone();
+        let m = self.shared.said.meters();
         let level = |x: &crate::dsp::Meter| Level {
             peak: to_db(x.peak),
             rms: to_db(x.rms),

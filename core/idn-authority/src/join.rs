@@ -265,7 +265,7 @@ impl Authority {
             .ok_or_else(|| bad("idn_join without a key"))?;
         idn_open_protocol::trust::pki::public_from_spki(&spki)
             .ok_or_else(|| bad("not an Ed25519 key"))?;
-        let fp = idn_open_protocol::trust::pki::fingerprint(&spki);
+        let fp = idn_open_protocol::trust::pki::key_fingerprint(&spki);
         let name = display_name(m.attr("name").unwrap_or(""));
         let kind = match m.attr("kind") {
             Some(k @ ("output" | "input" | "app")) => k.to_owned(),
@@ -512,7 +512,7 @@ impl Authority {
                         _ => AuthorityEvent::JoinFailed {
                             id,
                             name: name.to_owned(),
-                            fingerprint: idn_open_protocol::trust::pki::fingerprint(spki),
+                            fingerprint: idn_open_protocol::trust::pki::key_fingerprint(spki),
                             reason: e.to_string(),
                         },
                     });

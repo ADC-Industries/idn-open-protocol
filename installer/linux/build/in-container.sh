@@ -46,6 +46,13 @@ cargo build --locked --release -p idn-captions --example library_lab \
 # The Node with the SQL module's ODBC (unixODBC, libodbc2); the helper with remote
 # support's real screen capture (FFmpeg, from lib/). Each in a run of its own, so the Node
 # doesn't link FFmpeg (as on Windows) and the helper not libodbc.
+# For the lab alone, a Node with the library's transcripts (whisper, as library_lab has
+# it): the program in the zip is built without them, a host that wants them builds them
+# in. Built first and put aside, as the same program's name is built again below.
+rm -f /target/release/idn-node-transcripts
+{ cargo build --locked --release -p idn-node --features odbc,transcripts --bin idn-node \
+  && cp /target/release/idn-node /target/release/idn-node-transcripts; } \
+  || echo "lab tools: idn-node-transcripts left out" >&2
 cargo build --locked --release -p idn-node --features odbc --bin idn-node
 cargo build --locked --release -p idn-node --features capture --bin idn-session
 # What the programs need of the system, by Debian's names (Ubuntu's renamed libraries

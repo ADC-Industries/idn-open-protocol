@@ -492,7 +492,7 @@ fn say_changed(sh: &Shared, edit: &str, d: &Done, by: Option<&str>) {
 /// The soundcheck plays through the list open now (none: as recorded), from its next
 /// blocks on; `moved`: what the change moved along the timeline.
 fn plays(sh: &Shared, moved: &[(u64, i64)]) {
-    let fade_ms = sh.desk.lock_ok().settings().edit_cut_fade_ms;
+    let fade_ms = sh.said.settings().edit_cut_fade_ms;
     let plan = sh.edits.open.lock_ok().as_ref().map(|o| {
         Arc::new(ed::play::Plan::new(
             &o.edit.list,
@@ -679,6 +679,8 @@ impl Console {
     /// Whether the list was made.
     pub fn edit_open_in(&self, name: Option<&str>, store: Option<Store>) -> Result<bool, String> {
         let here = self.edit_here()?;
+        // (A touch that ended is on the timeline of the list open until now.)
+        super::moves::touches_written(&self.shared, &here.dir);
         let Some(n) = name else {
             if store.is_some() {
                 return Err("store: a list's (give name)".into());
@@ -694,7 +696,7 @@ impl Console {
         if !file_name_ok(n) {
             return Err(format!("name: {NAME_WORDS}"));
         }
-        let max = self.shared.desk.lock_ok().settings().edit_history_max;
+        let max = self.shared.said.settings().edit_history_max;
         // (One this machine hasn't may be in the library since a moment, or open on
         // another machine: on a mirror the Node asks the library before one is made.)
         if self.shared.cfg.mirror && self.edit_found(&here, n).is_none() {
@@ -897,7 +899,7 @@ impl Console {
 
     /// The desk's fade for an edit list's cut edges, milliseconds.
     fn edit_cut_fade_ms(&self) -> u64 {
-        self.shared.desk.lock_ok().settings().edit_cut_fade_ms
+        self.shared.said.settings().edit_cut_fade_ms
     }
 
     /// The edit list an export or waveform data of the recording in `dir` (its folder
@@ -1310,12 +1312,12 @@ impl Console {
             return Err(format!("{}: closed here", held_on(&name, &by)));
         }
         match typed::parse(cmd, v)? {
-            C::Edit {
+            C::Edit(typed::EditStep {
                 ops,
                 description,
                 rev,
                 gesture,
-            } => self.edit_step(
+            }) => self.edit_step(
                 &Value::Array(ops),
                 description.as_deref(),
                 rev,

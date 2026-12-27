@@ -233,9 +233,9 @@ impl SiteManager {
 
     /// The audit's writer stopped (at the Site Manager's stop): the lines it holds
     /// committed first ([`AUDIT_CLOSE_WAIT`] at most); lines written after it go to the
-    /// folder's file, so none is lost when the program ends.
-    pub(super) fn audit_close(&self) {
-        self.0.audit_writer.close(AUDIT_CLOSE_WAIT);
+    /// folder's file, so none is lost when the program ends. Whether it ended in that time.
+    pub(super) fn audit_close(&self) -> bool {
+        self.0.audit_writer.close(AUDIT_CLOSE_WAIT)
     }
 
     /// Audit entries after sequence `after`, newest first, at most `n`.
@@ -388,8 +388,8 @@ impl AuditWriter {
     }
 
     /// Takes no more lines, and waits (`most` at most) until its thread has committed
-    /// those it holds and ended.
-    fn close(&self, most: Duration) {
+    /// those it holds and ended; whether it has.
+    fn close(&self, most: Duration) -> bool {
         self.0.state.lock_ok().closed = true;
         self.0.changed.notify_all();
         let until = std::time::Instant::now() + most;
@@ -397,13 +397,14 @@ impl AuditWriter {
         while s.running {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return;
+                return false;
             }
             s = match self.0.changed.wait_timeout(s, left) {
                 Ok((g, _)) => g,
                 Err(p) => p.into_inner().0,
             };
         }
+        true
     }
 }
 
@@ -775,10 +776,28 @@ mod tests {
         // Closed: what it holds committed first, then nothing more taken.
         fail.store(false, Relaxed);
         w.push(serde_json::json!({"i": 602})).unwrap();
-        w.close(Duration::from_secs(20));
+        assert!(w.close(Duration::from_secs(20)));
         assert!(w.push(serde_json::json!({"i": 603})).is_err());
         let (newest, _) = table_read(&db, 0, 1).unwrap();
         assert_eq!(newest[0].1["i"], 602);
+    }
+
+    /// A close says when its thread hadn't ended in time (its commit still going on), and
+    /// that it has once it did.
+    #[test]
+    fn a_close_says_whether_the_writer_ended() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-audit-close");
+        let w = AuditWriter::new(dir.join(crate::users::AUDIT_FILE), None);
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        w.start(move |_| {
+            let _ = gone.recv();
+            Ok(())
+        })
+        .unwrap();
+        w.push(serde_json::json!({"i": 1})).unwrap();
+        assert!(!w.close(Duration::from_millis(50)));
+        drop(go);
+        assert!(w.close(Duration::from_secs(20)));
     }
 
     /// Lines neither the table nor the folder's file takes (both on a full disk) are held,
@@ -830,7 +849,7 @@ mod tests {
         push("fourth");
         assert_eq!(actions(), want);
         full.store(false, Relaxed);
-        w.close(Duration::from_secs(20));
+        assert!(w.close(Duration::from_secs(20)));
         want.push("fourth");
         assert_eq!(actions(), want);
     }

@@ -21,7 +21,7 @@
 //! # Ok(()) }
 //! ```
 
-use idn_common::sync::LockOk as _;
+use idn_common::sync::{CondvarOk as _, LockOk as _};
 mod list;
 pub use list::{ListConfig, ListItem, ListPlayer, ListStatus, Skipped};
 
@@ -33,14 +33,13 @@ use crate::ffi::{
 use ffmpeg_sys_next as ff;
 use idn_common::backoff::Backoff;
 use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, PlanarFrame, Publisher};
-use idn_open_protocol::audio::pace::SiteRate;
 use idn_open_protocol::codec::{
     Codec, CodecOutput, CodedAudio, CodedPicture, DEFAULT_MAX_ENCODERS, EncoderConfig,
     EncoderFactory, VideoEncoder,
 };
 use idn_open_protocol::shq::Fourcc;
 use idn_open_protocol::thin::Thin;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,9 +56,11 @@ use crate::Way;
 pub use convert::*;
 use errors::Errors;
 use memory::*;
+use on_time::{Facts, HandingOver, OnTime};
 pub(crate) use passthrough::*;
 use pick::{Pick, fourcc_of};
 
+mod on_time;
 mod play_audio;
 mod play_control;
 mod play_video;
@@ -275,8 +276,19 @@ impl MediaFile {
     /// Opens `path` and reads what it holds; whether its own pictures can go out as they
     /// are is looked at when `cfg` has pass-through (the rest of `cfg` isn't used here).
     pub fn open(path: impl AsRef<Path>, cfg: &PlayerConfig) -> io::Result<Self> {
+        MediaFile::open_until(path, cfg, Default::default())
+    }
+
+    /// As [`MediaFile::open`], a network address waited for no longer once `stop` is set: for
+    /// one this side listens at ([`waits_for_caller`]), which is waited at as long as it
+    /// takes. (What plays the file then stops by the same flag: not set it once it is open.)
+    pub fn open_until(
+        path: impl AsRef<Path>,
+        cfg: &PlayerConfig,
+        stop: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
         let path = path.as_ref().to_string_lossy().into_owned();
-        let mut demux = Demuxer::open(&path)?;
+        let mut demux = Demuxer::open_until(&path, stop)?;
         // (Read a little before it plays: not waited for longer than the opening.)
         demux.set_read_timeout(Some(address_wait()));
         let video = demux.streams.iter().position(|s| s.video);
@@ -308,6 +320,12 @@ impl MediaFile {
     pub fn path(&self) -> &str {
         &self.path
     }
+}
+
+/// Whether `path` is an address this side listens at (`tcp://0.0.0.0:9000?listen=1`): opening
+/// it waits for its sender, as long as it takes.
+pub fn waits_for_caller(path: &str) -> bool {
+    path.contains("://") && crate::ffi::listens(path)
 }
 
 /// How long a player's thread, or a list's or one of its items', has to end when it is
@@ -548,26 +566,15 @@ struct Play {
     /// earlier one is still on its way.
     downloads: Option<play_video::PlayerDownloads>,
     resampler: Option<Resampler>,
-    /// Decoded media by media time (µs), and compressed pictures waiting for theirs.
-    queue: BTreeMap<(i64, u8), Item>,
+    /// What waits for its time, and the clock: handed over by a thread of its own.
+    due: Arc<OnTime>,
     coded: crate::coded::CodedByPts<CodedPicture>,
     /// Pictures above `PlayerConfig::picture_rate`, left out.
     thin: Option<Thin>,
-    /// How long a step of reading on takes lately.
-    steps: play_video::Steps,
-    /// Late pictures in a row sent without their planes (the sound keeping its time).
-    late_run: u32,
     /// AAC frames waiting for their decoded sound, by time (µs), when the file's sound
     /// is AAC with its AudioSpecificConfig (§E.19.2).
     coded_audio: crate::coded::CodedByPts<CodedAudio>,
     aac_config: Option<Vec<u8>>,
-    /// The clock: media time `media0` (µs) is shown at `wall0`, a time of `clock`, once
-    /// started. `clock` runs at the site clock's rate while this machine's is usable,
-    /// else at this machine's own ([`SiteRate`]): the file plays at the site's rate.
-    clock: SiteRate,
-    wall0: Duration,
-    media0: i64,
-    clock_started: bool,
     /// Looping: the file's times are continued, each pass offset by its duration, so
     /// the clock never restarts and the seam shows no gap.
     loop_offset: i64,
@@ -580,14 +587,9 @@ struct Play {
     /// The memory of the last picture queued with its planes: what one still at the
     /// download helpers is taken to need.
     picture_bytes: usize,
-    /// Timecode = tc0 + media time (µs) × 10, kept increasing across loops and seeks.
-    tc0: i64,
-    last_tc: i64,
     /// After a seek: drop media before this time (µs).
     skip_until: i64,
     paused: bool,
-    /// Paused and moved (a seek): the picture at the new place is shown once.
-    show_next: bool,
     at_end: bool,
     /// Whether anything needs the pictures as samples, checked at most every 100 ms;
     /// receivers last seen (a new one starts `StopAfter`'s grace) and until when.
@@ -776,7 +778,7 @@ impl Play {
             parked_hw: None,
             adec,
             pass,
-            tc0: out.timecode_now(),
+            due: OnTime::new(out.timecode_now(), paused, start_us),
             out,
             ctl,
             cfg,
@@ -789,25 +791,16 @@ impl Play {
             va_said: None,
             downloads,
             resampler: None,
-            queue: BTreeMap::new(),
             coded: crate::coded::CodedByPts::new(32),
             thin,
-            steps: play_video::Steps::default(),
-            late_run: 0,
             coded_audio: crate::coded::CodedByPts::new(64),
             aac_config,
-            clock: SiteRate::new(),
-            wall0: Duration::ZERO,
-            media0: 0,
-            clock_started: false,
             loop_offset: 0,
             last_video_t: 0,
             last_audio_t: start_us,
             picture_bytes: 0,
-            last_tc: 0,
             skip_until: 0,
             paused,
-            show_next: false,
             at_end: false,
             needs: (true, Instant::now()),
             receivers: 0,
@@ -830,159 +823,108 @@ impl Play {
     }
 
     fn run(&mut self) -> io::Result<()> {
-        let mut first_frame = true;
+        // The pictures and the sound go out on a thread of their own: a read that takes long
+        // (a share, a disk waking up) holds back none of what is decoded.
+        let file = Facts {
+            period: self.vstream.as_ref().map_or(33_333, |s| {
+                1_000_000 * s.frame_rate.1.max(1) as i64 / s.frame_rate.0.max(1) as i64
+            }),
+            sound: self.astream.is_some(),
+            looped: self.cfg.looped,
+        };
+        let out = HandingOver::start(self.due.clone(), self.out.clone(), self.ctl.clone(), file)?;
         while !self.ctl.stop.load(Ordering::Relaxed) {
+            if out.gone() && !self.ctl.stop.load(Ordering::Relaxed) {
+                return Err(io::Error::other("the thread that hands it over ended"));
+            }
             self.open_again()?;
             self.commands()?;
-            // Read ahead: about 300 ms of media decoded and waiting, and a few pictures on
-            // their way to the download helpers at most (each holds a GPU surface). Never
-            // a wait in here: this thread also hands the pictures over, and while it
-            // waited they went out late in a burst, which receivers' connections thin
-            // out.
+            // Read ahead, a packet at a time (the commands and the finished downloads looked
+            // at between two): about 300 ms of media decoded and waiting, and a few pictures
+            // on their way to the download helpers at most (each holds a GPU surface).
             // Warm and idle: less read ahead, so a receiver that comes to need pictures
             // waits behind fewer queued without them (300 ms of them was the 0.5 s a
             // SpeedHQ receiver waited for its first picture).
             let read_ahead = if self.warm_idle() { 80_000 } else { 300_000 };
-            while self.away.is_none()
+            let mut read = false;
+            if self.away.is_none()
                 && self.ahead() < read_ahead
-                && self.queue.len() < 64
+                && self.due.state.lock_ok().queue.len() < 64
                 && !self.downloads_full()
-                && !self.due_soon(read_ahead)
                 && (self.pictures_fit() || self.sound_short())
             {
-                let began = Instant::now();
-                let read = self.read_on();
-                self.steps.took(began, began.elapsed());
-                match read {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        self.lost(e, 0)?;
-                        break;
-                    }
+                match self.read_on() {
+                    Ok(on) => read = on,
+                    Err(e) => self.lost(e, 0)?,
                 }
+            }
+            // (The GPU's pictures reach the queue only from the download helpers: paused too,
+            // or a player started paused never showed one.)
+            self.collect_downloads(None);
+            if read {
+                continue;
             }
             if self.paused {
-                // The GPU's pictures reach the queue only from the download helpers: taken
-                // here too, or a player started paused never showed one.
-                self.collect_downloads(None);
-                // Show the first picture when starting paused, or the one a seek moved to.
-                if (first_frame || self.show_next)
-                    && let Some(k) = self.queue.keys().find(|k| k.1 == 0).copied()
-                {
-                    self.wall0 = self.clock.elapsed();
-                    self.media0 = k.0;
-                    self.clock_started = true;
-                    self.hand_over(k);
-                    first_frame = false;
-                    self.show_next = false;
-                    // Handing it over said "playing"; it isn't.
-                    self.ctl.status.lock_ok().state = PlayerState::Paused;
-                }
-                std::thread::sleep(Duration::from_millis(20));
+                self.wait_for_room(Duration::from_millis(20));
                 continue;
             }
-            self.collect_downloads(None);
-            let Some((&k, _)) = self.queue.iter().next() else {
-                if self.downloads.as_ref().is_some_and(|d| !d.is_empty()) {
-                    self.collect_downloads(Some(Duration::from_millis(20)));
-                    continue;
+            // Read ahead as far as it goes: the clock starts with the first item.
+            let waiting = {
+                let mut g = self.due.state.lock_ok();
+                if g.first
+                    && let Some(&(t, _)) = g.queue.keys().next()
+                {
+                    g.start_at(t);
+                    g.first = false;
+                    self.due.changed.notify_all();
                 }
-                if self.away.is_some() {
-                    // (The output keeps its last picture.)
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-                if self.at_end {
-                    if self.cfg.looped {
-                        match self.loop_around() {
-                            Ok(true) => continue,
-                            Ok(false) => {}
-                            Err(e) => {
-                                self.lost(e, 0)?;
-                                continue;
-                            }
-                        }
-                    }
-                    self.ctl.status.lock_ok().state = PlayerState::Ended;
-                    std::thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
-                continue;
+                !g.queue.is_empty() || g.sending
             };
-            if first_frame {
-                self.wall0 = self.clock.elapsed();
-                self.media0 = k.0;
-                self.clock_started = true;
-                first_frame = false;
-            }
-            let due = self.due_at(k.0);
-            let wait = self.clock.until(due);
-            if !wait.is_zero() {
-                std::thread::sleep(wait.min(Duration::from_millis(20)));
+            // Pictures at the helpers are taken as they are done.
+            if self.downloads.as_ref().is_some_and(|d| !d.is_empty()) {
+                self.collect_downloads(Some(Duration::from_millis(5)));
                 continue;
             }
-            // An earlier picture still downloading goes first; sound goes at its time (held
-            // behind a slow download it left gaps in a switcher program's sound).
-            if k.1 == 0 && self.downloading_before(k.0) {
-                self.collect_downloads(Some(Duration::from_millis(20)));
+            // (Away: the output keeps its last picture.)
+            if waiting || self.away.is_some() {
+                self.wait_for_room(Duration::from_millis(20));
                 continue;
             }
-            // Late by four frames or more (a real stall, not this thread's usual work): the
-            // clock waits rather than the late pictures going out together. Smaller
-            // lateness is left alone: correcting it each time made the clock drift
-            // (12 ms a second in software decoding).
-            let period = self.vstream.as_ref().map_or(33_333, |s| {
-                1_000_000 * s.frame_rate.1.max(1) as i64 / s.frame_rate.0.max(1) as i64
-            });
-            let now_media = self.now_media();
-            if now_media - k.0 > 4 * period {
-                // With sound, the sound keeps time: a picture this late goes without its
-                // planes (the clock waiting for it left a gap as long in the sound) —
-                // unless pictures have been late for a second running (decoding
-                // slower than the file): then the clock waits after all.
-                if k.1 == 0
-                    && self.astream.is_some()
-                    && (self.late_run as i64) < 1_000_000 / period.max(1)
-                {
-                    self.late_run += 1;
-                    self.ctl.status.lock_ok().late_pictures += 1;
-                    let keep = match self.queue.get_mut(&k) {
-                        Some(Item::Video(s)) => {
-                            s.frame.planes = Arc::default();
-                            s.precise = None;
-                            s.frame.coded.is_some()
+            if self.at_end {
+                if self.cfg.looped {
+                    match self.loop_around() {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.lost(e, 0)?;
+                            continue;
                         }
-                        _ => true,
-                    };
-                    if keep {
-                        self.hand_over(k);
-                    } else {
-                        self.queue.remove(&k);
                     }
-                    continue;
                 }
-                let late = Duration::from_micros((now_media - k.0) as u64);
-                self.wall0 += late;
-                self.ctl.status.lock_ok().shifted += late;
+                self.ctl.status.lock_ok().state = PlayerState::Ended;
+                std::thread::sleep(Duration::from_millis(50));
             }
-            if k.1 == 0 {
-                self.late_run = 0;
-            }
-            self.hand_over(k);
         }
         Ok(())
     }
 
-    /// The clock's time at which media time `t` (µs) is due.
-    fn due_at(&self, t: i64) -> Duration {
-        self.wall0 + Duration::from_micros((t - self.media0).max(0) as u64)
+    /// Waits until something was handed over, `most` at most.
+    fn wait_for_room(&self, most: Duration) {
+        drop(
+            self.due
+                .room
+                .wait_timeout_ok(self.due.state.lock_ok(), most),
+        );
     }
 
-    /// Media time now (µs), once the clock started: `media0` and the clock's time since
-    /// `wall0`.
-    fn now_media(&mut self) -> i64 {
-        self.media0 + self.clock.since(self.wall0).as_micros() as i64
+    /// Media time now (µs), once the clock started.
+    fn now_media(&self) -> i64 {
+        self.due.state.lock_ok().now_media()
+    }
+
+    /// Whether the clock runs: started, and not paused.
+    fn running(&self) -> bool {
+        !self.paused && self.due.state.lock_ok().started
     }
 
     /// The next packet, a looped file's from its start again after the last. `false` at

@@ -783,12 +783,19 @@ pub fn free_space(path: &Path) -> Option<(u64, u64)> {
 /// The room kept free on a disk others write to as well (a library's, a restore's), bytes.
 pub const KEEP_FREE: u64 = 2 << 30;
 
+/// The bytes free on the disk holding `at`, for a check whether something fits: `None` for a
+/// disk that doesn't say (a share may say 0 of 0, which is not a full disk).
+pub fn free_room(at: &Path) -> Option<u64> {
+    free_space(at)
+        .filter(|(_, total)| *total > 0)
+        .map(|(free, _)| free)
+}
+
 /// Whether the disk holding the folder `at` plainly has no room for `needed` more bytes with
 /// `keep` left free: the bytes free on it then. A disk that doesn't say (a share may say 0 of
 /// 0) is taken to have it: `None`.
 pub fn short_of_room(at: &Path, needed: u64, keep: u64) -> Option<u64> {
-    let (free, total) = free_space(at)?;
-    (total > 0 && free < needed.saturating_add(keep)).then_some(free)
+    free_room(at).filter(|free| *free < needed.saturating_add(keep))
 }
 
 /// A disk's space as last seen, for [`free_space_seen`].
@@ -953,6 +960,13 @@ mod tests {
         let (free, total) = free_space(&std::env::temp_dir()).expect("a disk");
         assert!(total > 0 && free <= total, "{free} of {total}");
         assert!(free_space(Path::new("/no/such/place/at/all")).is_none());
+        assert!(free_room(&std::env::temp_dir()).is_some());
+        assert!(free_room(Path::new("/no/such/place/at/all")).is_none());
+        // (A file system that says 0 of 0.)
+        #[cfg(target_os = "linux")]
+        if free_space(Path::new("/proc")) == Some((0, 0)) {
+            assert_eq!(free_room(Path::new("/proc")), None);
+        }
     }
 
     /// Room is refused only when the disk says it has less than is needed and kept.

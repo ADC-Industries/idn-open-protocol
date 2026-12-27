@@ -94,6 +94,10 @@ impl GpuFilters {
     fn set(&self, f: Option<FilterGpu>) {
         let mut r = self.runners.lock_ok();
         r.era += 1;
+        // (A new device hasn't failed.)
+        if f.is_some() {
+            self.failed.store(false, Ordering::Relaxed);
+        }
         r.model = f;
         r.idle.clear();
         r.made = 0;
@@ -144,7 +148,13 @@ impl GpuFilters {
             // That picture alone on the CPU, the GPU kept for the others.
             Err(e) if e.starts_with(crate::TOO_LARGE) => None,
             Err(e) => {
+                // (Not one of a device replaced meanwhile.)
+                let r = self.runners.lock_ok();
+                if r.era != taken.era {
+                    return None;
+                }
                 self.failed.store(true, Ordering::Relaxed);
+                drop(r);
                 idn_open_protocol::log::log(&format!(
                     "switcher: input filters on the CPU from now on ({e})"
                 ));

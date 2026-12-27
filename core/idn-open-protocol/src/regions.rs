@@ -435,4 +435,41 @@ mod tests {
         let empty = payload(*b"SHQ2", &[]);
         assert!(Update::parse(&empty, w, h).unwrap().regions.is_empty());
     }
+
+    /// A region update as the bytes of §E.15.2: a format moved in both the writer and the
+    /// reader alike would leave two releases unable to talk.
+    #[test]
+    fn a_region_update_has_the_spec_s_bytes() {
+        let first = Rect {
+            x: 16,
+            y: 32,
+            w: 48,
+            h: 64,
+        };
+        let second = Rect {
+            x: 256,
+            y: 0,
+            w: 16,
+            h: 16,
+        };
+        let want = [
+            b'S', b'H', b'Q', b'2', // the regions' coding
+            2, 0, // how many
+            16, 0, 32, 0, 48, 0, 64, 0, // x, y, w, h
+            3, 0, 0, 0, 0xA1, 0xA2, 0xA3, // the length, the payload
+            0, 1, 0, 0, 16, 0, 16, 0, //
+            1, 0, 0, 0, 0xB1,
+        ];
+        let made = payload(
+            *b"SHQ2",
+            &[(first, vec![0xA1, 0xA2, 0xA3]), (second, vec![0xB1])],
+        );
+        assert_eq!(made, want);
+        let u = Update::parse(&want, 320, 192).unwrap();
+        assert_eq!(u.base, *b"SHQ2");
+        assert_eq!(
+            u.regions,
+            [(first, &[0xA1, 0xA2, 0xA3][..]), (second, &[0xB1][..])]
+        );
+    }
 }

@@ -75,6 +75,25 @@ no output and no pace of its own:
   GPU decoder takes the codec; the sound's codec, rate and channels.
   `media::thumbnail(path, at, max_width)`: the picture showing at `at` as RGBA, with its
   own time in the file (`time`, `file_time`).
+- `media::SoundWriter`: float samples encoded into an MP3 (constant bit rate), Opus or
+  24-bit FLAC file with tags and chapters (`SoundAbout`), on the caller's thread:
+  `create(path, format, rate, channels, &about, stop)`, `write` (interleaved), `finish`. The
+  stop flag ends a write under way; dropped before `finish`, the file is left unfinished, the
+  caller's to remove. `media::can_make_sound(format)` says whether FFmpeg has the encoder
+  (libmp3lame, libopus; FLAC's is its own).
+- `media::library`: what a media library asks of its files: `facts` (length, size, codec,
+  alpha, sound tracks), `thumbnail` (a JPEG 320 pixels wide), `copy` (a small H.264 + AAC
+  MP4 for scrubbing, made on the CPU), `can_copy`, and `listen` (its sound as mono samples, for
+  a transcript, read on the caller's own thread). The others run, each on a low-priority thread of
+  its own within a time limit, end when their stop flag is set, and turn a panic of a decoder
+  into an error; only files are opened, whatever a file names inside. **They run in the
+  calling process, and a crash inside a decoder ends it**: IDN's libraries and programs use
+  the media worker instead.
+- `media::worker`: the same work, and `SoundWriter`'s, one job a process.
+  `worker::main_with(args)` (or `worker::main()`) is the worker's whole program, a call you
+  put in an executable of your own; the program that asks gives that executable with
+  `idn_common::media_worker::set_program` and needs no FFmpeg itself (docs/HOSTING.md,
+  section 6). `idn-codec media-worker` is one, found without being given.
 - `media::capabilities(&ffmpeg)`: the GPU decoder this program uses and the codecs
   FFmpeg has a configuration for there (the GPU may still refuse a profile), the codecs
   FFmpeg decodes in software, FFmpeg's version and its libraries'.
@@ -134,11 +153,14 @@ swscale, swresample):
   time with `libloading` when that capture is used.
 
 Build the FFmpeg you distribute **without GPL components**. Decoding (the codecs, the
-player, `media`) never uses an encoder, GPL or not. Encoding uses the GPU's encoders; the
+player, `media`'s readers) never uses an encoder, GPL or not. Encoding uses the GPU's encoders; the
 one CPU encoder that can be GPL is H.264's last fallback: OpenH264 (BSD) first, and
 libx264 only where the machine's own FFmpeg has it and there is neither a GPU H.264
 encoder nor OpenH264 (a Linux machine on its system FFmpeg, for site links and browser
-viewing: `Ffmpeg::cpu_h264`). libx264 is never shipped with IDN: the FFmpeg the Windows
+viewing: `Ffmpeg::cpu_h264`). A library's preview copies (`media::library::copy`) are made
+on the CPU always: with libx264 where the machine's own FFmpeg has it, else OpenH264.
+Sound files (`media::SoundWriter`) use libmp3lame (LGPL) and libopus (BSD), where FFmpeg has
+them. libx264 is never shipped with IDN: the FFmpeg the Windows
 build uses is BtbN's LGPL build with OpenH264, and on Linux it is the user's own
 library. x265 is never used (HEVC on the CPU is Kvazaar, BSD). Ubuntu's own FFmpeg is
 fine to build against and ship as the LGPL libraries.

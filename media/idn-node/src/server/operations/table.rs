@@ -320,6 +320,9 @@ pub(crate) const OPERATIONS: &[Operation] = &[
     Operation { name: "route_state", program: &[program("route_state", Open, NodeCore::req_route_state)], ..NONE },
     Operation { name: "routes", program: &[program("routes", Approved, NodeCore::req_routes)], ..NONE },
     Operation { name: "receiver_floor", program: &[program("receiver_floor", Approved, NodeCore::req_receiver_floor)], ..NONE },
+    // Displays' sync groups: what a sending program's displays need, and each group's floor.
+    Operation { name: "sync_needs", program: &[program("sync_needs", Open, NodeCore::req_sync_needs)], ..NONE },
+    Operation { name: "sync_floors", program: &[program("sync_floors", Open, NodeCore::req_sync_floors)], ..NONE },
     // Relayed pairings (§N.42.3; pairing.rs). (A site key asked for, a pairing code read,
     // another's key taken, a key's use made up.)
     Operation { name: "key_request", program: &[program("key_request", Approved, NodeCore::req_key_request)], ..NONE },

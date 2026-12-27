@@ -114,6 +114,26 @@ impl Authority {
         true
     }
 
+    /// A crash report (`idn_node_crash`) of the machine `fingerprint` that came another way
+    /// than its trust connection: its link (idn-node.md §N.16), which says whose it is. Kept
+    /// as one from there is: once by its name, at the machine's one notice rate. `Ok(false)`
+    /// over that rate: not kept, to be sent again later. An error of the kind
+    /// `InvalidInput`: it is no report's name, and never will be.
+    pub fn take_crash_report(&self, fingerprint: &str, m: &Element) -> io::Result<bool> {
+        // (One sent again takes nothing of the rate.)
+        if super::alerts::report_kept(&self.0.dir, fingerprint, m) {
+            return Ok(true);
+        }
+        if !self
+            .device_rates(fingerprint)
+            .lock_ok()
+            .notice(Instant::now())
+        {
+            return Ok(false);
+        }
+        keep_report(&self.0.dir, fingerprint, m).map(|()| true)
+    }
+
     /// Whether an enrolled device's certificate is revoked: marked so, on the deny list,
     /// or in the CRL. A certificate our CA signed that is none of these but missing from
     /// devices.tsv (lost, damaged or restored from an older backup) is a device we

@@ -191,7 +191,13 @@ impl Drop for FileDecoder {
 
 impl FileDecoder {
     pub fn open(s: &StreamInfo, device: Option<&HwDecode>) -> io::Result<Self> {
-        FileDecoder::open_threads(s, device, 4)
+        FileDecoder::open_threads(s, device, 4, None)
+    }
+
+    /// In software on `threads` threads (two or more), for a file anyone may have made: a
+    /// picture of more than `most_pixels` is refused, not given its memory.
+    pub fn open_bounded(s: &StreamInfo, threads: u8, most_pixels: i64) -> io::Result<Self> {
+        FileDecoder::open_threads(s, None, c_int::from(threads.max(2)), Some(most_pixels))
     }
 
     /// What the video in `f` (one of its pictures) is, for a log line.
@@ -208,10 +214,15 @@ impl FileDecoder {
     /// For a live source (a capture device): one thread and low delay, so each picture
     /// comes out as soon as it went in.
     pub fn open_live(s: &StreamInfo) -> io::Result<Self> {
-        FileDecoder::open_threads(s, None, 1)
+        FileDecoder::open_threads(s, None, 1, None)
     }
 
-    fn open_threads(s: &StreamInfo, device: Option<&HwDecode>, threads: c_int) -> io::Result<Self> {
+    fn open_threads(
+        s: &StreamInfo,
+        device: Option<&HwDecode>,
+        threads: c_int,
+        most_pixels: Option<i64>,
+    ) -> io::Result<Self> {
         // SAFETY: a lookup in FFmpeg's codec table, checked for null.
         let codec = unsafe { ff::avcodec_find_decoder(s.codec_id) };
         if codec.is_null() {
@@ -248,6 +259,9 @@ impl FileDecoder {
             (*ctx).thread_count = threads;
             if threads == 1 {
                 (*ctx).flags |= ff::AV_CODEC_FLAG_LOW_DELAY as c_int;
+            }
+            if let Some(n) = most_pixels {
+                (*ctx).max_pixels = n;
             }
             if let Some(hw) = device {
                 hw.attach(ctx);

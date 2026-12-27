@@ -7,7 +7,7 @@ use super::*;
 pub(in crate::engine) fn own_settings(sh: &Shared) -> Arc<Settings> {
     let own = || sh.moves.own.lock_ok().clone();
     own().unwrap_or_else(|| {
-        let now = sh.desk.lock_ok().settings_arc();
+        let now = sh.said.settings();
         // (An export may have begun its moves since.)
         own().unwrap_or(now)
     })
@@ -38,7 +38,7 @@ pub(super) fn replay(sh: &Shared, patches: &[Value]) -> Result<(), String> {
 /// stay as they are), but those left to the hand.
 pub(super) fn set_whole(sh: &Shared, p: &Player, at: u64, ignore: &[Select]) -> Result<(), String> {
     let target = p.at(at);
-    let now = sh.desk.lock_ok().settings_arc();
+    let now = sh.said.settings();
     let now = mv::value_of(&now)?;
     let keep = |k: &[String]| p.automated(k) && mv::replayable(k) && !mv::ignored(ignore, k);
     match mv::toward(&now, &target, keep) {
@@ -355,7 +355,6 @@ impl Reading {
 pub(super) fn follow(weak: &Weak<Shared>) {
     let mut f = Follow::default();
     let mut tried = Instant::now();
-    let mut saving: Option<JoinHandle<()>> = None;
     loop {
         {
             let Some(sh) = weak.upgrade() else {
@@ -365,8 +364,8 @@ pub(super) fn follow(weak: &Weak<Shared>) {
                 break;
             }
             follow_once(&sh, &mut f);
-            if tried.elapsed() >= TOUCH_AGAIN && saving.as_ref().is_none_or(|t| t.is_finished()) {
-                saving = save_touches_aside(&sh);
+            if tried.elapsed() >= TOUCH_AGAIN {
+                save_touches_aside(&sh);
                 tried = Instant::now();
             }
         }
@@ -378,17 +377,28 @@ pub(super) fn follow(weak: &Weak<Shared>) {
     }
 }
 
-/// [`save_touches`] on a thread of its own, when there are any: the disk that didn't take
-/// them may hang, and the playback goes on.
-fn save_touches_aside(sh: &Arc<Shared>) -> Option<JoinHandle<()>> {
-    if sh.moves.unwritten.lock_ok().is_empty() {
-        return None;
+/// [`save_touches`] on a thread of its own, when there are any (one thread at a time: a
+/// disk that hangs holds one): the disk may be slow or hang, and who ended a touch, and the
+/// playback, go on. Not started, or a touch that ends as it does: the playback's next look.
+pub(super) fn save_touches_aside(sh: &Arc<Shared>) {
+    let m = &sh.moves;
+    let mut saver = m.saver.lock_ok();
+    if m.unwritten.lock_ok().is_empty() || saver.as_ref().is_some_and(|t| !t.is_finished()) {
+        return;
     }
     let sh = sh.clone();
-    std::thread::Builder::new()
+    *saver = std::thread::Builder::new()
         .name("idn-mixer-moves-save".into())
-        .spawn(move || save_touches(&sh))
-        .ok()
+        .spawn(move || {
+            loop {
+                save_touches(&sh);
+                // (Those that ended meanwhile; one that couldn't be written has its reason.)
+                if sh.moves.unwritten.lock_ok().iter().all(|t| t.why.is_some()) {
+                    return;
+                }
+            }
+        })
+        .ok();
 }
 
 /// The moves of the recording `name` in `dir` kept as its files have them: read on a
@@ -499,6 +509,7 @@ pub(super) fn follow_once(sh: &Arc<Shared>, f: &mut Follow) {
         Some(l) if pos == l => return,
         Some(l) if pos > l && pos - l <= jump => {
             let touched = m.touched.lock_ok().clone();
+            let touched = touched.lock_ok().clone();
             let patches = due(p, l, pos, &ignore, |k, at| held(&touched, k, at, sh.rate));
             replay(sh, &patches)
         }
@@ -554,6 +565,7 @@ impl<'a> ExportMoves<'a> {
         if !sh.cfg.offline || !m.play.load(Ordering::Acquire) {
             return Ok(None);
         }
+        touches_written(sh, dir);
         let player = match load_player(sh, dir, list).map_err(of_mix)? {
             Some(l) if !l.player.is_empty() => l.player,
             _ => return Ok(None),
@@ -562,7 +574,7 @@ impl<'a> ExportMoves<'a> {
             let _turn = m.turn.lock_ok();
             m.exporting.store(true, Ordering::Release);
         }
-        let saved = sh.desk.lock_ok().settings_arc();
+        let saved = sh.said.settings();
         *m.own.lock_ok() = Some(saved.clone());
         let x = ExportMoves {
             sh,

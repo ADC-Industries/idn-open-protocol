@@ -582,3 +582,90 @@ fn the_name_needs_a_restart_only_when_it_differs_from_the_running_one() {
     assert!(restart_needed(&other, &none, None, "NODE2").is_empty());
     assert!(restart_needed(&none, &other, None, "NODE2").is_empty());
 }
+
+/// Every file under `d` with what it holds, by path.
+fn everything(d: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut dirs = vec![d.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                let b = std::fs::read(&p).unwrap();
+                all.insert(p, b);
+            }
+        }
+    }
+    all
+}
+
+/// A Node that refuses every settings change: a machine its site locked.
+struct Locked(crate::link::sites::Standalone);
+
+impl SiteStore for Locked {
+    fn key(&self) -> &idn_open_protocol::trust::pki::KeyFile {
+        self.0.key()
+    }
+    fn active(&self) -> Option<crate::link::sites::LinkSite> {
+        self.0.active()
+    }
+    fn join(&self, j: &crate::link::sites::Joined) -> io::Result<String> {
+        self.0.join(j)
+    }
+    fn keep_crl(&self, slot: &str, der: &[u8]) {
+        self.0.keep_crl(slot, der)
+    }
+    fn revoked(&self, site: &crate::link::sites::LinkSite) {
+        self.0.revoked(site)
+    }
+    fn leave(&self) -> io::Result<()> {
+        self.0.leave()
+    }
+    fn set_node_settings(&self, _part: &toml::Table) -> io::Result<bool> {
+        Err(io::Error::other("locked by its site"))
+    }
+}
+
+/// A restore that is refused writes nothing, the good files in it neither: for a file name
+/// that leads out of the folder, for a document that isn't such a backup, for a file that
+/// isn't settings, and for the Node's refusal of its own part.
+#[test]
+fn a_restore_refused_leaves_every_file_as_it_was() {
+    let outer = tmp("restore-refused");
+    let d = outer.join("node");
+    std::fs::create_dir(&d).unwrap();
+    let text = "[health]\nprocesses = [\"a.exe\"]\n";
+    write_text(&d, "mine", text, None).unwrap();
+    write_text(&d, "node", "keep_awake = true\n", None).unwrap();
+    let key = tmp("restore-refused-key");
+    let locked = Locked(crate::link::sites::Standalone::open(&key).unwrap());
+    let before = everything(&outer);
+    let new = "[health]\nprocesses = [\"b.exe\"]\n";
+    let long = "x".repeat(65);
+    let mut refused = Vec::new();
+    for name in ["../node", "../../x", "a/b", "/etc/x", "", ".", "a.b", &long] {
+        refused.push(json!({"idn_settings": 1, "files": {"good": new, "mine": new, name: new}}));
+    }
+    for version in [json!(2), json!("1"), json!(null)] {
+        refused.push(json!({"idn_settings": version, "files": {"good": new}}));
+    }
+    refused.push(json!({"files": {"good": new}}));
+    refused.push(json!({"idn_settings": 1}));
+    refused.push(json!({"idn_settings": 1, "files": {"good": new, "z": "x = ["}}));
+    for b in &refused {
+        for replace in [false, true] {
+            assert!(restore(&d, b, replace, None).is_err(), "{b}");
+            assert!(everything(&outer) == before, "written for {b}");
+        }
+    }
+    // The Node's own part refused: the modules' files aren't written either.
+    let b = json!({"idn_settings": 1, "files": {"good": new, "node": "keep_awake = false\n"}});
+    let e = restore(&d, &b, true, Some(&locked)).unwrap_err();
+    assert!(e.to_string().contains("locked by its site"), "{e}");
+    assert!(everything(&outer) == before, "written though refused");
+    // (The same without that refusal is taken.)
+    restore(&d, &b, true, None).unwrap();
+    assert!(d.join("modules/good.toml").is_file() && !d.join("modules/mine.toml").exists());
+}

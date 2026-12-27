@@ -29,7 +29,7 @@
 
 // (The statuses are a request's too, §E.12.4.)
 use crate::fetch::{self, ST_CHANGED, ST_ERROR, ST_OK, ST_REFUSED, ST_UNKNOWN};
-use crate::trust::pki::DeviceCreds;
+use crate::trust::pki::{Checked, DeviceCreds};
 use crate::trust::{DirEntry, Enrollment};
 use crate::xml::Element;
 use idn_common::sync::LockOk as _;
@@ -395,8 +395,8 @@ impl ChannelConfig {
 
 struct Conn {
     conn: Wire,
-    /// The peer's certificate, checked again as new CRLs arrive.
-    cert: Vec<u8>,
+    /// The peer's certificate, checked: looked at again as new CRLs arrive.
+    cert: Checked,
     /// Opened by this device (for the duplicate rule, §E.12.3).
     outgoing: bool,
     /// The peer endpoint's UDP port (over TCP: the same number). A device may run more than one endpoint (its IDN

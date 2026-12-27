@@ -299,6 +299,16 @@ fn through(st: &idn_open_protocol::audio::LaneStats) -> String {
     if t.is_empty() { t } else { format!(", {t}") }
 }
 
+/// Blocks a lane was silent for with sound in its buffer (the pushing side held it and the
+/// copy was used up), for the end of a status line: `, held silent 3`; nothing while
+/// there were none.
+fn held_silent(st: &idn_open_protocol::audio::LaneStats) -> String {
+    match st.held_silent {
+        0 => String::new(),
+        n => format!(", held silent {n}"),
+    }
+}
+
 /// A lane's steps in time put right at once and its source's changes of rate or channel
 /// count, as the status lines say them: `jumps 0, streams 1`, or `jumps 2 (last +12.0
 /// ms), streams 1` (+: late, cut; −: early, silence put in).
@@ -313,7 +323,7 @@ fn jumps(st: &idn_open_protocol::audio::LaneStats) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Aside, jumps};
+    use super::{Aside, held_silent, jumps};
     use idn_open_protocol::audio::LaneStats;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -374,5 +384,8 @@ mod tests {
         st.last_jump_ms = -7.5;
         st.streams = 3;
         assert_eq!(jumps(&st), "jumps 2 (last -7.5 ms), streams 3");
+        assert_eq!(held_silent(&st), "");
+        st.held_silent = 3;
+        assert_eq!(held_silent(&st), ", held silent 3");
     }
 }

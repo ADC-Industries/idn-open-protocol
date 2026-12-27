@@ -99,6 +99,8 @@ const START_AGAIN: (std::time::Duration, std::time::Duration) = (
 
 /// How long the Node's site loop waits for its Site Manager's answer over the link.
 const SITE_ANSWER: std::time::Duration = std::time::Duration::from_secs(5);
+/// The same for a crash report, up to 256 KB on a slow line.
+const REPORT_ANSWER: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// What [`start`] runs, once it has started; everything stops when it is dropped, a start
 /// still under way too (waited for, at most [`START_ENDS`]).
@@ -359,9 +361,13 @@ pub fn start(
         }));
         let weak = Arc::downgrade(&slot);
         sites.set_site_ask(Arc::new(move |slot: &str, kind: &str, payload: Vec<u8>| {
+            let wait = match kind {
+                idn_link::crash::KIND => REPORT_ANSWER,
+                _ => SITE_ANSWER,
+            };
             client_of(&weak)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
-                .ask_site(slot, kind, payload, SITE_ANSWER)
+                .ask_site(slot, kind, payload, wait)
         }));
         let weak = Arc::downgrade(&slot);
         sites.set_token_join(Arc::new(move |token: &str| {

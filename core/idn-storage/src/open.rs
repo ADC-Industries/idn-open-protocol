@@ -7,7 +7,9 @@ use crate::Location;
 use crate::limit::Limiter;
 use crate::speed::{Busy, Limited, Member, Speed};
 use idn_common::sync::LockOk as _;
-use idn_rclone::place::{Calls, FolderPlace, Place, PutAs, RclonePlace, S3Place, Trouble, told};
+use idn_rclone::place::{
+    Calls, FolderPlace, Found, Place, PutAs, RclonePlace, S3Place, Sent, Trouble, told,
+};
 use idn_rclone::{Rclone, Remote};
 use std::collections::HashMap;
 use std::io;
@@ -332,6 +334,21 @@ impl Opened {
         let mut told = std::fs::metadata(part).map_or(0, |m| m.len());
         self.fetch(path, to, &mut |done, size| {
             self.waited(&self.down.0, &mut told, done, go_on) && moved(done, size)
+        })
+    }
+
+    /// [`Place::check_kept`], what is read back for it within the location's limit; given up
+    /// when `go_on` says no.
+    pub fn check(
+        &self,
+        path: &str,
+        sent: &Sent<'_>,
+        go_on: &dyn Fn() -> bool,
+    ) -> io::Result<Found> {
+        let _busy = self.fetching();
+        let mut told = 0;
+        self.check_kept(path, sent, &mut |done| {
+            self.waited(&self.down.0, &mut told, done, go_on)
         })
     }
 

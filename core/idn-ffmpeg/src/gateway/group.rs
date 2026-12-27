@@ -364,6 +364,7 @@ impl Group {
                             data,
                             pts,
                             key: true,
+                            stamp: 0,
                         });
                     }
                 }
@@ -383,6 +384,7 @@ impl Group {
                         data,
                         pts,
                         key: true,
+                        stamp: 0,
                     });
                 }
             }
@@ -519,6 +521,7 @@ impl Group {
                     audio: ap,
                     extra_audio,
                     audio_rate: a.rate,
+                    frame_rate: f.frame_rate,
                     version: st.version,
                 }));
                 st.venc = Some((e.encoder, (w, h), wanted));
@@ -577,7 +580,7 @@ impl Group {
             pts = st.last_vpts + 1;
         }
         st.last_vpts = pts;
-        st.pending_pts.push_back(pts);
+        st.pending_pts.push_back((pts, f.timestamp));
         let force = self.keyframe.swap(false, Ordering::Relaxed);
         let (e, _, _) = st.venc.as_mut().unwrap();
         // Closed captions with the picture, into the video (switcher §S.29).
@@ -740,7 +743,7 @@ impl Group {
 
     /// A picture not encoded after all: its pts out of the queue, and a keyframe asked
     /// for still asked for.
-    fn drop_picture(&self, pending_pts: &mut VecDeque<i64>, force: bool) {
+    fn drop_picture(&self, pending_pts: &mut VecDeque<(i64, i64)>, force: bool) {
         pending_pts.pop_back();
         if force {
             self.keyframe.store(true, Ordering::Relaxed);
@@ -759,17 +762,28 @@ impl Group {
             }
         }
         for p in out {
+            let mut stamp = st.last_picture_ts.unwrap_or(0);
             let pts = match p.pts {
                 // The encoder says which picture it is of: those before it gave nothing
                 // (taken in order, a picture the encoder dropped shifted every later
                 // time by one picture).
                 Some(t) => {
-                    while st.pending_pts.front().is_some_and(|&q| q <= t) {
+                    while let Some(&(q, at)) = st.pending_pts.front() {
+                        if q > t {
+                            break;
+                        }
+                        stamp = at;
                         st.pending_pts.pop_front();
                     }
                     t
                 }
-                None => st.pending_pts.pop_front().unwrap_or(st.last_vpts),
+                None => match st.pending_pts.pop_front() {
+                    Some((pts, at)) => {
+                        stamp = at;
+                        pts
+                    }
+                    None => st.last_vpts,
+                },
             };
             let data = match st.headers.take_if(|_| p.keyframe) {
                 Some(mut hd) => {
@@ -785,6 +799,7 @@ impl Group {
                 data,
                 pts,
                 key: p.keyframe,
+                stamp,
             });
         }
     }
@@ -823,8 +838,8 @@ fn silence_len(rate: u32, fps: f64, drift: i64) -> usize {
 /// (the encoders, scalers and frames freed) last made, first freed.
 struct EncodeState {
     idle_since: Option<Instant>,
-    /// The pts of the pictures in the video encoder, oldest first.
-    pending_pts: VecDeque<i64>,
+    /// The pts and the own stamp of the pictures in the video encoder, oldest first.
+    pending_pts: VecDeque<(i64, i64)>,
     /// The parameters' version, handed to the muxers with them.
     version: u64,
     /// A small lasting step being eased out (see `line_up_sound`): +1 lengthening the

@@ -1,10 +1,8 @@
 //! The switcher's media library: files, stills, playlists.
 
-use super::library::{Found, No, Own, on_this_machine};
+use super::library::{Found, No, Own};
 use super::*;
 use crate::engine::{TitlePicture, TitlePictures};
-use idn_common::code::{Code, Refusal};
-use idn_open_protocol::node::Refused;
 
 /// A file input's file, opened.
 #[cfg(feature = "ffmpeg")]
@@ -112,34 +110,6 @@ impl MediaFiles {
             Ok((Arc::new(lib), Arc::new(cat)))
         };
         self.library.site.get(since, local.is_file(), gone, ask)
-    }
-
-    /// What the library this machine's Node serves has for `item`, a `library:` name without
-    /// its beginning.
-    fn on_this_machine(&self, item: &str) -> Own {
-        use idn_open_protocol::xml::Element;
-        let Some(node) = self.node.get() else {
-            return Own::Nothing;
-        };
-        let Ok(media) = node.request(Element::new("media")) else {
-            return Own::Nothing;
-        };
-        let ask = |v: Value| -> Result<Value, Refusal> {
-            let r = node
-                .request(Element::new("library").with_attr("json", &v.to_string()))
-                .map_err(|e| match Refused::of(&e) {
-                    Some(r) => r.code.why(&r.text),
-                    None => Code::NotRunning.why(e),
-                })?;
-            serde_json::from_str(r.attr("json").unwrap_or("null"))
-                .map_err(|e| Code::Internal.why(e))
-        };
-        match media.attr("dir").filter(|d| !d.is_empty()) {
-            Some(dir) if media.attr("library") == Some("true") => {
-                on_this_machine(std::path::Path::new(dir), item, &ask)
-            }
-            _ => Own::Nothing,
-        }
     }
 
     /// The site library's item `item` (`name`: as it was given) at `local` on this machine:
@@ -253,7 +223,7 @@ impl MediaFiles {
         let (Some(item), Some(node)) = (item, self.node.get()) else {
             return Ok(at);
         };
-        let unread = match self.on_this_machine(item) {
+        let unread = match self.own_item(item) {
             Own::File(file) => return Ok(file.to_string_lossy().into_owned()),
             Own::NoFile(why) => return Err(format!("{name}: {why}")),
             Own::Nothing => None,
@@ -275,7 +245,7 @@ impl MediaFiles {
     /// The names the saved input `x` is made from: those opened as it is made (its file, a
     /// title's pictures), then those only looked up (a list's items, a slideshow's
     /// pictures, each opened later on a thread of its own).
-    fn names_in(x: &Value) -> (Vec<&str>, Vec<&str>) {
+    pub(super) fn names_in(x: &Value) -> (Vec<&str>, Vec<&str>) {
         fn each<'a>(list: &'a Value, key: &str) -> Vec<&'a str> {
             let all = list.as_array().into_iter().flatten();
             all.filter_map(|v| v.as_str().or_else(|| v[key].as_str()))
@@ -291,6 +261,21 @@ impl MediaFiles {
     /// Whether making the saved input `x` opens a network address.
     pub(super) fn opens_address(x: &Value) -> bool {
         Self::names_in(x).0.iter().any(|n| n.contains("://"))
+    }
+
+    /// Whether the saved input `x` is played from an address this side listens at: making it
+    /// waits for its sender.
+    pub(super) fn listens(x: &Value) -> bool {
+        #[cfg(feature = "ffmpeg")]
+        let listens = x["file"]
+            .as_str()
+            .is_some_and(idn_ffmpeg::player::waits_for_caller);
+        #[cfg(not(feature = "ffmpeg"))]
+        let listens = {
+            let _ = x;
+            false
+        };
+        listens
     }
 
     /// Whether making the saved input `x` opens files (each may be on a disk that hangs).
@@ -343,8 +328,9 @@ impl MediaFiles {
     /// from out of the site's library (its file, a title's pictures, a list's items, a
     /// slideshow's pictures) and isn't on this machine yet, and opens the addresses it opens
     /// (one that doesn't answer takes a while to be given up). What it opened is handed
-    /// over, not opened again as the input is added. `gone` is asked before each of them
-    /// and while a file is fetched: once it says so, the rest isn't waited for.
+    /// over, not opened again as the input is added. `gone` is asked before each of them,
+    /// while a file is fetched and while a sender is waited for: once it says so, the rest
+    /// isn't waited for.
     pub(super) fn make_ready(
         &self,
         x: &Value,
@@ -363,7 +349,7 @@ impl MediaFiles {
         #[cfg(feature = "ffmpeg")]
         if let Some(name) = x["file"].as_str() {
             go_on()?;
-            return self.open_file(name).map(Ready::File);
+            return self.open_file(name, gone).map(Ready::File);
         }
         #[cfg(feature = "ffmpeg")]
         if x["list"].is_object() {
@@ -402,16 +388,25 @@ impl MediaFiles {
         Ok(Ready::AsSaved)
     }
 
-    /// Opens a file input's file `name`: a picture is decoded.
+    /// Opens a file input's file `name`: a picture is decoded. At an address this side
+    /// listens at, its sender is waited for until `gone` says so.
     #[cfg(feature = "ffmpeg")]
-    pub(super) fn open_file(&self, name: &str) -> Result<OpenFile, String> {
+    pub(super) fn open_file(
+        &self,
+        name: &str,
+        gone: &(dyn Fn() -> bool + Sync),
+    ) -> Result<OpenFile, String> {
         use idn_ffmpeg::player::{MediaFile, PlayerConfig};
         let file = self.resolve(name)?;
         if is_picture(&file) {
             let frame = load_picture(&file).map_err(|e| format!("{name}: {e}"))?;
             return Ok(OpenFile::Picture(Arc::new(frame)));
         }
-        let opened = MediaFile::open(&file, &PlayerConfig::default());
+        let opened = if idn_ffmpeg::player::waits_for_caller(&file) {
+            called_until(&file, gone)
+        } else {
+            MediaFile::open(&file, &PlayerConfig::default())
+        };
         let opened = opened.map_err(|e| format!("{file}: {e}"))?;
         Ok(OpenFile::Played(Box::new(opened)))
     }
@@ -507,15 +502,19 @@ impl MediaFiles {
     /// When the file `name` is read from was last changed: a library item's own file or copy
     /// on this machine (nothing is fetched). `None`: an address, or a file not there or not allowed.
     pub(super) fn stamp(&self, name: &str) -> Option<crate::FileStamp> {
+        crate::FileStamp::of(&self.file_here(name)?)
+    }
+
+    /// The file `name` is read from on this machine now, as [`stamp`](Self::stamp) finds it.
+    pub(super) fn file_here(&self, name: &str) -> Option<std::path::PathBuf> {
         if name.contains("://") {
             return None;
         }
         let (item, local) = self.local_path(name).ok()?;
-        if let Some(Own::File(file)) = item.map(|i| self.on_this_machine(i)) {
-            return crate::FileStamp::of(&file);
+        if let Some(Own::File(file)) = item.map(|i| self.own_item(i)) {
+            return Some(file);
         }
-        let at = self.confined(name, &local).ok()?;
-        crate::FileStamp::of(std::path::Path::new(&at))
+        self.confined(name, &local).ok().map(Into::into)
     }
 
     /// `path` (absolute) as [`within`] the allowed folders, or the refusal naming `name`.
@@ -758,6 +757,45 @@ impl Media {
     }
 }
 
+/// How often one waiting for a sender looks whether it is still wanted.
+#[cfg(feature = "ffmpeg")]
+const STILL_WANTED: Duration = Duration::from_millis(100);
+
+/// Opens the address `file`, which this side listens at, on a thread of its own: its sender
+/// is waited for until `gone` says so, and the port is free again then. (It was held until a
+/// sender came, also once its input was removed.)
+#[cfg(feature = "ffmpeg")]
+fn called_until(
+    file: &str,
+    gone: &(dyn Fn() -> bool + Sync),
+) -> std::io::Result<idn_ffmpeg::player::MediaFile> {
+    use idn_ffmpeg::player::{MediaFile, PlayerConfig};
+    use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (at, until) = (file.to_owned(), stop.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("idn-switcher-listen".into())
+        .spawn(move || {
+            let _ = tx.send(MediaFile::open_until(&at, &PlayerConfig::default(), until));
+        })?;
+    loop {
+        match rx.recv_timeout(STILL_WANTED) {
+            Ok(opened) => return opened,
+            Err(Timeout) => {
+                if gone() {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Err(Disconnected) => {
+                return Err(std::io::Error::other(
+                    "it couldn't be opened (the log says why)",
+                ));
+            }
+        }
+    }
+}
+
 /// A file input's network address (§S.17a): any host, as before, but only a network
 /// protocol FFmpeg reads from the network (`file://` and the like would read this
 /// machine's files past the allowed folders).
@@ -815,6 +853,7 @@ mod tests {
             trying: Arc::default(),
             asking: Arc::default(),
             opening: Arc::default(),
+            held: Default::default(),
         }
     }
 

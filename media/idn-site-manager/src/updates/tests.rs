@@ -899,3 +899,40 @@ fn the_pins_move_into_the_store() {
     assert_eq!(u.pins().unwrap(), ["ff"]);
     assert!(!other.join(PINS).exists());
 }
+
+/// A rollout under way as it lies in the store is read whole at the next start, by the names
+/// its fields have there: an updated Site Manager goes on with the one it was in.
+#[test]
+fn a_rollout_kept_in_the_store_is_read_by_its_fields_names() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-kept-job");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    // (No `downgrade`: not there in every one.)
+    let kept = json!({
+        "product": "example-player", "version": "2.0.0", "when": "now", "token": "t",
+        "by": "sam", "first": null, "rest": ["cc", "dd"], "started_ms": now_ms(),
+        "state": "sending",
+        "sent": [["aa", {"Ok": "Lan"}], ["bb", {"Err": "disk full"}], ["ee", {"Ok": "Link"}],
+            ["ff", {"Ok": "Unanswered"}]],
+    })
+    .to_string();
+    u.store
+        .write(|w| w.insert(JOB, "job", kept.as_bytes()))
+        .unwrap();
+    let again = Updates::new(&dir, u.authority.clone(), u.store.clone(), None);
+    let job = again.job();
+    assert_eq!(job["product"], "example-player");
+    assert_eq!(job["version"], "2.0.0");
+    assert_eq!(job["state"], "sending");
+    assert_eq!(job["waiting"], json!(["cc", "dd"]));
+    let sent = job["sent"].as_array().unwrap();
+    let went = |i: usize| {
+        let s = &sent[i];
+        (s["fingerprint"].clone(), s["ok"].clone(), s["held"].clone())
+    };
+    assert_eq!(sent.len(), 4, "{job}");
+    assert_eq!(went(0), (json!("aa"), json!(true), json!(false)));
+    assert_eq!(went(1), (json!("bb"), json!(false), json!(false)));
+    assert_eq!(sent[1]["error"], "disk full");
+    assert_eq!(went(2), (json!("ee"), json!(true), json!(true)));
+    assert_eq!(went(3), (json!("ff"), json!(false), json!(false)));
+}

@@ -78,6 +78,26 @@ impl WavWriter<BufWriter<File>> {
         self.update_header()?;
         self.out.get_ref().sync_data()
     }
+
+    /// The file ended where it is after an error: what is still in the buffer is dropped
+    /// (not written again: it failed once), and the header says what the file holds, in
+    /// whole frames, by its length. The frames it has. The header is written in place, so a
+    /// full disk takes it.
+    pub fn cut(self) -> io::Result<u64> {
+        let (mut file, _unwritten) = self.out.into_parts();
+        let head = header(self.fmt, self.channels, self.rate, 0).len() as u64;
+        let frame = (self.fmt.bytes() * usize::from(self.channels.max(1))) as u64;
+        let there = file.metadata()?.len().saturating_sub(head);
+        let data = there / frame * frame;
+        if data < there {
+            // (Part of a frame left after the sound does no harm.)
+            let _ = file.set_len(head + data);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header(self.fmt, self.channels, self.rate, data))?;
+        file.sync_data()?;
+        Ok(data / frame)
+    }
 }
 
 impl<W: Write + Seek> WavWriter<W> {
@@ -514,6 +534,33 @@ mod tests {
         w.update_header().unwrap();
         let file = w.get_mut().get_ref().file.get_ref();
         assert_eq!(*file, whole(&[0.5, 0.5, 0.25]));
+    }
+
+    /// Ended at an error, a file says what it holds, whole frames of it; what was only in
+    /// the buffer doesn't come after.
+    #[test]
+    fn a_file_cut_at_an_error_says_what_it_holds() {
+        let dir = crate::testing::TempDir::new("wav-cut");
+        let path = dir.join("a.wav");
+        let mut w = WavWriter::create(&path, Pcm::I24, 1, 48_000).unwrap();
+        w.write(&[0.5; 4]).unwrap();
+        w.sync().unwrap();
+        // Two frames and a part of one on the disk, more in the buffer.
+        w.write(&[0.25; 2]).unwrap();
+        w.get_mut().write_all(&[1, 2]).unwrap();
+        w.get_mut().flush().unwrap();
+        w.write(&[0.125; 50]).unwrap();
+        assert_eq!(w.cut().unwrap(), 6);
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(b.len(), 44 + 18);
+        assert_eq!(b[..44], header(Pcm::I24, 1, 48_000, 18));
+        // One whose header never reached the disk.
+        let w = WavWriter::create(&path, Pcm::F32, 1, 48_000).unwrap();
+        assert_eq!(w.cut().unwrap(), 0);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            header(Pcm::F32, 1, 48_000, 0)
+        );
     }
 
     #[test]

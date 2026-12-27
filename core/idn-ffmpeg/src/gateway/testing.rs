@@ -36,5 +36,6 @@ pub(super) fn recording(path: PathBuf, settings: &StreamSettings) -> Arc<Dest> {
         None,
         6_000_000,
         settings,
+        &StartClock::default(),
     )
 }

@@ -25,7 +25,8 @@ struct Live {
 
 /// The endpoints' IDN outputs, kept as the desk's settings say.
 pub(super) struct Endpoints {
-    publisher: Publisher,
+    /// (Another once the Node a waiting desk started without answers.)
+    publisher: Mutex<Publisher>,
     /// Taken by the out thread every block: held only to read or change the list, never
     /// while an output is made or let go (that opens sockets, tells its receivers and
     /// waits for its worker: a second or more, the PA dropping out meanwhile).
@@ -39,7 +40,7 @@ pub(super) struct Endpoints {
 impl Endpoints {
     pub(super) fn new(publisher: Publisher) -> Endpoints {
         Endpoints {
-            publisher,
+            publisher: Mutex::new(publisher),
             live: Mutex::new(Vec::new()),
             reconciling: Mutex::new(()),
             refused: Mutex::default(),
@@ -53,7 +54,38 @@ impl Endpoints {
 
     /// The full name receivers see for endpoint `name` of desk `desk`: `HOST (<desk> <name>)`.
     pub(super) fn full_name(&self, desk: &str, name: &str) -> String {
-        self.publisher.full_name(&Self::output_name(desk, name))
+        self.publisher
+            .lock_ok()
+            .full_name(&Self::output_name(desk, name))
+    }
+
+    /// The endpoints of desk `desk`, which took no receiver as the Node hadn't answered, go
+    /// on with `publisher`'s encryption, as do those made from now on.
+    pub(super) fn take_site(&self, desk: &str, publisher: &Publisher) -> io::Result<()> {
+        let _one = self.reconciling.lock_ok();
+        *self.publisher.lock_ok() = publisher.clone();
+        let live: Vec<(Arc<Output>, Vec<String>)> = {
+            let live = self.live.lock_ok();
+            live.iter()
+                .map(|l| (l.out.clone(), l.labels.clone()))
+                .collect()
+        };
+        let mut all = Ok(());
+        for (out, labels) in live {
+            let took = out.take_site(publisher);
+            out.set_audio_origin(&Self::origin(desk, &labels));
+            all = all.and(took);
+        }
+        all
+    }
+
+    /// Where an endpoint's sound comes from: desk `desk`, its channels `labels`.
+    fn origin(desk: &str, labels: &[String]) -> AudioOrigin {
+        AudioOrigin {
+            kind: "desk".into(),
+            device: desk.to_owned(),
+            channels: labels.to_vec(),
+        }
     }
 
     /// Brings the outputs in line with `s`: new endpoints published, removed ones gone, a
@@ -125,16 +157,12 @@ impl Endpoints {
         };
         // Let go first: a renamed or changed one's old output before its new one.
         drop(gone);
-        let origin = |labels: &[String]| AudioOrigin {
-            kind: "desk".into(),
-            device: desk.to_owned(),
-            channels: labels.to_vec(),
-        };
         for (out, labels) in relabel {
-            out.set_audio_origin(&origin(&labels));
+            out.set_audio_origin(&Self::origin(desk, &labels));
             out.set_audio_labels(labels);
         }
         let mut made = Vec::new();
+        let publisher = self.publisher.lock_ok().clone();
         for (e, outs, labels) in make {
             let name = Self::output_name(desk, &e.name);
             let cfg = OutputConfig {
@@ -144,9 +172,9 @@ impl Endpoints {
                 identify: true,
                 ..OutputConfig::new(&name)
             };
-            match Output::new(&self.publisher, cfg) {
+            match Output::new(&publisher, cfg) {
                 Ok(out) => {
-                    out.set_audio_origin(&origin(&labels));
+                    out.set_audio_origin(&Self::origin(desk, &labels));
                     made.push(Live {
                         id: e.id.clone(),
                         name: e.name.clone(),
@@ -189,6 +217,28 @@ impl Endpoints {
                     ..AudioOptions::default()
                 },
             );
+        }
+    }
+
+    /// For a test: the port endpoint `id` is received at.
+    #[cfg(test)]
+    pub(super) fn port(&self, id: &str) -> Option<u16> {
+        let live = self.live.lock_ok();
+        live.iter().find(|l| l.id == id).map(|l| l.out.port())
+    }
+
+    /// Tells each endpoint's receivers how late the desk's processing has its channels, of
+    /// the desk outputs' figures `late` (ms).
+    pub(super) fn send_late(&self, late: &[f64]) {
+        let outs: Vec<(Arc<Output>, Vec<usize>)> = self
+            .live
+            .lock_ok()
+            .iter()
+            .map(|l| (l.out.clone(), l.outputs.clone()))
+            .collect();
+        for (out, outputs) in outs {
+            let ms = outputs.iter().map(|&o| late.get(o).copied().unwrap_or(0.0));
+            let _ = out.send_metadata(&crate::switchers::late_xml(ms));
         }
     }
 
@@ -291,7 +341,7 @@ impl Console {
         let bus = endpoint_bus(v.get("bus"))?;
         let outputs = match bus {
             Some(_) => Vec::new(),
-            None => endpoint_outputs(&v["outputs"], self.shared.desk.lock_ok().io().1)?,
+            None => endpoint_outputs(&v["outputs"], self.shared.said.io().1)?,
         };
         let mut id = String::new();
         self.edit_endpoints(|s| {
@@ -330,7 +380,7 @@ impl Console {
         let id = v["id"].as_str().ok_or("id: the endpoint")?.to_owned();
         let name = v.get("name").map(endpoint_name).transpose()?;
         let outs = match v.get("outputs") {
-            Some(o) => Some(endpoint_outputs(o, self.shared.desk.lock_ok().io().1)?),
+            Some(o) => Some(endpoint_outputs(o, self.shared.said.io().1)?),
             None => None,
         };
         let bus = endpoint_bus(v.get("bus"))?;
@@ -386,11 +436,8 @@ impl Console {
 
 /// [`Endpoints::reconcile`] for the desk now.
 pub(super) fn reconcile(sh: &Shared) {
-    let (s, outputs) = {
-        let d = sh.desk.lock_ok();
-        (d.settings_arc(), d.io().1)
-    };
-    sh.endpoints.reconcile(&sh.cfg.name, &s, outputs);
+    sh.endpoints
+        .reconcile(&sh.cfg.name, &sh.said.settings(), sh.said.io().1);
 }
 
 fn endpoint_name(v: &Value) -> Result<String, String> {

@@ -23,8 +23,8 @@ are what the programs expect, whoever built them:
               idn-release (signs your releases, section 6: a build-machine tool)
               rclone (v1.76.1 as released, MIT: Drive and SMB destinations; the programs run only
               this exact file, checked by its SHA-256)
-              ffmpeg  ffprobe (FFmpeg 8.1's programs: `idn`'s library probes files and
-              makes thumbnails and preview copies with them)
+              ffmpeg  ffprobe (FFmpeg 8.1's programs, for `idn data`'s video downloads
+              only: yt-dlp joins a video and its sound with them)
   lib/        FFmpeg 8.1's libraries (BtbN's LGPL build), under their sonames
   plugins/    clap/IDN.clap
               vst3/IDN.vst3/Contents/x86_64-linux/IDN.so
@@ -55,12 +55,14 @@ out; signing with a YubiKey also needs the `pcscd` service on that machine). The
 `libasound2t64` there), but a script that runs `apt-get install` by name needs the
 `t64` name on those releases.
 
-`idn-session` and `idn-codec` load FFmpeg from `lib/`: the helper's remote support
-captures the user's real screen with it (FFmpeg's `x11grab`: an X11 session).
-`idn` runs `bin/ffmpeg` and `bin/ffprobe` for its media library (the folder beside it
-first, then the `PATH`): without them, files are listed without their details,
-thumbnails or preview copies, and are looked at again once the programs are there.
-`idn-node` itself needs no FFmpeg.
+`idn-session`, `idn-codec` and `idn-switcher` load FFmpeg from `lib/`: the helper's remote
+support captures the user's real screen with it (FFmpeg's `x11grab`: an X11 session).
+`idn-codec` is the media worker too (docs/HOSTING.md, section 6), which `idn` and any program
+with a library starts from the programs folder: without it, files are listed without their
+details, thumbnails or preview copies, and are looked at again once it is there, and the desk
+exports WAV only. `bin/ffmpeg` and `bin/ffprobe` (beside `idn` first, then on the `PATH`) are
+needed for video downloads alone, which yt-dlp does: leave them out where nothing is
+downloaded. `idn` and `idn-node` themselves need no FFmpeg.
 
 IDN builds no OBS plugin for you: an application that offers one builds it on
 `media/idn-plugin-kit` (the framework, MIT OR Apache-2.0, media/idn-plugin-kit/README.md),
@@ -327,7 +329,8 @@ Put `rclone` in `bin/`.
 **FFmpeg beside the programs.** In `lib/`: `libavcodec`, `libavformat`, `libavutil`,
 `libswscale`, `libswresample`, `libavdevice` and `libavfilter` from the unpacked FFmpeg's
 `lib/`, each under its soname (the file `objdump -p FILE | grep SONAME` names), and its
-`LICENSE.txt` as `lib/FFmpeg-LICENSE.txt`. In `bin/`: its `ffmpeg` and `ffprobe`.
+`LICENSE.txt` as `lib/FFmpeg-LICENSE.txt`. In `bin/`: its `ffmpeg` and `ffprobe`
+(for video downloads: section 1).
 
 **The system packages the programs need.** `dpkg-shlibdeps` over the programs and the two
 libraries, with FFmpeg's libraries declared by hand (not scanned: they need only glibc
@@ -357,3 +360,41 @@ libasound2 (>= 1.1.0), libc6 (>= 2.36), libgcc-s1 (>= 4.2), libodbc2 (>= 2.3.1),
 --only-keep-debug FILE FILE.debug`, `strip --strip-debug --strip-unneeded FILE`, then
 `objcopy --add-gnu-debuglink=FILE.debug FILE` (run in the `.debug` file's folder).
 gdb and crash readers find the symbols by that name.
+
+## 10. The virtual camera (optional)
+
+Only for a product that offers it: `idn-display --virtual-camera` shows a source as a webcam to
+the programs of the machine. It writes to a video device of the kernel module v4l2loopback, which is
+not part of IDN; nothing else needs it.
+
+- **The module.** Debian and Ubuntu: the package `v4l2loopback-dkms` (it is built on the machine for
+  each kernel, so the kernel's headers have to be there: `linux-headers-amd64` on Debian,
+  `linux-headers-generic` on Ubuntu). Take it as `Suggests:` or `Recommends:`, not `Depends:`. With 0.13 or
+  newer the source is only received while a program reads the camera.
+- **Loading it now**, as root:
+
+  ```sh
+  modprobe v4l2loopback exclusive_caps=1 card_label="IDN Camera"
+  ```
+
+  `exclusive_caps=1`: browsers list the device as a camera only with it. `card_label`: the name they show.
+- **Loading it at each start.** Two files:
+
+  ```sh
+  echo v4l2loopback > /etc/modules-load.d/idn-camera.conf
+  echo 'options v4l2loopback exclusive_caps=1 card_label="IDN Camera"' > /etc/modprobe.d/idn-camera.conf
+  ```
+
+  With the second one a plain `modprobe v4l2loopback` has the options too. They are the whole machine's: if
+  another product there uses the module as well (`/etc/modprobe.d` names it already), leave its options and
+  give `idn-display` the device by its path.
+- **Rights.** The account that runs `idn-display` needs to write to the device (`/dev/videoN`, group
+  `video`): `usermod -aG video ACCOUNT`, in force from its next sign-in or service start. A user signed in at
+  the machine's own screen mostly has it without the group.
+- **Secure Boot.** The kernel loads only signed modules then, and one built by DKMS is signed with a key
+  of the machine's own (the machine owner key). Its public part has to be enrolled once: `mokutil --import
+  FILE` (Debian: `/var/lib/dkms/mok.pub`; Ubuntu asks for a password as the package is installed and does it), then
+  confirmed at the machine's screen on the next start. Until then `modprobe` says "Key was
+  rejected by service".
+
+Without the module `idn-display --virtual-camera` ends with an error that says what to install.

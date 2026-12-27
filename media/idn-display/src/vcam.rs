@@ -315,7 +315,7 @@ mod mf {
                 &HSTRING::from(idn_vcam::CLSID_TEXT),
                 None,
             )
-            .map_err(|e| format!("IDN Camera: {e} (it needs Windows 11 and the installer's camera part, idn_vcam.dll, registered)"))?;
+            .map_err(|e| format!("IDN Camera: {e} (it needs Windows 11 and the installer's camera part, idn_camera.dll, registered)"))?;
             c.Start(None).map_err(|e| format!("IDN Camera: {e}"))?;
             c
         };

@@ -256,6 +256,9 @@ pub struct ChannelPreset {
     /// (Presets of before §M.28: 100 and after.)
     #[serde(default = "hundred")]
     pub denoise_amount: f32,
+    #[serde(default)]
+    pub denoise_kind: DenoiseKind,
+    pub denoise_print: NoisePrint,
     pub inserts: Vec<Insert>,
     #[serde(default)]
     pub insert_point: InsertPoint,
@@ -282,6 +285,8 @@ impl ChannelPreset {
             limiter: c.limiter.clone(),
             denoise: c.denoise,
             denoise_amount: c.denoise_amount,
+            denoise_kind: c.denoise_kind,
+            denoise_print: c.denoise_print.clone(),
             inserts: c.inserts.clone(),
             insert_point: c.insert_point,
         }
@@ -293,7 +298,9 @@ impl ChannelPreset {
         (c.hpf_slope, c.lpf_slope) = (p.hpf_slope, p.lpf_slope);
         (c.gate, c.eq_on, c.eq, c.comp) = (p.gate, p.eq_on, p.eq, p.comp);
         (c.deesser, c.limiter, c.denoise) = (p.deesser, p.limiter, p.denoise);
-        (c.denoise_amount, c.insert_point) = (p.denoise_amount, p.insert_point);
+        (c.denoise_amount, c.denoise_kind) = (p.denoise_amount, p.denoise_kind);
+        c.denoise_print = p.denoise_print;
+        c.insert_point = p.insert_point;
         c.inserts = p.inserts;
     }
 }
@@ -462,6 +469,43 @@ pub enum InsertPoint {
     Pre,
 }
 
+/// How noise is taken out of a channel or a bus (`denoise`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenoiseKind {
+    /// A network that knows speech (`idn_dsp::denoise`): the most out, changing noise too;
+    /// 20 ms late.
+    #[default]
+    Speech,
+    /// Steady noise alone (`idn_dsp::low_delay`: fans, hum, hiss), about 5 ms late: it
+    /// follows noise that changes within about a second, or goes by the room as learned
+    /// ([`NoisePrint`]).
+    LowDelay,
+}
+
+/// The room a strip's `low_delay` noise suppression has learned (`denoise_print`), or none.
+/// Kept as text: [`Print::to_bytes`](idn_dsp::low_delay::Print::to_bytes) in hex (266
+/// characters, 522 when learned at 96 kHz), empty for none. Text that isn't one is none. A
+/// copy of the settings shares it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NoisePrint(pub Option<idn_dsp::low_delay::Print>);
+
+impl Serialize for NoisePrint {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let text = self.0.as_ref().map(|p| idn_common::hex::hex(&p.to_bytes()));
+        s.serialize_str(&text.unwrap_or_default())
+    }
+}
+
+impl<'de> Deserialize<'de> for NoisePrint {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let bytes = idn_common::hex::unhex(&String::deserialize(d)?);
+        Ok(NoisePrint(
+            bytes.and_then(|b| idn_dsp::low_delay::Print::from_bytes(&b)),
+        ))
+    }
+}
+
 /// A plugin in a strip's insert chain (§M.6).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -473,6 +517,11 @@ pub struct Insert {
     pub bypass: bool,
     /// Its saved state, base64: kept up to date about once a second while it changes.
     pub state: PluginState,
+    /// Whether it may stop being run while its strip is silent ([`Settings::plugins_sleep`]):
+    /// absent, once the tail it reports is over, and never when it reports none; true, also
+    /// when it reports none; false, never.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleep_when_silent: Option<bool>,
 }
 
 /// A plugin's saved state (base64), shared: a copy of the settings copies a pointer, not
@@ -600,13 +649,18 @@ pub struct Channel {
     pub comp: Comp,
     pub deesser: DeEsser,
     pub limiter: Limiter,
-    /// Speech noise suppression right after the input delay (an RNNoise-class network,
-    /// `idn_dsp::denoise`): steady noise out, speech kept. It adds 20 ms, so while any
-    /// channel has it on the others are delayed alike and everything stays in line.
+    /// Noise suppression right after the input delay: noise out, speech kept. It adds its
+    /// kind's delay, so while any channel has it on the others are delayed alike and
+    /// everything stays in line.
     pub denoise: bool,
-    /// How much of the suppressed sound is heard, % (0–100, default 100; §M.28): the rest
-    /// the sound as it came, delayed alike, so a little natural room stays.
+    /// How much of the noise goes, % (0–100, default 100; §M.28). `speech`: how much of the
+    /// suppressed sound is heard, the rest the sound as it came, delayed alike, so a little
+    /// natural room stays. `low_delay`: how far the noise is turned down.
     pub denoise_amount: f32,
+    /// How it is taken out.
+    pub denoise_kind: DenoiseKind,
+    /// The room it has learned for its `low_delay` kind (`denoise_learn`), or none.
+    pub denoise_print: NoisePrint,
     pub mute: bool,
     /// dB; −144 and below is off.
     pub fader: f32,
@@ -686,6 +740,8 @@ impl Default for Channel {
             limiter: Limiter::default(),
             denoise: false,
             denoise_amount: 100.0,
+            denoise_kind: DenoiseKind::Speech,
+            denoise_print: NoisePrint::default(),
             mute: false,
             fader: 0.0,
             pan: 0.0,
@@ -788,6 +844,15 @@ pub struct Bus {
     pub eq: [Band; EQ_BANDS],
     pub comp: Comp,
     pub limiter: Limiter,
+    /// Noise suppression after its plugins, before its fader, as a channel's. This bus alone
+    /// is later by its kind's delay (and what it feeds, by that much of it): no other bus
+    /// waits for it.
+    pub denoise: bool,
+    /// As a channel's, 0–100.
+    pub denoise_amount: f32,
+    pub denoise_kind: DenoiseKind,
+    /// The room it has learned for its `low_delay` kind (`denoise_learn`), or none.
+    pub denoise_print: NoisePrint,
     pub mute: bool,
     pub fader: f32,
     /// Aux buses: sends to it are taken before the channel faders (monitor mixes).
@@ -842,6 +907,10 @@ impl Default for Bus {
             eq: Band::defaults(),
             comp: Comp::default(),
             limiter: Limiter::default(),
+            denoise: false,
+            denoise_amount: 100.0,
+            denoise_kind: DenoiseKind::Speech,
+            denoise_print: NoisePrint::default(),
             mute: false,
             fader: 0.0,
             pre: true,
@@ -979,6 +1048,19 @@ pub struct Settings {
     /// [`RECORD_GAP_LIMIT_S`] s, 60 by default): a longer gap ends the recording with an
     /// error, from the next recording. Kept with the desk, not taken from snapshots.
     pub record_gap_max_s: u64,
+    /// Whether a strip plays with its other plugins while one of them can't be loaded (false
+    /// by default: the whole strip plays without its plugins until all of them load). One
+    /// that takes the plugin host down while it loads keeps its whole strip out either way.
+    /// Kept with the desk, not taken from snapshots.
+    pub plugins_run_without_failed: bool,
+    /// Whether a strip's plugins stop being run while the strip is silent (true by default),
+    /// where every one of them may ([`Insert::sleep_when_silent`]); they run again from the
+    /// first block with sound. Kept with the desk, not taken from snapshots.
+    pub plugins_sleep: bool,
+    /// How long a strip is silent before its plugins sleep, seconds ([`PLUGINS_SLEEP_MIN_S`]
+    /// to [`PLUGINS_SLEEP_MAX_S`], 10 by default), or their tails when those are longer.
+    /// Kept with the desk, not taken from snapshots.
+    pub plugins_sleep_after_s: f32,
 }
 
 /// A named output endpoint: some desk outputs published as their own
@@ -1040,4 +1122,38 @@ pub struct Meters {
     /// Per channel: what the automix, the duckers and audio-follows-video do to it
     /// together, dB (0: nothing).
     pub channel_auto: Vec<f32>,
+}
+
+impl Meters {
+    /// Made as `from` is, in the lists there are: nothing made or freed where they have
+    /// its sizes (a `clone_from` of the whole made each list anew).
+    pub(super) fn copy_from(&mut self, from: &Meters) {
+        // (Taken apart, so that one added is not forgotten here.)
+        let Meters {
+            channel_in,
+            channel_out,
+            channel_gr,
+            outputs,
+            channel_late,
+            bus_late,
+            bus_gr,
+            lufs_m,
+            lufs_s,
+            lufs_i,
+            stream_lufs,
+            bus_lufs,
+            channel_auto,
+        } = from;
+        self.channel_in.clone_from(channel_in);
+        self.channel_out.clone_from(channel_out);
+        self.channel_gr.clone_from(channel_gr);
+        self.outputs.clone_from(outputs);
+        self.channel_late.clone_from(channel_late);
+        self.bus_late.clone_from(bus_late);
+        self.bus_gr.clone_from(bus_gr);
+        (self.lufs_m, self.lufs_s, self.lufs_i) = (*lufs_m, *lufs_s, *lufs_i);
+        self.stream_lufs = *stream_lufs;
+        self.bus_lufs.clone_from(bus_lufs);
+        self.channel_auto.clone_from(channel_auto);
+    }
 }

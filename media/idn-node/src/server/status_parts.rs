@@ -78,6 +78,8 @@ pub(crate) struct StatusParts {
     pub(crate) clients: Vec<ClientNow>,
     /// `<audio_tx>` and `<audio_rx>` with their routes (idn-routing.md §A.4).
     pub(crate) audio: Vec<Element>,
+    /// `<sync_group>` per displays' sync group (idn-extensions.md §E.14).
+    pub(crate) sync_groups: Vec<Element>,
     /// Every service with how it is doing (§N.14.4).
     pub(crate) services: Vec<ServiceNow>,
 }
@@ -301,6 +303,7 @@ impl NodeCore {
                 })
                 .collect(),
             audio: self.audio_elements(),
+            sync_groups: self.sync_group_elements(),
             services: self.services_now(),
             trust,
             settings,
@@ -663,6 +666,9 @@ impl StatusParts {
         for a in &self.audio {
             e = e.with_child(a.clone());
         }
+        for g in &self.sync_groups {
+            e = e.with_child(g.clone());
+        }
         for x in &self.services {
             e = e.with_child(x.element());
         }
@@ -923,6 +929,12 @@ impl StatusParts {
                             .with_attr("via", "machine"),
                     ),
             ],
+            sync_groups: vec![
+                Element::new("sync_group")
+                    .with_attr("name", "stage")
+                    .with_attr("need_ms", "42.5")
+                    .with_attr("floor_ms", "50"),
+            ],
             services: vec![
                 ServiceNow {
                     id: "mic".into(),
@@ -1036,6 +1048,7 @@ mod tests {
                 r#"<audio_rx name="Desk In" channels="2" app="Mixer" latency_ms="20">"#,
                 r#"<route ch="1" tx="Stage" tx_ch="1" state="connected" sig="1" via="machine"/>"#,
                 r#"</audio_rx>"#,
+                r#"<sync_group name="stage" need_ms="42.5" floor_ms="50"/>"#,
                 r#"<service id="mic" kind="mic" title="Pulpit" runs="session" on="true" auto="true" "#,
                 r#"restarts="3" for_s="60" line="started" by="av" state="running"/>"#,
                 r#"<service id="app:spotify.exe" kind="app" title="Spotify" runs="session" on="true" "#,

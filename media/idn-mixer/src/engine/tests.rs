@@ -473,18 +473,26 @@ fn a_refusal_says_its_kind() {
     assert_eq!(&e.status[..3], "423");
 }
 
-/// The analyzer taken by another caller while a channel's sound came in: refused, not
-/// answered with the other's sound.
+/// Another channel asked for while a channel's sound came in: both answered. As many others
+/// as the analyzer has places for: refused, not answered with another's sound.
 #[test]
 fn a_spectrum_is_of_the_channel_asked_for() {
     let c = small("Analyzer");
     assert_eq!(c.spectrum(1).unwrap()["channel"], 1);
-    let other = c.shared.clone();
-    let t = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
-        other.desk.lock_ok().set_analyze(Some(4));
-    });
-    assert_eq!(c.spectrum(2).unwrap_err(), state::ANALYZER_TAKEN);
+    let meanwhile = |others: std::ops::Range<usize>| {
+        let shared = c.shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            for ch in others {
+                shared.desk.lock_ok().set_analyze(Some(ch));
+            }
+        })
+    };
+    let t = meanwhile(4..5);
+    assert_eq!(c.spectrum(2).unwrap()["channel"], 2);
+    t.join().unwrap();
+    let t = meanwhile(4..4 + crate::desk::ANALYZERS);
+    assert_eq!(c.spectrum(3).unwrap_err(), state::ANALYZERS_FULL);
     t.join().unwrap();
 }
 
@@ -1348,6 +1356,51 @@ fn the_longest_gap_of_a_recording_is_a_setting() {
     assert_eq!(c.settings().record_gap_max_s, 120);
 }
 
+/// Whether a strip plays without a plugin that can't be loaded: off by default, true or
+/// false, kept with the desk when a snapshot from before is recalled.
+#[test]
+fn running_without_a_failed_plugin_is_a_setting() {
+    let c = small("Without failed test");
+    assert!(!c.settings().plugins_run_without_failed);
+    c.command("snapshot_save", &json!({"name": "Before"}))
+        .unwrap();
+    c.desk(&json!({"plugins_run_without_failed": true}))
+        .unwrap();
+    let e = c
+        .desk(&json!({"plugins_run_without_failed": "yes"}))
+        .unwrap_err();
+    assert!(e.starts_with("plugins_run_without_failed:"), "{e}");
+    c.command("snapshot_recall", &json!({"name": "Before"}))
+        .unwrap();
+    assert!(c.settings().plugins_run_without_failed);
+}
+
+/// Whether silent strips' plugins sleep, and after how long (10 s by default, 1 to 3600 s),
+/// kept with the desk when a snapshot from before is recalled.
+#[test]
+fn plugins_sleeping_is_a_setting() {
+    let c = small("Plugins sleep test");
+    let now = || {
+        (
+            c.settings().plugins_sleep,
+            c.settings().plugins_sleep_after_s,
+        )
+    };
+    assert_eq!(now(), (true, 10.0));
+    c.command("snapshot_save", &json!({"name": "Before"}))
+        .unwrap();
+    c.desk(&json!({"plugins_sleep": false, "plugins_sleep_after_s": 30}))
+        .unwrap();
+    for bad in [json!(0.5), json!(4000), json!("10")] {
+        let e = c.desk(&json!({"plugins_sleep_after_s": bad})).unwrap_err();
+        assert!(e.starts_with("plugins_sleep_after_s:"), "{e}");
+    }
+    assert!(c.desk(&json!({"plugins_sleep": 1})).is_err());
+    c.command("snapshot_recall", &json!({"name": "Before"}))
+        .unwrap();
+    assert_eq!(now(), (false, 30.0));
+}
+
 /// A recall's fade is set in its own change's turn: one waiting for its turn has set none
 /// yet, for another change to take (one recall got the other's fade).
 #[test]
@@ -1629,7 +1682,7 @@ fn a_locked_desk_still_hears_which_mix_a_phone_plays() {
 }
 
 /// The `desk` keys a null leaves as they are.
-const DESK_KEYS: [&str; 19] = [
+const DESK_KEYS: [&str; 22] = [
     "solo_afl",
     "auto_park",
     "automix",
@@ -1649,6 +1702,9 @@ const DESK_KEYS: [&str; 19] = [
     "osc_client_keep_s",
     "behind_ms",
     "record_gap_max_s",
+    "plugins_run_without_failed",
+    "plugins_sleep",
+    "plugins_sleep_after_s",
 ];
 
 /// `desk` takes null as the typed command does: unchanged for `iem_meter_hz`,
@@ -1681,12 +1737,12 @@ fn desk_nulls_are_unchanged() {
     .unwrap();
     assert!(matches!(
         t,
-        typed::Command::Desk {
+        typed::Command::Desk(typed::DeskPatch {
             iem_meter_hz: None,
             iem_control: None,
             clock: None,
             ..
-        }
+        })
     ));
     c.desk(&json!({"clock_device": "STAGE (Desk A)"})).unwrap();
     c.desk(&json!({"clock_device": null})).unwrap();
@@ -1942,4 +1998,632 @@ fn a_desk_without_its_node_takes_no_receiver() {
     };
     assert_eq!(hears(Some(waiting_config())), (true, false));
     assert_eq!(hears(None), (false, true));
+}
+
+/// The desk tells its output's receivers how late its processing has each channel, and an
+/// endpoint's how late its own are; again when noise suppression on a bus changes it. The
+/// state has the same figures.
+#[test]
+fn the_desk_tells_its_receivers_how_late_its_outputs_are() {
+    use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+    let c = small("Late test");
+    c.patch_output(1, "bus:0").unwrap();
+    c.patch_output(2, &format!("bus:{}", crate::desk::STREAM))
+        .unwrap();
+    let id = c
+        .endpoint_add(&json!({"name": "Stream", "outputs": [2]}))
+        .unwrap();
+    let hears = |port: u16, start: &str| {
+        let i = Input::open(InputConfig::new(&format!("127.0.0.1:{port}"))).unwrap();
+        idn_common::testing::wait_until(Duration::from_secs(20), || {
+            matches!(
+                i.recv(Duration::from_millis(100)),
+                Some(InputEvent::Metadata { xml, .. }) if xml.starts_with(start)
+            )
+        })
+    };
+    let own = c.shared.out.port();
+    let endpoint = c.shared.endpoints.port(&id).unwrap();
+    assert!(hears(own, "<idn_late ms=\"0,0,"));
+    assert!(hears(endpoint, "<idn_late ms=\"0\"/>"));
+    c.command("bus", &json!({"bus": "stream", "denoise": true}))
+        .unwrap();
+    assert!(hears(own, "<idn_late ms=\"0,20,"));
+    assert!(hears(endpoint, "<idn_late ms=\"20\"/>"));
+    let l = c.state()["latency"]["outputs_late_ms"].clone();
+    assert_eq!((l[0].as_f64(), l[1].as_f64()), (Some(0.0), Some(20.0)));
+}
+
+/// A channel with every setting unlike a fresh one's. (Every field written out: a setting
+/// added to a channel is given its place here, and in the lists of the tests below.)
+fn a_channel_unlike_a_fresh_one() -> Channel {
+    let mut fresh = Channel::default();
+    fresh.gate.on = !fresh.gate.on;
+    fresh.eq[0].on = !fresh.eq[0].on;
+    fresh.comp.on = !fresh.comp.on;
+    fresh.deesser.on = !fresh.deesser.on;
+    fresh.limiter.on = !fresh.limiter.on;
+    fresh.sends[0].on = !fresh.sends[0].on;
+    fresh.fx_sends[0].on = !fresh.fx_sends[0].on;
+    fresh.stream.on = !fresh.stream.on;
+    fresh.dca[0] = !fresh.dca[0];
+    fresh.groups[0] = !fresh.groups[0];
+    fresh.mute_groups[0] = !fresh.mute_groups[0];
+    Channel {
+        name: "Kick".into(),
+        color: "#ff0000".into(),
+        source: Some(5),
+        input_b: 6,
+        use_b: true,
+        failover: true,
+        shown: Some(false),
+        trim: 3.0,
+        polarity: true,
+        delay: 12.0,
+        hpf: 100.0,
+        lpf: 9000.0,
+        hpf_last: 101.0,
+        lpf_last: 9001.0,
+        hpf_slope: 24,
+        lpf_slope: 48,
+        gate: fresh.gate,
+        eq_on: false,
+        eq: fresh.eq,
+        comp: fresh.comp,
+        deesser: fresh.deesser,
+        limiter: fresh.limiter,
+        denoise: true,
+        denoise_amount: 40.0,
+        denoise_kind: crate::desk::DenoiseKind::LowDelay,
+        denoise_print: crate::desk::NoisePrint(idn_dsp::low_delay::Print::from_bytes(
+            &[&48_000u32.to_le_bytes()[..], &[7u8; 129]].concat(),
+        )),
+        mute: true,
+        fader: -7.0,
+        pan: 0.5,
+        link: true,
+        solo: true,
+        sends: fresh.sends,
+        fx_sends: fresh.fx_sends,
+        stream: fresh.stream,
+        inserts: vec![Insert {
+            key: "clap:/plugins/a.clap#a".into(),
+            name: "A".into(),
+            bypass: true,
+            state: "AAAA".into(),
+            sleep_when_silent: Some(true),
+        }],
+        insert_point: crate::desk::InsertPoint::Pre,
+        dca: fresh.dca,
+        main: false,
+        groups: fresh.groups,
+        mute_groups: fresh.mute_groups,
+        automix: true,
+        automix_weight: 4.0,
+        follows: "CAM 1".into(),
+        safe: true,
+        iem: true,
+        iem_only: true,
+    }
+}
+
+/// The keys whose values are not the same in two settings, in order.
+fn keys_changed(a: &impl serde::Serialize, b: &impl serde::Serialize) -> Vec<String> {
+    let a = serde_json::to_value(a).unwrap();
+    let b = serde_json::to_value(b).unwrap();
+    let keys = |v: &Value| -> std::collections::BTreeSet<String> {
+        v.as_object().unwrap().keys().cloned().collect()
+    };
+    keys(&a)
+        .union(&keys(&b))
+        .filter(|k| a.get(k.as_str()) != b.get(k.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn in_order(keys: &[&str]) -> Vec<String> {
+    let mut keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+    keys.sort();
+    keys
+}
+
+/// The settings of a channel that are its processing.
+const PROCESSING: [&str; 21] = [
+    "trim",
+    "polarity",
+    "delay",
+    "hpf",
+    "lpf",
+    "hpf_last",
+    "lpf_last",
+    "hpf_slope",
+    "lpf_slope",
+    "gate",
+    "eq_on",
+    "eq",
+    "comp",
+    "deesser",
+    "limiter",
+    "denoise",
+    "denoise_amount",
+    "denoise_kind",
+    "denoise_print",
+    "inserts",
+    "insert_point",
+];
+
+/// Each part of a recall takes the settings said to be of it and no other, and those in no
+/// part are the ones named here: a setting in none by oversight stayed the desk's in every
+/// recall by parts.
+#[test]
+fn each_recall_part_takes_its_own_settings_and_no_other() {
+    let from = a_channel_unlike_a_fresh_one();
+    let fresh = Channel::default();
+    let parts: [(RecallPart, &[&str]); 5] = [
+        (RecallPart::Levels, &["fader", "mute", "pan", "solo"]),
+        (
+            RecallPart::Sends,
+            &[
+                "sends",
+                "fx_sends",
+                "stream",
+                "main",
+                "groups",
+                "dca",
+                "mute_groups",
+            ],
+        ),
+        (RecallPart::Processing, &PROCESSING),
+        (
+            RecallPart::Inputs,
+            &["source", "input_b", "use_b", "failover"],
+        ),
+        (RecallPart::Names, &["name", "color"]),
+    ];
+    for (part, keys) in &parts {
+        let mut o = fresh.clone();
+        take_parts(&mut o, &from, &[*part]);
+        assert_eq!(keys_changed(&fresh, &o), in_order(keys), "{part:?}");
+    }
+    let mut all = fresh.clone();
+    take_parts(&mut all, &from, &parts.map(|(p, _)| p));
+    assert_eq!(
+        keys_changed(&all, &from),
+        in_order(&[
+            "automix",
+            "automix_weight",
+            "follows",
+            "link",
+            "shown",
+            "safe",
+            "iem",
+            "iem_only",
+        ]),
+        "in no part"
+    );
+}
+
+/// A channel preset holds the processing, every setting of it, and puts nothing else on the
+/// channel: its name, inputs, levels and sends stay.
+#[test]
+fn a_channel_preset_puts_back_the_processing_alone() {
+    let from = a_channel_unlike_a_fresh_one();
+    let fresh = Channel::default();
+    // As the presets' file has it.
+    let kept = serde_json::to_vec(&ChannelPreset::of(&from)).unwrap();
+    let preset: ChannelPreset = serde_json::from_slice(&kept).unwrap();
+    let mut o = fresh.clone();
+    preset.apply(&mut o);
+    // (The trim is the microphone's, not the preset's; the frequencies last used stay the
+    // channel's own.)
+    let held: Vec<&str> = PROCESSING
+        .into_iter()
+        .filter(|k| !["trim", "hpf_last", "lpf_last"].contains(k))
+        .collect();
+    assert_eq!(keys_changed(&fresh, &o), in_order(&held));
+}
+
+/// `channel_reset` leaves what says which channel this is and how it is set up on the desk
+/// (its inputs, its link, whether it is on the desk, its IEM marks, its recall safe), and
+/// resets the rest.
+#[test]
+fn a_channel_reset_keeps_its_inputs_link_and_marks() {
+    let c = small("reset keeps");
+    c.channel(
+        3,
+        &json!({"input_b": 7, "use_b": true, "failover": true, "shown": true, "link": true,
+            "iem": true, "safe": true, "fader": -10.0, "trim": 5.0, "mute": true}),
+    )
+    .unwrap();
+    c.channel(5, &json!({"iem_only": true})).unwrap();
+    let before = c.settings();
+    c.command("channel_reset", &json!({"n": 3})).unwrap();
+    c.command("channel_reset", &json!({"n": 5})).unwrap();
+    let after = c.settings();
+    let set_up = |s: &Settings| {
+        let ch = &s.channels[2];
+        (
+            (ch.input_b, ch.use_b, ch.failover),
+            (ch.shown, ch.link, ch.iem, ch.safe),
+        )
+    };
+    assert_eq!(
+        set_up(&after),
+        ((7, true, true), (Some(true), true, true, true))
+    );
+    assert_eq!(set_up(&after), set_up(&before));
+    assert!(before.channels[4].iem_only && after.channels[4].iem_only);
+    let ch = &after.channels[2];
+    let fresh = &after.channels[7];
+    assert_eq!(
+        (ch.fader, ch.trim, ch.mute),
+        (fresh.fader, fresh.trim, false),
+        "reset"
+    );
+}
+
+/// The settings kept with the desk are taken from no snapshot: every one the mix moves
+/// leave out but the headphones and how solo is heard; the rest is the snapshot's. A new
+/// setting of the desk is put in one of the two lists.
+#[test]
+fn what_is_kept_with_the_desk_is_taken_from_no_snapshot() {
+    let mut desk = Settings::new(2);
+    desk.rate = Some(96_000);
+    desk.includes_iem = true;
+    let keys = |s: &Settings| -> Vec<String> {
+        let v = serde_json::to_value(s).unwrap();
+        v.as_object().unwrap().keys().cloned().collect()
+    };
+    let not_mix = crate::record::moves::NOT_MIX;
+    let mix = [
+        "channels",
+        "main",
+        "aux",
+        "dca",
+        "groups",
+        "matrix",
+        "fx",
+        "mute_groups",
+        "talkback",
+        "buttons",
+        "stream",
+        "outputs",
+        "automix",
+        "duckers",
+        "afv",
+        "output_delay",
+    ];
+    let mut listed: Vec<&str> = not_mix.iter().chain(&mix).copied().collect();
+    listed.sort_unstable();
+    let mut have = keys(&desk);
+    have.sort();
+    assert_eq!(have, listed, "each setting is in one of the lists");
+
+    // Another desk's, unlike this one in all that is kept with the desk.
+    let mut other = Settings::new(2);
+    other.x32.address = "192.0.2.7".into();
+    other.clock = "own".into();
+    other.clock_device = "HOST (Clock)".into();
+    other.endpoints = vec![crate::desk::Endpoint {
+        id: "lobby".into(),
+        name: "Lobby".into(),
+        outputs: vec![1],
+    }];
+    other.block = if desk.block == 64 { 128 } else { 64 };
+    other.rate = Some(44_100);
+    other.record_format = "pcm24".into();
+    other.recordings_place = "folder".into();
+    other.edit_history_max = 7;
+    other.edit_cut_fade_ms = 9;
+    other.osc_client_keep_s = 77;
+    other.behind_ms = 33.0;
+    other.record_gap_max_s = 11;
+    other.plugins_run_without_failed = !desk.plugins_run_without_failed;
+    other.plugins_sleep = !desk.plugins_sleep;
+    other.plugins_sleep_after_s = 44.0;
+    other.player_patch.insert("drums".into(), 2);
+    other.auto_park = !desk.auto_park;
+    other.iem_control = !desk.iem_control;
+    other.iem_meter_hz = 2;
+    other.iem_mixes = vec![crate::iem::IemMix {
+        id: "drummer".into(),
+        ..Default::default()
+    }];
+    other.feedback.min_level_db = -33.0;
+    other.monitor.fader = -13.0;
+    other.solo_afl = !desk.solo_afl;
+    if other.recordings_place == desk.recordings_place {
+        other.recordings_place = "library".into();
+    }
+    assert_eq!(
+        keys_changed(&desk, &other),
+        in_order(&not_mix),
+        "unlike in each of them"
+    );
+    let mut s = other.clone();
+    keep_parking(&mut s, &desk);
+    assert_eq!(keys_changed(&desk, &s), ["monitor", "solo_afl"]);
+    // A snapshot that holds the IEM mixes brings them.
+    let mut s = other.clone();
+    s.includes_iem = true;
+    keep_parking(&mut s, &desk);
+    assert_eq!(s.iem_mixes, other.iem_mixes);
+}
+
+/// A recall's scope as a command gives it: `channels: false` is no channel, `buses: false`
+/// and `outputs: false` leave those of the desk, and what is none of the kinds taken is
+/// refused, nothing recalled.
+#[test]
+fn a_recalls_scope_leaves_what_is_said_false() {
+    let c = small("scope");
+    let set = |fader: f64, output: &str| {
+        c.channel(1, &json!({"fader": fader})).unwrap();
+        c.bus("main", &json!({"fader": fader})).unwrap();
+        c.patch_output(5, output).unwrap();
+    };
+    let now = || {
+        let s = c.settings();
+        (
+            s.channels[0].fader,
+            s.main.fader,
+            s.outputs[4].as_str().to_owned(),
+        )
+    };
+    set(-10.0, "in:1");
+    c.snapshot_save("A").unwrap();
+    for (scope, want) in [
+        (json!({"channels": false}), (0.0, -10.0, "in:1")),
+        (json!({"buses": false}), (-10.0, 0.0, "in:1")),
+        (json!({"outputs": false}), (-10.0, -10.0, "in:2")),
+        (json!({}), (-10.0, -10.0, "in:1")),
+    ] {
+        set(0.0, "in:2");
+        c.command("snapshot_recall", &json!({"name": "A", "scope": scope}))
+            .unwrap();
+        let (channel, bus, output) = now();
+        assert_eq!((channel, bus, output.as_str()), want, "{scope}");
+    }
+    set(0.0, "in:2");
+    for scope in [
+        json!({"channels": 1}),
+        json!({"channels": [0]}),
+        json!({"channels": ["1"]}),
+        json!({"buses": 0}),
+        json!({"outputs": "no"}),
+        json!({"parts": "levels"}),
+    ] {
+        assert!(
+            c.command("snapshot_recall", &json!({"name": "A", "scope": scope}))
+                .is_err(),
+            "{scope}"
+        );
+        assert_eq!(now(), (0.0, 0.0, "in:2".to_owned()), "{scope}");
+    }
+}
+
+/// The rate a desk starts at: the one asked for, else the desk's own saved one, else the
+/// machine's; a rate no desk runs at counts as none.
+#[test]
+fn the_desks_own_rate_goes_before_the_machines() {
+    let dir = idn_common::testing::TempDir::new("mixer-rate");
+    let start = |rate: Option<u32>, machine_rate: Option<u32>| {
+        Console::start(ConsoleConfig {
+            name: "Rate test".into(),
+            channels: 2,
+            mdns: Some(false),
+            state_dir: Some(dir.path().to_owned()),
+            rate,
+            machine_rate,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let c = start(None, Some(44_100));
+    assert_eq!(c.shared.rate, 44_100, "the machine's");
+    c.desk(&json!({"rate": 96_000})).unwrap();
+    assert_eq!(c.shared.rate, 44_100, "from its next start");
+    drop(c);
+    let c = start(None, Some(44_100));
+    assert_eq!(c.shared.rate, 96_000, "its own");
+    drop(c);
+    let c = start(Some(48_000), Some(44_100));
+    assert_eq!(c.shared.rate, 48_000, "the one asked for");
+    drop(c);
+    let c = start(Some(12_345), Some(44_100));
+    assert_eq!(c.shared.rate, 96_000, "a wrong one counts as none");
+}
+
+/// What the desk keeps of the switchers' outputs is read again at its next start: the
+/// inputs each is on, those the user took off, the feeds, and whether they are brought in.
+#[test]
+fn the_switchers_outputs_are_kept_over_a_restart() {
+    let dir = idn_common::testing::TempDir::new("mixer-switchers");
+    std::fs::write(
+        dir.join(SWITCHERS_FILE),
+        r#"{"on": false,
+            "outputs": {
+                "HOST (Program)": {"inputs": [30, 31], "seen": 5, "confirmed": true},
+                "HOST (Clean)": {"inputs": null, "seen": 6}
+            },
+            "feeds": {"HOST (Program)": "aux:2"}}"#,
+    )
+    .unwrap();
+    let start = || {
+        Console::start(ConsoleConfig {
+            name: "Switchers test".into(),
+            channels: 2,
+            mdns: Some(false),
+            state_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let c = start();
+    let kept = c.shared.switchers.lock_ok().clone();
+    assert!(!kept.on);
+    let program = &kept.outputs["HOST (Program)"];
+    assert_eq!((program.inputs, program.confirmed), (Some([30, 31]), true));
+    assert_eq!(kept.outputs["HOST (Clean)"].inputs, None, "taken off");
+    assert_eq!(kept.feeds["HOST (Program)"], "aux:2");
+    // By the commands.
+    c.command("switcher_inputs", &json!({"on": true})).unwrap();
+    c.command(
+        "switcher_feed",
+        &json!({"name": "HOST (Clean)", "bus": "group:1"}),
+    )
+    .unwrap();
+    c.command(
+        "switcher_feed",
+        &json!({"name": "HOST (Program)", "bus": null}),
+    )
+    .unwrap();
+    assert!(
+        c.command(
+            "switcher_feed",
+            &json!({"name": "HOST (Clean)", "bus": "dca:1"})
+        )
+        .is_err()
+    );
+    // (No Node here to route by.)
+    assert!(
+        c.command("switcher_input", &json!({"name": "HOST (Clean)"}))
+            .is_err()
+    );
+    drop(c);
+    let c = start();
+    let kept = c.shared.switchers.lock_ok().clone();
+    assert!(kept.on);
+    let feeds: Vec<(&str, &str)> = kept
+        .feeds
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_str()))
+        .collect();
+    assert_eq!(feeds, [("HOST (Clean)", "group:1")]);
+    assert_eq!(kept.outputs.len(), 2);
+    drop(c);
+}
+
+/// A user button does the action set on it, and the ones that turn something over turn it
+/// back at the next press.
+#[test]
+fn each_button_does_its_action() {
+    let c = small("buttons");
+    // (On the desk by hand: placed by the routing check, they changed meanwhile.)
+    c.channels(&[1, 2, 3, 4, 5, 6, 7, 8], &json!({"shown": true}))
+        .unwrap();
+    let set = |k: usize, action: &str| {
+        c.command("button", &json!({"button": k, "action": action}))
+            .unwrap();
+    };
+    let press = |k: usize| c.command("press", &json!({"button": k}));
+    let on = |k: usize| {
+        let s = c.settings();
+        match k {
+            1 => s.channels[1].mute,
+            2 => s.mute_groups[0].on,
+            3 => s.dca[2].mute,
+            4 => s.talkback.on,
+            _ => s.fx.iter().all(|f| f.mute),
+        }
+    };
+    for (k, action) in [
+        (1, "mute:2"),
+        (2, "mute_group:1"),
+        (3, "dca_mute:3"),
+        (4, "talkback"),
+        (5, "fx_mute"),
+    ] {
+        set(k, action);
+        let was = c.settings();
+        assert!(!on(k), "{action}");
+        press(k).unwrap();
+        assert!(on(k), "{action}: pressed");
+        press(k).unwrap();
+        assert!(!on(k), "{action}: pressed again");
+        assert_eq!(was, c.settings(), "{action}: nothing else changed");
+    }
+    // The FX returns, one of them muted by hand: all muted, then all open.
+    c.bus_strip(
+        named_bus(&json!({"fx": 1})).unwrap(),
+        &json!({"mute": true}),
+    )
+    .unwrap();
+    press(5).unwrap();
+    assert!(c.settings().fx.iter().all(|f| f.mute));
+    press(5).unwrap();
+    assert!(c.settings().fx.iter().all(|f| !f.mute));
+    // A snapshot recalled, and the solos cleared.
+    set(6, "snapshot:Quiet");
+    set(7, "clear_solo");
+    c.channel(1, &json!({"fader": -20.0})).unwrap();
+    c.snapshot_save("Quiet").unwrap();
+    c.channel(1, &json!({"fader": 0.0, "solo": true})).unwrap();
+    c.bus("1", &json!({"listen": true})).unwrap();
+    press(7).unwrap();
+    let s = c.settings();
+    assert!(!s.channels[0].solo && !s.aux[0].listen);
+    assert_eq!(s.channels[0].fader, 0.0);
+    press(6).unwrap();
+    assert_eq!(c.settings().channels[0].fader, -20.0);
+    // One with no action does nothing; one that can't be done says why.
+    press(8).unwrap();
+    for action in ["mute:99", "mute_group:0", "dca_mute:x", "snapshot:None"] {
+        set(8, action);
+        assert!(press(8).is_err(), "{action}");
+    }
+    assert!(press(9).is_err());
+}
+
+/// The snapshots' order and the one loaded last are kept over a restart.
+#[test]
+fn the_snapshots_order_and_the_last_one_are_kept_over_a_restart() {
+    let dir = idn_common::testing::TempDir::new("mixer-snap-order");
+    let start = || {
+        Console::start(ConsoleConfig {
+            name: "Order test".into(),
+            channels: 2,
+            mdns: Some(false),
+            state_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let c = start();
+    for n in ["A", "B", "C"] {
+        c.snapshot_save(n).unwrap();
+    }
+    c.command("snapshot_order", &json!({"names": ["C", "A", "B"]}))
+        .unwrap();
+    c.snapshot_recall("A").unwrap();
+    drop(c);
+    let c = start();
+    let st = c.state();
+    assert_eq!(st["snapshots"], json!(["C", "A", "B"]));
+    assert_eq!(st["snapshot"]["name"], "A");
+}
+
+/// One channel preset that can't be read leaves the others on the desk, and the file as it
+/// was is kept beside the next save's.
+#[test]
+fn one_unreadable_preset_leaves_the_others() {
+    let dir = idn_common::testing::TempDir::new("mixer-one-preset");
+    let good = serde_json::to_value(ChannelPreset::of(&Channel::default())).unwrap();
+    let text = json!({"Good": good, "Newer": {"gate": "elsewhere"}}).to_string();
+    std::fs::write(dir.join(PRESETS_FILE), &text).unwrap();
+    let c = Console::start(ConsoleConfig {
+        name: "One preset test".into(),
+        channels: 4,
+        mdns: Some(false),
+        state_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    let names = || -> Vec<String> { c.shared.presets.lock_ok().keys().cloned().collect() };
+    assert_eq!(names(), ["Good"]);
+    c.preset_save("Vocal", 1).unwrap();
+    assert_eq!(names(), ["Good", "Vocal"]);
+    let kept = idn_common::fsutil::set_aside_copies(&dir.join(PRESETS_FILE))
+        .iter()
+        .any(|p| std::fs::read_to_string(p).is_ok_and(|t| t == text));
+    assert!(kept, "the file as it was is kept");
 }

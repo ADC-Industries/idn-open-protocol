@@ -94,7 +94,7 @@ pub(crate) fn panel_cert(dir: &Path, name: &str) -> io::Result<(Vec<u8>, Vec<u8>
             c
         }
     };
-    let fp = idn_common::hex::hex_upper_colons(&idn_open_protocol::hash::sha256(&cert));
+    let fp = idn_pin::CertFingerprint::of(&cert).to_string();
     Ok((cert, key_der, fp))
 }
 

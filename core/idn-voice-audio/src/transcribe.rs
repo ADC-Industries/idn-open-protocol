@@ -20,6 +20,19 @@ pub trait Pcm {
     fn fill(&mut self, out: &mut [f32]) -> io::Result<usize>;
 }
 
+/// A file's sound from the media worker (any file FFmpeg reads, a video too) is a
+/// transcriber's as it is. Its sample 0 is at the place in the file it was asked from: a
+/// transcript of a part is put on the file's time with [`Transcript::later`].
+impl Pcm for idn_common::media_worker::SoundReader {
+    fn rate(&self) -> u32 {
+        idn_common::media_worker::SoundReader::rate(self)
+    }
+
+    fn fill(&mut self, out: &mut [f32]) -> io::Result<usize> {
+        self.read(out)
+    }
+}
+
 /// How a job's sound is opened: by the transcriber, on its own thread, when the job's turn
 /// comes (one in a bucket is fetched then, not while the caller waits).
 pub type OpenPcm = Box<dyn FnOnce() -> io::Result<Box<dyn Pcm>> + Send>;
@@ -126,6 +139,17 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    /// Its segments' times `ms` later: one made of a part of a file, from `ms` on, with the
+    /// file's own times. (`duration_ms` stays the part's.)
+    #[must_use]
+    pub fn later(mut self, ms: u64) -> Transcript {
+        for s in &mut self.segments {
+            s.start_ms = s.start_ms.saturating_add(ms);
+            s.end_ms = s.end_ms.saturating_add(ms);
+        }
+        self
+    }
+
     /// As JSON: `{language, model, made_ms, duration_ms, text, segments: [{start_ms,
     /// end_ms, text}]}`.
     pub fn to_json(&self) -> Value {
@@ -290,6 +314,19 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// A part's transcript put on its file's time: every segment, nothing else.
+    #[test]
+    fn a_parts_times_are_moved_to_the_files() {
+        let t = transcript(&["so", "it is"]);
+        let moved = t.clone().later(60_000);
+        let times = |t: &Transcript| -> Vec<(u64, u64)> {
+            t.segments.iter().map(|s| (s.start_ms, s.end_ms)).collect()
+        };
+        assert_eq!(times(&moved), [(60_000, 60_100), (60_100, 60_200)]);
+        assert_eq!((moved.duration_ms, &moved.text), (t.duration_ms, &t.text));
+        assert_eq!(t.clone().later(0), t);
     }
 
     /// The segments that have a text, and both where it runs from one into the next.

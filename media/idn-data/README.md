@@ -25,8 +25,11 @@ or one of the video's own formats; the MP4 goes to the media folder (`--media`).
 fetched from its GitHub releases the first time (checked against the release's checksums)
 and checked weekly; an update that fails a check, or can't note in `tools/yt-dlp.signed`
 that nothing older is to be taken after it, leaves the one there in use.
-`--yt-dlp PROGRAM` uses the system's instead. FFmpeg joins picture
-and sound. A download is stopped over `IDN_DATA_DOWNLOAD_MAX_GB` (64; 0: no limit) and once less
+`--yt-dlp PROGRAM` uses the system's instead. yt-dlp joins picture
+and sound with FFmpeg's programs (`ffmpeg` and `ffprobe`, beside `idn` or on the `PATH`);
+nothing else needs them: the library's thumbnails, preview copies and files' details are made
+by the media worker (`idn-codec` beside `idn`, a process of its own; docs/HOSTING.md,
+section 6). A download is stopped over `IDN_DATA_DOWNLOAD_MAX_GB` (64; 0: no limit) and once less
 than `IDN_DATA_DOWNLOAD_KEEP_FREE_GB` (2) would be free. It never reaches this machine itself,
 wherever its link leads (`--local-feeds` allows it). Only download what the church has the rights to play.
 

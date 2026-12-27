@@ -166,11 +166,10 @@ fn run(
             RouterEvent::Block(b) => {
                 // The receiver's own, unless the site sets it (§A.12); never under the
                 // low-latency 30 ms, which a host's 21 ms audio ticks need.
-                let mut l = lanes.lock_ok();
                 let want = b
                     .latency_ms
                     .map_or(latency.load(Ordering::Relaxed), |ms| ms.max(LOW_LATENCY_MS));
-                l.play(&b, Follow::Held(want), || {
+                RoutedLanes::play_in(&lanes, &b, Follow::Held(want), || {
                     Some(mixer.lane(&LaneConfig {
                         latency_ms: want,
                         max_correction_ppm: 1000.0,

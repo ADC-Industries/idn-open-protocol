@@ -733,67 +733,128 @@ impl Hub {
         }
         let kind = if iem { 3 } else { 1 };
         let mut dropped = 0u64;
-        let (sf_on, live_keep) = (st.settings.store_forward, st.settings.ws_queue_s);
+        let sound = Sound {
+            kind,
+            talker: id,
+            seq,
+            body,
+            private: conversation.is_some(),
+        };
+        let mut direct = Vec::new();
         for (rid, channel) in to {
-            let window = st
-                .channels
-                .get(&channel)
-                .and_then(|c| c.store_forward_s)
-                .unwrap_or(st.settings.store_forward_s);
-            let Some(r) = st.sessions.get_mut(&rid) else {
-                continue;
-            };
             // A session on the link that takes datagrams, a `datagram` talk's: sent
-            // now as one, never queued or sent again (§V.14). One the path can't carry
-            // (too large) goes on its stream; one on a connection gone is lost, counted.
+            // at once as one, never queued or sent again (§V.14).
             if datagrams
+                && let Some(r) = st.sessions.get(&rid)
                 && r.away.is_none()
                 && let Some(link) = &r.datagram
             {
-                let b = frame(kind, id, channel, seq, data);
-                match link.send_datagram(bytes::Bytes::from(b)) {
-                    Ok(()) => continue,
-                    Err(quinn::SendDatagramError::ConnectionLost(_)) => {
-                        r.frames
-                            .dropped
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        dropped += 1;
-                        continue;
-                    }
-                    Err(_) => {}
-                }
+                direct.push((link.clone(), rid, channel));
+                continue;
             }
-            // Kept for its window: a live link's slow-link queue; a handset's the longer
-            // of that and the channel's store-and-forward, and kept after it is sent too
-            // (a link that died without a word swallowed it; a resume sends it again);
-            // a handset's link that is down, store-and-forward alone (none: not kept,
-            // `missed` has it).
-            let forward = sf_on && window > 0 && r.who.handset.is_some();
-            let (keep, retain) = if r.away.is_some() {
-                if !forward {
-                    continue;
-                }
-                (window, true)
-            } else if forward {
-                (window.max(live_keep), true)
-            } else {
-                (live_keep, false)
-            };
-            dropped += r.frames.push(frames::Queued {
-                kind,
-                talker: id,
-                channel,
-                seq,
-                body: body.clone(),
-                at: Instant::now(),
-                keep: Duration::from_secs(keep as u64),
-                retain,
-                sent: false,
-                private: conversation.is_some(),
-            });
+            dropped += queue_sound(st, rid, channel, &sound);
+        }
+        st.frames_dropped += dropped;
+        drop(guard);
+        if direct.is_empty() {
+            return;
+        }
+        // The datagrams with the lock let go: each takes its connection's own lock, and with
+        // many listeners everybody's sound waited behind them. (A talker's packets come here
+        // one after another, so theirs stay in order.) One the path can't carry (too large)
+        // goes on its stream; one on a connection gone is lost, counted.
+        let (mut lost, mut refused) = (Vec::new(), Vec::new());
+        for (link, rid, channel) in direct {
+            let b = frame(kind, id, channel, seq, data);
+            match link.send_datagram(bytes::Bytes::from(b)) {
+                Ok(()) => {}
+                Err(quinn::SendDatagramError::ConnectionLost(_)) => lost.push(rid),
+                Err(_) => refused.push((link.stable_id(), rid, channel)),
+            }
+        }
+        if lost.is_empty() && refused.is_empty() {
+            return;
+        }
+        let mut st = self.st.lock_ok();
+        let mut dropped = lost.len() as u64;
+        for rid in lost {
+            if let Some(r) = st.sessions.get(&rid) {
+                r.frames
+                    .dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        for (at, rid, channel) in refused {
+            // (Still on that connection: not one that came back meanwhile, as someone else.)
+            let same = |s: &Session| s.datagram.as_ref().is_some_and(|l| l.stable_id() == at);
+            if st.sessions.get(&rid).is_some_and(same) {
+                dropped += queue_sound(&mut st, rid, channel, &sound);
+            }
         }
         st.frames_dropped += dropped;
     }
+}
+
+/// A talker's packet, for its listeners' queues.
+struct Sound {
+    kind: u8,
+    talker: Sid,
+    seq: u32,
+    body: Arc<[u8]>,
+    private: bool,
+}
+
+/// Kept beyond the store-and-forward window: the time a handset's reconnect takes after
+/// the outage itself.
+const FORWARD_MARGIN: Duration = Duration::from_secs(5);
+
+/// Puts a packet into listener `rid`'s queue, shown in `channel`; gives how many the queue
+/// dropped for it.
+fn queue_sound(st: &mut State, rid: Sid, channel: u32, sound: &Sound) -> u64 {
+    let (sf_on, live_keep) = (st.settings.store_forward, st.settings.ws_queue_s);
+    let window = st
+        .channels
+        .get(&channel)
+        .and_then(|c| c.store_forward_s)
+        .unwrap_or(st.settings.store_forward_s);
+    let Some(r) = st.sessions.get_mut(&rid) else {
+        return 0;
+    };
+    // Kept for its window: a live link's slow-link queue; a handset's the longer
+    // of that and the channel's store-and-forward, and kept after it is sent too
+    // (a link that died without a word swallowed it; a resume sends it again);
+    // a handset's link that is down, store-and-forward alone (none: not kept,
+    // `missed` has it).
+    let forward = sf_on && window > 0 && r.who.handset.is_some();
+    let (keep, retain) = if r.away.is_some() {
+        if !forward {
+            return 0;
+        }
+        (window, true)
+    } else if forward {
+        (window.max(live_keep), true)
+    } else {
+        (live_keep, false)
+    };
+    r.frames.push(frames::Queued {
+        kind: sound.kind,
+        talker: sound.talker,
+        channel,
+        seq: sound.seq,
+        body: sound.body.clone(),
+        at: Instant::now(),
+        // (Store-and-forward a margin longer than its window: an outage as long as the
+        // window is over only once the handset is back, some seconds after it.)
+        keep: Duration::from_secs(keep as u64)
+            + if retain {
+                FORWARD_MARGIN
+            } else {
+                Duration::ZERO
+            },
+        retain,
+        sent: false,
+        private: sound.private,
+    })
 }
 
 /// The entry of a talk's recording whose file holds `w`: none for a file with nothing in

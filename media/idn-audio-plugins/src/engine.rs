@@ -494,7 +494,7 @@ impl Engine {
                     // Its own latency, unless the site sets the receiver's (§A.12).
                     // Adapting to the path (R.30), from its start (at most the return's
                     // own), in line with the return's other sources.
-                    lanes.lock_ok().play(&b, Follow::Site(b.latency_ms), || {
+                    RoutedLanes::play_in(&lanes, &b, Follow::Site(b.latency_ms), || {
                         Some(
                             mixer.lane(&LaneConfig {
                                 latency_ms: b
@@ -657,11 +657,39 @@ mod tests {
         assert_eq!(e.name(), "REAPER Return 3");
         e.set_slot(500);
         assert_eq!(e.slot(), 64);
-        assert_eq!(load_state(&save_state(17)), Some(17));
+        // (As every project saved has it.)
+        assert_eq!(save_state(17), [17, 0, 0, 0]);
+        assert_eq!(load_state(&[17, 0, 0, 0]), Some(17));
         assert_eq!(load_state(&[0, 0, 0, 0]), None);
         for n in SLOTS {
             assert_eq!(normalized_to_slot(slot_to_normalized(n)), n);
         }
+    }
+
+    /// The Return adds the routed sound to what the track has, in blocks longer than the host
+    /// said and on a mono track too; rendering offline neither plugin takes or gives sound.
+    #[test]
+    fn a_return_leaves_the_tracks_own_sound() {
+        let e = Engine::new(Kind::Return, "Test");
+        // As active, without the control and pump threads (nothing routed to it here).
+        *e.mixer.lock_ok() = Some(Mixer::new(48_000, 2, "Test"));
+        *e.scratch.lock_ok() = vec![1.0; 128 * CHANNELS];
+        for frames in [128, 480] {
+            let (mut l, mut r) = (vec![0.25f32; frames], vec![-0.5f32; frames]);
+            e.process(&mut [&mut l[..], &mut r[..]], frames);
+            assert_eq!((l, r), (vec![0.25; frames], vec![-0.5; frames]));
+            let mut mono = vec![0.25f32; frames];
+            e.process(&mut [&mut mono[..]], frames);
+            assert_eq!(mono, vec![0.25; frames]);
+        }
+        let e = Engine::new(Kind::Send, "Test");
+        let (mut l, mut r) = (vec![0.25f32; 128], vec![-0.5f32; 128]);
+        e.set_offline(true);
+        e.process(&mut [&mut l[..], &mut r[..]], 128);
+        assert!(e.ring.lock_ok().is_empty());
+        e.set_offline(false);
+        e.process(&mut [&mut l[..], &mut r[..]], 128);
+        assert_eq!(e.ring.lock_ok().len(), 128 * CHANNELS);
     }
 
     /// A send without its Node isn't made, unless the Node is turned off for the process.

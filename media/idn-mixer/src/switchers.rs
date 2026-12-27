@@ -41,6 +41,15 @@ pub fn feeds_xml(feeds: &[(String, [usize; 2])]) -> String {
         .collect();
     format!("<idn_feeds feeds=\"{}\"/>", lines.join("&#10;"))
 }
+
+/// How late the desk's own processing makes each channel of an output, ms, in their order,
+/// as the metadata that output sends (idn-switcher.md §S.28): a switcher holds that sound
+/// back so much less.
+pub fn late_xml(ms: impl Iterator<Item = f64>) -> String {
+    let ms: Vec<String> = ms.map(|v| v.to_string()).collect();
+    format!("<idn_late ms=\"{}\"/>", ms.join(","))
+}
+
 /// How long an output may be gone before its inputs, unused, are given back.
 pub const GONE_SECS: u64 = 3600;
 
@@ -192,6 +201,8 @@ mod tests {
             x,
             "<idn_feeds feeds=\"PC (Switcher)=36,37&#10;PC (A&amp;B)=0,1\"/>"
         );
+        let x = late_xml([0.0, 20.0, 5.33].into_iter());
+        assert_eq!(x, "<idn_late ms=\"0,20,5.33\"/>");
     }
 
     #[test]

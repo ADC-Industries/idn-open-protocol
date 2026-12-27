@@ -22,6 +22,7 @@ impl Default for SwitcherConfig {
             gpu: true,
             #[cfg(feature = "gpu")]
             gpu_device: None,
+            gpu_retry: (Duration::from_secs(60), Duration::from_secs(30 * 60)),
             hdr: idn_open_protocol::color::Transfer::Sdr,
             rate: super::DEFAULT_RATE,
             multicast_check: Duration::from_secs(1),
@@ -117,12 +118,25 @@ impl Timer {
     }
 }
 
+impl InputTap {
+    /// How many of the pictures it takes from now on: fewer spare the machine, and the
+    /// recording keeps its sound and its timing.
+    pub fn set_level(&self, level: TapLevel) {
+        self.state.set(level);
+    }
+
+    /// The pictures it went without so far: left out by its level, or as it was behind.
+    pub fn skipped_pictures(&self) -> u64 {
+        self.state.skipped()
+    }
+}
+
 impl Drop for InputTap {
     fn drop(&mut self) {
         if let Some(sh) = self.shared.upgrade() {
             let slot = sh.inputs.lock_ok().get(&self.input).cloned();
             if let Some(slot) = slot {
-                slot.rec.iso.lock_ok().retain(|(i, _, _)| *i != self.id);
+                slot.rec.iso.lock_ok().retain(|(i, ..)| *i != self.id);
             }
         }
         // Its sender gone (or the input removed with it), the worker ends.

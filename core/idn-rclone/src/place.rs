@@ -44,6 +44,34 @@ pub struct PutAs<'a> {
     /// Its SHA-256 noted with it in an S3 store, for [`Place::kept_sha256`] (a large file is
     /// read once more for it).
     pub sum: bool,
+    /// The place is asked to check what comes by a hash and to keep that, where it can (an S3
+    /// store), for [`Place::check_kept`]; and one stopped, or cut off, half way keeps what has
+    /// come, where it can: the same file put at the same path again goes on after it. Whoever
+    /// won't put it again says so ([`Place::forget_put`]).
+    pub check: bool,
+}
+
+/// What was put at a path, for [`Place::check_kept`].
+#[derive(Debug, Clone, Copy)]
+pub struct Sent<'a> {
+    /// The file it was put from, as it was then.
+    pub from: &'a Path,
+    pub size: u64,
+    /// Its SHA-256 (hex).
+    pub sha256: &'a str,
+}
+
+/// What a place holds where a file was put ([`Place::check_kept`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// The same bytes, by the hash named (`sha256`, `md5`, `sha1`).
+    Same(String),
+    /// A file of the same size; the place gives nothing to tell its bytes by.
+    SameSize,
+    /// Another size, or other bytes.
+    Differs,
+    /// No file.
+    NotThere,
 }
 
 /// The SHA-256 (or another hash) of files, in hex, by their paths.
@@ -291,6 +319,30 @@ pub trait Place: Send + Sync {
         Ok(None)
     }
 
+    /// Whether the file at `path` is what was put there (`sent`), by its size and then by its
+    /// bytes: by a hash the place gives, or the file read back where that is all there is.
+    /// `read` is told the bytes read back so far; `false` from it stops the check (an error
+    /// of kind `Interrupted`). A place with neither says [`Found::SameSize`].
+    fn check_kept(
+        &self,
+        path: &str,
+        sent: &Sent<'_>,
+        read: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<Found> {
+        let _ = read;
+        Ok(match self.size(path)? {
+            None => Found::NotThere,
+            Some(n) if n == sent.size => Found::SameSize,
+            Some(_) => Found::Differs,
+        })
+    }
+
+    /// What a [`Place::put`] with [`PutAs::check`] that was stopped or cut off left at `path` to
+    /// go on from let go of. (Nothing where a place keeps nothing.)
+    fn forget_put(&self, path: &str) {
+        let _ = path;
+    }
+
     /// The hashes the place itself keeps for the files under `dir`, where it has them
     /// without reading the files: their kind (`md5`) and each file's. `None`: it keeps
     /// none.
@@ -305,6 +357,72 @@ pub trait Place: Send + Sync {
     fn read_sums(&self, dir: &str, kind: &str) -> io::Result<Option<Sums>> {
         let _ = (dir, kind);
         Ok(None)
+    }
+}
+
+/// The file at `path` of `place` read back and compared with what was `sent`, by its size and
+/// its SHA-256 ([`Place::check_kept`] of a place that gives no hash and is read easily).
+fn check_back(
+    place: &dyn Place,
+    path: &str,
+    sent: &Sent<'_>,
+    read: &mut dyn FnMut(u64) -> bool,
+) -> io::Result<Found> {
+    use sha2::Digest as _;
+    match place.size(path)? {
+        None => return Ok(Found::NotThere),
+        Some(n) if n != sent.size => return Ok(Found::Differs),
+        Some(_) => {}
+    }
+    let mut hash = sha2::Sha256::new();
+    let mut done = 0u64;
+    let there = place.read(path, &mut |b| {
+        hash.update(b);
+        done += b.len() as u64;
+        if read(done) { Ok(()) } else { Err(stopped()) }
+    })?;
+    Ok(if there.is_none() {
+        Found::NotThere
+    } else if idn_common::hex::hex(&hash.finalize()).eq_ignore_ascii_case(sent.sha256) {
+        Found::Same(SHA256.to_owned())
+    } else {
+        Found::Differs
+    })
+}
+
+/// The hash compared where a file is read back.
+const SHA256: &str = "sha256";
+
+/// The hash `kind` (`md5`, `sha1`) of the file `at` of this machine, in hex; `None`: not one
+/// that is worked out here. `go_on` is asked as it is read; `false` from it stops it. (A file
+/// that can't be read is an error of kind `InvalidData`: nothing of a place's.)
+fn hash_here(kind: &str, at: &Path, go_on: &mut dyn FnMut() -> bool) -> io::Result<Option<String>> {
+    match kind {
+        "md5" => hash_with::<md5::Md5>(at, go_on).map(Some),
+        "sha1" => hash_with::<sha1::Sha1>(at, go_on).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn hash_with<H: sha2::Digest>(at: &Path, go_on: &mut dyn FnMut() -> bool) -> io::Result<String> {
+    use std::io::Read as _;
+    let here = |e: io::Error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the file that was sent: {e}"),
+        )
+    };
+    let mut file = File::open(at).map_err(here)?;
+    let mut hash = H::new();
+    let mut buf = vec![0u8; 256 << 10];
+    loop {
+        if !go_on() {
+            return Err(stopped());
+        }
+        match file.read(&mut buf).map_err(here)? {
+            0 => return Ok(idn_common::hex::hex(hash.finalize().as_slice())),
+            n => hash.update(&buf[..n]),
+        }
     }
 }
 
@@ -718,18 +836,6 @@ pub fn beside(file: &Path, ending: &str) -> io::Result<PathBuf> {
     Ok(file.with_file_name(name))
 }
 
-/// The entries of the folder `dir` written to the disk (where the system can do it): a
-/// rename in it outlives a power cut.
-#[cfg(unix)]
-fn sync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) {}
-
 /// An error ([`Trouble::BadPath`]) when a link leads out of the folder `top` on the way to
 /// `at` in it.
 pub fn no_link_out(top: &Path, at: &Path) -> io::Result<()> {
@@ -812,7 +918,8 @@ pub fn write_whole(
     });
     match written {
         Ok(()) => {
-            sync_dir(folder);
+            // (Not every share can sync a folder.)
+            let _ = idn_common::fsutil::sync_dir(folder);
             Ok(())
         }
         Err(e) => {

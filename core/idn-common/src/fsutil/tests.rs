@@ -649,6 +649,23 @@ fn a_private_folder_is_this_users_alone() {
     }
 }
 
+/// Copied only onto another disk: a rename refused on one disk is no reason to copy.
+#[test]
+fn only_what_goes_to_another_disk_is_copied() {
+    use std::io::{Error, ErrorKind};
+    let d = crate::testing::TempDir::new("fsutil-other-disk");
+    let from = d.join("a");
+    std::fs::write(&from, b"x").unwrap();
+    // (A folder still to be made: the disk of the one it will be in.)
+    let to = d.join("not yet").join("a");
+    assert!(!other_disk(&from, &to));
+    assert!(!other_disk(&d.join("none"), &to));
+    let refused = Error::from(ErrorKind::PermissionDenied);
+    assert!(!copied_instead(&refused, &from, &to));
+    let across = Error::from(ErrorKind::CrossesDevices);
+    assert!(copied_instead(&across, &from, &to));
+}
+
 #[test]
 fn stale_temporary_files_are_cleared_and_nothing_else() {
     use std::time::{Duration, SystemTime};
@@ -838,4 +855,43 @@ fn a_private_file_others_may_read_is_made_private() {
     for part in ["/keys/site.key", "user 0", "640", "chown 1000", "chmod 600"] {
         assert!(line.contains(part), "{part}: {line}");
     }
+}
+
+/// A file read into memory: whole up to its limit, refused one byte past it (never the
+/// first part as the whole).
+#[test]
+fn a_file_larger_than_its_limit_is_refused_not_cut() {
+    let dir = crate::testing::TempDir::new("read-capped");
+    let p = dir.join("file");
+    std::fs::write(&p, b"12345").unwrap();
+    assert_eq!(super::read_capped(&p, 5).unwrap(), b"12345");
+    assert_eq!(super::read_capped(&p, 100).unwrap(), b"12345");
+    let e = super::read_capped(&p, 4).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(e.to_string(), "larger than 4 bytes");
+    std::fs::write(&p, b"").unwrap();
+    assert!(super::read_capped(&p, 0).unwrap().is_empty());
+    let e = super::read_capped(&dir.join("none"), 5).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    let e = super::read_capped(dir.path(), 5).unwrap_err();
+    assert_eq!(e.to_string(), "not a file");
+}
+
+/// A pipe with a file's name is refused at once, not waited on.
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_not_read_as_a_file() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = crate::testing::TempDir::new("read-capped-pipe");
+    let p = dir.join("pipe");
+    let name = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a path ending in a zero byte, alive through the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    // (On a thread of its own: opening it would wait for a writer for ever.)
+    std::thread::spawn(move || {
+        let _ = tx.send(super::read_capped(&p, 5).map_err(|e| e.to_string()));
+    });
+    let r = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(r.expect("an answer"), Err("not a file".to_owned()));
 }

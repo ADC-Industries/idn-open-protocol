@@ -1,86 +1,119 @@
-//! Preview copies made ([`super`]): which videos need one, each made with FFmpeg's
-//! `ffmpeg` (IDN's programs folder, else the system's), one at a time, gently, and its
-//! state written with the item's facts. One maker for both places a library is kept: IDN
-//! Data beside the IDN Node (the state in [`crate::META_FILE`]) and a library a program
-//! serves itself ([`crate::server::LibraryServer::make_previews`]: the state with the
-//! facts its prober found). [`Copies`] holds the videos to look at; a [`CopyStore`] keeps
-//! their facts. Here too, for both places: what `ffprobe` says of a file ([`probe`], and
-//! the growing waits of one whose probe runs out of time, [`ProbeWaits`]) and an item's
-//! thumbnail ([`thumbnail`]). Every program started here ends with the program that
-//! started it, killed or crashed.
+//! Preview copies made ([`super`]): which videos need one, each made one at a time, gently,
+//! and its state written with the item's facts. One maker for both places a library is
+//! kept: IDN Data beside the IDN Node (the state in [`crate::META_FILE`]) and a library a
+//! program serves itself ([`crate::server::LibraryServer::make_previews`]: the state with
+//! the facts its prober found). [`Copies`] holds the videos to look at; a [`CopyStore`]
+//! keeps their facts. Here too, for both places: what a file is ([`probe`], and the growing
+//! waits of one whose probe runs out of time, [`ProbeWaits`]) and an item's thumbnail
+//! ([`thumbnail`]). The files are read and made by the media worker, a program of its own
+//! that this one names ([`idn_common::media_worker::set_program`]): this crate links no
+//! FFmpeg, and a file that crashes a decoder is a failed file, not the end of this program.
 
 use super::{Previews, SOUND_KBPS};
 use crate::index::Index;
 use idn_common::backoff::Backoff;
-use idn_common::cmd::Ran;
-use idn_common::ffmpeg::{Missing, Program};
+use idn_common::media_worker;
 use idn_common::sync::{CondvarOk as _, LockOk as _};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Whether FFmpeg's `ffmpeg` and `ffprobe` programs are there; else the one missing. An
-/// item looked at without them keeps its text with its facts (`unprobed`), and is looked
-/// at again once both are there.
-pub fn ffmpeg_here() -> Result<(), Missing> {
-    Program::Ffprobe.find()?;
-    Program::Ffmpeg.find()?;
-    Ok(())
+/// What reads a library's media files (for its transcripts too) and makes its thumbnails
+/// and preview copies: the media worker's calls ([`idn_common::media_worker`]), unless the program gave others
+/// ([`set_tools`]). The time limit and the stop flag end one at once (`TimedOut`,
+/// `Interrupted`); any other error is the file's, but for a missing worker's.
+#[derive(Debug, Clone, Copy)]
+pub struct MediaTools {
+    /// What a file is (`facts`): `{"duration", "width", "height", "codec", "picture",
+    /// "alpha", "audio_tracks", "sound_tracks"}`, as a [`crate::server::Prober`] gives them.
+    pub facts: fn(&Path, Duration, &AtomicBool) -> io::Result<Value>,
+    /// The picture at a time in a video, or a picture, or a sound file's cover
+    /// (`thumbnail`): a JPEG 320 pixels wide.
+    pub thumbnail: fn(&Path, Duration, Duration, &AtomicBool) -> io::Result<Vec<u8>>,
+    /// Whether copies can be made (`can_copy`); why not.
+    pub can_copy: fn() -> Result<(), String>,
+    /// A preview copy (`copy`): from, to, its most lines, its picture's and its sound's
+    /// kbit/s, the time limit, the stop flag.
+    pub copy: fn(&Path, &Path, u32, u32, u32, Duration, &AtomicBool) -> io::Result<()>,
+    /// A file's sound for a transcript (`listen`): one of its sound streams (counted from 0,
+    /// the others left out) from the file's start, mono at the rate given, read as it is
+    /// decoded.
+    pub listen: fn(&Path, usize, u32) -> io::Result<media_worker::Samples>,
 }
 
-/// FFmpeg's programs missing here, each of `ffmpeg` and `ffprobe` that is; none: both are
-/// there.
-pub fn ffmpeg_missing() -> Vec<Missing> {
-    [Program::Ffmpeg, Program::Ffprobe]
-        .into_iter()
-        .filter_map(|p| p.find().err())
-        .collect()
+/// The media worker's.
+const WORKER: MediaTools = MediaTools {
+    facts: media_worker::facts,
+    thumbnail: media_worker::thumbnail,
+    can_copy: media_worker::can_copy,
+    copy: media_worker::copy,
+    listen: media_worker::listen,
+};
+
+static TOOLS: OnceLock<MediaTools> = OnceLock::new();
+
+/// Gives every library of this program other tools than the media worker, before
+/// [`make_previews`](crate::server::LibraryServer::make_previews) and
+/// [`make_thumbnails`](crate::server::LibraryServer::make_thumbnails) are turned on. The
+/// first given stay. `idn_ffmpeg::media::library`'s functions do the work in this process:
+/// **a crash inside a decoder then ends this program**, which the worker is there to
+/// prevent.
+///
+/// ```ignore
+/// use idn_ffmpeg::media::library;
+/// use idn_library::proxy::make::{MediaTools, set_tools};
+///
+/// set_tools(MediaTools {
+///     facts: library::facts,
+///     thumbnail: library::thumbnail,
+///     can_copy: library::can_copy,
+///     copy: library::copy,
+///     listen: library::listen,
+/// });
+/// ```
+pub fn set_tools(tools: MediaTools) {
+    let _ = TOOLS.set(tools);
 }
 
-/// What is said of item `id` of the library in `dir`, which has no thumbnail, while FFmpeg's
-/// programs `missing` aren't there: "no thumbnail", with each program named when that is why
-/// (the item was looked at without them, or not yet), so the answer has their code
-/// ([`idn_common::ffmpeg::code_of`]). For a library whose facts IDN Data keeps.
-pub fn no_thumbnail(dir: &Path, id: &str, missing: &[Missing]) -> String {
-    let waits = || match crate::read_meta(dir).get(id) {
-        Some(facts) => facts["unprobed"].is_string(),
-        None => Index::load(dir).is_ok_and(|ix| {
-            ix.get(id).is_some_and(|e| {
-                let name = e.path.rsplit('/').next().unwrap_or(&e.path);
-                crate::kind_of(name).is_some()
-            })
-        }),
-    };
-    if missing.is_empty() || !waits() {
-        return NO_THUMB.into();
-    }
-    let named: Vec<String> = missing.iter().map(ToString::to_string).collect();
-    format!("{NO_THUMB}: {}", named.join("; "))
+pub(crate) fn tools() -> &'static MediaTools {
+    TOOLS.get().unwrap_or(&WORKER)
 }
 
 /// What is said of an item without a thumbnail.
 pub(crate) const NO_THUMB: &str = "no thumbnail";
 
-/// Whether copies can be made on this machine: `ffmpeg` with an H.264 encoder, and
-/// `ffprobe` too when `ffprobe` (no other way to read a video's facts). Why not, naming
-/// the program missing.
-pub fn can_make(ffprobe: bool) -> Result<(), String> {
-    let ff = Program::Ffmpeg.find()?;
-    if ffprobe {
-        Program::Ffprobe.find()?;
-    }
-    match h264_encoder(&ff) {
-        Some(_) => Ok(()),
-        None => Err(NO_H264.into()),
+/// What is said of item `id` of the library in `dir`, which has no thumbnail: why, when it
+/// was looked at without a media worker (the answer then has that refusal's code, known by
+/// its text). For a library whose facts IDN Data keeps.
+pub fn no_thumbnail(dir: &Path, id: &str) -> String {
+    match crate::read_meta(dir)
+        .get(id)
+        .and_then(|f| f["unprobed"].as_str())
+    {
+        Some(why) => format!("{NO_THUMB}: {why}"),
+        None => NO_THUMB.into(),
     }
 }
 
-const NO_H264: &str = "this machine's ffmpeg has no H.264 encoder (libx264 or libopenh264)";
+/// Whether preview copies can be made: there is a media worker, with an H.264 encoder. Why
+/// not.
+pub fn can_make() -> Result<(), String> {
+    (tools().can_copy)()
+}
+
+/// Whether files can be read and thumbnails made: there is a media worker. Why not. An item
+/// looked at without one keeps that text with its facts (`unprobed`), and is looked at again
+/// once there is.
+pub fn can_thumb() -> Result<(), String> {
+    match TOOLS.get() {
+        Some(_) => Ok(()),
+        None => media_worker::ready(),
+    }
+}
 
 thread_local! {
     /// The last `probe` on this thread ran out of time.
@@ -88,7 +121,8 @@ thread_local! {
 }
 
 /// Whether the last [`probe`] on this thread ran out of time (a slow share, a disk
-/// spinning up): to be asked again later, not kept as an item without details.
+/// spinning up), or found no media worker: to be asked again later, not kept as an item
+/// without details.
 pub fn probe_timed_out() -> bool {
     PROBE_TIMED_OUT.with(|t| t.get())
 }
@@ -104,83 +138,30 @@ pub(crate) fn probe_ran_out() {
     PROBE_TIMED_OUT.with(|t| t.set(true));
 }
 
-/// How long `ffprobe` may take over a file, and a thumbnail.
+/// How long reading a file's facts may take, and a thumbnail.
 const PROBE_LIMIT: Duration = Duration::from_secs(30);
 
-/// The most a program started here may take in one block of memory: a picture of 8K at 16
-/// bits needs half of it.
-const BLOCK_MOST: &str = "536870912";
-/// The most of its output (`ffprobe`'s) and of its errors read.
-const OUTPUT_MOST: u64 = 4 << 20;
-
-/// `ff` (`ffmpeg` or `ffprobe`) to be given a file of anyone's: it opens nothing but files,
-/// whatever the file names inside (a playlist its addresses), and takes no block of memory
-/// over [`BLOCK_MOST`]. The file's own `-i` comes next: these are for that input.
-fn reading(ff: PathBuf) -> Command {
-    let mut c = Command::new(ff);
-    c.args(["-protocol_whitelist", "file", "-max_alloc", BLOCK_MOST]);
-    c
-}
-
-/// Never set: for a program run to its end or its time limit.
+/// Never set: for what runs to its end or its time limit.
 static NEVER: AtomicBool = AtomicBool::new(false);
 
-/// What `ffprobe` says of a file: duration, width, height, codec (the video's, else the
-/// sound's: an MP3 had none), and whether it has a picture (a sound file's cover); as a
-/// [`crate::server::Prober`] gives it. `None` when it can't (no `ffprobe`, not media, out
-/// of time: [`probe_timed_out`]).
+/// What a file is: duration, width, height, codec (the video's, else the sound's: an MP3
+/// had none), and whether it has a picture (a sound file's cover); as a
+/// [`crate::server::Prober`] gives it. `None` when it can't be read (not media), or not now
+/// (out of time, nothing to read it with: [`probe_timed_out`]).
 pub fn probe(path: &Path) -> Option<Value> {
+    probe_with(tools(), path)
+}
+
+fn probe_with(tools: &MediaTools, path: &Path) -> Option<Value> {
     forget_probe_timeout();
-    let mut c = reading(Program::Ffprobe.find().ok()?);
-    c.args([
-        "-v",
-        "error",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-    ])
-    .arg(path);
-    let out = run_until(&mut c, PROBE_LIMIT, &NEVER);
-    if out
+    let facts = (tools.facts)(path, PROBE_LIMIT, &NEVER);
+    if facts
         .as_ref()
-        .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut)
+        .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut || media_worker::is_missing(e))
     {
         PROBE_TIMED_OUT.with(|t| t.set(true));
     }
-    let out = out.ok()?;
-    let v: Value = serde_json::from_slice(&out.out).ok()?;
-    let stream = |kind: &str| {
-        v["streams"]
-            .as_array()
-            .and_then(|a| a.iter().find(|s| s["codec_type"] == kind).cloned())
-    };
-    let (video, audio) = (stream("video"), stream("audio"));
-    // A sound file's cover is a picture, not video: its size is not the item's.
-    let cover = video
-        .as_ref()
-        .is_some_and(|v| v["disposition"]["attached_pic"] == 1);
-    let duration = v["format"]["duration"]
-        .as_str()
-        .and_then(|d| d.parse::<f64>().ok())
-        .filter(|d| *d > 0.0);
-    let shown = video.as_ref().filter(|_| !cover);
-    // An alpha channel (ProRes 4444, VP9 with alpha, PNG): a pixel format with one.
-    let alpha = shown.map(|v| {
-        let f = v["pix_fmt"].as_str().unwrap_or("");
-        ["yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya"]
-            .iter()
-            .any(|a| f.starts_with(a))
-    });
-    let audio_tracks = v["streams"].as_array().map_or(0, |a| {
-        a.iter().filter(|s| s["codec_type"] == "audio").count()
-    });
-    Some(json!({
-        "duration": duration,
-        "width": shown.map(|v| v["width"].clone()), "height": shown.map(|v| v["height"].clone()),
-        "codec": shown.or(audio.as_ref()).map(|s| s["codec_name"].clone()),
-        "picture": video.is_some(), "alpha": alpha, "audio_tracks": audio_tracks,
-    }))
+    facts.ok()
 }
 
 /// The waits before an item whose probe ran out of time is probed again: the next look
@@ -197,7 +178,7 @@ struct ProbeWait {
     waits: Backoff,
 }
 
-/// Items whose `ffprobe` ran out of time ([`probe_timed_out`]): not probed again until
+/// Items whose probe ran out of time ([`probe_timed_out`]): not probed again until
 /// their wait is over (growing while it keeps running out), or their file changes; not
 /// kept as items without details meanwhile.
 #[derive(Default)]
@@ -242,16 +223,6 @@ impl ProbeWaits {
     }
 }
 
-/// Whether thumbnails can be made on this machine: `ffmpeg`, and `ffprobe` too when
-/// `ffprobe` (no other way to read a file's facts). Why not, naming the program missing.
-pub fn can_thumb(ffprobe: bool) -> Result<(), String> {
-    Program::Ffmpeg.find()?;
-    if ffprobe {
-        Program::Ffprobe.find()?;
-    }
-    Ok(())
-}
-
 /// Whether an item of `kind` (by its file's ending, [`crate::kind_of`]) whose facts are
 /// `facts` gets a thumbnail: a video or a picture, a sound file only with a picture (its
 /// cover).
@@ -270,8 +241,8 @@ pub type ThumbMaker =
 /// A thumbnail of the video or picture (or a sound file's cover) at `path` made at `to`
 /// (its folder made): JPEG, 320 pixels wide. A video's from a tenth of the way in (not
 /// the black first picture), at most a minute, by its `duration` (none: 1 s). Within 30
-/// s (one file that hangs ffmpeg held everything behind it); stopped at once when `stop`
-/// is set. Whether it was made.
+/// s (one file that hung its reader held everything behind it); stopped at once when
+/// `stop` is set. Whether it was made.
 pub fn thumbnail(
     path: &Path,
     kind: &str,
@@ -286,24 +257,33 @@ pub fn thumbnail(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Thumb {
     Made,
-    /// ffmpeg makes none of this file: not tried again until the file changes.
+    /// None can be made of this file: not tried again until the file changes.
     Refused,
-    /// Not the file's fault: out of time, the file away, the disk full, ffmpeg not started.
+    /// Not the file's fault: out of time, the file away, the disk full.
     /// Tried again after a wait. (Kept as an item without one, it had none for good.)
     Later,
 }
 
-/// Room below which a program's failure to write its output is put down to the disk.
+/// Room below which a failure to write is put down to the disk.
 const NO_ROOM: u64 = 64 << 20;
 
-/// Whether a program that failed on `from`, writing to `to`, may do better later: its source
-/// gone (a share that dropped), or its disk full.
+/// Whether what failed on `from`, writing to `to`, may do better later: its source gone (a
+/// share that dropped), or its disk full.
 fn may_do_later(from: &Path, to: &Path) -> bool {
     let full = to
         .parent()
         .and_then(idn_open_protocol::diag::free_space)
         .is_some_and(|(free, _)| free < NO_ROOM);
     full || std::fs::File::open(from).is_err()
+}
+
+/// Whether `e` is no fault of the file's: its job was ended by its time limit or its stop
+/// flag, or there was no media worker to do it.
+fn not_the_files(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    ) || media_worker::is_missing(e)
 }
 
 /// [`thumbnail`], and when none was made whether to try again.
@@ -314,28 +294,26 @@ pub fn try_thumbnail(
     to: &Path,
     stop: &AtomicBool,
 ) -> Thumb {
-    let Ok(ff) = Program::Ffmpeg.find() else {
-        return Thumb::Later;
+    thumbnail_with(tools(), path, kind, duration, to, stop)
+}
+
+fn thumbnail_with(
+    tools: &MediaTools,
+    path: &Path,
+    kind: &str,
+    duration: Option<f64>,
+    to: &Path,
+    stop: &AtomicBool,
+) -> Thumb {
+    let at = match kind {
+        "video" => duration.map_or(1.0, |d| (d / 10.0).clamp(0.0, 60.0)),
+        _ => 0.0,
     };
-    if std::fs::create_dir_all(to.parent().unwrap_or(Path::new("."))).is_err() {
-        return Thumb::Later;
-    }
-    let mut c = reading(ff);
-    c.args(["-v", "error", "-y"]);
-    if kind == "video" {
-        let at = duration.map_or(1.0, |d| (d / 10.0).min(60.0));
-        c.arg("-ss").arg(format!("{at:.2}"));
-    }
-    // (JPEG's Y'CbCr is BT.601's: an HD video's BT.709 went in as it was, its colours off.)
-    c.arg("-i")
-        .arg(path)
-        .args(["-frames:v", "1", "-vf"])
-        .args(["scale=320:-2:out_color_matrix=bt601", "-q:v", "5"])
-        .arg(to);
-    match run_until(&mut c, PROBE_LIMIT, stop) {
-        Ok(r) if r.status.success() && to.exists() => Thumb::Made,
-        Ok(_) if !may_do_later(path, to) => Thumb::Refused,
-        _ => Thumb::Later,
+    match (tools.thumbnail)(path, Duration::from_secs_f64(at), PROBE_LIMIT, stop) {
+        Ok(jpeg) if idn_common::fsutil::write_quick(to, &jpeg).is_ok() => Thumb::Made,
+        Ok(_) => Thumb::Later,
+        Err(e) if not_the_files(&e) || may_do_later(path, to) => Thumb::Later,
+        Err(_) => Thumb::Refused,
     }
 }
 
@@ -349,7 +327,7 @@ pub struct CopyPlan {
 }
 
 /// Why a preview copy wasn't made, and whether to try again after a wait (out of time, no
-/// room) or not until the item's file changes (ffmpeg refused it).
+/// room) or not until the item's file changes (nothing can be made of it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyFailed {
     pub error: String,
@@ -379,133 +357,48 @@ fn copy_retry_wait(tries: u64) -> Duration {
 /// `plan.height` lines (never scaled up; the aspect kept, even sizes; interlaced pictures
 /// deinterlaced), about `plan.kbps`, a keyframe every second for scrubbing, the first
 /// sound track as stereo AAC; its index at the front (`faststart`) so a player starts at
-/// once. Gently: two decoding threads, one filter thread, one encoder (about three cores
-/// at most), at the lowest priority, within `plan.limit`; stopped at once when `stop` is
-/// set.
+/// once. Gently: at a low priority, two threads decoding and two encoding, within
+/// `plan.limit`; stopped at once when `stop` is set. What is left at `to` when it fails is
+/// the caller's to remove.
 pub fn make_copy(
     from: &Path,
     to: &Path,
     plan: &CopyPlan,
     stop: &AtomicBool,
 ) -> Result<(), CopyFailed> {
-    let ff = Program::Ffmpeg.find().map_err(|m| CopyFailed {
-        error: m.to_string(),
-        again: true,
-    })?;
-    let Some(encoder) = h264_encoder(&ff) else {
-        return Err(CopyFailed {
-            error: NO_H264.into(),
-            again: true,
-        });
-    };
-    let k = plan.kbps;
-    let mut c = reading(ff);
-    c.args([
-        "-nostdin",
-        "-hide_banner",
-        "-v",
-        "error",
-        "-y",
-        "-filter_threads",
-        "1",
-        "-threads",
-        "2",
-        "-i",
-    ])
-    .arg(from)
-    .args(["-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn", "-vf"])
-    .arg(format!(
-        "yadif=deint=interlaced,scale=-2:'min({},trunc(ih/2)*2)'",
-        plan.height
-    ))
-    .args(["-c:v", encoder])
-    .args(if encoder == "libx264" {
-        &["-preset", "veryfast"][..]
-    } else {
-        &[]
-    })
-    .args(["-profile:v", "main"])
-    .args(["-pix_fmt", "yuv420p", "-b:v"])
-    .arg(format!("{k}k"))
-    .arg("-maxrate")
-    .arg(format!("{}k", k + k / 4))
-    .arg("-bufsize")
-    .arg(format!("{}k", 2 * k))
-    .args(["-force_key_frames", "expr:gte(t,n_forced*1)"])
-    .args(["-c:a", "aac", "-b:a"])
-    .arg(format!("{SOUND_KBPS}k"))
-    .args([
-        "-ac",
-        "2",
-        "-movflags",
-        "+faststart",
-        "-threads",
-        "2",
-        "-f",
-        "mp4",
-    ])
-    .arg(to);
-    idn_common::cmd::gently(&mut c);
-    match run_until(&mut c, plan.limit, stop) {
-        Ok(r) if r.status.success() && to.is_file() => Ok(()),
-        Ok(r) => {
-            // (Its last words: why.)
-            let why = r.err.lines().rev().find(|l| !l.trim().is_empty());
-            Err(CopyFailed {
-                error: why
-                    .map_or_else(
-                        || format!("ffmpeg ended with {}", r.status),
-                        |l| format!("ffmpeg: {}", l.trim()),
-                    )
-                    .chars()
-                    .take(300)
-                    .collect(),
+    copy_with(tools(), from, to, plan, stop)
+}
+
+fn copy_with(
+    tools: &MediaTools,
+    from: &Path,
+    to: &Path,
+    plan: &CopyPlan,
+    stop: &AtomicBool,
+) -> Result<(), CopyFailed> {
+    (tools.can_copy)().map_err(|error| CopyFailed { error, again: true })?;
+    let made = (tools.copy)(
+        from,
+        to,
+        plan.height,
+        plan.kbps,
+        SOUND_KBPS,
+        plan.limit,
+        stop,
+    );
+    made.map_err(|e| {
+        if not_the_files(&e) {
+            CopyFailed {
+                error: e.to_string(),
+                again: true,
+            }
+        } else {
+            CopyFailed {
+                error: format!("ffmpeg: {e}").chars().take(300).collect(),
                 again: may_do_later(from, to),
-            })
+            }
         }
-        Err(e) => Err(CopyFailed {
-            error: match e.kind() {
-                io::ErrorKind::NotFound => Program::Ffmpeg.not_started(&e),
-                _ => e.to_string(),
-            },
-            again: true,
-        }),
-    }
-}
-
-/// [`idn_common::cmd::run_until`] with at most [`OUTPUT_MOST`] of output: it ends with this
-/// program too, even killed or crashed. (A copy under way outlived a host killed mid-copy and
-/// finished as an orphan.)
-fn run_until(c: &mut Command, limit: Duration, stop: &AtomicBool) -> io::Result<Ran> {
-    idn_common::cmd::run_until(c, limit, stop, OUTPUT_MOST)
-}
-
-/// The H.264 encoder ffmpeg at `ff` has, by its list of encoders (asked once a program):
-/// libx264, else libopenh264 (FFmpeg's LGPL builds, as shipped with IDN, have only that).
-fn h264_encoder(ff: &Path) -> Option<&'static str> {
-    static KNOWN: Mutex<BTreeMap<PathBuf, Option<&'static str>>> = Mutex::new(BTreeMap::new());
-    if let Some(e) = KNOWN.lock_ok().get(ff) {
-        return *e;
-    }
-    let out = run_until(
-        Command::new(ff).args(["-hide_banner", "-encoders"]),
-        Duration::from_secs(15),
-        &NEVER,
-    )
-    .ok()
-    .filter(|o| o.status.success())?;
-    let e = pick_h264(&String::from_utf8_lossy(&out.out));
-    KNOWN.lock_ok().insert(ff.to_path_buf(), e);
-    e
-}
-
-/// The H.264 encoder to use from `ffmpeg -encoders`' list: libx264, else libopenh264.
-fn pick_h264(list: &str) -> Option<&'static str> {
-    let has = |name: &str| {
-        list.lines()
-            .any(|l| l.split_whitespace().nth(1) == Some(name))
-    };
-    ["libx264", "libopenh264"].into_iter().find(|e| has(e))
+    })
 }
 
 /// What to do about an item's preview copy ([`copy_need`]).
@@ -553,12 +446,12 @@ fn copy_need(m: &Value, file: (u64, u64), set: &Previews, have: bool, now: u64) 
         return match (h, d) {
             // Its length but no picture: sound alone, its own preview.
             (None, Some(_)) => CopyNeed::None,
-            // Not looked at without FFmpeg's programs, or the probe found nothing.
+            // Not looked at for want of a media worker, or the probe found nothing.
             _ => CopyNeed::Cannot(
                 m["unprobed"]
                     .as_str()
-                    .unwrap_or("ffprobe can't read this file")
-                    .to_owned(),
+                    .unwrap_or("ffmpeg can't read this file")
+                    .into(),
             ),
         };
     };
@@ -628,7 +521,7 @@ pub fn placed(v: Value, place: Option<Place<'_>>) -> Value {
 /// Where the items' facts, and so their copies' states, are kept.
 pub trait CopyStore {
     /// Item `id`'s facts now: `{"size", "modified"` (the file they were found for)`,
-    /// "height"?, "duration"?, "unprobed"?, "proxy"?}`; `Null` when none.
+    /// "height"?, "duration"?, "proxy"?}`; `Null` when none.
     fn facts(&self, id: &str) -> Value;
     /// Writes `v` as item `id`'s `proxy` ([`placed`] with `place`), only while its facts
     /// are for `file` (size, time; else it changed meanwhile: nothing written); whether it
@@ -644,7 +537,7 @@ pub struct Copies {
     /// the settings then.
     queue: Mutex<(VecDeque<CopyJob>, Previews)>,
     wake: Condvar,
-    /// A stand-in for [`make_copy`] (tests); `None`: ffmpeg.
+    /// A stand-in for [`make_copy`] (tests); `None`: that.
     maker: Mutex<Option<CopyMaker>>,
     /// Set: a copy being made is stopped, and none is started.
     stop: Arc<AtomicBool>,
@@ -662,13 +555,13 @@ impl Copies {
         }
     }
 
-    /// Copies made by `maker` instead of ffmpeg (a stand-in in tests).
+    /// Copies made by `maker` instead of [`make_copy`] (a stand-in in tests).
     pub fn set_maker(&self, maker: CopyMaker) {
         *self.maker.lock_ok() = Some(maker);
     }
 
-    /// Whether a stand-in makes the copies ([`set_maker`](Self::set_maker)): no FFmpeg
-    /// needed.
+    /// Whether a stand-in makes the copies ([`set_maker`](Self::set_maker)): no
+    /// [`MediaTools`] needed.
     pub fn stand_in(&self) -> bool {
         self.maker.lock_ok().is_some()
     }
@@ -818,7 +711,7 @@ impl Copies {
                    "made_for": made_for})
         };
         // Room for it, leaving the library's free floor.
-        let free = idn_open_protocol::diag::free_space(&self.dir).map(|(f, _)| f);
+        let free = idn_open_protocol::diag::free_room(&self.dir);
         if let Err(e) = crate::server::room_for(free, set.estimate(duration)) {
             store.set_proxy(&job.id, job.file, failed(&e, true), None);
             return;

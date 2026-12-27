@@ -51,6 +51,54 @@ pub fn take_endings(endings: &[&str], kind: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// More sound tracks than any file has: a number past it, wherever it comes from, isn't
+/// followed.
+pub(crate) const SOUND_TRACKS_MOST: usize = 1000;
+
+/// One of a file's sound tracks ([`Item::sound_tracks`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SoundTrack {
+    /// Its language as the file says it (`eng`, `es`), if it does.
+    pub language: Option<String>,
+    /// Its name in the file ("Commentary"), if it has one.
+    pub title: Option<String>,
+    /// The languages it has transcripts in (the first track's: the item's own).
+    pub transcripts: Vec<String>,
+}
+
+impl SoundTrack {
+    /// The sound tracks facts `f` tell of (`audio_tracks` how many, `sound_tracks` what the
+    /// file says of each): none for a file with one, or when it isn't known.
+    pub(crate) fn of_facts(f: &Value) -> Vec<SoundTrack> {
+        let n = f["audio_tracks"].as_u64().unwrap_or(0);
+        let n = n.min(SOUND_TRACKS_MOST as u64) as usize;
+        if n < 2 {
+            return Vec::new();
+        }
+        (0..n)
+            .map(|k| SoundTrack::from_json(&f["sound_tracks"][k]))
+            .collect()
+    }
+
+    fn to_json(&self) -> Value {
+        json!({"language": self.language, "title": self.title,
+            "transcripts": self.transcripts})
+    }
+
+    fn from_json(v: &Value) -> SoundTrack {
+        SoundTrack {
+            language: v["language"].as_str().map(str::to_owned),
+            title: v["title"].as_str().map(str::to_owned),
+            transcripts: v["transcripts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect(),
+        }
+    }
+}
+
 /// An item attached to another ([`Item::attachments`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Attachment {
@@ -89,6 +137,95 @@ impl Coming {
             owed_bytes: n("owed_bytes"),
             fetching: v["fetching"] == true,
         })
+    }
+}
+
+/// Where an item's bytes are, and what is under way for it ([`Item::cloud`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cloud {
+    /// `local` (only in the library's folder), `both` (there and in the library's bucket, the
+    /// same bytes) or `cloud` (only in the bucket: [`Item::archived`]).
+    pub state: String,
+    /// `up` while it is being sent, `down` while it is being fetched.
+    pub moving: Option<String>,
+    /// The bytes moved so far, of how many.
+    pub done: u64,
+    pub total: u64,
+    /// In the queue, or held up by a cloud that doesn't answer.
+    pub waiting: bool,
+    /// Its last job failed, with nothing under way for it since.
+    pub failed: Option<CloudFailed>,
+    /// How its object was checked after it was sent: `sha256`, or another checksum of what the
+    /// store holds (`md5`, `sha1`), or `size`. `None` with no object.
+    pub verified: Option<String>,
+}
+
+/// A program that holds an item's file in its place ([`Item::held_by`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HeldBy {
+    /// What for, in the program's own words.
+    pub why: String,
+    /// The machine it asked from ("" the library's own).
+    pub machine: String,
+}
+
+/// Why an item's last job in the archive failed ([`Cloud::failed`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CloudFailed {
+    /// `copy`, `archive` or `restore`.
+    pub what: String,
+    pub error: String,
+    /// One of [`crate::archive::FAILED_CODES`].
+    pub code: String,
+}
+
+impl Default for Cloud {
+    fn default() -> Cloud {
+        Cloud {
+            state: crate::index::LOCAL.to_owned(),
+            moving: None,
+            done: 0,
+            total: 0,
+            waiting: false,
+            failed: None,
+            verified: None,
+        }
+    }
+}
+
+impl Cloud {
+    /// `{"state", "moving", "done", "total", "waiting", "failed", "verified"}`.
+    pub fn to_json(&self) -> Value {
+        let failed = self
+            .failed
+            .as_ref()
+            .map(|f| json!({"what": f.what, "error": f.error, "code": f.code}));
+        json!({"state": self.state, "moving": self.moving, "done": self.done,
+            "total": self.total, "waiting": self.waiting, "failed": failed,
+            "verified": self.verified})
+    }
+
+    /// As told; one a library that doesn't tell it has: by `archived` alone.
+    fn from_json(v: &Value, archived: bool) -> Cloud {
+        let text = |v: &Value| v.as_str().map(str::to_owned);
+        let state = if archived {
+            crate::index::CLOUD
+        } else {
+            crate::index::LOCAL
+        };
+        Cloud {
+            state: text(&v["state"]).unwrap_or_else(|| state.to_owned()),
+            moving: text(&v["moving"]),
+            done: v["done"].as_u64().unwrap_or(0),
+            total: v["total"].as_u64().unwrap_or(0),
+            waiting: v["waiting"] == true,
+            failed: v["failed"].is_object().then(|| CloudFailed {
+                what: text(&v["failed"]["what"]).unwrap_or_default(),
+                error: text(&v["failed"]["error"]).unwrap_or_default(),
+                code: text(&v["failed"]["code"]).unwrap_or_default(),
+            }),
+            verified: text(&v["verified"]),
+        }
     }
 }
 
@@ -145,6 +282,10 @@ pub struct Item {
     pub alpha: Option<bool>,
     /// How many sound tracks it has, when known.
     pub audio_tracks: Option<u32>,
+    /// Its sound tracks, in the file's order, when it has more than one: a transcript's
+    /// `track` is a place in this list ([`crate::transcripts`]). Empty for a file with one,
+    /// or when it isn't known (then only as far as one has a transcript).
+    pub sound_tracks: Vec<SoundTrack>,
     /// Words to find it by ("intro", "Christmas").
     pub tags: Vec<String>,
     /// Whether it has a thumbnail ([`Library::thumbnail`]).
@@ -162,21 +303,26 @@ pub struct Item {
     pub growing: bool,
     /// Its bytes are kept in the library's bucket, not in its folder ([`crate::archive`]):
     /// it plays and fetches from there (slower to start); an edit or a replace needs it
-    /// restored first ([`Library::archive_restore`]).
+    /// restored first ([`Library::archive_restore`]). The same as `cloud.state` `cloud`.
     pub archived: bool,
+    /// Where its bytes are, and what is under way for it.
+    pub cloud: Cloud,
     /// A restore is bringing it back and its files are not all here yet: what is owed. It
     /// is listed with its name, size and kind; it can't be played, fetched or changed
     /// until this is `None` ([`crate::COMING`]).
     pub coming: Option<Coming>,
     /// When it was archived (Unix seconds); 0 when it isn't.
     pub archived_at: u64,
-    /// Never archived by the library's rule ([`Library::pin`]).
+    /// Never archived, by the library's rule or asked ([`Library::pin`]).
     pub pinned: bool,
+    /// The programs that hold its file in its place now ([`crate::archive::Hold`]).
+    pub held_by: Vec<HeldBy>,
     /// Kept from deletes, replaces, merges and rules until unprotected
     /// ([`Library::protect`]): by whom, when.
     pub protected: Option<crate::index::Protected>,
-    /// The languages it has transcripts in ([`crate::transcripts`]; a recording's: its
-    /// mix's, its tracks' in its `recording` facts), made on request only.
+    /// The languages it has transcripts in ([`crate::transcripts`]; a file's with several
+    /// sound tracks: its first's, the others' in [`sound_tracks`](Self::sound_tracks); a
+    /// recording's: its mix's, its tracks' in its `recording` facts), made on request only.
     pub transcripts: Vec<String>,
 }
 
@@ -196,20 +342,36 @@ impl Item {
             "duration": self.duration,
             "width": self.width, "height": self.height, "codec": self.codec,
             "alpha": self.alpha, "audio_tracks": self.audio_tracks,
+            "sound_tracks": self.sound_tracks_json(),
             "tags": self.tags, "thumb": self.thumb, "proxy": self.proxy_json(),
             "attached_to": self.attached_to, "role": self.role,
             "attachments": self.attachments_json(), "data": self.data, "rev": self.rev,
             "aliases": self.aliases, "font": self.font_json(),
             "recording": self.recording, "growing": self.growing,
             "archived": self.archived, "archived_at": self.archived_at,
+            "cloud": self.cloud.to_json(),
             "coming": self.coming_json(),
-            "pinned": self.pinned, "protected": self.protected_json(),
+            "pinned": self.pinned, "held_by": self.held_by_json(),
+            "protected": self.protected_json(),
             "transcripts": self.transcripts,
         })
     }
 
+    pub(super) fn sound_tracks_json(&self) -> Value {
+        self.sound_tracks.iter().map(SoundTrack::to_json).collect()
+    }
+
     pub(super) fn coming_json(&self) -> Value {
         self.coming.as_ref().map_or(Value::Null, Coming::to_json)
+    }
+
+    fn held_by_json(&self) -> Value {
+        json!(
+            self.held_by
+                .iter()
+                .map(|h| json!({"why": h.why, "machine": h.machine}))
+                .collect::<Vec<_>>()
+        )
     }
 
     pub(super) fn protected_json(&self) -> Value {
@@ -287,6 +449,12 @@ impl Item {
             codec: v["codec"].as_str().map(str::to_owned),
             alpha: v["alpha"].as_bool(),
             audio_tracks: v["audio_tracks"].as_u64().map(|x| x as u32),
+            sound_tracks: v["sound_tracks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(SoundTrack::from_json)
+                .collect(),
             tags: v["tags"]
                 .as_array()
                 .map(|t| {
@@ -300,9 +468,19 @@ impl Item {
             recording: v["recording"].is_object().then(|| v["recording"].clone()),
             growing: v["growing"] == true,
             archived: v["archived"] == true,
+            cloud: Cloud::from_json(&v["cloud"], v["archived"] == true),
             archived_at: v["archived_at"].as_u64().unwrap_or(0),
             coming: Coming::from_json(&v["coming"]),
             pinned: v["pinned"] == true,
+            held_by: v["held_by"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|h| HeldBy {
+                    why: h["why"].as_str().unwrap_or("").to_owned(),
+                    machine: h["machine"].as_str().unwrap_or("").to_owned(),
+                })
+                .collect(),
             protected: v["protected"].as_object().map(|p| crate::index::Protected {
                 by: p.get("by").and_then(Value::as_str).unwrap_or("").to_owned(),
                 at: p.get("at").and_then(Value::as_u64).unwrap_or(0),
@@ -418,6 +596,7 @@ impl Catalog {
             put(&mut out, "codec", &it.codec, false);
             put(&mut out, "alpha", &it.alpha, false);
             put(&mut out, "audio_tracks", &it.audio_tracks, false);
+            put(&mut out, "sound_tracks", &it.sound_tracks_json(), false);
             put(&mut out, "tags", &it.tags, false);
             put(&mut out, "thumb", &it.thumb, false);
             put(&mut out, "proxy", &it.proxy_json(), false);
@@ -432,8 +611,10 @@ impl Catalog {
             put(&mut out, "growing", &it.growing, false);
             put(&mut out, "archived", &it.archived, false);
             put(&mut out, "archived_at", &it.archived_at, false);
+            put(&mut out, "cloud", &it.cloud.to_json(), false);
             put(&mut out, "coming", &it.coming_json(), false);
             put(&mut out, "pinned", &it.pinned, false);
+            put(&mut out, "held_by", &it.held_by_json(), false);
             put(&mut out, "protected", &it.protected_json(), false);
             put(&mut out, "transcripts", &it.transcripts, false);
             out.push(b'}');
@@ -490,6 +671,7 @@ pub(super) fn apply_meta(it: &mut Item, m: &Value) {
         it.codec = m["codec"].as_str().map(str::to_owned);
         it.alpha = m["alpha"].as_bool();
         it.audio_tracks = m["audio_tracks"].as_u64().map(|x| x as u32);
+        it.sound_tracks = SoundTrack::of_facts(m);
         it.thumb = m["thumb"].as_bool().unwrap_or(false);
         it.proxy = Proxy::from_json(&m["proxy"]);
     }

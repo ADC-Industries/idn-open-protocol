@@ -168,8 +168,12 @@ struct SoundCache {
 /// go through to receivers on this machine, and the frames' numbers as sent.
 #[derive(Default)]
 struct MachineRings {
-    /// The rings, and the last pictures put in them (once however many read them).
+    /// The rings, and the last pictures put in them (once however many read them). Never
+    /// held while a picture is copied: the sound's ring waits for nobody's picture.
     rings: Mutex<MachineRing>,
+    /// Held while a picture is put in, one after another (taken before `rings`): a second
+    /// receiver's thread that wants the same one waits for it here.
+    putting: Mutex<()>,
     /// While a receiver on this machine may use the rings: frames numbered as sent, so a
     /// receiver's thread that is behind never puts an older one in after a newer one
     /// (its pictures went backwards for the others).
@@ -203,7 +207,7 @@ struct GpuShq {
 /// and its number.
 type Numbered = (std::sync::Weak<MediaFrame>, usize, u64);
 
-/// The rings of `MachineRings` and what was put in them, under one lock.
+/// The rings of `MachineRings` and what was put in them.
 #[derive(Default)]
 struct MachineRing {
     /// The control page (the heads and the doorbell), kept while the rings change.
@@ -634,6 +638,7 @@ pub struct ClientShared {
     asked_video: AtomicBool,
 }
 
+#[derive(Clone)]
 struct ClientSlot {
     tx: Arc<FrameQueue>,
     shared: Arc<ClientShared>,

@@ -1360,9 +1360,13 @@ export class VoiceClient extends Emitter {
     this._trimHeld(talk);
   }
 
-  /** The most packets of `talk` held, and the most kept unconfirmed. */
+  /**
+   * The most packets of `talk` held, and the most kept unconfirmed: holdMicS and a margin
+   * for the reconnect after an outage that long (5 s; none with holdMicS 0).
+   */
   _mostHeld(talk) {
-    return Math.max(1, Math.ceil((this.options.holdMicS * 1000) / talk.frameMs));
+    const s = this.options.holdMicS > 0 ? this.options.holdMicS + 5 : 0;
+    return Math.max(1, Math.ceil((s * 1000) / talk.frameMs));
   }
 
   /** Of what `talk` holds, the oldest goes past holdMicS. */

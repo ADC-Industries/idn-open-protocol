@@ -2,6 +2,7 @@
 //! switcher's own folder. One in the library is marked as still being written for as long
 //! as it is ([`idn_library::recording::mark_file_growing`]).
 
+use super::state_schema::{RecordingSettings, TIME_OF_DAY, UTC};
 use super::*;
 use idn_library::recording as lib;
 use std::collections::BTreeSet;
@@ -514,33 +515,108 @@ impl Service {
             })
     }
 
-    /// Where recordings go from the next one on: {"recordings_place": "library"|"folder"}.
-    /// One under way stays where it is.
+    /// Where recordings go from the next one on, and how they are made:
+    /// {"recordings_place": "library"|"folder", "timecode": "time_of_day"|"utc",
+    /// "iso_gives_way", "iso_gives_way_after_s", "iso_back_after_s"}, each if given. One under
+    /// way stays where it is.
     pub(super) fn cmd_recordings(&self, v: &Value) -> Result<Value, String> {
-        let own_only = match v["recordings_place"].as_str() {
-            Some(LIBRARY) => false,
-            Some(FOLDER) => true,
+        let own_only = match &v["recordings_place"] {
+            Value::Null => None,
+            p if p == LIBRARY => Some(false),
+            p if p == FOLDER => Some(true),
             _ => return Err("recordings_place: \"library\" or \"folder\"".into()),
         };
-        self.streams.places.lock_ok().own_only = own_only;
+        // (All checked before any is set.)
+        let was = self.streams.settings.lock_ok().clone();
+        let new = settings_in(was.clone(), v)?;
+        if own_only.is_none() && !SETTINGS.iter().any(|k| !v[*k].is_null()) {
+            return Err(format!(
+                "recordings: give recordings_place, {}",
+                SETTINGS.join(" or ")
+            ));
+        }
+        if let Some(own_only) = own_only {
+            self.streams.places.lock_ok().own_only = own_only;
+        }
+        if new != was {
+            self.streams.set_recording_settings(new);
+        }
         self.save_recordings();
         *self.streams.version.lock_ok() += 1;
         Ok(json!({"recordings_place": self.streams.recordings_place(),
-            "recordings_dir": self.streams.recordings_dir().to_string_lossy()}))
+            "recordings_dir": self.streams.recordings_dir().to_string_lossy(),
+            "recordings": *self.streams.settings.lock_ok()}))
     }
 
-    /// Keeps where recordings go in the state directory (`recordings.json`).
+    /// Keeps where recordings go and how they are made in the state directory
+    /// (`recordings.json`).
     pub(super) fn save_recordings(&self) {
         let saving = self.store.saving();
-        let v = json!({"recordings_place": self.streams.recordings_place()});
+        let mut v = json!(*self.streams.settings.lock_ok());
+        v["recordings_place"] = json!(self.streams.recordings_place());
         saving.keep(RECORDINGS_FILE, &v);
     }
 
-    /// Brings that setting back.
+    /// Brings those settings back.
     pub(super) fn restore_recordings(&self) {
         if let Some(v) = self.store.value(RECORDINGS_FILE) {
             self.streams.places.lock_ok().own_only = v["recordings_place"] == FOLDER;
+            // (One that can't be: the defaults.)
+            let set = settings_in(RecordingSettings::default(), &v).unwrap_or_default();
+            self.streams.set_recording_settings(set);
         }
+    }
+}
+
+/// The keys of the `recordings` command that say how recordings are made.
+const SETTINGS: &[&str] = &[
+    "timecode",
+    "iso_gives_way",
+    "iso_gives_way_after_s",
+    "iso_back_after_s",
+];
+
+/// The settings `set` with those `v` gives.
+fn settings_in(mut set: RecordingSettings, v: &Value) -> Result<RecordingSettings, String> {
+    match &v["timecode"] {
+        Value::Null => {}
+        t if t == TIME_OF_DAY => set.timecode = TIME_OF_DAY.into(),
+        t if t == UTC => set.timecode = UTC.into(),
+        _ => return Err("timecode: \"time_of_day\" or \"utc\"".into()),
+    }
+    if !v["iso_gives_way"].is_null() {
+        let on = v["iso_gives_way"].as_bool();
+        set.iso_gives_way = on.ok_or("iso_gives_way: true or false")?;
+    }
+    let seconds = |key: &str, least: f64, most: f64, was: f64| match &v[key] {
+        Value::Null => Ok(was),
+        x => x
+            .as_f64()
+            .filter(|s| (least..=most).contains(s))
+            .ok_or_else(|| format!("{key}: {least} to {most} seconds")),
+    };
+    set.iso_gives_way_after_s = seconds(
+        "iso_gives_way_after_s",
+        0.0,
+        60.0,
+        set.iso_gives_way_after_s,
+    )?;
+    set.iso_back_after_s = seconds("iso_back_after_s", 1.0, 3600.0, set.iso_back_after_s)?;
+    Ok(set)
+}
+
+impl Streams {
+    /// How recordings are made, from the next one on.
+    fn set_recording_settings(&self, set: RecordingSettings) {
+        #[cfg(feature = "ffmpeg")]
+        {
+            use idn_ffmpeg::gateway::TimecodeBase;
+            self.starts.set_base(match set.timecode.as_str() {
+                UTC => TimecodeBase::Utc,
+                _ => TimecodeBase::TimeOfDay,
+            });
+        }
+        *self.settings.lock_ok() = set;
     }
 }
 

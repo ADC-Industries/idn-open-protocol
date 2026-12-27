@@ -1322,6 +1322,47 @@ async fn a_message_not_stored_reaches_nobody_until_it_is() {
     assert!(hooks.try_recv().is_err(), "once");
 }
 
+/// A message published whole while the store takes nothing goes to nobody and isn't stored
+/// later by itself: tried again until the store works, it comes once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_published_whole_comes_once_however_often_it_is_tried() {
+    use std::sync::atomic::Ordering;
+    let d = idn_common::testing::TempDir::new("mqtt-whole-once");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    b.0.state.lock_ok().sessions.insert(
+        "panel".into(),
+        SessionRec {
+            subs: vec![Sub {
+                filter: "idn/+/v/#".into(),
+                qos: 0,
+                nolocal: false,
+                rap: false,
+            }],
+            ..Default::default()
+        },
+    );
+    let (tx, mut panel) = mpsc::unbounded_channel();
+    b.0.state.lock_ok().live.insert(
+        "panel".into(),
+        Live {
+            tx,
+            conn: 9,
+            queued: Arc::default(),
+        },
+    );
+    let value = Msg::new("idn/booth/v/one", Bytes::from_static(b"1"), 1, true);
+    b.0.fail_writes.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        assert!(b.publish_together(std::slice::from_ref(&value)).is_err());
+    }
+    assert!(panel.try_recv().is_err(), "handed to a client");
+    assert!(b.0.unstored.lock_ok().matching("#").is_empty());
+    b.0.fail_writes.store(false, Ordering::Relaxed);
+    b.publish_together(std::slice::from_ref(&value)).unwrap();
+    assert!(matches!(panel.try_recv(), Ok(Out::Deliver(_))));
+    assert!(panel.try_recv().is_err(), "once");
+}
+
 /// A message for a machine's local MQTT is acknowledged once it is held for the machine:
 /// one that couldn't be is answered as failed, and sent again it is handed over again. One
 /// let go without a word is taken as held.
@@ -1597,4 +1638,326 @@ async fn expired_retained_messages_are_deleted() {
         .map(|m| m.topic)
         .collect();
     assert_eq!(left, ["a/ever", "a/later"]);
+}
+
+// ---- packets byte by byte, and what the store and the link hold
+
+/// A packet: its first byte, its length and `parts` one after the other.
+fn raw(head: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let body = parts.concat();
+    assert!(body.len() < 0x80, "a length of one byte");
+    [&[head, body.len() as u8][..], &body].concat()
+}
+
+/// A text as a packet holds it: its length, then its bytes.
+fn text(s: &str) -> Vec<u8> {
+    [&(s.len() as u16).to_be_bytes()[..], s.as_bytes()].concat()
+}
+
+/// A 3.1.1 CONNECT with `flags`, the client id first in what follows.
+fn connect_v311(flags: u8, rest: &[&str]) -> Vec<u8> {
+    let rest: Vec<u8> = rest.iter().flat_map(|s| text(s)).collect();
+    raw(0x10, &[&text("MQTT"), &[4, flags, 0, 30], &rest])
+}
+
+/// Sends `packet` and reads as many bytes as `answer` has: the same.
+async fn answered(io: &mut DuplexStream, packet: &[u8], answer: &[u8]) {
+    io.write_all(packet).await.unwrap();
+    let mut got = vec![0; answer.len()];
+    tokio::time::timeout(Duration::from_secs(5), io.read_exact(&mut got))
+        .await
+        .expect("nothing from the broker in 5 s")
+        .expect("the broker's answer");
+    assert_eq!(got, answer);
+}
+
+/// The broker ends the connection with nothing more sent.
+async fn closed(io: &mut DuplexStream) {
+    let mut rest = BytesMut::new();
+    to_the_end(io, &mut rest).await;
+    assert!(rest.is_empty(), "{rest:?}");
+}
+
+/// A 3.1.1 client's whole life, in the bytes it sends and gets: it subscribes (a filter
+/// that isn't one is refused by itself), gets messages at the QoS it asked for, finds what
+/// came while it was away in the session it kept, and gets nothing more of a filter it took
+/// off. A clean session forgets it.
+#[tokio::test]
+async fn a_v311_client_subscribes_and_finds_its_session_again() {
+    let d = idn_common::testing::TempDir::new("mqtt-v311-session");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    let publish = |topic: &str, payload: &'static [u8]| {
+        b.publish(&Msg::new(topic, Bytes::from_static(payload), 1, false))
+            .unwrap()
+    };
+    let kept = connect_v311(0, &["ha"]);
+    let mut io = open_conn(&b);
+    answered(&mut io, &kept, &[0x20, 2, 0, 0]).await;
+    let subscribe = raw(
+        0x82,
+        &[
+            &[0, 1],
+            &text("a/#"),
+            &[1],
+            &text("b/+"),
+            &[0],
+            &text("a/#/b"),
+            &[1],
+        ],
+    );
+    answered(&mut io, &subscribe, &[0x90, 5, 0, 1, 1, 0, 0x80]).await;
+    publish("a/b", b"one");
+    let one = raw(0x32, &[&text("a/b"), &[0, 1], b"one"]);
+    answered(&mut io, &[], &one).await;
+    // Acknowledged, and gone with a DISCONNECT.
+    io.write_all(&[0x40, 2, 0, 1, 0xE0, 0]).await.unwrap();
+    closed(&mut io).await;
+    publish("a/b", b"two");
+
+    let mut io = open_conn(&b);
+    answered(&mut io, &kept, &[0x20, 2, 1, 0]).await;
+    let two = raw(0x32, &[&text("a/b"), &[0, 1], b"two"]);
+    answered(&mut io, &[], &two).await;
+    answered(&mut io, &[0x40, 2, 0, 1, 0xC0, 0], &[0xD0, 0]).await;
+    let unsubscribe = raw(0xA2, &[&[0, 2], &text("a/#")]);
+    answered(&mut io, &unsubscribe, &[0xB0, 2, 0, 2]).await;
+    publish("a/b", b"three");
+    publish("b/x", b"four");
+    let four = raw(0x30, &[&text("b/x"), b"four"]);
+    answered(&mut io, &[], &four).await;
+
+    // (Its other connection is closed, with no packet: 3.1.1 has none for it.)
+    let mut clean = open_conn(&b);
+    let start = connect_v311(0x02, &["ha"]);
+    answered(&mut clean, &start, &[0x20, 2, 0, 0]).await;
+    closed(&mut io).await;
+    assert!(b.0.state.lock_ok().sessions["ha"].subs.is_empty());
+}
+
+/// A 3.1.1 client refused is told why in 3.1.1's own codes: no client id for a session to
+/// keep, a wrong login. Its will comes when it goes without a DISCONNECT.
+#[tokio::test]
+async fn a_v311_client_is_refused_in_its_own_codes_and_leaves_its_will() {
+    let d = idn_common::testing::TempDir::new("mqtt-v311-refused");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    let mut io = open_conn(&b);
+    answered(&mut io, &connect_v311(0, &[""]), &[0x20, 2, 0, 2]).await;
+    closed(&mut io).await;
+
+    b.set_user("desk", "a long password").unwrap();
+    for (password, code) in [("another password", 4), ("a long password", 0)] {
+        let (mut io, server) = tokio::io::duplex(1 << 20);
+        let broker = b.clone();
+        tokio::spawn(async move { broker.serve(server, "10.0.0.1:4000".into()).await });
+        let c = connect_v311(0xC2, &["desk-1", "desk", password]);
+        answered(&mut io, &c, &[0x20, 2, 0, code]).await;
+    }
+
+    let mut reads = open_conn(&b);
+    answered(&mut reads, &connect_v311(2, &["reads"]), &[0x20, 2, 0, 0]).await;
+    let all = raw(0x82, &[&[0, 1], &text("plc/#"), &[1]]);
+    answered(&mut reads, &all, &[0x90, 3, 0, 1, 1]).await;
+    let mut plc = open_conn(&b);
+    // (A will of QoS 1, a clean session.)
+    let c = connect_v311(0x0E, &["plc", "plc/online", "no"]);
+    answered(&mut plc, &c, &[0x20, 2, 0, 0]).await;
+    drop(plc);
+    let will = raw(0x32, &[&text("plc/online"), &[0, 1], b"no"]);
+    answered(&mut reads, &[], &will).await;
+}
+
+/// What isn't MQTT as the broker takes it ends its own connection, with the reason where
+/// MQTT 5 has one, and no other: a first packet that is no CONNECT, one too large or cut
+/// short, a second CONNECT, QoS 2, a PUBLISH whose topic runs past its end.
+#[tokio::test]
+async fn a_broken_packet_ends_its_own_connection_alone() {
+    let d = idn_common::testing::TempDir::new("mqtt-broken-packets");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    let (mut other, mut others) = connect5(&b, "other", ConnectProperties::new(), None).await;
+    let first = async |bytes: &[u8]| {
+        let (mut io, server) = tokio::io::duplex(1 << 20);
+        let b = b.clone();
+        let served = tokio::spawn(async move { b.client(server, true, "test").await });
+        io.write_all(bytes).await.unwrap();
+        // (No more comes: the client's half closed.)
+        io.shutdown().await.unwrap();
+        closed(&mut io).await;
+        served.await.unwrap().unwrap_err().to_string()
+    };
+    let no_connect = first(&[0xC0, 0].repeat(6)).await;
+    assert!(no_connect.contains("wasn't CONNECT"), "{no_connect}");
+    for level in [4, 5] {
+        // One of 64 KB and a byte more: refused by its length, the rest not waited for.
+        let length = [0x10, 0x81, 0x80, 0x04];
+        let head = [&length[..], &text("MQTT"), &[level, 2, 0, 30]].concat();
+        let large = first(&head).await;
+        assert_ne!(large, "closed", "level {level}");
+        let cut = connect_v311(2, &["a client's id"]);
+        let mut cut = cut[..cut.len() - 3].to_vec();
+        cut[8] = level;
+        assert_eq!(first(&cut).await, "closed", "level {level}");
+    }
+
+    let second = raw(0x10, &[&text("MQTT"), &[5, 2, 0, 30, 0], &text("x")]);
+    let qos_2 = raw(0x34, &[&text("a/b"), &[0, 1, 0], b"x"]);
+    let past_its_end = raw(0x32, &[&[0, 100], b"a/b"]);
+    let ends: [(Vec<u8>, &[u8]); 3] = [
+        (second, &[0xE0, 1, 0x82]),
+        (qos_2, &[0xE0, 1, 0x9B]),
+        (past_its_end, &[]),
+    ];
+    for (bytes, end) in ends {
+        let (mut io, mut buf) = connect5(&b, "bad", ConnectProperties::new(), None).await;
+        io.write_all(&bytes).await.unwrap();
+        to_the_end(&mut io, &mut buf).await;
+        assert_eq!(&buf[..], end, "after {bytes:x?}");
+    }
+    other.write_all(&[0xC0, 0]).await.unwrap();
+    let pong = next_packet(&mut other, &mut others).await;
+    assert!(matches!(pong, Some(Packet::PingResp(_))), "{pong:?}");
+}
+
+/// A will on a topic only the Site Manager writes is dropped, as a publish to it is: with a
+/// CONNECT and a cable pulled a client would have written what machines send.
+#[tokio::test]
+async fn a_will_on_a_reserved_topic_is_not_published() {
+    let d = idn_common::testing::TempDir::new("mqtt-forged-wills");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    let topics = [
+        "idn/site/events",
+        "idn/pd/status",
+        "idn/pd/report",
+        "idn/pd/v/silo/3",
+        "idn/pd/m/batch.ticket",
+        "idn/pd/f/report",
+        "idn/pd/req/recipe",
+        "idn/pd/chat-in",
+        "idn/pd/local/plc/x",
+        "app/online",
+    ];
+    for topic in topics {
+        assert_eq!(b.client_may_publish(topic), topic == "app/online");
+        let will = LastWill::new(topic, "forged", QoS::AtLeastOnce, true, None);
+        let (io, _buf) = connect5(&b, "app", ConnectProperties::new(), Some(will)).await;
+        drop(io);
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            while !b.clients().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        });
+        gone.await.expect("its connection ended");
+    }
+    let retained = b.retained("#", usize::MAX).unwrap();
+    let retained: Vec<&str> = retained.iter().map(|m| m.topic.as_str()).collect();
+    assert_eq!(retained, ["app/online"], "the open topic's alone");
+}
+
+/// A login can't take over another login's connection, or its session, by its client id: it
+/// is refused, and the first goes on.
+#[tokio::test]
+async fn another_login_does_not_get_a_client_id_in_use() {
+    let d = idn_common::testing::TempDir::new("mqtt-id-in-use");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    b.set_user("alice", "a long password").unwrap();
+    b.set_user("bob", "a longer password").unwrap();
+    let alice = Some(("alice", "a long password"));
+    let bob = Some(("bob", "a longer password"));
+    let (ack, mut io, mut buf) = log_in5(&b, "app", alice, "10.0.0.1:4000").await;
+    assert_eq!(ack.code, ConnectReturnCode::Success);
+    let (ack, mut refused, _) = log_in5(&b, "app", bob, "10.0.0.2:4000").await;
+    assert_eq!(ack.code, ConnectReturnCode::NotAuthorized);
+    closed(&mut refused).await;
+    io.write_all(&[0xC0, 0]).await.unwrap();
+    let pong = next_packet(&mut io, &mut buf).await;
+    assert!(matches!(pong, Some(Packet::PingResp(_))), "{pong:?}");
+    let owner = b.0.state.lock_ok().sessions["app"].user.clone();
+    assert_eq!(owner.as_deref(), Some("alice"));
+}
+
+/// A session is kept a week at most, whatever its client asks for as it connects or as it
+/// leaves, and the client is told.
+#[tokio::test]
+async fn a_session_is_kept_a_week_at_most() {
+    const WEEK: u32 = 604_800;
+    let d = idn_common::testing::TempDir::new("mqtt-longest-session");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    let kept = || b.0.state.lock_ok().sessions["app"].expiry_s;
+    let mut io = open_conn(&b);
+    let mut props = ConnectProperties::new();
+    props.session_expiry_interval = Some(30 * 24 * 3600);
+    let c = Connect {
+        keep_alive: 30,
+        client_id: "app".into(),
+        clean_start: false,
+        properties: Some(props),
+    };
+    send(&mut io, &Packet::Connect(c, None, None)).await;
+    let mut buf = BytesMut::new();
+    let Some(Packet::ConnAck(ack)) = next_packet(&mut io, &mut buf).await else {
+        panic!("no CONNACK");
+    };
+    let told = ack.properties.and_then(|p| p.session_expiry_interval);
+    assert_eq!(told, Some(WEEK));
+    assert_eq!(kept(), WEEK);
+    // A DISCONNECT, normal, with a session expiry (0x11) of 30 days.
+    let days: u32 = 30 * 24 * 3600;
+    let leave = raw(0xE0, &[&[0, 5, 0x11], &days.to_be_bytes()]);
+    io.write_all(&leave).await.unwrap();
+    to_the_end(&mut io, &mut buf).await;
+    assert_eq!(kept(), WEEK);
+}
+
+/// What an earlier program kept is read as it lies in the store: a message's bytes, a
+/// session's record (one without its login's name), the rows' keys. And a message crosses
+/// the link between two brokers in the same JSON.
+#[tokio::test]
+async fn what_the_store_and_the_link_hold_is_read_by_its_layout() {
+    let props = br#"{"response_topic":"app/x","correlation":"AQID","user":[["id","ab"]]}"#;
+    let mut row = vec![1, 1, 3, 0];
+    row.extend_from_slice(b"a/b");
+    row.extend_from_slice(&[props.len() as u8, 0, 0, 0]);
+    row.extend_from_slice(props);
+    row.extend_from_slice(b"hi");
+    let mut m = Msg::new("a/b", Bytes::from_static(b"hi"), 1, true);
+    m.props.response_topic = Some("app/x".into());
+    m.props.correlation = Some(vec![1, 2, 3]);
+    m.props.user = vec![("id".into(), "ab".into())];
+    assert_eq!(Msg::decode(&row), Some(m.clone()));
+    assert_eq!(m.encode(), row);
+
+    let d = idn_common::testing::TempDir::new("mqtt-kept-layout");
+    let path = d.join("mqtt.redb");
+    let session = br#"{"subs":[{"filter":"a/#","qos":1,"nolocal":false,"rap":false}],
+        "expiry_s":3600,"gone_ms":null}"#;
+    let store = Store::open_redb(&path).unwrap();
+    store
+        .write(|w| {
+            w.create_table(SESSIONS)?;
+            w.create_table(QUEUE)?;
+            w.create_table(RETAINED)?;
+            w.insert(SESSIONS, "app", &session[..])?;
+            let key: &[u8] = b"app\0\0\0\0\0\0\0\0\x07";
+            w.insert(QUEUE, key, row.as_slice())?;
+            w.insert(RETAINED, "a/b", row.as_slice())?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let (b, _hooks) = Broker::open_as(&path, Role::Site).unwrap();
+    assert_eq!(b.queued("app", 0, 10).unwrap(), [(7, m.clone())]);
+    assert_eq!(b.retained("a/b", usize::MAX).unwrap(), [m.clone()]);
+    b.publish(&Msg::new("a/c", "next", 1, false)).unwrap();
+    let numbers = b.queued("app", 0, 10).unwrap();
+    let numbers: Vec<u64> = numbers.iter().map(|(n, _)| *n).collect();
+    assert_eq!(numbers, [7, 8], "the session's filter takes the next one");
+
+    let crosses = br#"{"topic":"a/b","payload":"aGk=","retain":true,"qos":1,
+        "props":{"response_topic":"app/x","correlation":"AQID","user":[["id","ab"]]}}"#;
+    assert_eq!(bridge_decode(crosses), Some(m.clone()));
+    let sent: serde_json::Value = serde_json::from_slice(&bridge_encode(&m)).unwrap();
+    let as_written: serde_json::Value = serde_json::from_slice(crosses).unwrap();
+    assert_eq!(sent, as_written);
+    // (One with the least an older broker sends.)
+    let least = bridge_decode(br#"{"topic":"a/b","payload":""}"#).unwrap();
+    assert_eq!(least, Msg::new("a/b", "", 1, false));
 }

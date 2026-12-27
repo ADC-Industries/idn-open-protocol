@@ -97,8 +97,12 @@ impl Index {
                 merged: None,
             },
         );
-        if let Some(e) = self.take(&e.id) {
+        if let Some(mut e) = self.take(&e.id) {
             self.note("removed", &e.id);
+            // (Other bytes come to its place: its copy in the bucket is of these.)
+            if let Some(a) = e.copy.take() {
+                self.let_go_of_copy(&a, &e.id);
+            }
             self.gone.push_back((e, now, false));
         }
         self.note("removed", &id);
@@ -199,7 +203,8 @@ impl Index {
         out
     }
 
-    /// The archived items of `copy` (its index in readable form) put among the items, each
+    /// The archived items of `copy` (its index in readable form), and those it has in both
+    /// places whose file is neither here nor among `files`, put among the items, each
     /// with its id, title, tags, programs' data and where its bytes are, marked as taken
     /// from a copy ([`Archived::from_copy`]). At its path, or beside it ("NAME (2).EXT")
     /// when that is taken or one of `files` is coming there. Left out: a recording (it
@@ -209,21 +214,34 @@ impl Index {
     /// trash's entry with its id, of another object or of a file, is given another id.
     fn take_archived(&mut self, copy: &Value, files: &[(String, String)], out: &mut ExpectedBack) {
         let coming: HashSet<&str> = files.iter().map(|(_, to)| to.as_str()).collect();
+        let named: HashSet<&str> = files.iter().map(|(from, _)| from.as_str()).collect();
         let held: HashSet<String> = self
             .items
             .values()
             .chain(self.trash.values().map(|t| &t.entry))
-            .filter_map(|e| Some(e.archived.as_ref()?.key.clone()))
+            .filter_map(|e| Some(e.archived.as_ref().or(e.copy.as_ref())?.key.clone()))
             .collect();
         let theirs = copy["items"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|v| !v["archived"].is_null() && !not_held(v));
+            .filter(|v| !(v["archived"].is_null() && v["copy"].is_null()) && !not_held(v));
         for v in theirs {
             let Some(mut e) = Entry::from_json(v) else {
                 continue;
             };
+            if e.copy.is_some() {
+                // (Its file here already, as another item maybe: nothing is missing.)
+                let here = self.by_path(&e.path).is_some_and(|h| {
+                    h.size == e.size
+                        && (h.mtime == e.mtime || h.sha256.is_none() || h.sha256 == e.sha256)
+                });
+                if here || named.contains(e.path.as_str()) {
+                    continue;
+                }
+                let at = e.copy.as_ref().map_or(0, |a| a.at);
+                e.only_in_cloud(at);
+            }
             // (A key that can't be read: none.)
             let Some(a) = e.archived.as_mut() else {
                 continue;
@@ -485,6 +503,10 @@ impl Index {
         e.sha_here = false;
         if let Some(a) = &mut e.archived {
             a.from_copy = true;
+        }
+        // (Which disk of this machine its file comes to is seen once it is here.)
+        if let Some(a) = &mut e.copy {
+            (a.from_copy, a.disk) = (true, None);
         }
         self.gone.push_back((e, now, true));
         out.expected += 1;

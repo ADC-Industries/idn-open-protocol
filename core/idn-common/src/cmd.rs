@@ -1,7 +1,6 @@
 //! Running a system tool with a time limit: a tool that hangs (a sound server that
 //! stopped answering `pactl`, a stuck D-Bus behind `busctl`) is killed and reported,
-//! instead of holding the thread that asked for ever. [`run_until`]: one that works for a
-//! while (an encode), which can be told to stop and ends with this program.
+//! instead of holding the thread that asked for ever.
 
 use crate::sync::LockOk;
 use std::io::{self, Read, Write as _};
@@ -17,9 +16,8 @@ const DRAIN: Duration = Duration::from_secs(2);
 /// [`Command::output`] and [`Command::status`] with a time limit. The program gets none of
 /// IDN's secrets in its environment but those set on it
 /// ([`scrub_secrets`](crate::supervisor::scrub_secrets)), and no console window (Windows: this
-/// takes the place of creation flags set on it, [`gently`]'s low priority among them:
-/// [`run_until`] keeps those). It doesn't end with this program: a boot loader's update ended
-/// halfway could leave a machine that doesn't start.
+/// takes the place of creation flags set on it). It doesn't end with this program: a boot
+/// loader's update ended halfway could leave a machine that doesn't start.
 pub trait RunWithin {
     /// Runs it (no input; its output and errors taken), waiting at most `limit`: past it,
     /// the program and the programs it started are killed and the answer is a `TimedOut`
@@ -139,92 +137,6 @@ fn prepare(cmd: &mut Command) {
     }
 }
 
-/// What a program run by [`run_until`] gave: its exit, its output, its errors' text.
-#[derive(Debug)]
-pub struct Ran {
-    pub status: ExitStatus,
-    pub out: Vec<u8>,
-    pub err: String,
-}
-
-/// Runs `cmd` (no input; its output and errors taken; left empty) until it ends: past
-/// `limit`, or once `stop` is set, it and what it started are stopped (a `TimedOut` or
-/// `Interrupted` error). More than `most` bytes of output are a `FileTooLarge` error; of its
-/// errors the first `most` are kept. It ends with this program too, even killed or crashed,
-/// and keeps the priority [`gently`] set
-/// ([`spawn_owned_as_is`](crate::supervisor::spawn_owned_as_is)).
-pub fn run_until(
-    cmd: &mut Command,
-    limit: Duration,
-    stop: &AtomicBool,
-    most: u64,
-) -> io::Result<Ran> {
-    let name = cmd.get_program().to_string_lossy().into_owned();
-    own_group(cmd);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = crate::supervisor::spawn_owned_as_is(cmd)?;
-    // (Its output and errors read on threads of their own: a full pipe would stop it.)
-    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
-    if let Some(r) = child.stdout.take() {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = r.take(most.saturating_add(1)).read_to_end(&mut b);
-            let _ = tx.send((true, b));
-        });
-    }
-    if let Some(mut r) = child.stderr.take() {
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = r.by_ref().take(most).read_to_end(&mut b);
-            // (The rest read too, not kept: its pipe closed would end it.)
-            let _ = io::copy(&mut r, &mut io::sink());
-            let _ = tx.send((false, b));
-        });
-    }
-    let end = Instant::now() + limit;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            // (A program it started may hold the pipes: what came within a moment.)
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let drained = Instant::now() + DRAIN;
-            while let Ok((is_out, b)) =
-                rx.recv_timeout(drained.saturating_duration_since(Instant::now()))
-            {
-                if is_out {
-                    out = b;
-                } else {
-                    err = b;
-                }
-            }
-            if out.len() as u64 > most {
-                return Err(io::Error::new(
-                    io::ErrorKind::FileTooLarge,
-                    format!("{name} answered with more than {most} bytes"),
-                ));
-            }
-            return Ok(Ran {
-                status,
-                out,
-                err: String::from_utf8_lossy(&err).into_owned(),
-            });
-        }
-        let stopped = stop.load(Ordering::Relaxed);
-        if stopped || Instant::now() >= end {
-            kill_all(&mut child);
-            let _ = child.wait();
-            return Err(if stopped {
-                io::Error::new(io::ErrorKind::Interrupted, format!("{name}: stopped"))
-            } else {
-                too_long(&name, limit)
-            });
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 /// The error for a program stopped at its time limit.
 fn too_long(name: &str, limit: Duration) -> io::Error {
     io::Error::new(
@@ -246,32 +158,6 @@ pub fn own_group(cmd: &mut Command) {
         cmd.process_group(0);
     }
     #[cfg(not(unix))]
-    let _ = cmd;
-}
-
-/// The tool at a low priority, out of the way of the machine's live work (a long encode in
-/// the background): `nice` 19 on Unix, the below-normal priority class (and no console
-/// window) on Windows. What it starts runs so too.
-pub fn gently(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: between fork and exec only setpriority, a plain system call (safe there),
-        // on the child itself.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-                Ok(())
-            });
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | crate::supervisor::CREATE_NO_WINDOW);
-    }
-    #[cfg(not(any(unix, windows)))]
     let _ = cmd;
 }
 
@@ -349,35 +235,6 @@ mod tests {
         );
     }
 
-    /// A program run until it is told to stop: its exit, output and errors when it ends by
-    /// itself, more errors than are kept neither ending it nor failing it, more output than
-    /// taken an error; past its limit or told to stop, it and what it started are ended.
-    #[test]
-    fn a_program_runs_until_it_ends_or_is_stopped() {
-        let stop = AtomicBool::new(false);
-        let long = Duration::from_secs(60);
-        let sh = |script: &str, limit: Duration, most: u64| {
-            run_until(Command::new("sh").args(["-c", script]), limit, &stop, most)
-        };
-        let r = sh("echo said; echo why >&2; exit 3", long, 100).unwrap();
-        assert_eq!(
-            (r.status.code(), r.out.as_slice(), r.err.trim()),
-            (Some(3), &b"said\n"[..], "why")
-        );
-        let many = "i=0; while [ $i -lt 20000 ]; do echo 12345678 >&2; i=$((i+1)); done; echo end";
-        let r = sh(many, long, 1000).unwrap();
-        assert!(r.status.success() && r.out == b"end\n" && r.err.len() == 1000);
-        let e = sh("while :; do echo more || exit; done", long, 1000).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
-        let t = Instant::now();
-        let e = sh("sleep 30", Duration::from_millis(200), 100).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
-        stop.store(true, Ordering::Relaxed);
-        let e = sh("sleep 30 & wait", long, 100).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
-        assert!(t.elapsed() < Duration::from_secs(10));
-    }
-
     /// A tool gets none of IDN's secrets from this program's environment, but one set on it.
     #[test]
     fn a_tool_gets_no_secret_it_wasnt_given() {
@@ -388,17 +245,6 @@ mod tests {
             .env("IDN_TUNNEL_TOKEN", "given");
         let o = c.output_within(Duration::from_secs(20)).unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "|given");
-    }
-
-    /// A tool run gently runs at the lowest priority (what it starts too).
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_gentle_tool_runs_low() {
-        let mut c = Command::new("sh");
-        c.args(["-c", "nice"]);
-        gently(&mut c);
-        let o = c.output_within(Duration::from_secs(5)).unwrap();
-        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "19");
     }
 
     /// A timeout stops what the tool started too, and a program left holding its output

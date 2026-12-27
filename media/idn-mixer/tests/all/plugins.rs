@@ -278,6 +278,7 @@ fn a_plugin_whose_file_comes_back_is_loaded_again() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0]["index"], 1);
     assert_eq!(errors[0]["name"], "Away");
+    assert_eq!(errors[0]["scope"], "strip", "the other one is out with it");
     let pid = plugins.host_pid();
     std::thread::sleep(Duration::from_millis(20));
     assert!(!plugins.retry_due(), "its file isn't there");
@@ -291,6 +292,74 @@ fn a_plugin_whose_file_comes_back_is_loaded_again() {
     assert_eq!(chains.len(), 1, "{errors:?}");
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(plugins.host_pid(), pid, "the same host");
+}
+
+/// With `plugins_run_without_failed`, a plugin whose file is away is out alone: the strip's
+/// other one plays, and goes on as it is (not loaded again) when the file is back and the
+/// missing one joins it. The setting works at once both ways.
+#[test]
+fn a_strip_plays_without_the_plugin_that_cant_load() {
+    let (host, key) = setup();
+    let (path, id) = key
+        .strip_prefix("clap:")
+        .and_then(|k| k.rsplit_once('#'))
+        .unwrap();
+    let there = PathBuf::from(path);
+    let away = there.with_file_name(format!("joins-later.{}.clap", std::process::id()));
+    let _ = std::fs::remove_file(&away);
+    // (Longer than the setting takes to turn on: that isn't a try in its turn.)
+    let plugins = Plugins::new(idn_plugin_host::host_program_at(host))
+        .with_retry(Duration::from_millis(500), Duration::from_millis(500));
+    let mut s = Settings::new(2);
+    s.channels[0].eq_on = false;
+    s.channels[0].pan = -1.0;
+    s.main.eq_on = false;
+    let late = format!("clap:{}#{id}", away.display());
+    for (key, name) in [(key.clone(), "Here"), (late, "Away")] {
+        s.channels[0].inserts.push(Insert {
+            key,
+            name: name.into(),
+            ..Default::default()
+        });
+    }
+    let chain = channel_chain(0);
+    let mut desk = Desk::new(2);
+    desk.set(s.clone(), false);
+    let apply = |desk: &mut Desk, s: &Settings| {
+        let (io, chains) = plugins.apply(s, false);
+        desk.set_plugins(io, chains.clone());
+        chains.len()
+    };
+    assert_eq!(apply(&mut desk, &s), 0, "the whole strip is out");
+    assert_eq!(plugins.errors()[0]["scope"], "strip");
+    // On: at once, not at the next try.
+    s.plugins_run_without_failed = true;
+    assert_eq!(apply(&mut desk, &s), 1, "{:?}", plugins.errors());
+    let errors = plugins.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["index"], 1);
+    assert_eq!(errors[0]["name"], "Away");
+    assert_eq!(errors[0]["scope"], "plugin");
+    assert!(settles(&mut desk, 0.25), "the other one's gain of 0.5");
+    assert!(plugins.params(chain, 1).is_err(), "nothing to ask of it");
+    assert!(plugins.refresh(true, None).old.is_empty(), "nor its state");
+    // The one that plays turned up, its state not read: lost if it were loaded again.
+    plugins.set(chain, 0, 1, 1.0).unwrap();
+    assert!(settles(&mut desk, 0.5));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!plugins.retry_due(), "its file isn't there");
+    std::fs::copy(&there, &away).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let due = plugins.retry_due();
+    let built = apply(&mut desk, &s);
+    let errors = plugins.errors();
+    let heard = settles(&mut desk, 0.25);
+    let _ = std::fs::remove_file(&away);
+    assert!(due, "its file is back");
+    assert_eq!(built, 1);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(heard, "both play, the first at the gain it was turned to");
+    assert_eq!(plugins.params(chain, 1).unwrap()["params"][0]["value"], 0.5);
 }
 
 /// A plugin added to a strip whose other plugin can't be loaded stays (the strip's error

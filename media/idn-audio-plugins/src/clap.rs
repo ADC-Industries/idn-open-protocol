@@ -318,3 +318,13 @@ impl Entry for IdnEntry {
         builder.register_factory(&self.factory);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// Hosts find the plugins of a saved project by these ids: they never change.
+    #[test]
+    fn the_plugins_keep_their_ids() {
+        assert_eq!(super::SEND_ID, "com.adc-industries.idn.send");
+        assert_eq!(super::RETURN_ID, "com.adc-industries.idn.return");
+    }
+}

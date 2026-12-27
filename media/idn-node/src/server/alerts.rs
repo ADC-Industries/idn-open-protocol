@@ -96,9 +96,11 @@ impl Way {
     }
 }
 
-/// The alerts' tries over the link: a Site Manager that doesn't take one is left alone for
-/// a while, the alert waiting in its place.
+/// The tries over the link of the alerts, or of the crash reports: a Site Manager that
+/// doesn't take one is left alone for a while, the one waiting in its place.
 pub(super) struct OverLink {
+    /// What they are, for the log.
+    what: &'static str,
     waits: Backoff,
     /// Not before then.
     next: Option<Instant>,
@@ -113,39 +115,39 @@ const LINK_AGAIN: (Duration, Duration) = (Duration::from_secs(2), Duration::from
 /// asked again as soon as the link is a new one, as after its update.
 const LINK_UNKNOWN: Duration = Duration::from_secs(300);
 
-impl Default for OverLink {
-    fn default() -> Self {
+impl OverLink {
+    /// None tried yet; `what` they are, for the log.
+    pub(super) fn of(what: &'static str) -> Self {
         OverLink {
+            what,
             waits: Backoff::new(LINK_AGAIN.0, LINK_AGAIN.1),
             next: None,
             said: String::new(),
         }
     }
-}
 
-impl OverLink {
-    /// Whether alerts may be tried over the link at `now`.
+    /// Whether one may be tried over the link at `now`.
     pub(super) fn may_try(&self, now: Instant) -> bool {
         self.next.is_none_or(|t| now >= t)
     }
 
-    /// Takes the Site Manager's `answer` to an alert at `now`: whether that alert is done
-    /// with. `log` is told why one isn't, once for each reason.
+    /// Takes the Site Manager's `answer` to one at `now`: whether that one is done with. `log` is told why one isn't, once for each reason.
     pub(super) fn answered(
         &mut self,
         answer: io::Result<(u8, Vec<u8>)>,
         now: Instant,
         log: impl Fn(&str),
     ) -> bool {
+        let what = self.what;
         let (wait, why) = match answer {
             Ok((wire::ST_OK, _)) => {
-                *self = OverLink::default();
+                *self = OverLink::of(self.what);
                 return true;
             }
             // For good: kept, it would hold up all those behind it.
             Ok((wire::ST_REFUSED, p)) => {
                 log(&format!(
-                    "alerts: one refused by the Site Manager over the link, dropped: {}",
+                    "{what}: one refused by the Site Manager over the link, dropped: {}",
                     Refusal::read(&p, Code::BadRequest)
                 ));
                 return true;
@@ -163,7 +165,7 @@ impl OverLink {
         self.next = Some(now + wait);
         if self.said != why {
             log(&format!(
-                "alerts: not taken by the Site Manager over the link, kept and tried again: {why}"
+                "{what}: not taken by the Site Manager over the link, kept and tried again: {why}"
             ));
             self.said = why;
         }
@@ -394,7 +396,7 @@ mod tests {
         type Answer = io::Result<(u8, Vec<u8>)>;
         let q = queue(&["a", "b"]);
         let mut out = Outgoing::default();
-        let mut link = OverLink::default();
+        let mut link = OverLink::of("alerts");
         let said = RefCell::new(0);
         let now = Instant::now();
         let mut offer = |link: &mut OverLink, answer: &dyn Fn() -> Answer| {

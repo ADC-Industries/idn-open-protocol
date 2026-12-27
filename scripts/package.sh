@@ -241,6 +241,8 @@ licences() { # DIR
     sed -n '/^MIT License/,$p' core/idn-asio-abi/NOTICE-cwASIO.txt
     printf '\n\n======================================== rclone (cloud backup), MIT License\n\n'
     cat core/idn-rclone/NOTICE-rclone.txt
+    printf '\n\n======================================== libopus (the Opus codec), BSD-3-Clause\n\n'
+    sed -n '/^Copyright/,$p' core/idn-voice-audio/NOTICE-libopus.txt
   } > "$1/LICENSE.txt"
   cp LICENSE-MIT LICENSE-APACHE NOTICE "$1/"
   echo "$LINE" > "$1/BUILD.txt"
@@ -316,8 +318,8 @@ handoff_linux() {
   # install, DEPENDS.txt), from the build's image: the lab host need not have it.
   IMG="idn-linux-builder:bookworm-$(sha256sum installer/linux/build/Dockerfile | cut -c1-12)"
   "$(command -v docker || command -v podman)" run --rm "$IMG" cat /usr/lib/x86_64-linux-gnu/libodbc.so.2 > "$H/lib/libodbc.so.2"
-  # FFmpeg's ffmpeg and ffprobe programs (IDN Data probes files and makes thumbnails and
-  # preview copies with them), beside the programs as in the zip's bin/. Their run path is
+  # FFmpeg's ffmpeg and ffprobe programs (for IDN Data's downloads: yt-dlp joins a video
+  # and its sound with them), beside the programs as in the zip's bin/. Their run path is
   # $ORIGIN/../lib, which here is not the handoff's lib/: the image's patchelf points it there.
   for p in ffmpeg ffprobe; do
     "$(command -v docker || command -v podman)" run --rm -i "$IMG" sh -c \
@@ -335,6 +337,8 @@ handoff_linux() {
   for x in mqtt va_gpu_check mqtt_watch modbus_sim hosted_link hosted_site site_viewer helper_host handset library_lab sm_library; do
     [ -f "$LB/examples/$x" ] && cp "$LB/examples/$x" "$H/"
   done
+  # (A Node with the library's transcripts, for the lab alone.)
+  if [ -f "$LB/idn-node-transcripts" ]; then cp "$LB/idn-node-transcripts" "$H/"; fi
   cp $K/h264/uhd.h264 $K/h264/uhd_1slice.h264 $K/h264/uhd.mp4 "$H/"
   for c in "${README_CRATES[@]}"; do
     [ -f "media/$c/README.md" ] && cp "media/$c/README.md" "$H/$c-README.md"
@@ -397,7 +401,7 @@ zip_windows() {
   mkdir -p "$WD/audio-plugins/CLAP" "$WD/audio-plugins/VST3/IDN.vst3/Contents/x86_64-win"
   cp $W/idn_audio_plugins.dll "$WD/audio-plugins/CLAP/IDN.clap"
   cp $W/idn_audio_plugins.dll "$WD/audio-plugins/VST3/IDN.vst3/Contents/x86_64-win/IDN.vst3"
-  # FFmpeg 8.1 as BtbN built it (not stripped), with ffmpeg and ffprobe (IDN Data).
+  # FFmpeg 8.1 as BtbN built it (not stripped), with ffmpeg and ffprobe (IDN Data's downloads).
   mkdir -p "$WD/ffmpeg"
   cp "$F8"/bin/*.dll "$F8"/bin/ffmpeg.exe "$F8"/bin/ffprobe.exe "$F8/LICENSE.txt" "$WD/ffmpeg/"
   licences "$WD"
@@ -447,8 +451,8 @@ zip_linux() {
     f=$(readlink -f "$FF/lib/$so.so")
     install -m 644 "$f" "$LD/lib/$(objdump -p "$f" | awk '/SONAME/{print $2}')"
   done
-  # FFmpeg's ffmpeg and ffprobe programs: IDN Data probes files and makes thumbnails and
-  # preview copies with them (their run path is $ORIGIN/../lib too).
+  # FFmpeg's ffmpeg and ffprobe programs, for IDN Data's downloads: yt-dlp joins a video
+  # and its sound with them (their run path is $ORIGIN/../lib too).
   install -m 755 "$FF/bin/ffmpeg" "$FF/bin/ffprobe" "$LD/bin/"
   cp "$FF/LICENSE.txt" "$LD/lib/FFmpeg-LICENSE.txt"
   install -m 644 "$LB/libidn_audio_plugins.so" "$LD/plugins/clap/IDN.clap"

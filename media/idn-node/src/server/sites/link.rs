@@ -5,6 +5,14 @@
 use super::*;
 use idn_common::fsutil::still_there;
 
+/// A Site Manager's address kept as numbers, with the Discovery Server's usual port where
+/// none was given (`10.0.0.5` is `10.0.0.5:5959`); `None` for a name.
+pub(in crate::server) fn kept_numbers(server: &str) -> Option<std::net::SocketAddr> {
+    idn_common::net::with_default_port(server, idn_open_protocol::discovery::ds::DEFAULT_PORT)
+        .parse()
+        .ok()
+}
+
 /// The link's side of the remembered sites. One key for the machine (`device.key` in the
 /// Node's state).
 impl crate::link::sites::SiteStore for NodeCore {
@@ -589,6 +597,67 @@ impl NodeCore {
         self.log(&format!(
             "sites: the site {} (reached over the link) found on the network at {}: \
              connecting there too with this machine's certificate from it (no request to join)",
+            if r.name.is_empty() { &r.id } else { &r.name },
+            r.server
+        ));
+        true
+    }
+
+    /// The active site's Site Manager, out of reach at the address kept, found on the
+    /// network at another (its machine was given a new address, §N.11.4): that address is
+    /// kept in the site's slot and the trust connection goes there. Who answers there is
+    /// checked by the site's CA as at any address, so an announcement alone opens
+    /// nothing. Only an address kept as numbers is followed, with or without its port
+    /// ([`kept_numbers`]; a name is looked up at each connection anyway). Exactly one found with the active site's id at another address
+    /// than the one kept (one that still announces the kept address too is no reason to
+    /// stay there: it didn't answer); true when it was taken. An announcement that was
+    /// forged is left the same way at the next look, for the true one.
+    pub(in crate::server) fn follow_lan(
+        &self,
+        found: &[idn_open_protocol::discovery::site::SiteInfo],
+    ) -> bool {
+        let _one_at_a_time = self.changing.lock_ok();
+        let now = self.settings();
+        let (Some(slot), Some(kept)) = (now.site.clone(), now.server.clone()) else {
+            return false;
+        };
+        let Some(at) = kept_numbers(&kept) else {
+            return false;
+        };
+        let mut r = self.record(&slot);
+        if r.revoked || r.id.is_empty() || !self.slot_joined(&slot) {
+            return false;
+        }
+        let hits: Vec<_> = found
+            .iter()
+            .filter(|f| {
+                f.ca.starts_with(r.id.as_str())
+                    && std::net::SocketAddr::from((f.addr, f.port)) != at
+            })
+            .collect();
+        let [f] = hits.as_slice() else {
+            return false;
+        };
+        r.server = f.server();
+        r.last_address = Some(f.addr.to_string());
+        if let Err(e) = self.keep_record(&slot, &r) {
+            self.log(&format!("sites: keeping {slot}'s new address: {e}"));
+            return false;
+        }
+        // (The machine's own settings can't be read now: at a later look.)
+        let Ok(s) = self.compose(&now, Some(&slot)) else {
+            return false;
+        };
+        if let Err(e) = self.commit(&now, s, Commit::default()) {
+            self.log(&format!(
+                "sites: following {slot}'s site to {}: {e}",
+                r.server
+            ));
+            return false;
+        }
+        self.log(&format!(
+            "sites: the site {} didn't answer at {kept} and is found on the network at {}: \
+             connecting there",
             if r.name.is_empty() { &r.id } else { &r.name },
             r.server
         ));

@@ -12,7 +12,6 @@ use super::{Console, ConsoleConfig, Settings, Shared, sync_plugins};
 use crate::card::CardOut;
 use crate::record::markers::{self, Marker, MarkerList};
 use crate::record::{LOOK_EVERY, Session};
-use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Publisher, PublisherConfig};
 use serde_json::json;
 use std::io;
@@ -210,9 +209,13 @@ impl Console {
             s.clock = "own".into();
             s.clock_device = String::new();
             s.endpoints.clear();
-            s.block = sh.desk.lock_ok().block();
+            s.block = sh.said.block();
             s.rate = None;
-            sh.desk.lock_ok().set(s, false);
+            // (Normalised before the desk is taken, the settings before freed after.)
+            let (n, outputs) = sh.said.shape();
+            let s = s.normalised(n, outputs);
+            let old = sh.desk.lock_ok().set_normalised(s, false);
+            drop(old);
             sync_plugins(sh, true);
             c.changed();
         }

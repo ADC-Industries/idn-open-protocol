@@ -17,7 +17,7 @@ pub use receiver::AudioReceiver;
 pub use router::{
     METADATA_MOST, METADATA_PER_SECOND, RoutedBlock, Router, RouterConfig, RouterEvent,
 };
-pub use sync::{SyncMember, group_floors, sync_members};
+pub use sync::{PictureFloor, SyncMember, group_floors, picture_group_floors, sync_members};
 
 use crate::xml::Element;
 use idn_common::code::{Code, Refusal};

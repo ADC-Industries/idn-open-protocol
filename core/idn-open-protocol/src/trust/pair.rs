@@ -106,7 +106,7 @@ pub struct Peer {
 impl Peer {
     /// Its fingerprint.
     pub fn fingerprint(&self) -> String {
-        pki::fingerprint(&self.spki)
+        pki::key_fingerprint(&self.spki)
     }
 }
 
@@ -334,8 +334,7 @@ impl PairVerifier {
     }
 
     fn check(&self, cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
-        let fp = crate::secure::ed25519_public_key(cert).map(|k| pki::fingerprint(&pki::spki(&k)));
-        match fp {
+        match pki::key_fingerprint_in(cert) {
             Some(fp) if self.allowed.contains(&fp) => Ok(()),
             _ => Err(rustls::Error::General("not a linked computer".into())),
         }
@@ -380,14 +379,12 @@ pub(crate) fn client_config(
     alpn: &[u8],
 ) -> io::Result<rustls::ClientConfig> {
     let provider = crate::secure::crypto_provider();
-    let mut c = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io::Error::other)?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PairVerifier::new(allowed.clone(), &provider)))
-        .with_client_cert_resolver(me.certified(&provider)?);
-    c.alpn_protocols = vec![alpn.to_vec()];
-    Ok(c)
+    crate::secure::tls13_client(
+        &provider,
+        Arc::new(PairVerifier::new(allowed.clone(), &provider)),
+        me.certified(&provider)?,
+        alpn,
+    )
 }
 
 /// TLS 1.3 server configuration: this machine's device certificate, a linked peer's
@@ -398,13 +395,12 @@ pub(crate) fn server_config(
     alpn: &[u8],
 ) -> io::Result<rustls::ServerConfig> {
     let provider = crate::secure::crypto_provider();
-    let mut c = rustls::ServerConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io::Error::other)?
-        .with_client_cert_verifier(Arc::new(PairVerifier::new(allowed.clone(), &provider)))
-        .with_cert_resolver(me.certified(&provider)?);
-    c.alpn_protocols = vec![alpn.to_vec()];
-    Ok(c)
+    crate::secure::tls13_server(
+        &provider,
+        Arc::new(PairVerifier::new(allowed.clone(), &provider)),
+        me.certified(&provider)?,
+        alpn,
+    )
 }
 
 #[cfg(test)]

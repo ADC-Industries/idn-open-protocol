@@ -399,27 +399,96 @@ impl Timing {
 }
 
 /// A device stream's callbacks, on the device's own thread: their [`Timing`] kept, and
-/// the thread asked to be real-time at the first (`IDN_CARD_REALTIME`): late by a few
-/// ms, a card's buffer runs empty (playing) or over (capturing).
+/// the thread asked to be real-time at its first (`IDN_CARD_REALTIME`): late by a few
+/// ms, a card's buffer runs empty (playing) or over (capturing). A driver stopped and run
+/// again may call from another thread: that one is asked too, and the pause isn't counted
+/// as a wait. A device with no clock, which calls without a break, is not kept real-time.
 pub(crate) struct Called {
     timing: Arc<Timing>,
     last: Option<Instant>,
+    /// The thread of the last callback ([`this_thread`]).
+    thread: u64,
+    speed: Speed,
 }
 
-impl Called {
-    pub(crate) fn new(timing: &Arc<Timing>) -> Self {
-        Called {
-            timing: timing.clone(),
-            last: None,
+/// A number for the calling thread, its own, not 0; and whether this is the first ask on it.
+/// (No allocation, on a thread a driver made too.)
+fn this_thread() -> (u64, bool) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local!(static ME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    ME.with(|me| match me.get() {
+        0 => {
+            me.set(NEXT.fetch_add(1, Ordering::Relaxed));
+            (me.get(), true)
+        }
+        n => (n, false),
+    })
+}
+
+/// Whether a device asks for sound far faster than its rate, a second at a time.
+struct Speed {
+    rate: u32,
+    /// The second being counted: its start and the frames since. The first isn't judged
+    /// (a device fills its buffer in one go).
+    second: Option<Instant>,
+    frames: u64,
+    first: bool,
+}
+
+impl Speed {
+    fn new(rate: u32) -> Speed {
+        Speed {
+            rate,
+            second: None,
+            frames: 0,
+            first: true,
         }
     }
 
-    /// At a callback's start; gives what [`end`](Self::end) takes.
-    pub(crate) fn begin(&mut self) -> Instant {
-        if self.last.is_none() && idn_common::switches::on("IDN_CARD_REALTIME") {
-            idn_common::rt::audio_this_thread_from_callback();
+    /// A callback for `frames` at `now`: true at the end of a second with over four times
+    /// the device's rate in it.
+    fn too_fast(&mut self, now: Instant, frames: usize) -> bool {
+        let from = *self.second.get_or_insert(now);
+        self.frames += frames as u64;
+        let took = now.duration_since(from).as_secs_f64();
+        if took < 1.0 {
+            return false;
         }
-        Instant::now()
+        let fast = self.frames as f64 > 4.0 * f64::from(self.rate.max(1)) * took;
+        let judged = !std::mem::replace(&mut self.first, false);
+        (self.second, self.frames) = (Some(now), 0);
+        judged && fast
+    }
+}
+
+impl Called {
+    /// Of a device at `rate`.
+    pub(crate) fn new(timing: &Arc<Timing>, rate: u32) -> Self {
+        Called {
+            timing: timing.clone(),
+            last: None,
+            thread: 0,
+            speed: Speed::new(rate),
+        }
+    }
+
+    /// At the start of a callback for `frames`; gives what [`end`](Self::end) takes.
+    pub(crate) fn begin(&mut self, frames: usize) -> Instant {
+        let (thread, new) = this_thread();
+        if thread != self.thread {
+            self.thread = thread;
+            self.last = None;
+            if new && idn_common::switches::on("IDN_CARD_REALTIME") {
+                idn_common::rt::audio_this_thread_from_callback();
+            }
+        }
+        let now = Instant::now();
+        // (No clock: at real-time priority its thread took a CPU for itself. Said each
+        // second: RealtimeKit may answer the ask late.)
+        if self.speed.too_fast(now, frames) {
+            idn_common::rt::normal_this_thread();
+        }
+        now
     }
 
     /// At a callback's end.
@@ -437,7 +506,8 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
     on_err: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error> {
     let mixer = mixer.clone();
-    let mut called = Called::new(timing);
+    let mut called = Called::new(timing, config.sample_rate);
+    let channels = usize::from(config.channels.max(1));
     // The callback's own mixing buffer, so it doesn't allocate after the first block.
     let mut mix: Vec<f32> = Vec::new();
     device.build_output_stream::<T, _, _>(
@@ -445,7 +515,7 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             // How long after this callback its block is heard: lanes playing by time
             // count it in (spec/extensions/idn-clock.md §C.4).
-            let began = called.begin();
+            let began = called.begin(data.len() / channels);
             let ts = info.timestamp();
             mixer.set_output_delay(ts.playback.duration_since(ts.callback));
             mix.resize(data.len(), 0.0);
@@ -458,4 +528,52 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
         on_err,
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Another thread calling (a driver run again) starts the waits' count afresh; the same
+    /// one goes on.
+    #[test]
+    fn a_new_driver_thread_counts_no_wait() {
+        let timing = Arc::new(Timing::default());
+        let mut called = Called::new(&timing, 48_000);
+        let t = called.begin(480);
+        called.end(t);
+        std::thread::sleep(Duration::from_millis(30));
+        let mut called = std::thread::spawn(move || {
+            let t = called.begin(480);
+            called.end(t);
+            called
+        })
+        .join()
+        .unwrap();
+        assert_eq!(timing.take().0, 0, "the pause isn't a wait");
+        std::thread::sleep(Duration::from_millis(5));
+        called.thread = this_thread().0;
+        let t = called.begin(480);
+        called.end(t);
+        assert!(timing.take().0 >= 5_000);
+        assert_eq!(this_thread(), (this_thread().0, false));
+    }
+
+    /// A device with no clock is found out; a full buffer asked for at the start isn't one,
+    /// nor is a device at its rate.
+    #[test]
+    fn a_device_without_a_clock_is_too_fast() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut s = Speed::new(48_000);
+        // Four seconds' sound at once, then its rate.
+        assert!(!s.too_fast(t, 4 * 48_000));
+        for k in 1..400 {
+            assert!(!s.too_fast(t + ms(10 * k), 480), "{k}");
+        }
+        let mut s = Speed::new(48_000);
+        let found = (0..2_500).filter(|&k| s.too_fast(t + ms(k), 480)).count();
+        assert_eq!(found, 1, "the second whole second");
+    }
 }

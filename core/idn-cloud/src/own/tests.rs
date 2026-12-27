@@ -1140,12 +1140,23 @@ fn refused(
     percent: u32,
     sent: &mut Sent,
 ) -> Option<String> {
+    refused_by(place, src, &Filter::new(rules), percent, sent)
+}
+
+/// [`refused`], with what is left out and gone on purpose as `filter` says.
+fn refused_by(
+    place: &dyn Place,
+    src: &Path,
+    filter: &Filter,
+    percent: u32,
+    sent: &mut Sent,
+) -> Option<String> {
     match sync(
         place,
         None,
         &Limiter::new(""),
         src,
-        &Filter::new(rules),
+        filter,
         "site/job/box",
         "2030-01-03/030405",
         percent,
@@ -1215,6 +1226,76 @@ fn a_folder_without_most_of_its_files_leaves_the_copy_as_it_is() {
     let empty = d.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     assert!(refused(&place, &empty, &[], 0, &mut sent).is_some());
+}
+
+/// Files a library keeps in its bucket alone leave the copy as deleted ones do, and are not
+/// taken for lost; the others still are.
+#[test]
+fn files_in_the_bucket_alone_are_not_taken_for_lost() {
+    let d = idn_common::testing::TempDir::new("idn-own-hold-back-bucket");
+    // `had` files copied, the first `gone` then deleted, `bucket` of them being in the bucket
+    // alone (under the folder's old name `was` there): what the next run was refused with,
+    // and how many files its copy and its `removed` have then.
+    let look = |had: u64, gone: u64, bucket: u64, was: &str| {
+        let at = d.join(format!("{had}-{gone}-{bucket}-{was}"));
+        let (src, dest) = (at.join("src"), at.join("dest"));
+        std::fs::create_dir_all(&dest).unwrap();
+        let body = |n: u64| format!("song {n}");
+        for n in 0..had {
+            write(&src, &format!("songs/{n}.txt"), &body(n), 1_000 + 10 * n);
+        }
+        write(&src, ".library/index.cbor", "index", 1_000);
+        let (place, mut sent) = (folder(&dest), Sent::default());
+        run(&place, &src, &[], "2030-01-02/030405", &mut sent);
+        for n in 0..gone {
+            std::fs::remove_file(under(&src, &format!("songs/{n}.txt"))).unwrap();
+        }
+        let files = (0..bucket).map(|n| Entry {
+            path: format!("{was}/{n}.txt"),
+            size: body(n).len() as u64,
+            modified: 1_000 + 10 * n,
+        });
+        let filter = Filter::default().with_in_bucket(files.collect());
+        let why = refused_by(&place, &src, &filter, 50, &mut sent);
+        let count = |dir: &str| {
+            let mut n = 0;
+            let _ = place.files(&format!("site/job/box/{dir}"), &mut |e| {
+                n += u64::from(e.path.ends_with(".txt"));
+                Ok(())
+            });
+            n
+        };
+        (why, count("current"), count("removed"))
+    };
+    // All that are gone: the run goes on, and they are kept in its folder.
+    assert_eq!(look(10, 8, 8, "songs"), (None, 2, 8));
+    // Moved to another folder since the copy, and then sent there.
+    assert_eq!(look(10, 8, 8, "moved"), (None, 2, 8));
+    // Two of them: the six others are too many.
+    let (why, copied, removed) = look(10, 8, 2, "songs");
+    let why = why.unwrap();
+    assert!(
+        why.contains("6 of the 10 files") && why.contains("(2 more are in the library's bucket"),
+        "{why}"
+    );
+    assert_eq!((copied, removed), (10, 0));
+    // The share is of those that should be here.
+    let (why, copied, _) = look(40, 30, 20, "songs");
+    assert!(why.is_none(), "10 of 20 is no more than half: {why:?}");
+    assert_eq!(copied, 10);
+    let (why, copied, _) = look(40, 31, 20, "songs");
+    assert!(why.unwrap().contains("11 of the 20 files"));
+    assert_eq!(copied, 40);
+    // Few are left here: one of them gone holds nothing back.
+    assert_eq!(look(20, 19, 18, "songs"), (None, 1, 19));
+    // None left here: every one in the bucket, or one that isn't.
+    assert_eq!(look(12, 12, 12, "songs"), (None, 0, 12));
+    let (why, copied, removed) = look(12, 12, 11, "songs");
+    assert!(
+        why.unwrap()
+            .contains("no files while its copy has 1 (11 more")
+    );
+    assert_eq!((copied, removed), (12, 0));
 }
 
 /// A copy of a few files may lose all of them at once, each replaced under a new name: the

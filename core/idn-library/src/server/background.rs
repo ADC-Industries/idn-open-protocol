@@ -27,7 +27,7 @@ struct Background {
     /// are being read ([`facts_wait`]).
     facts_saved: Instant,
     facts_rest: Duration,
-    /// When the programs thumbnails need were last looked for.
+    /// When it was last looked at whether thumbnails can be made.
     thumbs_looked: Option<Instant>,
     /// When all items were last looked through for a font, a probe or a thumbnail to do.
     pass: Pass,
@@ -205,7 +205,7 @@ impl Background {
         None
     }
 
-    /// One file probed (a host that reads facts), outside the locks. One whose `ffprobe` ran
+    /// One file probed (a host that reads facts), outside the locks. One whose probe ran
     /// out of time (a slow share, a disk spinning up) waits, longer each time, rather than
     /// being kept without details.
     fn probe(&mut self, s: Arc<LibraryServer>) -> Option<Arc<LibraryServer>> {
@@ -277,8 +277,8 @@ impl Background {
     }
 
     /// One thumbnail made once the files are probed (a host that makes them,
-    /// [`LibraryServer::make_thumbnails`]), outside the locks; the programs looked for again
-    /// every [`RESCAN_EVERY`].
+    /// [`LibraryServer::make_thumbnails`]), outside the locks; whether they can be
+    /// made looked at again every [`RESCAN_EVERY`].
     fn thumbnail(&mut self, s: Arc<LibraryServer>) -> Option<Arc<LibraryServer>> {
         if !s.thumbs.thumbs_on.load(Ordering::Relaxed) {
             return Some(s);
@@ -315,8 +315,7 @@ impl Background {
             None => make::try_thumbnail(&j.path, j.kind, j.duration, &to, &self.stop),
         };
         let s = self.lib.upgrade()?;
-        // (Its program went away meanwhile: not kept as an item without one, but
-        // waited for as when it was missing from the start.)
+        // (None can be made here: not kept as an item without one.)
         if made != make::Thumb::Made && s.thumbs_ready().is_err() {
             return None;
         }

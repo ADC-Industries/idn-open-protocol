@@ -3,7 +3,6 @@
 
 use super::errors::Do;
 use super::*;
-use idn_open_protocol::api::AudioOptions;
 
 impl Play {
     pub(super) fn on_video_packet(&mut self, p: &ReadPacket) {
@@ -156,7 +155,7 @@ impl Play {
                 // amount and stays with the picture (sound 0.2 s early at NDI
                 // receivers).
                 let mut late_ms = 0.0;
-                if self.clock_started && !self.paused {
+                if self.running() {
                     let now_media = self.now_media();
                     if t < now_media {
                         let late = Duration::from_micros((now_media - t) as u64);
@@ -334,7 +333,7 @@ impl Play {
             };
             self.errors.picture_out();
             self.pass_pictures += 1;
-            self.queue.insert((t, 0), Item::VideoGpu(pf, pic));
+            self.due.put((t, 0), Item::VideoGpu(pf, pic));
             return;
         }
         if gpu && self.downloads.is_some() {
@@ -349,6 +348,7 @@ impl Play {
                     self.downloads = None;
                 }
             }
+            self.say_downloading();
             return;
         }
         match frame.downloaded(&self.sw).and_then(|f| self.picture(f, t)) {
@@ -357,72 +357,6 @@ impl Play {
                 self.queue_video(t, pf);
             }
             Err(e) => self.video_failed(&e, gpu),
-        }
-    }
-
-    pub(super) fn hand_over(&mut self, k: (i64, u8)) {
-        let Some(item) = self.queue.remove(&k) else {
-            return;
-        };
-        // (Stopped while a read hung: the next item may play into this output by now.)
-        if self.ctl.stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let tc = self.tc0 + k.0 * 10;
-        self.last_tc = self.last_tc.max(tc);
-        match item {
-            Item::Video(Sent { mut frame, precise }) => {
-                frame.timecode = Some(tc);
-                let _ = match precise {
-                    Some(p) => self.out.send_planes_precise(frame, p),
-                    None => self.out.send_planes(frame),
-                };
-            }
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            Item::VideoGpu(mut f, pic) => {
-                f.timecode = Some(tc);
-                if self.out.gpu_only() {
-                    let _ = self.out.send_planes_gpu_only(f, pic);
-                } else if let Some(hand) = self.ctl.gpu.lock_ok().clone() {
-                    // Someone needs the samples since it was queued: read back, once.
-                    let kept = Default::default();
-                    match crate::gpu_planes::read_back(&f.planes, &pic, &hand, &kept) {
-                        Ok(planes) => {
-                            f.planes = Arc::new(planes);
-                            let _ = self.out.send_planes(f);
-                        }
-                        Err(e) => idn_open_protocol::log::log(&format!(
-                            "player: reading a picture back: {e}"
-                        )),
-                    }
-                }
-            }
-            Item::Audio(a, coded) => {
-                let _ = self.out.send_audio(
-                    a,
-                    AudioOptions {
-                        timecode: Some(tc),
-                        coded,
-                        // Paced by site time (its stopwatch, §C.3): said in its clock mark.
-                        paced_by_site: self.clock.source_name() == "site",
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-        let paced_by = self.clock.source_name();
-        let mut st = self.ctl.status.lock_ok();
-        st.paced_by = paced_by;
-        // Within the file, from its start: a looped file's media time keeps growing
-        // across passes.
-        st.position = Duration::from_micros(super::play_control::file_position(
-            k.0,
-            self.demux.start_us,
-            st.duration.map(|d| d.as_micros() as u64),
-            self.cfg.looped,
-        ));
-        if !matches!(st.state, PlayerState::Failed(_)) {
-            st.state = PlayerState::Playing;
         }
     }
 
@@ -553,7 +487,7 @@ impl Play {
             }
             return;
         }
-        self.wall0 += late;
+        self.due.state.lock_ok().wall0 += late;
         self.ctl.status.lock_ok().shifted += late;
     }
 
@@ -584,7 +518,7 @@ impl Play {
     /// which a receiver's connection keeps only the last.
     pub(super) fn queue_video(&mut self, t: i64, pf: Sent) {
         // (A compressed picture alone, as it was read, isn't the decoder's lateness.)
-        if self.clock_started && !self.paused && !pf.frame.planes.is_empty() {
+        if self.running() && !pf.frame.planes.is_empty() {
             let now_media = self.now_media();
             if t < now_media {
                 self.picture_late(Duration::from_micros((now_media - t) as u64));
@@ -598,7 +532,7 @@ impl Play {
         }
         self.last_picture =
             (self.pass_pictures == 1 && !pf.frame.planes.is_empty()).then(|| pf.clone());
-        self.queue.insert((t, 0), Item::Video(pf));
+        self.due.put((t, 0), Item::Video(pf));
     }
 
     /// The file's compressed picture of time `t` alone, for receivers passing it through
@@ -675,7 +609,7 @@ impl Play {
         }
         if let Some(decided) = r.decided {
             if self.cfg.remember_decoder {
-                remember(&decoder_key(s, self.cfg.ten_bit), decided == Way::Software);
+                remember_later(decoder_key(s, self.cfg.ten_bit), decided == Way::Software);
             }
             if decided == Way::Software {
                 // (Its GPU surfaces let go: software from here.)
@@ -694,7 +628,8 @@ impl Play {
     /// left each picture to be read after its time, the lateness holding the clock back
     /// again and again (a file with AAC played at a fraction of its speed).
     pub(super) fn ahead(&mut self) -> i64 {
-        let last = |kind: u8| self.queue.keys().rev().find(|k| k.1 == kind).map(|k| k.0);
+        let mut g = self.due.state.lock_ok();
+        let last = |kind: u8| g.queue.keys().rev().find(|k| k.1 == kind).map(|k| k.0);
         let pending = self.downloads.as_ref().and_then(|d| d.last_key());
         let video = last(0).max(pending);
         let audio = last(1);
@@ -712,7 +647,7 @@ impl Play {
                 None => return 0,
             },
         };
-        last - self.now_media()
+        last - g.now_media()
     }
 
     /// Takes the pictures the download helpers finished; with `wait`, waits that long
@@ -744,12 +679,25 @@ impl Play {
                 Err(e) => self.video_failed(&e, true),
             }
         }
+        // (After they are queued: one taken from the helpers and not queued yet still holds
+        // back those after it.)
+        self.say_downloading();
+    }
+
+    /// The earliest picture still at the download helpers, for the hand-over.
+    pub(super) fn say_downloading(&self) {
+        let first = self.downloads.as_ref().and_then(|d| d.first_key());
+        let was = std::mem::replace(&mut self.due.state.lock_ok().downloading, first);
+        if was != first {
+            self.due.changed.notify_all();
+        }
     }
 
     /// Whether the pictures read ahead leave room for another within
     /// [`PlayerConfig::read_ahead_mb`] ([`room`]).
     pub(super) fn pictures_fit(&self) -> bool {
-        let sizes = self.queue.values().filter_map(|i| match i {
+        let g = self.due.state.lock_ok();
+        let sizes = g.queue.values().filter_map(|i| match i {
             Item::Video(s) => Some(s.bytes()).filter(|&n| n > 0),
             _ => None,
         });
@@ -776,65 +724,6 @@ impl Play {
         self.downloads
             .as_ref()
             .is_some_and(|d| d.working() >= 2 * d.depth())
-    }
-
-    /// Whether a picture due at or before `t` is still downloading.
-    pub(super) fn downloading_before(&self, t: i64) -> bool {
-        self.downloads
-            .as_ref()
-            .and_then(|d| d.first_key())
-            .is_some_and(|p| p <= t)
-    }
-
-    /// The next queued item is due within a few milliseconds: reading ahead stops so
-    /// that it goes out on time (decoding a picture here takes ~10 ms at 4K, and several
-    /// in a row held the hand-over up). With half of `read_ahead` (µs) or more waiting,
-    /// within as long as a step of reading takes lately ([`Steps`]); with less, or the
-    /// sound short, the reading comes first.
-    pub(super) fn due_soon(&mut self, read_ahead: i64) -> bool {
-        if !self.clock_started || self.paused {
-            return false;
-        }
-        let Some(&(t, _)) = self.queue.keys().next() else {
-            return false;
-        };
-        let due = self.due_at(t);
-        let margin = if self.ahead() * 2 >= read_ahead && !self.sound_short() {
-            self.steps.margin()
-        } else {
-            Steps::LEAST
-        };
-        due <= self.clock.elapsed() + margin
-    }
-}
-
-/// How long a step of reading on (a packet read and decoded) takes: the longest of the
-/// last seconds, so that none is begun that would hold up what is due meanwhile.
-#[derive(Default)]
-pub(super) struct Steps {
-    longest: Duration,
-    at: Option<Instant>,
-}
-
-impl Steps {
-    /// The margin kept whatever the steps take, and the most it grows to: a step held up
-    /// for longer (a disk waking, a share that doesn't answer) is no measure of the next.
-    pub(super) const LEAST: Duration = Duration::from_millis(4);
-    const MOST: Duration = Duration::from_millis(30);
-    /// How long the longest counts.
-    const KEPT: Duration = Duration::from_secs(2);
-
-    /// A step begun at `at` took `took`.
-    pub(super) fn took(&mut self, at: Instant, took: Duration) {
-        let old = self.at.is_none_or(|a| at.duration_since(a) > Self::KEPT);
-        if old || took >= self.longest {
-            (self.longest, self.at) = (took, Some(at));
-        }
-    }
-
-    /// How long before something is due no more steps are begun.
-    pub(super) fn margin(&self) -> Duration {
-        self.longest.clamp(Self::LEAST, Self::MOST)
     }
 }
 

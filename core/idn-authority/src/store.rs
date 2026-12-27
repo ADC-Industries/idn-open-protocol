@@ -179,6 +179,7 @@ impl Authority {
         // gone (the key worked again) and the version started over below what machines
         // hold, so they ignored every change. (The store says so: an error.)
         let mut options = options_store.load()?.unwrap_or_default();
+        options.warn_unknown();
         // A line that can't be read stops it too: dropped, a revoked certificate's serial
         // left the next CRL, and a withdrawn machine's was "learned again" as active when
         // it connected. The file stays in place for a person to
@@ -302,6 +303,7 @@ impl Authority {
             node_link: Mutex::new(None),
             crl: Mutex::new(()),
             saving: Mutex::new(()),
+            saving_options: Mutex::new(()),
             closing: std::sync::atomic::AtomicBool::new(false),
             opened: std::time::Instant::now(),
         }));

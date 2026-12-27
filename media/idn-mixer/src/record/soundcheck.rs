@@ -37,6 +37,10 @@ pub(super) struct PlayState {
     /// The frame position of the block last played.
     pub(super) played: u64,
     pub(super) underruns: u64,
+    /// Nothing read yet since it was loaded, or since the last place asked for emptied
+    /// what was read ahead: the first block is on its way, and waiting for it is not a
+    /// block read late.
+    pub(super) fresh: bool,
     pub(super) ended: bool,
     pub(super) error: Option<String>,
     /// The section looped (none: the recording as it is), and its changes counted: the
@@ -153,6 +157,7 @@ impl Soundcheck {
                 locate: None,
                 played: 0,
                 underruns: 0,
+                fresh: true,
                 ended: false,
                 error: None,
                 section: None,
@@ -337,13 +342,13 @@ impl Soundcheck {
                 Some(b)
             }
             None => {
-                // Waiting for a locate's first block: nothing; at the end, stopped; at the
-                // end of what is there of a recording being made, silence until more
-                // comes; else late (an underrun).
+                // Waiting for the first block after the load or a locate: nothing; at the
+                // end, stopped; at the end of what is there of a recording being made,
+                // silence until more comes; else late (an underrun).
                 if g.locate.is_none() {
                     if g.ended {
                         g.playing = false;
-                    } else if !g.at_end {
+                    } else if !g.at_end && !g.fresh {
                         g.underruns += 1;
                     }
                 }
@@ -364,9 +369,21 @@ impl Soundcheck {
         (at.round() as u64, playing)
     }
 
+    /// The blocks not read in time so far, played as silence (the number alone, as
+    /// [`Soundcheck::place`]).
+    pub fn underruns(&self) -> u64 {
+        self.st.0.lock_ok().underruns
+    }
+
+    /// What it plays and where it is.
     pub fn status(&self) -> Value {
-        // (What it is now copied, and the JSON made with it let go: the desk's clock takes it
-        // every block.)
+        self.status_later()()
+    }
+
+    /// The status, made by what this gives when called: what it is now is copied here, and
+    /// the caller lets go of the soundcheck before the JSON is made (the desk's clock takes
+    /// it every block).
+    pub fn status_later(&self) -> impl FnOnce() -> Value + use<> {
         struct Now {
             frames: u64,
             whole: Option<u64>,
@@ -400,28 +417,32 @@ impl Soundcheck {
                 missing: g.missing.clone(),
             }
         };
-        let secs = |f: u64| f as f64 / self.rate as f64;
-        json!({
-            "name": self.name,
-            "tracks": self.labels,
-            "inputs": self.inputs.iter().map(|i| i + 1).collect::<Vec<_>>(),
-            "seconds": secs(g.frames),
-            "following": g.following,
-            "seconds_whole": g.whole.map(secs),
-            "waiting": g.playing && g.at_end && g.waits,
-            "position": secs(g.played),
-            "playing": g.playing,
-            "loop": g.looped,
-            "section": g.section.map(|s| json!({
-                "from": secs(s.from),
-                "to": secs(s.to),
-                "speed": s.speed,
-            })),
-            "ended": g.ended && g.waits,
-            "underruns": g.underruns,
-            "error": g.error,
-            "missing": g.missing,
-        })
+        let (name, rate) = (self.name.clone(), self.rate);
+        let (labels, inputs) = (self.labels.clone(), self.inputs.clone());
+        move || {
+            let secs = |f: u64| f as f64 / f64::from(rate);
+            json!({
+                "name": name,
+                "tracks": labels,
+                "inputs": inputs.iter().map(|i| i + 1).collect::<Vec<_>>(),
+                "seconds": secs(g.frames),
+                "following": g.following,
+                "seconds_whole": g.whole.map(secs),
+                "waiting": g.playing && g.at_end && g.waits,
+                "position": secs(g.played),
+                "playing": g.playing,
+                "loop": g.looped,
+                "section": g.section.map(|s| json!({
+                    "from": secs(s.from),
+                    "to": secs(s.to),
+                    "speed": s.speed,
+                })),
+                "ended": g.ended && g.waits,
+                "underruns": g.underruns,
+                "error": g.error,
+                "missing": g.missing,
+            })
+        }
     }
 }
 

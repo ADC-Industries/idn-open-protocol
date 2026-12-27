@@ -352,18 +352,12 @@ impl NetAudio {
                 self.extra = extra;
                 // Said as it moves (eight times at most): what the sound's way through
                 // the desk grew by, and why.
-                crate::said::say(format!(
-                    "mixer: network audio: a block reached the device late; writing {} ms further ahead from now on",
-                    extra / step(rate)
-                ));
+                crate::said::say(crate::said::Said::NetFurther(extra / step(rate)));
             }
         } else if self.extra > 0 && self.extra_since.elapsed() >= EXTRA_DECAY {
             self.extra -= step(rate).min(self.extra);
             self.extra_since = Instant::now();
-            crate::said::say(format!(
-                "mixer: network audio: no late block for 10 minutes; writing {} ms ahead of the usual now",
-                self.extra / step(rate)
-            ));
+            crate::said::say(crate::said::Said::NetCloser(self.extra / step(rate)));
         }
     }
 

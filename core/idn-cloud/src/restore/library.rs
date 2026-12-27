@@ -27,7 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// put aside); a switcher's recordings while the library's backup leaves them out (the copy
 /// not having them says nothing of them); and the places of its archived items (their files are in the library's
 /// bucket, not here), but not an archived recording an earlier restore still owes files of
-/// (`owed`: [`owed_file`](super::owed_file)): its small files come with this one. Asked as a
+/// (`owed`: [`owed_file`](super::owed_file)): its small files come with this one, nor another
+/// item of an earlier restore's copy whose file it still owes (only in the bucket until it
+/// comes, [`LibraryServer::archived_from_copy`]). Asked as a
 /// restore begins, which is refused when what is owed can't be read now. Of a damaged list
 /// nothing is known: of each archived recording only what is here already and its sound
 /// files are left out then, so what is missing comes ([`unknown_owed`]).
@@ -43,10 +45,10 @@ pub fn library_skips(library: &LibraryServer, owed: &Path) -> io::Result<Vec<Str
         .iter()
         .map(|p| format!("/{}", recording::glob_escaped(p)))
         .collect();
-    let owes = |place: &str| {
-        place
-            .strip_suffix("**")
-            .is_some_and(|folder| owed.iter().any(|p| p.starts_with(folder)))
+    let from_copy = library.archived_from_copy();
+    let owes = |place: &str| match place.strip_suffix("**") {
+        Some(folder) => owed.iter().any(|p| p.starts_with(folder)),
+        None => owed.iter().any(|p| p == place) && from_copy.iter().any(|p| p == place),
     };
     rules.extend(library.archived_places().into_iter().filter(|p| !owes(p)));
     Ok(rules)
@@ -221,7 +223,8 @@ impl Host for LibraryHost<'_> {
     }
 
     /// The copy's items expected back at the places their files come in at, its archived
-    /// ones listed at once, archived as they were (no file comes for them), its sets
+    /// ones listed at once, archived as they were (no file comes for them), as those with a
+    /// copy in the bucket whose files the copy doesn't have, its sets
     /// taken in (in place of those here when replacing): the time each file must have.
     fn expect(
         &self,
@@ -287,6 +290,8 @@ impl Host for LibraryHost<'_> {
         self.library.sidecars_changed().map_err(refused)
     }
 
+    /// What came taken in; an item with a copy in the bucket whose file didn't come is only
+    /// in the bucket then ([`LibraryServer::coming_end`]).
     fn end(&self) {
         self.library.rescan();
         self.library.coming_end();
@@ -468,6 +473,58 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join(left)).unwrap(), markers);
         assert!(s.is_archived(id));
         assert!(!owed.exists() && library_skips(&s, &owed).unwrap().contains(&place));
+    }
+
+    /// Items in both places of a copy, on an empty machine: one whose file the copy has not is
+    /// only in the bucket, and so is one whose file a restore that was cut short didn't bring;
+    /// the next restore brings that one, and it is in both places.
+    #[test]
+    fn an_item_with_a_copy_in_the_bucket_is_never_missing() {
+        let d = idn_common::testing::TempDir::new("idn-cloud-restore-both");
+        let (dest, dir) = (d.join("dest"), d.join("library"));
+        let base = dest.join("IDN/library/box/current");
+        put(&base, "a.wav", "the first sound", 700_000);
+        put(&d, "b.wav", "the second one", 700_000);
+        let (a, b) = ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb");
+        let item = |id: &str, name: &str, from: &Path| {
+            let sha = idn_library::index::sha256_of(&from.join(name), 0).unwrap();
+            let size = std::fs::metadata(from.join(name)).unwrap().len();
+            json!({"id": id, "path": name, "size": size, "mtime": 700_000, "sha256": sha,
+                "title": name, "tags": [], "kind": "sound",
+                "copy": {"at": 5, "key": format!("Lib/{name}"), "verified": "sha256",
+                    "files": [{"file": "", "size": size, "mtime": 700_000, "sha256": sha}]}})
+        };
+        let index = json!({"items": [item(a, "a.wav", &base), item(b, "b.wav", &d)]});
+        put(&base, ".library/index-readable.json", &index.to_string(), 1);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        let state = |id: &str| s.item(id).unwrap().cloud.state;
+        // A restore that ended before its file.
+        s.coming_clear();
+        let pair = ("a.wav".to_owned(), "a.wav".to_owned());
+        assert_eq!(s.expect_back(&index, &[pair]).unwrap().expected, 1);
+        s.coming_end();
+        assert_eq!((state(a).as_str(), state(b).as_str()), ("cloud", "cloud"));
+
+        let owed = d.join("owed.json");
+        std::fs::write(&owed, json!(["a.wav"]).to_string()).unwrap();
+        let rules = library_skips(&s, &owed).unwrap();
+        assert!(!rules.contains(&"/a.wav".to_owned()), "{rules:?}");
+        assert!(rules.contains(&"/b.wav".to_owned()), "{rules:?}");
+        let mut asked = ask(&dest, &dir, Mode::Merge);
+        asked.exclude.extend(rules);
+        asked.owed = Some(owed.clone());
+        let done = run(
+            &Storage::at(&d.join("state")),
+            &asked,
+            &LibraryHost::new(&s, "cloud restore"),
+            &Arc::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((done.fetched, done.owed), (1, 0), "{:?}", done.failed);
+        assert_eq!((state(a).as_str(), state(b).as_str()), ("both", "cloud"));
+        assert_eq!(s.catalog().items.len(), 2);
     }
 
     /// The list of what is owed damaged: of an archived recording, the files not here come with

@@ -270,6 +270,13 @@ fn an_older_options_document_is_not_taken_but_a_new_sites_is() {
     }
     e.apply_options(&doc(6, "70").to_element());
     assert_eq!(*e.options(), doc(6, "70"));
+    // The newest is the one in the folder, with its site.
+    let kept = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    assert_eq!(
+        SiteOptions::from_xml(&kept("options.xml")),
+        Some(doc(6, "70"))
+    );
+    assert_eq!(kept("options.ca"), a.fingerprint());
     drop(e);
     let b = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
     let e = join(&b);

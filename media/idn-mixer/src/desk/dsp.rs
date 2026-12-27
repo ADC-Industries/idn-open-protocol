@@ -240,8 +240,15 @@ pub(super) fn stage_longest(strips: &[usize], chains: &BTreeMap<u32, u32>) -> Op
 
 /// A stage's buffers and delay lines for `strips` strips of `block` samples, and room in
 /// them for its line-up of up to `most` samples, as [`run_stage`] takes them: made where
-/// the chains are set, not on the clock thread. Nothing kept is changed.
-pub(super) fn stage_room(stage: &mut Stage, strips: usize, block: usize, most: usize) {
+/// the chains are set, not on the clock thread (the delay lines' rings from `rings`).
+/// Nothing kept is changed.
+pub(super) fn stage_room(
+    stage: &mut Stage,
+    strips: usize,
+    block: usize,
+    most: usize,
+    rings: &mut Rings,
+) {
     let slots = 2 * strips;
     if stage.prev.len() != slots || stage.prev.first().is_some_and(|p| p.len() != block) {
         stage.prev = vec![vec![0.0; block]; slots];
@@ -251,7 +258,7 @@ pub(super) fn stage_room(stage: &mut Stage, strips: usize, block: usize, most: u
         stage.delay.resize(slots, Delay::new(stage.hz));
     }
     for d in stage.dry.iter_mut().chain(&mut stage.delay) {
-        d.reserve(most);
+        d.reserve_from(most, rings);
     }
 }
 

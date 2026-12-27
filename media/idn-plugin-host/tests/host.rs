@@ -65,6 +65,15 @@ fn block(host: &Host, seq: u64, chain: u32, value: f32) -> ChainAudio {
         .remove(0)
 }
 
+/// The block after a plugin has come in or gone out (20 ms, without latency): `block`s from
+/// number `seq` on, the last one.
+fn settled(host: &Host, seq: u64, chain: u32, value: f32) -> ChainAudio {
+    for k in 0..10 {
+        block(host, seq + k, chain, value);
+    }
+    block(host, seq + 10, chain, value)
+}
+
 #[test]
 fn a_clap_chain_processes_and_keeps_its_state() {
     let plugin = test_plugin();
@@ -111,23 +120,13 @@ fn a_clap_chain_processes_and_keeps_its_state() {
         t,
     )
     .unwrap();
-    assert!(block(&host, 4, 7, 1.0).data.iter().all(|&v| v == 1.0));
+    assert!(settled(&host, 100, 7, 1.0).data.iter().all(|&v| v == 1.0));
     host.request(
         json!({"cmd": "bypass", "chain": 7, "index": 0, "on": false}),
         t,
     )
     .unwrap();
-    host.submit(
-        5,
-        vec![ChainAudio {
-            chain: 7,
-            channels: 2,
-            frames: 96,
-            data: vec![1.0; 192],
-        }],
-    );
-    let r = host.take_wait(5, Duration::from_secs(5)).expect("block 5");
-    assert!(r[0].data.iter().all(|&v| v == 2.0));
+    assert!(settled(&host, 200, 7, 1.0).data.iter().all(|&v| v == 2.0));
     // State: saved, then a new chain from it plays at that gain.
     let st = host
         .request(json!({"cmd": "state", "chain": 7, "index": 0}), t)
@@ -792,7 +791,7 @@ fn a_plugin_that_refuses_its_restart_comes_back_with_a_later_one() {
     told("plugin_failed");
     assert!(block(&host, 2, 1, 1.0).data.iter().all(|&v| v == 1.0));
     told("plugin_running");
-    assert!(block(&host, 3, 1, 1.0).data.iter().all(|&v| v == 0.5));
+    assert!(settled(&host, 3, 1, 1.0).data.iter().all(|&v| v == 0.5));
 }
 
 /// A plugin that asks for a restart each time it is started is started once for its asking,
@@ -818,7 +817,43 @@ fn a_restart_asked_for_while_starting_is_met_by_that_start() {
         assert_eq!(gain(), 0.625, "restarted again");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(block(&host, 2, 1, 1.0).data.iter().all(|&v| v == 0.625));
+    assert!(settled(&host, 2, 1, 1.0).data.iter().all(|&v| v == 0.625));
+}
+
+/// A chain made with `leave_out` plays without the plugin that can't be loaded; that one put
+/// in later (`fit`) comes in while the chain plays, with no jump.
+#[test]
+fn a_plugin_left_out_is_fitted_while_the_chain_plays() {
+    let (host, key) = host_with_test_chain();
+    let t = Duration::from_secs(10);
+    let r = host
+        .request(
+            json!({"cmd": "chain", "chain": 2, "channels": 2, "rate": 48000.0, "block": 96,
+                "leave_out": true,
+                "plugins": [{"key": key}, {"key": "clap:/nowhere.clap#x"}]}),
+            t,
+        )
+        .unwrap();
+    assert_eq!(r["failed"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["failed"][0]["index"], 1);
+    let mut heard = block(&host, 1, 2, 1.0).channel(0).to_vec();
+    assert!(heard.iter().all(|&v| v == 0.5), "the other one plays");
+    let fit = json!({"cmd": "fit", "chain": 2, "index": 1, "key": key, "within_ms": 9000});
+    let r = host.request(fit.clone(), t).unwrap();
+    assert_eq!(r["plugin"]["name"], "IDN Test Gain");
+    assert_eq!(r["latency"], 0);
+    for seq in 2..14 {
+        heard.extend_from_slice(block(&host, seq, 2, 1.0).channel(0));
+    }
+    assert!(heard.ends_with(&[0.25; 96]), "both play");
+    let step = heard
+        .windows(2)
+        .fold(0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    assert!(step < 0.001, "a jump of {step}");
+    // It is there now: its own parameters, and no second one put in its place.
+    let params = json!({"cmd": "params", "chain": 2, "index": 1});
+    assert_eq!(host.request(params, t).unwrap()["params"][0]["value"], 0.5);
+    assert!(host.request(fit, t).is_err());
 }
 
 /// Files that aren't plugins where plugins are looked for (a text file named .clap, a

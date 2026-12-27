@@ -19,6 +19,9 @@
 //!   remote one over the internet (R.18; `idn link`).
 //! - `idn-codec convert IN OUT`: a media file made into an MP4 every player takes
 //!   (`idn_ffmpeg::media::convert`; `idn codec convert`).
+//! - `idn-codec media-worker`: one job of a media file for the program that started it (a
+//!   library's thumbnails and preview copies, the desk's encoded exports;
+//!   `idn_ffmpeg::media::worker`). In no usage text: its job comes on standard input.
 //!
 //! Needs access to the GPU's render node (the `render` group).
 
@@ -35,6 +38,7 @@ use idn_open_protocol::color::AlphaMode;
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::node::video::Encoding;
 use std::collections::BTreeMap;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -112,9 +116,14 @@ const USAGE: &str = "usage: idn-codec probe\n\
      With the machine's IDN Node (unless --no-node): its site identity (encryption, and\n\
      membership where the site requires it), its machine name, interface and settings.";
 
-fn main() {
+fn main() -> ExitCode {
     // Freed memory given back to the system, not held by glibc (idn_common::memory).
     let _ = idn_common::memory::tune();
+    // The media worker first: nothing else of this program (its log file, its signals, a
+    // thread) in that process.
+    if std::env::args().nth(1).as_deref() == Some(idn_common::media_worker::ARGUMENT) {
+        return idn_ffmpeg::media::worker::main_with(std::env::args().skip(2));
+    }
     // The library's log lines (gateway states, decoder choices, the screen share's buffer
     // layout) go to the error output: into this program's log file and, run by the IDN
     // Node, its log (standard output is only kept as the bridge's last status line, so
@@ -141,6 +150,7 @@ fn main() {
         Some("voice-out") => voice::voice_out(args),
         _ => args.help(),
     }
+    ExitCode::SUCCESS
 }
 
 pub(crate) fn probe() {

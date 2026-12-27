@@ -61,7 +61,7 @@ pub(super) fn unpark(sh: &Shared, parked: &[usize]) {
 pub(in crate::engine) fn update_routed(sh: &Shared) {
     let rx = sh.receiver.lock_ok().clone();
     let card = sh.cfg.card_in.as_ref();
-    let inputs = sh.desk.lock_ok().io().0;
+    let inputs = sh.said.io().0;
     // Without a Node or a card every input counts as routed (the desk's own default).
     // (A network-audio device used directly, R.33: its channels count as a card's do,
     // once it is there.)
@@ -239,14 +239,20 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
         *old_names = names;
         renamed
     };
-    let mut d = sh.desk.lock_ok();
-    let n = d.settings().channels.len();
-    let before: Vec<bool> = (0..n).map(|i| d.active(i)).collect();
-    let shown_before: Vec<Option<bool>> = d.settings().channels.iter().map(|c| c.shown).collect();
-    if let Some(routed) = routed {
-        d.set_routed(routed);
-        d.set_live(live);
-    }
+    let n = sh.said.shape().0;
+    // (The lists made before the desk is taken: only filled with it held.)
+    let [mut before, mut active_now, mut after] = [(); 3].map(|()| Vec::<bool>::with_capacity(n));
+    let s = {
+        let mut d = sh.desk.lock_ok();
+        before.extend((0..n).map(|i| d.active(i)));
+        if let Some(routed) = routed {
+            d.set_routed(routed);
+            d.set_live(live);
+        }
+        active_now.extend((0..n).map(|i| d.active(i)));
+        d.settings_arc()
+    };
+    let shown_before: Vec<Option<bool>> = s.channels.iter().map(|c| c.shown).collect();
     // Manual parking (the default): a channel not yet placed stays
     // parked until the first time its input is routed (or it is added by hand), then goes
     // on the desk for good: a route taken away later never parks it, only the user does.
@@ -261,8 +267,7 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
     let park: Vec<usize> = if unlisted {
         Vec::new()
     } else {
-        let pairs: Vec<(Option<usize>, usize, Option<bool>)> = d
-            .settings()
+        let pairs: Vec<(Option<usize>, usize, Option<bool>)> = s
             .channels
             .iter()
             .map(|c| (c.source, c.input_b, c.shown))
@@ -274,9 +279,8 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
             .flat_map(|(k, _)| to_park(&pairs, [k as u16, k as u16]))
             .collect()
     };
-    let active_now: Vec<bool> = (0..n).map(|i| d.active(i)).collect();
     let mut shown_now = shown_before.clone();
-    for (i, c) in d.settings().channels.iter().enumerate() {
+    for (i, c) in s.channels.iter().enumerate() {
         // (Held back from placing: parked below, or waiting for the list or for its
         // transmitter to be listed.)
         let inputs_of = [c.source.unwrap_or(i + 1), c.input_b];
@@ -290,7 +294,6 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
         }
     }
     if !park.is_empty() {
-        drop(d);
         let _ = change_settings(sh, false, |s| {
             for &i in &park {
                 if let Some(c) = s.channels.get_mut(i).filter(|c| c.shown.is_none()) {
@@ -299,12 +302,9 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
             }
             Ok(())
         });
-        d = sh.desk.lock_ok();
     }
-    let place = to_place(d.settings().auto_park, &shown_now, &active_now);
+    let place = to_place(sh.said.settings().auto_park, &shown_now, &active_now);
     if let Some(now) = place {
-        // As every change: the desk let go while the settings are made.
-        drop(d);
         let _ = change_settings(sh, false, |s| {
             for (c, on) in s.channels.iter_mut().zip(now) {
                 if on {
@@ -313,11 +313,13 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
             }
             Ok(())
         });
-        d = sh.desk.lock_ok();
     }
-    let after: Vec<bool> = (0..n).map(|i| d.active(i)).collect();
-    let shown_after: Vec<Option<bool>> = d.settings().channels.iter().map(|c| c.shown).collect();
-    drop(d);
+    let s = {
+        let d = sh.desk.lock_ok();
+        after.extend((0..n).map(|i| d.active(i)));
+        d.settings_arc()
+    };
+    let shown_after: Vec<Option<bool>> = s.channels.iter().map(|c| c.shown).collect();
     if renamed || before != after || shown_before != shown_after {
         sh.version.bump();
     }
@@ -364,12 +366,41 @@ pub(in crate::engine) fn send_routes(
 /// desk channels that carry it.
 pub(in crate::engine) fn send_feeds(sh: &Shared) {
     let feeds = sh.switchers.lock_ok().feeds.clone();
-    let s = sh.desk.lock_ok().settings_arc();
+    let s = sh.said.settings();
     let list: Vec<(String, [usize; 2])> = feeds
         .iter()
         .filter_map(|(name, bus)| Some((name.clone(), feed_outputs(&s, bus)?)))
         .collect();
     let _ = sh.out.send_metadata(&crate::switchers::feeds_xml(&list));
+}
+
+/// How late the desk's own processing makes each desk output's sound now
+/// ([`Desk::outputs_late`](crate::desk::Desk::outputs_late)), ms to a hundredth.
+pub(in crate::engine) fn outputs_late_ms(sh: &Shared) -> Vec<f64> {
+    // (Room made with the desk let go.)
+    let mut late = Vec::with_capacity(crate::desk::OUTPUTS);
+    sh.desk.lock_ok().outputs_late(&mut late);
+    late.iter()
+        .map(|&n| (n as f64 * 100_000.0 / f64::from(sh.rate)).round() / 100.0)
+        .collect()
+}
+
+/// Tells the receivers of the desk's output and of its endpoints how late its processing
+/// has their sound (idn-switcher.md §S.28): when that changed since it was last `said`, and
+/// again every 2 s, for one that came since.
+pub(in crate::engine) fn say_late(sh: &Shared, said: &mut Option<(Instant, Vec<f64>)>) {
+    let late = outputs_late_ms(sh);
+    let known = said
+        .as_ref()
+        .is_some_and(|(at, was)| *was == late && at.elapsed() < Duration::from_secs(2));
+    if known {
+        return;
+    }
+    let _ = sh
+        .out
+        .send_metadata(&crate::switchers::late_xml(late.iter().copied()));
+    sh.endpoints.send_late(&late);
+    *said = Some((Instant::now(), late));
 }
 
 /// The desk outputs (from 0) carrying a feed's bus, left and right, if the output patch

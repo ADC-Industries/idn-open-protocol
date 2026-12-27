@@ -68,6 +68,7 @@ mod site_here;
 mod sites;
 mod status_of;
 mod status_parts;
+mod sync_groups;
 pub(crate) use status_parts::{AudioAppsNow, ServiceNow, SitesNow, StatusParts};
 
 mod config;
@@ -285,6 +286,10 @@ pub struct NodeCore {
     /// Held through each change of the settings: a change starts from a copy and writes
     /// it back, so two at once (the panel's Switch and the Site Manager) would lose one.
     changing: Mutex<()>,
+    /// Held while the settings are saved and put in force ([`NodeCore::put_settings`]),
+    /// `settings` itself only for the moment after: who reads them never waits for the disk.
+    /// Taken after `changing`.
+    saving_settings: Mutex<()>,
     /// Held while a slot is made (its folder until its record) and while slots without a
     /// record are swept: a sweep between them deleted the new slot. Taken after
     /// `changing` when both are.
@@ -310,9 +315,14 @@ pub struct NodeCore {
     sites: Mutex<Vec<idn_open_protocol::discovery::site::SiteInfo>>,
     /// Audio routes of this machine's receivers (`routes.xml`, idn-routing.md §A.2).
     routes: Mutex<RouteTable>,
+    /// Held through each change of the routes, their save too, `routes` itself only to copy
+    /// the table and to put the changed one in force. Taken before `routes`.
+    saving_routes: Mutex<()>,
     /// Receivers' sync-group floors the Site Manager set (§A.14), ms: kept while the Node
     /// runs (not saved: the site sends them again), told with the routes.
     floors: Mutex<BTreeMap<String, u32>>,
+    /// Displays' sync groups: the programs' needs and the site's floors.
+    sync_groups: Mutex<sync_groups::SyncGroups>,
     /// When programs were last told a matrix watches the levels (§A.15).
     levels_told: Mutex<Option<Instant>>,
     /// Relayed pairings asked by programs here (§N.42.3): ticket → the program that asked

@@ -5,7 +5,7 @@
 //! yet and pins the CA by the token's fingerprint.
 
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::trust::pki::{Anchor, CertInfo, DeviceCreds, KeyFile, fingerprint};
+use idn_open_protocol::trust::pki::{Anchor, CertInfo, DeviceCreds, KeyFile, KeyFingerprint};
 use rustls::DistinguishedName;
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -46,8 +46,8 @@ pub fn site_name_of(ca_der: &[u8]) -> io::Result<String> {
 
 /// [`site_name`] of the site whose CA `anchor` holds.
 pub fn site_name_of_anchor(anchor: &Anchor) -> io::Result<String> {
-    let spki = anchor.ca_der_spki()?;
-    Ok(site_name(&idn_open_protocol::hash::sha256(&spki)))
+    let ca = KeyFingerprint::of_spki(&anchor.ca_der_spki()?);
+    Ok(site_name(ca.as_bytes()))
 }
 
 use idn_common::err::other as err;
@@ -107,7 +107,8 @@ pub fn client_config(creds: &Arc<DeviceCreds>) -> io::Result<rustls::ClientConfi
 }
 
 /// A joining machine's TLS: no certificate; the server must be the authority of the CA
-/// whose fingerprint the token names. The CA certificate it presented is kept in `ca`.
+/// whose key's fingerprint (§E.10.1) the token names. The CA certificate it presented is
+/// kept in `ca`.
 pub fn join_config(
     ca_fingerprint: [u8; 32],
     ca: Arc<Mutex<Option<Vec<u8>>>>,
@@ -118,7 +119,7 @@ pub fn join_config(
         .map_err(err)?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedCa {
-            fingerprint: ca_fingerprint,
+            ca: KeyFingerprint::from_bytes(ca_fingerprint),
             seen: ca,
             algs: p.signature_verification_algorithms,
         }))
@@ -197,7 +198,8 @@ impl ClientCertVerifier for OptionalDevice {
 
 #[derive(Debug)]
 struct PinnedCa {
-    fingerprint: [u8; 32],
+    /// Of the CA's key, as the token names it.
+    ca: KeyFingerprint,
     seen: Arc<Mutex<Option<Vec<u8>>>>,
     algs: WebPkiSupportedAlgorithms,
 }
@@ -217,8 +219,7 @@ impl ServerCertVerifier for PinnedCa {
             .ok_or_else(|| fail("the Site Manager sent no CA certificate"))?;
         let anchor = Anchor::new(ca.as_ref().to_vec()).map_err(|e| fail(&e.to_string()))?;
         let spki = anchor.ca_der_spki().map_err(|e| fail(&e.to_string()))?;
-        let fp = fingerprint(&spki);
-        if fp != idn_common::hex::hex(&self.fingerprint) {
+        if KeyFingerprint::of_spki(&spki) != self.ca {
             return Err(fail("not the site the token is for (another CA)"));
         }
         let info = anchor

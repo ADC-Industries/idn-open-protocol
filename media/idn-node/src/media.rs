@@ -265,6 +265,9 @@ pub struct Media {
 #[derive(Debug, Clone)]
 enum LinkTo {
     File(PathBuf),
+    /// An item's file, with its id: each read of it noted in the library, which doesn't
+    /// archive it meanwhile.
+    Item(PathBuf, String),
     Archived(lib::ArchivedSource),
 }
 
@@ -326,6 +329,14 @@ impl Media {
         made.push(Arc::downgrade(&media));
         drop(made);
         media
+    }
+
+    /// The program connected as `program` is gone: what it holds in the library is let go of.
+    pub(crate) fn program_gone(&self, program: u64) {
+        let index = self.opened.lock_ok().upgrade();
+        if let Some(index) = index {
+            index.program_gone(program);
+        }
     }
 
     /// The library's server, opened for the media folder when the library is on.
@@ -573,6 +584,12 @@ impl Media {
         };
         let path = match path {
             LinkTo::File(p) => p,
+            LinkTo::Item(p, id) => {
+                if let Some(server) = self.server() {
+                    server.note_item_read(&id);
+                }
+                p
+            }
             // (Read from the library's bucket as it is played: ranges fetched as asked.)
             LinkTo::Archived(src) => return src.answer(&r.method, r.header("range"), LINK_CHUNK),
         };
@@ -859,8 +876,8 @@ impl FileSink for Counting {
         self.unlooked += data.len() as u64;
         if self.unlooked >= ROOM_EVERY {
             self.unlooked = 0;
-            let free = idn_open_protocol::diag::free_space(&self.dir);
-            if free.is_some_and(|(free, _)| free < lib::server::KEEP_FREE / 2) {
+            let free = idn_open_protocol::diag::free_room(&self.dir);
+            if free.is_some_and(|free| free < lib::server::KEEP_FREE / 2) {
                 return Err(idn_common::code::Code::NoRoom.io("no room left on the media disk"));
             }
         }
@@ -914,7 +931,7 @@ impl Handler for Media {
             // (Kept by the item's lasting id: it goes with the item when moved.)
             kinds::THUMB => match known() {
                 true => std::fs::read(lib::thumb_file(&dir, &id()))
-                    .map_err(|_| make::no_thumbnail(&dir, &id(), &make::ffmpeg_missing())),
+                    .map_err(|_| make::no_thumbnail(&dir, &id())),
                 false => Err("no such item".into()),
             },
             // A link to its preview copy (IDN Data makes it, by the item's lasting id).
@@ -942,10 +959,12 @@ impl Handler for Media {
             kinds::LINK => {
                 let ask: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
                 let id = ask["id"].as_str().map_or_else(id, str::to_owned);
+                server.note_item_read(&id);
                 match (server.rel_path(&id), server.path_of(&id)) {
                     (Some(rel), Some(p)) => {
                         server.note_played(from, &ask, &id, "link");
-                        self.link(&rel, p).map(|v| v.to_string().into_bytes())
+                        self.link_to(&rel, LinkTo::Item(p, id.clone()))
+                            .map(|v| v.to_string().into_bytes())
                     }
                     // An archived item: played from the library's bucket, through here.
                     _ if server.is_archived(&id) => server
@@ -984,10 +1003,11 @@ impl Handler for Media {
                     Err(_) => server.recording_file(id, file).and_then(|p| {
                         server.note_used(id);
                         let size = std::fs::metadata(&p).map_or(0, |m| m.len());
-                        self.link(file, p).map(|mut v| {
-                            v["size"] = json!(size);
-                            v.to_string().into_bytes()
-                        })
+                        self.link_to(file, LinkTo::Item(p, id.to_owned()))
+                            .map(|mut v| {
+                                v["size"] = json!(size);
+                                v.to_string().into_bytes()
+                            })
                     }),
                 }
             }
@@ -1093,7 +1113,7 @@ impl Handler for Media {
             let mut part = path.clone().into_os_string();
             part.push(".part");
             let held = std::fs::symlink_metadata(&part).map_or(0, |m| m.len());
-            let free = idn_open_protocol::diag::free_space(&dir).map(|(free, _)| free);
+            let free = idn_open_protocol::diag::free_room(&dir);
             if let Err(e) = lib::server::room_for(free, offer.size.saturating_sub(held)) {
                 idn_open_protocol::log::log(&format!("media from {}: {name}: {e}", from.name));
                 return None;
@@ -1127,6 +1147,9 @@ impl Handler for Media {
     fn on_served(&self, to: &Peer, id: &str, served: Served) {
         if id.starts_with(ID_PREFIX) || id.starts_with(REPLACE_PREFIX) {
             self.served(to, id, served);
+        } else if let Some(s) = self.server() {
+            // (An item being fetched isn't archived meanwhile.)
+            s.note_reading(id);
         }
     }
 

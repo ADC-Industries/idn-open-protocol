@@ -1957,3 +1957,19 @@ async fn a_sound_packet_too_large_reaches_nobody() {
     assert!(d.frames[0].ends_with(&[0xF8, 7, 7]));
     assert!(d.frames[0].len() < 100, "{}", d.frames[0].len());
 }
+
+/// Signing out ends the login itself, not only the browser's cookie: the cookie kept by
+/// somebody opens nothing any more. Another login of the same user goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_out_ends_the_login() {
+    let (addr, _v) = server().await;
+    let (here, there) = (login(addr, "bob").await, login(addr, "bob").await);
+    let (st, set, _) = http(addr, "POST", "/voice/api/logout", &here, &json!({})).await;
+    assert_eq!(st, 200);
+    // (The browser's cookie emptied.)
+    assert!(set.ends_with('='), "{set}");
+    let (_, _, me) = http(addr, "GET", "/voice/api/me", &here, &json!({})).await;
+    assert_eq!(me["name"], Value::Null);
+    let (_, _, me) = http(addr, "GET", "/voice/api/me", &there, &json!({})).await;
+    assert_eq!(me["name"], "bob");
+}

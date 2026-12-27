@@ -17,11 +17,11 @@
 //   shortened to `packedGapMs`, overlaps kept).
 
 import { VoiceError } from './client.js';
-import { Emitter } from './events.js';
 import { SoundStore } from './fetching.js';
 import { levelGain, measureLevel, parsePeaks, peakOf, summarize, summaryRange } from './level.js';
 import { clampSpeed } from './stretch.js';
 import { TimeMap } from './timemap.js';
+import { Transport, markerKey } from './transport.js';
 import { WorkletHost, decode, errText, toArrayBuffer } from './worklet-host.js';
 
 /** The most entries the server gives a page, whatever is asked for. */
@@ -131,16 +131,12 @@ function markerOf(m) {
   return out;
 }
 
-function markerKey(m) {
-  return m.id !== undefined && m.id !== null ? `id:${m.id}` : `${m.kind}:${m.atMs}`;
-}
-
-export class RecordingTimeline extends Emitter {
+export class RecordingTimeline extends Transport {
   /**
    * @param {import('../index').RecordingTimelineOptions} opts
    */
   constructor(opts) {
-    super();
+    super('timeline');
     if (!opts || typeof opts.list !== 'function' || typeof opts.sound !== 'function') {
       throw new TypeError('RecordingTimeline needs { list, sound }');
     }
@@ -167,8 +163,6 @@ export class RecordingTimeline extends Emitter {
     });
     this._now = opts.now ?? (() => Date.now());
 
-    this._state = 'stopped';
-    this._playing = false;
     this._mode = this.options.mode;
     this._speed = clampSpeed(this.options.speed);
     this._levelMatch = !!this.options.levelMatch;
@@ -180,13 +174,9 @@ export class RecordingTimeline extends Emitter {
     this._clips = [];
     this._byId = new Map();
     this._maxDurMs = 0;
-    this._markers = [];
     this._markerKeys = new Set();
     this._maps = { real: TimeMap.build({ sinceMs: 0, untilMs: 0 }), packed: TimeMap.build({ sinceMs: 0, untilMs: 0 }) };
     this._realPos = 0;
-    this._holding = null;
-    this._seq = 0;
-    this._gen = 0;
     this._loadSeq = 0;
     this._active = new Set();
     /** The clips' sounds: on their way, and held decoded. */
@@ -205,24 +195,12 @@ export class RecordingTimeline extends Emitter {
     this._lookedBackAt = null;
     this._markersUntil = 0;
     this._markerTold = false;
-    this._lastPosClock = -Infinity;
-    this._lastSchedClock = -Infinity;
-    this._closed = false;
   }
 
   // ------------------------------------------------------------------ state to read
 
-  /** `playing`, `paused`, `stopped` or `buffering`. */
-  get state() {
-    return this._state;
-  }
-
   get mode() {
     return this._mode;
-  }
-
-  get speed() {
-    return this._speed;
   }
 
   /** The playhead's real time (Unix ms). */
@@ -260,22 +238,12 @@ export class RecordingTimeline extends Emitter {
     return [...this._active].map((c) => c.entry);
   }
 
-  /** The markers of the window, by time. */
-  get markers() {
-    return this._markers.slice();
-  }
-
   get live() {
     return this._live;
   }
 
   get following() {
     return this._follow;
-  }
-
-  /** The AudioContext played through (the page's, or one made here), or null before there is one. */
-  get audioContext() {
-    return this._host.ctx;
   }
 
   get _node() {
@@ -293,20 +261,6 @@ export class RecordingTimeline extends Emitter {
   }
 
   // ------------------------------------------------------------------ helpers
-
-  _checkOpen() {
-    if (this._closed) throw new VoiceError('this timeline was closed', 'closed');
-  }
-
-  _setState(s, detail = {}) {
-    if (this._state === s) return;
-    this._state = s;
-    this.emit('state', s, detail);
-  }
-
-  _post(m, transfer) {
-    this._host.post(m, transfer);
-  }
 
   _matches(sets, e) {
     if (sets.channels.size && e.channel !== undefined && e.channel !== null && sets.channels.has(String(e.channel))) return true;
@@ -526,14 +480,7 @@ export class RecordingTimeline extends Emitter {
     if (this._playing && m.realMs > prev) this._crossMarkers(prev, m.realMs);
     this._updateActive();
     this._checkLive();
-    if (!m.playing || m.clockMs - this._lastPosClock >= this.options.positionEveryMs) {
-      this._lastPosClock = m.clockMs;
-      this._emitPosition();
-    }
-    if (!m.playing || m.clockMs - this._lastSchedClock >= 100) {
-      this._lastSchedClock = m.clockMs;
-      this._schedule();
-    }
+    this._reported(m);
   }
 
   _emitPosition() {
@@ -561,13 +508,6 @@ export class RecordingTimeline extends Emitter {
     this._active = now;
     for (const c of ended) this.emit('clip', { entry: c.entry, on: false, active: this.active });
     for (const c of started) this.emit('clip', { entry: c.entry, on: true, active: this.active });
-  }
-
-  _crossMarkers(a, b) {
-    for (const mk of this._markers) {
-      if (mk.atMs > b) break;
-      if (mk.atMs > a) this.emit('marker', mk);
-    }
   }
 
   // ------------------------------------------------------------------ loading
@@ -656,7 +596,7 @@ export class RecordingTimeline extends Emitter {
     } catch (e) {
       this.emit('error', new VoiceError(`the markers could not be listed: ${errText(e)}`, 'markers-failed', { cause: e }));
     }
-    if (this._closed) throw new VoiceError('this timeline was closed', 'closed');
+    if (this._closed) throw this._closedError();
     if (seq !== this._loadSeq) throw new VoiceError('a newer load replaced this one', 'replaced');
 
     this._gen++;
@@ -832,18 +772,9 @@ export class RecordingTimeline extends Emitter {
 
   // ------------------------------------------------------------------ the transport
 
-  /**
-   * Call from a user's click or key press: starts the sound output (made now if none
-   * was given). Rejects with code `audio-locked` when the browser keeps it stopped.
-   */
-  unlock() {
-    if (this._closed) return Promise.reject(new VoiceError('this timeline was closed', 'closed'));
-    return this._host.unlock(this.options.unlockTimeoutMs);
-  }
-
   /** Plays from the playhead (from the start when it is at the window's end). Call it from a click the first time. */
   play() {
-    if (this._closed) return Promise.reject(new VoiceError('this timeline was closed', 'closed'));
+    if (this._closed) return Promise.reject(this._closedError());
     const unlocked = this.unlock();
     return (async () => {
       await unlocked;
@@ -935,17 +866,6 @@ export class RecordingTimeline extends Emitter {
     this._mode = mode;
     this._seq++;
     this._post({ type: 'mode', mode, seq: this._seq });
-    this._emitPosition();
-    this._schedule();
-  }
-
-  /** 0.5–2.0, the pitch kept (clamped to the range). */
-  setSpeed(x) {
-    this._checkOpen();
-    const s = clampSpeed(x);
-    if (s === this._speed) return;
-    this._speed = s;
-    this._post({ type: 'speed', speed: s });
     this._emitPosition();
     this._schedule();
   }

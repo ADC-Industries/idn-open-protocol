@@ -153,9 +153,11 @@ small watcher thread fires them. On-air triggers that put each other's scenes on
 8 deep, said in the log.
 
 **ISO recording.** `tap_input(id, f)` hands `f` that input's picture every program frame
-(full size; kept full while tapped), stamped as the program frame, with its own sound,
+(full size; kept full while tapped), stamped as the program frame, with its own sound, held
+back by the input's delays as its pictures are,
 on a worker thread of its own; feed the frames to `idn-ffmpeg`'s `Gateway::send` to record
-it. Drop the returned `InputTap` to stop. (`TappedFrame::picture` builds such frames.)
+it. `InputTap::set_level` makes it take every second picture or none (its sound and time go on).
+Drop the returned `InputTap` to stop. (`TappedFrame::picture` builds such frames.)
 
 **Multi-track sound.** `tap_sound_tracks(&[ids], f)` gives `f` the stream's sound with a
 track per chosen input (its own sound, at the latency it would have as the stream's) —
@@ -204,6 +206,11 @@ one (`recordings_place`, below). Else, or with `recordings_place` set to `folder
 switcher's own folder or one around it. The machine's Node is told which one it is, for the
 site's cloud backup; a folder used before goes on being copied while it is there.
 
+Each file says when its first picture was (`creation_time`, and a timecode of the time of day), all
+from the program's frames, so an editor lines the recordings of a service up by timecode
+([`docs/MEDIA-API.md`](../../docs/MEDIA-API.md), "When a recording starts"). The inputs' own recordings
+give way first when the machine can't keep up (there too).
+
 The API is on `http://127.0.0.1:29210/api/v1/`. With a password (`echo … |
 idn-switcher --lan-password -`, or an environment variable), it is also on the network
 at `https://THIS-MACHINE:29211/` behind a login (a self-signed certificate; its
@@ -241,7 +248,8 @@ that couldn't be made without it are tried again at once, and come in where they
 The start doesn't wait for saved inputs: the API is served whether or not a server answers.
 One that isn't here yet (a file not there, a network address or a file of the site's library
 that hasn't answered) is among the inputs all the same, with its id, label and place, its
-`source` `{"waiting": why}` and a problem `input_not_restored`. Scenes, global layers,
+`source` `{"waiting": why}` and a problem `input_not_restored` (none for one that only waits
+for its sender, at an address the switcher listens at). Scenes, global layers,
 multiview tiles, stingers, luma wipes and the sound name it as any input; it shows nothing
 until it comes in there (a luma wipe is a mix meanwhile). It is tried as the start ends and
 every 30 s, a file's address given up after `IDN_MEDIA_OPEN_WAIT_S` (10 s; a program of your own:
@@ -368,7 +376,7 @@ waits (up to 20 s) until it changes. `GET /api/v1/multiview.jpg` is the multivie
 | `mix_program`, `mix_preview` | `{"mix": id, "id": scene}` |
 | `mix_cut`, `mix_auto` | `{"mix": id}` |
 | `mix_transition` | `{"mix": id, "kind": …, "duration": s, …}` as `transition` (no stingers) |
-| `audio` | `{"source": "program" \| "routed" \| "none" \| {"input": id} \| {"card": DEVICE or null, "first": 1…}, "gain_db": dB, "delay_ms": 0…2000, "denoise": false}`; `delay_ms`: sound that comes without pictures (a desk's mix, a card) is held back that long to meet the pictures, the same whichever input shows; an input's own sound is not held by it (`input_delay`) (a card: its inputs `first` and the next as left and right, a mono card's one on both; `GET /api/v1/cards` lists them; `denoise`: noise suppression on the stream's sound, built in — adds 10 ms, kept in sync) |
+| `audio` | `{"source": "program" \| "routed" \| "none" \| {"input": id} \| {"card": DEVICE or null, "first": 1…}, "gain_db": dB, "delay_ms": 0…2000, "denoise": false}`; `delay_ms`: sound that comes without pictures (a desk's mix, a card) is held back that long to meet the pictures, the same whichever input shows; what a desk's own processing already has its sound late is taken off it (`audio.desk_sound` in the state); an input's own sound is not held by it (`input_delay`) (a card: its inputs `first` and the next as left and right, a mono card's one on both; `GET /api/v1/cards` lists them; `denoise`: noise suppression on the stream's sound, built in — adds 10 ms, kept in sync) |
 | `caption`, `captions` | `{"text": "Please stand"}`; `{"on": true, "clear_after": 6}` (§S.29) |
 | `setup_save`, `setup_load`, `setup_delete` | `{"name": "Sunday"}` (§S.28): a setup keeps the inputs, scenes, titles, slideshows, filters, cameras' control, the inputs' sound offsets, mixes (with their transitions), timers and the show, the global layers, the multiview, the inputs kept active, and the program's transition and the 8 stingers; a setup saved before these had them leaves them as they are. `setup_load` answers `{"missing": [{"part", "name", "error", "waiting"}]}`: what isn't here as the setup has it (`waiting`: it comes by itself once it can) |
 | `undo`, `redo` | `{}` → `{"done": "renaming Cam 2"}` |
@@ -377,7 +385,7 @@ waits (up to 20 s) until it changes. `GET /api/v1/multiview.jpg` is the multivie
 | `pco_login`, `pco_logout`, `pco_plans`, `pco_import` | `{"app_id", "secret"}`; `{}`; `{}` → `{"plans": […]}`; `{"service_type", "plan"}` (Planning Center) |
 | `monitor` | `{"preview": false, "solo": [ids], "volume_db": 0, "mute": false, "card": DEVICE ("" the default) or null}`, each optional (§S.24); `monitor_solo` `{"input": id, "on": true}`; `GET /api/v1/meters` the levels; `GET /api/v1/monitor/listen?from=N` the monitor's sound (16-bit stereo at the switcher's rate, its `X-IDN-Rate` header, after an 8-byte frame number) |
 | `stream_add` | `{"url": "rtmp://…" \| "rtmps://…" \| "srt://…"}` or `{"file": "….mp4" \| "….mkv", "split_s": 0, "split_mb": 0}` → `{"id": n}` (both given are refused), for a recording also `"file"` and `"place"`, with `"record"` the `"recording"` and with `"backup"` the `"backup"` made beside it (a file recording with `split_s`/`split_mb` set is cut into parts `name-2.mp4`, `name-3.mp4`, … every N seconds and/or MB, each starting at a keyframe; a number whose file is there already is passed over) `"tracks": [input ids]` on a file records the program with extra sound tracks — track 1 the stream's sound, then each input's own sound, lined up (its own encoder; up to 7; not with `"mix"`); `"mix": id` streams or records that mix instead of the program; `"size": "1280x720"` (each side even, 64 to 8192), `"codec": "h264"\|"hevc"\|"av1"`, `"video_mbps"` its own picture size, codec and rate. A key it doesn't take is refused, named (`` unknown field `width`: give the picture size as "size": "1280x720" ``); `destination_save` checks its `body` the same way |
-| `recordings` | `{"recordings_place": "library" \| "folder"}` → `{"recordings_place", "recordings_dir"}`: where new recordings go: the media library on this machine while there is one, or always the switcher's own folder. `GET /api/v1/recordings` lists those in both |
+| `recordings` | `{"recordings_place": "library" \| "folder", "timecode": "time_of_day" \| "utc", "iso_gives_way": true, "iso_gives_way_after_s": 2, "iso_back_after_s": 20}`, each optional → `{"recordings_place", "recordings_dir", "recordings"}`. `recordings_place`, where new recordings go: the media library on this machine while there is one, or always the switcher's own folder. `timecode`, what the files' timecode counts: this machine's local time, or UTC. `iso_gives_way`: the inputs' own recordings take every second picture, then none, while the program's outputs, streams and recordings can't keep up (after that many seconds a step; back a step after so many seconds without trouble). `GET /api/v1/recordings` lists those in both |
 | `stream_pause` | `{"id": n, "paused": true \| false}`: pauses or resumes a recording (the program's, an ISO or a tracks one) — one file, the paused part simply not in it; a stream is refused, and an id not in `streams` |
 | `stream_remove` | `{"id": n}` (refused when `streams` hasn't it): ended; a recording whose file couldn't be finished (a full disk) comes back in `streams` as `failed`, with a `stream_failed` event, until removed again |
 | `iso_add` | `{"input": id, "file": "cam1.mp4" \| "….mkv", "split_s": 0, "split_mb": 0}` → `{"id": n, "file": path, "place": "library" \| "folder"}`: records one input on its own (ISO) beside the program — its own encoder and file, a picture every program frame with the program's stamps so it lines up in an editor, with its own sound; listed with the streams (`"iso": input`), stopped with `stream_remove` |

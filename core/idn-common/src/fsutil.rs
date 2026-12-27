@@ -890,10 +890,44 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// The folder `path` is in synced, where it can be (not every share can sync a folder).
-fn sync_folder_of(path: &Path) {
+pub fn sync_folder_of(path: &Path) {
     if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         let _ = sync_dir(d);
     }
+}
+
+/// Whether `from` is on another disk than the folder `to` is, or will be made on: it is copied
+/// there, not renamed. (Not known: `false`.)
+#[cfg(unix)]
+pub fn other_disk(from: &Path, to: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let there = to.ancestors().find_map(|p| std::fs::metadata(p).ok());
+    match (std::fs::metadata(from), there) {
+        (Ok(a), Some(b)) => a.dev() != b.dev(),
+        _ => false,
+    }
+}
+
+/// (By what their full paths begin with: a drive, or a server's share.)
+#[cfg(not(unix))]
+pub fn other_disk(from: &Path, to: &Path) -> bool {
+    use std::path::Component;
+    let disk = |p: &Path| {
+        let full = p.ancestors().find_map(|p| p.canonicalize().ok())?;
+        match full.components().next()? {
+            Component::Prefix(d) => Some(d.as_os_str().to_ascii_lowercase()),
+            _ => None,
+        }
+    };
+    from.exists() && disk(from) != disk(to)
+}
+
+/// Whether what couldn't be renamed from `from` to `to` (`e`) is copied instead: only where a
+/// rename can't be, on another disk. (Any refused rename was taken for one: a recording with
+/// a file open in another program was copied whole, on its own disk.)
+pub fn copied_instead(e: &io::Error, from: &Path, to: &Path) -> bool {
+    use io::ErrorKind as K;
+    matches!(e.kind(), K::CrossesDevices | K::Unsupported) || other_disk(from, to)
 }
 
 /// The finished file `part` put at `to`, in place of what is there: `part` synced, renamed,

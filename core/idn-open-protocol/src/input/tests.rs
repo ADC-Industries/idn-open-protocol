@@ -89,6 +89,7 @@ fn dropping_an_hx_frame_never_leaves_a_broken_sequence() {
         sound_cap: Duration::from_millis(500),
         keep: false,
         stats: Default::default(),
+        via: Default::default(),
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
         media_lost: Arc::default(),
@@ -126,6 +127,7 @@ fn dropping_an_hx_frame_keeps_frames_from_a_queued_keyframe() {
         sound_cap: Duration::from_millis(500),
         keep: false,
         stats: Default::default(),
+        via: Default::default(),
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
         media_lost: Arc::default(),
@@ -218,6 +220,7 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
         sound_cap: Duration::from_millis(sound_ms),
         keep,
         stats: Default::default(),
+        via: Default::default(),
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
         media_lost: Arc::default(),
@@ -718,6 +721,7 @@ fn queue() -> Arc<Queue> {
         sound_cap: Duration::from_millis(500),
         keep: false,
         stats: Default::default(),
+        via: Default::default(),
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
         media_lost: Arc::default(),
@@ -919,6 +923,103 @@ fn a_link_probe_never_moves_the_routing_sources_session() {
     let timed_out = io::Error::new(io::ErrorKind::TimedOut, "no answer");
     w.on_upgrade(target, Err(timed_out));
     assert!(w.linking.suspect.contains_key(&target));
+}
+
+/// A silent link's source is asked after [`LINK_QUIET`], then every [`LINK_ASK`], once at a
+/// time; anything heard starts the silence afresh.
+#[test]
+fn a_silent_links_source_is_asked_now_and_then() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut q = super::session::Quiet::new(t0);
+    assert!(!q.due(at(0), || 5));
+    assert!(!q.due(at(1000), || 6), "a keep-alive a second");
+    assert!(!q.due(at(1100), || panic!("no look is due yet")));
+    assert!(!q.due(at(2400), || 6));
+    assert!(q.due(at(2700), || 6));
+    assert!(!q.due(at(3000), || 6), "asked a moment ago");
+    q.asking.store(true, Ordering::Relaxed);
+    assert!(!q.due(at(3800), || 6), "being asked");
+    q.asking.store(false, Ordering::Relaxed);
+    assert!(q.due(at(4100), || 6));
+    assert!(!q.due(at(5200), || 7), "heard again");
+    assert!(!q.due(at(6600), || 7));
+    assert!(q.due(at(6900), || 7));
+}
+
+/// A source whose program is gone without a goodbye (its link silent, its port refusing) is
+/// lost well before the link's idle timeout of 6 s; one that is heard is left alone, its
+/// port refusing or not.
+#[test]
+fn a_source_gone_without_a_goodbye_is_lost_soon() {
+    use std::net::UdpSocket;
+    let held: Arc<Mutex<Vec<crate::link::Accepted>>> = Arc::default();
+    let keep = held.clone();
+    let server =
+        crate::link::LinkServer::bind(0, crate::link::LinkConfig::ephemeral(), None, move |a| {
+            keep.lock_ok().push(a)
+        })
+        .unwrap();
+    // The way to the source: once it stops, the source is silent. Nothing listens on TCP at
+    // its port.
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let at = relay.local_addr().unwrap();
+    let source = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let relaying = std::thread::spawn(move || {
+        let (mut input, mut buf) = (None, vec![0u8; 65_536]);
+        while !stopped.load(Ordering::Relaxed) {
+            let Ok((n, from)) = relay.recv_from(&mut buf) else {
+                continue;
+            };
+            let to = if from == source {
+                input
+            } else {
+                input = Some(from);
+                Some(source)
+            };
+            if let Some(to) = to {
+                let _ = relay.send_to(&buf[..n], to);
+            }
+        }
+    });
+    let input = Input::open(InputConfig {
+        transports: vec![Transport::Link],
+        link: Some(crate::link::LinkConfig::ephemeral()),
+        ..InputConfig::new(&at.to_string())
+    })
+    .unwrap();
+    // The first state that `wanted` takes, within `wait`.
+    let state = |wait: Duration, wanted: fn(&ConnectionState) -> bool| {
+        let end = Instant::now() + wait;
+        while Instant::now() < end {
+            if let Some(InputEvent::State(s)) = input.recv(Duration::from_millis(50))
+                && wanted(&s)
+            {
+                return Some(s);
+            }
+        }
+        None
+    };
+    let lost = |s: &ConnectionState| matches!(s, ConnectionState::Lost(_));
+    assert!(
+        state(Duration::from_secs(10), |s| matches!(
+            s,
+            ConnectionState::Connected(_)
+        ))
+        .is_some()
+    );
+    assert!(state(Duration::from_millis(2500), lost).is_none());
+    stop.store(true, Ordering::Relaxed);
+    relaying.join().unwrap();
+    match state(Duration::from_secs(5), lost) {
+        Some(ConnectionState::Lost(why)) => assert!(why.contains("gone"), "{why}"),
+        _ => panic!("not lost within 5 s"),
+    }
 }
 
 /// The control connection gives up on data left unacknowledged: the
@@ -1930,6 +2031,7 @@ fn assert_nothing_of_a_session(s: &Session) {
         mc_keys,
         mc_seq,
         link,
+        quiet,
         link_late_seen,
         link_peer_key,
         machine,
@@ -1946,6 +2048,7 @@ fn assert_nothing_of_a_session(s: &Session) {
     assert!(!secure && !squic_offered && !fallback_reported);
     assert!(quic_peer.is_none() && multicast.is_none() && mc_announcement.is_none());
     assert!(mc_keys.is_none() && mc_seq.iter().all(|q| q.next_deadline().is_none()));
+    assert!(quiet.heard == 0 && !quiet.asking.load(Ordering::Relaxed));
     assert!(link.is_none() && *link_late_seen == 0 && link_peer_key.is_none());
     assert!(machine.is_none());
     assert_eq!(*report_base, [0; 7]);

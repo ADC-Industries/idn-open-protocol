@@ -2,9 +2,8 @@
 
 use super::*;
 
-/// The EQ analyzer was asked for another channel before this one's sound was in.
-pub(super) const ANALYZER_TAKEN: &str =
-    "the EQ analyzer was asked for another channel meanwhile: the desk has one";
+/// A channel's place in the EQ analyzer was taken by others before its sound was in.
+pub(super) const ANALYZERS_FULL: &str = "too many channels' spectra asked for at once: ask again";
 
 impl Console {
     /// The state (§M.5) as JSON: the settings, snapshots, outputs, load.
@@ -15,10 +14,16 @@ impl Console {
         let latency = latency_json(sh, &s);
         let switchers = sh.switchers.lock_ok().clone();
         let here = sh.switchers_here.lock_ok().clone();
-        let (plugin_latency, active, io) = {
+        let (plugin_latency, block, io) = (sh.said.plugin_latency(), sh.said.block(), sh.said.io());
+        // What only the desk knows, taken once. (The lists made before: only filled with it
+        // held.)
+        let n = s.channels.len();
+        let (mut active, mut on_b) = (Vec::<bool>::with_capacity(n), Vec::<bool>::with_capacity(n));
+        let (resting_banks, asleep) = {
             let d = sh.desk.lock_ok();
-            let active: Vec<bool> = (0..s.channels.len()).map(|i| d.active(i)).collect();
-            (d.plugin_latency(), active, d.io())
+            active.extend((0..n).map(|i| d.active(i)));
+            on_b.extend((0..n).map(|i| d.uses_b(i)));
+            (d.resting_banks(), d.sleeping())
         };
         // The snapshot last saved or recalled, and whether the desk has changed since.
         let snapshot = snapshot_json(sh, &s);
@@ -38,11 +43,6 @@ impl Console {
         };
         // (Each lock taken and let go here: in the struct below a guard lives to the end of
         // the statement, and a second lock of the same mutex waited for ever.)
-        let (block, resting_banks, on_b) = {
-            let d = sh.desk.lock_ok();
-            let on_b: Vec<bool> = (0..s.channels.len()).map(|i| d.uses_b(i)).collect();
-            (d.block(), json!(d.resting_banks()), on_b)
-        };
         let input_names = json!(sh.input_names.lock_ok().clone());
         let presets: Vec<String> = sh.presets.lock_ok().keys().cloned().collect();
         let plugin_restarts = *sh.plugins.restarts.lock_ok();
@@ -86,14 +86,14 @@ impl Console {
             input_sources: sh.input_sources.lock_ok().clone(),
             on_b,
             presets,
-            plugins: plugins_json(sh, plugin_latency, plugin_restarts),
+            plugins: plugins_json(sh, plugin_latency, asleep, plugin_restarts),
             snapshots,
             afv,
             switcher_inputs: switcher_inputs_json(&switchers, &here, &s),
             record: json!(record),
             soundcheck: json!(soundcheck),
             offline: sh.cfg.offline,
-            waiting_for_node: super::waits_for_node(&sh.cfg),
+            waiting_for_node: sh.late_node.waits(),
             render: sh.cfg.offline.then(|| self.render_state()),
             player,
             moves,
@@ -111,7 +111,7 @@ impl Console {
                 .cfg
                 .rate
                 .is_some_and(idn_open_protocol::node::rate::valid),
-            resting_banks,
+            resting_banks: json!(resting_banks),
             late_blocks: sh.late.load(Ordering::Relaxed),
             out_dropped: sh.out_dropped.load(Ordering::Relaxed),
             clock_realtime: sh.realtime.load(Ordering::Relaxed),
@@ -150,6 +150,8 @@ impl Console {
         // The strips, sizes and values a client would otherwise work out (made apart:
         // the json! above is at the macro's recursion limit).
         super::describe::describe(&mut v, &s);
+        let learning = self.shared.desk.lock_ok().learning();
+        super::learn::describe(&mut v, &s, &learning);
         v
     }
 
@@ -158,9 +160,8 @@ impl Console {
     /// internal bus channel [peak, RMS], in dB, one decimal; per bus strip its late
     /// blocks, gain reduction and loudness where metered. Typed: [`Console::meters_view`].
     pub fn meters(&self) -> Value {
-        // Copied out: the JSON is made with the desk let go (20 times a second a panel).
-        // (The guard was kept to the end, the desk held while the JSON was made.)
-        let m = self.shared.desk.lock_ok().meters().clone();
+        // (As the last block left them: the desk isn't taken, 20 times a second a panel.)
+        let m = self.shared.said.meters();
         let r = |v: f32| (v * 10.0).round() / 10.0;
         let ch: Vec<Value> = (0..m.channel_in.len())
             .map(|i| {
@@ -198,32 +199,33 @@ impl Console {
     }
 
     /// The EQ analyzer (§M.11): channel `n`'s processed sound as 120 bands from 20 Hz to
-    /// 20 kHz in dBFS. Asking for a channel starts listening to it: the desk has one
-    /// analyzer, so two who ask for different channels take it from each other. Refused
-    /// when another channel was asked for meanwhile.
+    /// 20 kHz in dBFS. Asking for a channel starts listening to it, beside the others asked
+    /// for ([`crate::desk::ANALYZERS`] at once), until it hasn't been asked for in
+    /// [`crate::desk::ANALYZER_KEEP_S`]. Refused when more channels than that were asked for
+    /// while its sound came in.
     pub fn spectrum(&self, n: usize) -> Result<Value, String> {
-        let mut d = self.shared.desk.lock_ok();
-        if n == 0 || n > d.settings().channels.len() {
+        if n == 0 || n > self.shared.said.shape().0 {
             return Err("no such channel".into());
         }
+        // (Its room made before the desk is taken.)
+        let mut x = Vec::with_capacity(crate::desk::SCOPE);
+        let mut d = self.shared.desk.lock_ok();
         let fresh = d.set_analyze(Some(n - 1));
-        drop(d);
-        // A channel just chosen: its scope filled first (the first answer was all silence,
-        // −144 dB).
+        // A channel that just joined: its scope filled first (the first answer was all
+        // silence, −144 dB).
         if fresh {
+            drop(d);
             std::thread::sleep(Duration::from_secs_f64(
                 crate::desk::SCOPE as f64 / f64::from(self.shared.rate) + 0.02,
             ));
+            d = self.shared.desk.lock_ok();
         }
-        let x = {
-            let d = self.shared.desk.lock_ok();
-            // (Another channel asked for while this one's sound came in: its sound was
-            // answered as this one's.)
-            if d.analyzed() != Some(n - 1) {
-                return Err(ANALYZER_TAKEN.into());
-            }
-            d.scope()
-        };
+        let listened = d.scope_into(n - 1, &mut x);
+        drop(d);
+        // (Its place taken by others asked for while its scope filled.)
+        if !listened {
+            return Err(ANALYZERS_FULL.into());
+        }
         let bands: Vec<f32> = crate::dsp::spectrum(&x, self.shared.rate as f32, 120)
             .into_iter()
             .map(|v| (v * 10.0).round() / 10.0)
@@ -325,19 +327,23 @@ fn latency_json(sh: &Shared, s: &Settings) -> Value {
         .map(|(_, l)| f64::from(l.target_ms()))
         .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))
         .unwrap_or(f64::from(sh.cfg.latency_ms));
-    let block_ms = ms_of(sh.desk.lock_ok().block() as f64);
-    let plugin_ms = ms_of(f64::from(sh.desk.lock_ok().plugin_latency()));
-    let denoise_ms = if s.channels.iter().any(|c| c.denoise) {
-        ms_of(idn_dsp::denoise::latency(sh.rate) as f64)
-    } else {
-        0.0
-    };
+    let block_ms = ms_of(sh.said.block() as f64);
+    let plugin_ms = ms_of(f64::from(sh.said.plugin_latency()));
+    let denoise_ms = ms_of(sh.said.denoise_latency() as f64);
+    // Each bus's own noise suppression, by bus strip: that bus alone is later by it, so it
+    // isn't in the total.
+    let bus_denoise_ms: Vec<f64> = (0..BUS_STRIPS)
+        .map(|k| ms_of(crate::desk::bus_denoise_latency(s, k, sh.rate) as f64))
+        .collect();
     let out_delay_ms = f64::from(s.output_delay.iter().copied().fold(0.0f32, f32::max));
     json!({
         "input_ms": input_ms,
         "block_ms": block_ms,
         "plugins_ms": plugin_ms,
         "denoise_ms": denoise_ms,
+        "bus_denoise_ms": bus_denoise_ms,
+        // (Each desk output's, by what it carries, as its receivers are told.)
+        "outputs_late_ms": outputs_late_ms(sh),
         "output_delay_ms": out_delay_ms,
         "total_ms": ((input_ms + block_ms + plugin_ms + denoise_ms + out_delay_ms) * 100.0).round() / 100.0,
         "measured": *sh.round_trip_last.lock_ok(),
@@ -383,12 +389,13 @@ fn settings_json(s: &Settings) -> Value {
 
 /// The virtual soundcheck's status, with each channel kept live by its input.
 fn soundcheck_json(sh: &Shared, s: &Settings) -> Option<Value> {
-    // (The soundcheck let go before the rest is made: the clock takes it every block.)
-    let mut v = sh
+    // (Made with the soundcheck let go: the clock takes it every block.)
+    let made = sh
         .soundcheck
         .lock_ok()
         .as_ref()
-        .map(crate::record::Soundcheck::status)?;
+        .map(crate::record::Soundcheck::status_later)?;
+    let mut v = made();
     let live = sh.live.lock_ok().clone();
     v["live"] = json!(
         s.channels
@@ -416,10 +423,13 @@ fn snapshots_with_iem(sh: &Shared) -> Vec<String> {
         .collect()
 }
 
-/// The plugins' host: running, its latency, errors and restarts.
-fn plugins_json(sh: &Shared, plugin_latency: u32, plugin_restarts: u64) -> Value {
+/// The plugins' host: running, its latency, errors and restarts, and the chains `asleep`.
+fn plugins_json(sh: &Shared, plugin_latency: u32, asleep: Vec<u32>, plugin_restarts: u64) -> Value {
+    let asleep: Vec<String> = asleep.into_iter().map(plugins::strip_name).collect();
     json!({
         "running": sh.plugins.running(),
+        // The strips whose plugins aren't run now, the strip being silent.
+        "asleep": asleep,
         "latency_ms": plugin_latency as f64 * 1000.0 / f64::from(sh.rate),
         "errors": sh.plugins.errors(),
         "restarts": plugin_restarts,
@@ -544,7 +554,8 @@ pub struct DeskState {
     pub on_b: Vec<bool>,
     /// The channel presets' names.
     pub presets: Vec<String>,
-    /// The plugin host: running, latency, errors, restarts (§M.6).
+    /// The plugin host: running, latency, errors, restarts, the strips whose plugins sleep
+    /// (§M.6).
     pub plugins: Value,
     /// The snapshots' names, in the order set (§M.28), the rest after by name.
     pub snapshots: Vec<String>,
@@ -563,7 +574,7 @@ pub struct DeskState {
     /// null on any other desk.
     pub render: Option<Value>,
     /// The desk started without the IDN Node, whose encryption it uses: its IDN outputs take
-    /// no receiver (they would be unencrypted) until it starts again with the Node running.
+    /// no receiver (they would be unencrypted) until the Node answers.
     #[serde(default)]
     pub waiting_for_node: bool,
     /// The track player (§M.32): its set list, where it is, its unpatched roles; null while

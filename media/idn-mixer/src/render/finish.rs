@@ -1,11 +1,11 @@
 //! A render's sound finished into a file: the desk's pass leaves raw float sound
 //! ([`RawWriter`], no length limit); [`measure`] reads its loudness and true peak;
 //! [`finish`] applies one gain, the fades and a limiter only where the peak asks for one,
-//! and writes a WAV or has the `ffmpeg` program encode it, with tags and chapters.
+//! and writes a WAV or encodes it through the media worker (FFmpeg in a process of its own,
+//! `idn_common::media_worker`), with tags and chapters.
 
 use super::{Fades, Format, Target};
-use idn_common::ffmpeg::Program;
-use idn_common::sync::LockOk as _;
+use idn_common::media_worker::{SoundAbout, SoundChapter, SoundWriter};
 /// The limiter, the chapters as comments, dB: shared with IDN Voice's exports
 /// (`idn_dsp::finish`).
 pub use idn_dsp::finish::Chapter;
@@ -15,9 +15,9 @@ use idn_dsp::finish::{Limiter, chapter_comments, db, lin};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 /// Frames read or written at a time.
@@ -284,7 +284,6 @@ pub fn fit(
             format: Format::Wav { float: true },
             tags: &[],
             chapters: &[],
-            ffmpeg: None,
         };
         let mut tp: Vec<TruePeak> = (0..raw.channels).map(|_| TruePeak::new()).collect();
         processed(raw, &job, cancel, &|_| {}, &mut |x| {
@@ -315,115 +314,186 @@ pub struct Job<'a> {
     pub format: Format,
     pub tags: &'a [(String, String)],
     pub chapters: &'a [Chapter],
-    /// The `ffmpeg` program, for the encoded formats.
-    pub ffmpeg: Option<&'a Path>,
 }
 
 /// The longest an encoder may leave the sound given to it untaken: one that takes nothing
-/// for so long hangs (its disk doesn't answer), and is stopped. A slow one goes on: each
+/// for so long hangs (its disk doesn't answer), and is given up. A slow one goes on: each
 /// piece taken counts from the start again.
 const ENCODER_STILL: Duration = Duration::from_secs(120);
-/// How often [`Watch::run`] looks.
-const WATCH_EVERY: Duration = Duration::from_millis(100);
-/// How long a stopped encoder is waited for: one its disk holds may never end.
-const KILLED_WAIT: Duration = Duration::from_secs(5);
+/// How often an encoder that is waited for is looked at.
+const LOOK_EVERY: Duration = Duration::from_millis(2);
+/// How long an encoder told to stop is waited for: its worker is killed, but one its disk
+/// holds may not end, and is left behind, its thread ending when the disk does.
+const STOPPED_WAIT: Duration = Duration::from_secs(5);
+/// Pieces of sound ([`CHUNK`] frames) that wait for an encoder at most.
+const WAITING_MOST: usize = 8;
 
-/// An encoder as [`Watch`] sees it: its program, and until when the piece it is given now
-/// must be taken (`None`: it is given none).
-struct Watched {
-    child: Mutex<Child>,
-    until: Mutex<Option<Instant>>,
-    /// Stopped by the watch: it hung.
-    hung: AtomicBool,
+/// What an [`Encoder`]'s thread is given: a piece of sound, or `None` for its end.
+type Piece = Option<Vec<f32>>;
+
+/// An encoder: a media worker of its own, given its sound by a thread of its own at a low
+/// priority (a worker or a disk that hangs holds that thread only), a piece at a time. One
+/// that breaks has failed, nothing more.
+struct Encoder {
+    /// `None`: told all, or given up.
+    input: Option<SyncSender<Piece>>,
+    done: Receiver<io::Result<()>>,
+    /// Ends what it does once set.
+    stop: Arc<AtomicBool>,
+    /// How it ended was received, or is waited for no longer.
+    ended: bool,
+    /// Sound (interleaved) until there is a piece of it, and how long that is.
+    piece: Vec<f32>,
+    piece_len: usize,
 }
 
-/// Watches the encoders of an export's [`Stream`]s from a thread of its own: writing to one
-/// that hangs waits without an end, so only another thread can stop it (a cancel had no
-/// effect, and the desk's stop waited for ever).
-#[derive(Default)]
-pub struct Watch {
-    of: Mutex<Vec<Arc<Watched>>>,
-    ended: AtomicBool,
-}
-
-/// Ends a [`Watch`]'s thread when dropped.
-pub struct WatchEnd<'a>(&'a Watch);
-
-impl Drop for WatchEnd<'_> {
-    fn drop(&mut self) {
-        self.0.ended.store(true, Ordering::Relaxed);
-    }
-}
-
-impl Watch {
-    /// The watch's thread ends once this is dropped.
-    pub fn ending(&self) -> WatchEnd<'_> {
-        WatchEnd(self)
-    }
-
-    /// The watch's thread: until [`ending`](Self::ending)'s is dropped. Each encoder is
-    /// stopped once `cancel` is set, or when it hangs.
-    pub fn run(&self, cancel: &AtomicBool) {
-        while !self.ended.load(Ordering::Relaxed) {
-            std::thread::sleep(WATCH_EVERY);
-            let cancelled = cancel.load(Ordering::Relaxed);
-            for w in self.of.lock_ok().iter() {
-                let late = w.until.lock_ok().is_some_and(|t| Instant::now() > t);
-                if late {
-                    w.hung.store(true, Ordering::Relaxed);
-                }
-                if late || cancelled {
-                    let _ = w.child.lock_ok().kill();
+impl Encoder {
+    /// `raw`'s sound (its rate, channels and length; not its file) into `part` by `job`.
+    fn open(raw: &Raw, part: &Path, job: &Job) -> Result<Encoder, String> {
+        let format = job.format.encoder().ok_or("a WAV has no encoder")?;
+        let (rate, channels, limit) = (raw.rate, raw.channels, encode_limit(raw.seconds()));
+        let (part, about) = (part.to_owned(), about(job, raw.seconds()));
+        Encoder::start(channels, move |input, stop| {
+            let mut w = SoundWriter::create(&part, format, rate, channels, &about, stop)?;
+            for piece in input {
+                match piece {
+                    Some(x) => w.write(&x)?,
+                    None => return w.finish(limit),
                 }
             }
+            // (Its input gone without the end: given up.)
+            Err(io::ErrorKind::Interrupted.into())
+        })
+    }
+
+    /// `work` on the encoder's thread, given the pieces and its stop flag.
+    fn start(
+        channels: usize,
+        work: impl FnOnce(Receiver<Piece>, Arc<AtomicBool>) -> io::Result<()> + Send + 'static,
+    ) -> Result<Encoder, String> {
+        let (input, pieces) = std::sync::mpsc::sync_channel(WAITING_MOST);
+        let (tell, done) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::Builder::new()
+            .name("idn-mixer-encode".into())
+            .spawn(move || {
+                idn_common::rt::background_this_thread();
+                let work = std::panic::AssertUnwindSafe(|| work(pieces, flag));
+                let r = std::panic::catch_unwind(work)
+                    .unwrap_or_else(|_| Err(io::Error::other("it broke on this sound")));
+                let _ = tell.send(r);
+            })
+            .map_err(|e| format!("the encoder's thread: {e}"))?;
+        Ok(Encoder {
+            input: Some(input),
+            done,
+            stop,
+            ended: false,
+            piece: Vec::new(),
+            piece_len: CHUNK * channels.max(1),
+        })
+    }
+
+    /// Interleaved sound appended. Waits while the encoder is behind, until `cancel` is set.
+    fn write(&mut self, x: &[f32], cancel: &AtomicBool) -> Result<(), String> {
+        self.piece.extend_from_slice(x);
+        if self.piece.len() < self.piece_len {
+            return Ok(());
         }
+        let next = Vec::with_capacity(self.piece.capacity());
+        let piece = std::mem::replace(&mut self.piece, next);
+        self.give(Some(piece), cancel)
     }
 
-    fn add(&self, child: Child) -> Arc<Watched> {
-        let w = Arc::new(Watched {
-            child: Mutex::new(child),
-            until: Mutex::new(None),
-            hung: AtomicBool::new(false),
-        });
-        self.of.lock_ok().push(w.clone());
-        w
-    }
-}
-
-impl Watched {
-    /// Its end waited for, `limit` at most (`None`: it is still there).
-    fn ended_within(&self, limit: Duration) -> io::Result<Option<ExitStatus>> {
-        let end = Instant::now() + limit;
+    /// `piece` handed over.
+    fn give(&mut self, mut piece: Piece, cancel: &AtomicBool) -> Result<(), String> {
+        let until = Instant::now() + ENCODER_STILL;
         loop {
-            // (Not held while it is waited for: the watch stops it.)
-            if let Some(s) = self.child.lock_ok().try_wait()? {
-                return Ok(Some(s));
+            if cancel.load(Ordering::Relaxed) {
+                self.give_up();
+                return Err("cancelled".into());
             }
-            if Instant::now() > end {
-                return Ok(None);
+            let Some(input) = &self.input else {
+                return Err("ffmpeg was stopped".into());
+            };
+            match input.try_send(piece) {
+                Ok(()) => return Ok(()),
+                // (It has ended: it says why.)
+                Err(TrySendError::Disconnected(_)) => return Err(self.why()),
+                Err(TrySendError::Full(p)) => piece = p,
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if Instant::now() > until {
+                self.give_up();
+                return Err(format!(
+                    "ffmpeg took no sound for {} s and was stopped",
+                    ENCODER_STILL.as_secs()
+                ));
+            }
+            std::thread::sleep(LOOK_EVERY);
         }
     }
 
-    /// Why it stopped, for `dst`: `why`, unless the watch stopped it.
-    fn stopped(&self, dst: &Path, why: &str) -> String {
-        if self.hung.load(Ordering::Relaxed) {
-            format!(
-                "{}: ffmpeg took no sound for {} s and was stopped",
-                dst.display(),
-                ENCODER_STILL.as_secs()
-            )
-        } else {
-            format!("{}: {why}", dst.display())
+    /// The end told, and the file waited for, `limit` at most (a share may take long to
+    /// have it all on its disk), until `cancel` is set.
+    fn close(&mut self, limit: Duration, cancel: &AtomicBool) -> Result<(), String> {
+        let left = std::mem::take(&mut self.piece);
+        if !left.is_empty() {
+            self.give(Some(left), cancel)?;
         }
+        self.give(None, cancel)?;
+        let until = Instant::now() + limit;
+        loop {
+            match self.done.recv_timeout(LOOK_EVERY) {
+                Ok(r) => {
+                    self.ended = true;
+                    return r.map_err(|e| format!("ffmpeg failed ({e})"));
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(self.why()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if cancel.load(Ordering::Relaxed) {
+                self.give_up();
+                return Err("cancelled".into());
+            }
+            if Instant::now() > until {
+                self.give_up();
+                return Err("ffmpeg took too long to end and was stopped".into());
+            }
+        }
+    }
+
+    /// Why it ended before it was told to.
+    fn why(&mut self) -> String {
+        let said = self.done.recv_timeout(STOPPED_WAIT);
+        self.ended = true;
+        match said {
+            Ok(Err(e)) => format!("ffmpeg failed ({e})"),
+            _ => "ffmpeg ended before the sound did".into(),
+        }
+    }
+
+    /// Stopped, if it still runs: ended when this returns, or left behind.
+    fn give_up(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.input = None;
+        if !self.ended {
+            let _ = self.done.recv_timeout(STOPPED_WAIT);
+            self.ended = true;
+        }
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        self.give_up();
     }
 }
 
 /// `raw` finished into `dst` (its ending the format's): gain, fades and limiter by the
-/// job's plan, then a WAV written here or the encoded file made by `ffmpeg`. Written
-/// under another name and renamed when whole. `progress` is told 0 to 1 as it goes;
-/// `cancel` set stops it (`Err("cancelled")`, nothing left behind).
+/// job's plan, then a WAV or an encoded file. Written under another name and renamed when
+/// whole. `progress` is told 0 to 1 as it goes; `cancel` set stops it (`Err("cancelled")`,
+/// nothing left behind).
 pub fn finish(
     raw: &Raw,
     dst: &Path,
@@ -444,8 +514,7 @@ pub fn finish(
     r
 }
 
-/// `dst` while it is being written: `<name>.part.<ext>` (its ending kept: `ffmpeg`
-/// chooses some containers by it).
+/// `dst` while it is being written: `<name>.part.<ext>`.
 fn part_of(dst: &Path) -> PathBuf {
     let ext = dst.extension().and_then(|e| e.to_str()).unwrap_or("out");
     dst.with_extension(format!("part.{ext}"))
@@ -559,7 +628,8 @@ fn to_wav(
     w.sync().map_err(io)
 }
 
-/// The longest `ffmpeg` may take for sound of `seconds`: far more than it needs.
+/// The longest an encoder may take to end its file, for sound of `seconds`: far more than it
+/// needs.
 fn encode_limit(seconds: f64) -> Duration {
     Duration::from_secs_f64(600.0 + seconds)
 }
@@ -572,215 +642,80 @@ fn to_encoded(
     cancel: &AtomicBool,
     progress: &dyn Fn(f32),
 ) -> Result<(), String> {
-    let ffmpeg = job.ffmpeg.ok_or_else(|| Program::Ffmpeg.missing())?;
-    // The sound as it will be, raw, beside the file; and its tags and chapters.
-    let sound = dst.with_extension("part.f32");
-    let meta = dst.with_extension("part.ffmeta");
-    let clean = || {
-        let _ = std::fs::remove_file(&sound);
-        let _ = std::fs::remove_file(&meta);
-    };
-    let r = (|| {
-        let io = |e: io::Error| said(&sound, &e);
-        let mut out = BufWriter::with_capacity(1 << 18, File::create(&sound).map_err(io)?);
-        let mut bytes = Vec::new();
-        // (The first 70%: the sound; the rest: the encoder.)
-        processed(raw, job, cancel, &|p| progress(0.7 * p), &mut |x| {
-            bytes.clear();
-            for s in x {
-                bytes.extend_from_slice(&s.to_le_bytes());
-            }
-            out.write_all(&bytes)
-        })?;
-        out.flush().map_err(io)?;
-        drop(out);
-        std::fs::write(&meta, ffmeta(job.tags, job.chapters, raw.seconds()))
-            .map_err(|e| said(&meta, &e))?;
-        let cmd = encoder(ffmpeg, encode_args(raw, Some(&sound), &meta, part, job));
-        run(cmd, encode_limit(raw.seconds()), cancel)?;
-        progress(1.0);
-        Ok(())
-    })();
-    clean();
-    r
+    let mut encoder = Encoder::open(raw, part, job).map_err(|e| of(dst, e))?;
+    let mut failed = None;
+    // (Encoded as it is made; the last hundredth is the file's end.)
+    let r = processed(raw, job, cancel, &|p| progress(0.99 * p), &mut |x| {
+        encoder.write(x, cancel).map_err(|e| {
+            failed = Some(e);
+            io::Error::other("its encoder ended")
+        })
+    });
+    // (The encoder's own words, not those of the sound's reading it ended.)
+    failed.map_or(r, |e| Err(of(dst, e)))?;
+    encoder
+        .close(encode_limit(raw.seconds()), cancel)
+        .map_err(|e| of(dst, e))?;
+    progress(1.0);
+    Ok(())
 }
 
-/// The `ffmpeg` program with `args`: out of the way of live work (a long encode in the
-/// background), and with none of IDN's secrets in its environment.
-fn encoder(ffmpeg: &Path, args: Vec<std::ffi::OsString>) -> Command {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args(args);
-    idn_common::cmd::gently(&mut cmd);
-    idn_common::supervisor::scrub_secrets(&mut cmd);
-    cmd
-}
-
-/// The most of an encoder's words kept.
-const SAID_MOST: u64 = 64 * 1024;
-
-/// Runs `cmd` to its end: an error with what it said if it fails, takes longer than
-/// `limit`, or `cancel` is set (it is stopped then). It ends with the desk, even killed: one
-/// left running wrote on into the file the same export, asked for again, was writing.
-fn run(mut cmd: Command, limit: Duration, cancel: &AtomicBool) -> Result<(), String> {
-    let r = idn_common::cmd::run_until(&mut cmd, limit, cancel, SAID_MOST).map_err(|e| match e
-        .kind()
-    {
-        io::ErrorKind::Interrupted => "cancelled".to_owned(),
-        io::ErrorKind::TimedOut => "ffmpeg took too long and was stopped".to_owned(),
-        _ => Program::Ffmpeg.not_started(&e),
-    })?;
-    if r.status.success() {
-        return Ok(());
+/// `why` the file `dst` failed; a cancel is said as it is.
+fn of(dst: &Path, why: String) -> String {
+    if why == "cancelled" {
+        why
+    } else {
+        said(dst, &why)
     }
-    let last = r.err.lines().rev().find(|l| !l.trim().is_empty());
-    Err(format!(
-        "ffmpeg failed ({}): {}",
-        r.status,
-        last.unwrap_or("no message")
-    ))
 }
 
-/// A value in an `ffmetadata` file: `=`, `;`, `#`, `\` and line ends escaped.
-fn meta_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '=' | ';' | '#' | '\\' | '\n' => {
-                out.push('\\');
-                out.push(c);
+/// What the file of `job`, `seconds` long, says of itself: its tags, and its chapters (as
+/// the MP3's own, or as comments, the way players read them from FLAC and Ogg files).
+fn about(job: &Job, seconds: f64) -> SoundAbout {
+    let mut tags: Vec<_> = job
+        .tags
+        .iter()
+        .map(|(k, v)| (k.replace('\r', ""), v.replace('\r', "")))
+        .collect();
+    let mut chapters = Vec::new();
+    if let Format::Mp3 { .. } = job.format {
+        chapters = spans(job.chapters, seconds);
+    } else {
+        for c in chapter_comments(job.chapters, seconds) {
+            if let Some((k, v)) = c.split_once('=') {
+                tags.push((k.to_owned(), v.to_owned()));
             }
-            '\r' => {}
-            c => out.push(c),
         }
     }
-    out
+    SoundAbout { tags, chapters }
 }
 
-/// Tags and chapters as an `ffmetadata` file; each chapter to the next one's start, the
-/// last to `seconds`. Chapters at or past the end are left out.
-fn ffmeta(tags: &[(String, String)], chapters: &[Chapter], seconds: f64) -> String {
-    let mut s = String::from(";FFMETADATA1\n");
-    for (k, v) in tags {
-        s.push_str(&format!("{}={}\n", meta_text(k), meta_text(v)));
-    }
-    let ms = |x: f64| (x * 1000.0).round() as u64;
+/// Each chapter to the next one's start, the last to `seconds`. Chapters at or past the
+/// end are left out.
+fn spans(chapters: &[Chapter], seconds: f64) -> Vec<SoundChapter> {
+    let ms = |x: f64| (x * 1000.0).round() as i64;
     let inside: Vec<&Chapter> = chapters
         .iter()
         .filter(|c| c.at_s >= 0.0 && c.at_s < seconds)
         .collect();
-    for (i, c) in inside.iter().enumerate() {
-        let end = inside.get(i + 1).map_or(seconds, |n| n.at_s);
-        s.push_str(&format!(
-            "[CHAPTER]\nTIMEBASE=1/1000\nSTART={}\nEND={}\ntitle={}\n",
-            ms(c.at_s),
-            ms(end),
-            meta_text(&c.name)
-        ));
-    }
-    s
-}
-
-/// `ffmpeg`'s arguments: the raw sound (`sound`; `None`: on its standard input) and the
-/// metadata file in, `part` out in the job's format. `raw` says the sound's rate,
-/// channels and length.
-fn encode_args(
-    raw: &Raw,
-    sound: Option<&Path>,
-    meta: &Path,
-    part: &Path,
-    job: &Job,
-) -> Vec<std::ffi::OsString> {
-    let mut a: Vec<std::ffi::OsString> = Vec::new();
-    let mut add = |s: &str| a.push(s.into());
-    for s in ["-hide_banner", "-y", "-loglevel", "error"] {
-        add(s);
-    }
-    for s in ["-f", "f32le", "-ar", &raw.rate.to_string(), "-ac"] {
-        add(s);
-    }
-    add(&raw.channels.to_string());
-    add("-i");
-    a.push(sound.map_or("pipe:0".into(), Into::into));
-    let mut add = |s: &str| a.push(s.into());
-    for s in ["-f", "ffmetadata", "-i"] {
-        add(s);
-    }
-    a.push(meta.into());
-    let mut add = |s: &str| a.push(s.into());
-    for s in ["-map", "0:a", "-map_metadata", "1", "-map_chapters", "1"] {
-        add(s);
-    }
-    match job.format {
-        Format::Mp3 { kbps } => {
-            for s in ["-c:a", "libmp3lame", "-b:a", &format!("{kbps}k")] {
-                add(s);
-            }
-            // (MP3 goes to 48 kHz: a 96 kHz desk's export at 48.)
-            if raw.rate > 48_000 {
-                add("-ar");
-                add("48000");
-            }
-            for s in ["-id3v2_version", "3", "-f", "mp3"] {
-                add(s);
-            }
-        }
-        Format::Opus { kbps } => {
-            // (Opus is 48 kHz inside.)
-            for s in [
-                "-c:a",
-                "libopus",
-                "-b:a",
-                &format!("{kbps}k"),
-                "-ar",
-                "48000",
-            ] {
-                add(s);
-            }
-            // The Ogg writer's own chapter comments round the seconds up from half a
-            // second on (a chapter at 13.891 s written as 14.891): written here instead.
-            add("-map_chapters");
-            add("-1");
-            for c in chapter_comments(job.chapters, raw.seconds()) {
-                add("-metadata");
-                add(&c);
-            }
-            add("-f");
-            add("opus");
-        }
-        Format::Flac => {
-            for s in [
-                "-c:a",
-                "flac",
-                "-sample_fmt",
-                "s32",
-                "-bits_per_raw_sample",
-                "24",
-            ] {
-                add(s);
-            }
-            // The FLAC writer leaves chapters out: as comments, the way players (and
-            // ffmpeg itself) read them.
-            for c in chapter_comments(job.chapters, raw.seconds()) {
-                add("-metadata");
-                add(&c);
-            }
-            add("-f");
-            add("flac");
-        }
-        Format::Wav { .. } => {}
-    }
-    a.push(part.into());
-    a
+    inside
+        .iter()
+        .enumerate()
+        .map(|(i, c)| SoundChapter {
+            start_ms: ms(c.at_s),
+            end_ms: ms(inside.get(i + 1).map_or(seconds, |n| n.at_s)),
+            name: c.name.replace('\r', ""),
+        })
+        .collect()
 }
 
 /// Sound written straight into its file as the desk's pass makes it (stems, tracks, and
 /// mixes with no loudness target: nothing to measure first, so no raw copy on disk): the
-/// fades applied on the way, into a WAV, or to an `ffmpeg` that encodes as it comes.
+/// fades applied on the way, into a WAV, or to an encoder that encodes as it comes.
 pub struct Stream {
     sink: Sink,
     dst: PathBuf,
     part: PathBuf,
-    meta: Option<PathBuf>,
     channels: usize,
     /// The frames it will get in all, and how many it has.
     frames: u64,
@@ -790,24 +725,22 @@ pub struct Stream {
     fade_in: u64,
     fade_out: u64,
     buf: Vec<f32>,
-    bytes: Vec<u8>,
 }
 
 enum Sink {
     Wav(Box<idn_common::wav::WavWriter<BufWriter<File>>>),
-    Encoder(Option<ChildStdin>, Arc<Watched>),
+    Encoder(Encoder),
 }
 
 impl Stream {
     /// For `frames` frames of `channels` at `rate`, into `dst` by `job` (its plan is not
-    /// used: nothing was measured). Its encoder is one of `watch`'s.
+    /// used: nothing was measured).
     pub fn open(
         dst: &Path,
         rate: u32,
         channels: usize,
         frames: u64,
         job: &Job,
-        watch: &Watch,
     ) -> Result<Stream, String> {
         let part = part_of(dst);
         let shape = Raw {
@@ -816,41 +749,22 @@ impl Stream {
             channels,
             frames,
         };
-        let (sink, meta) = match job.format {
+        let sink = match job.format {
             Format::Wav { float } => {
                 use idn_common::pcm::Pcm;
                 let fmt = if float { Pcm::F32 } else { Pcm::I24 };
                 too_long_for_wav(&shape, fmt.bytes())?;
                 let w = idn_common::wav::WavWriter::create(&part, fmt, channels as u16, rate)
                     .map_err(|e| said(&part, &e))?;
-                (Sink::Wav(Box::new(w)), None)
+                Sink::Wav(Box::new(w))
             }
-            _ => {
-                let ffmpeg = job.ffmpeg.ok_or_else(|| Program::Ffmpeg.missing())?;
-                let meta = dst.with_extension("part.ffmeta");
-                std::fs::write(&meta, ffmeta(job.tags, job.chapters, shape.seconds()))
-                    .map_err(|e| said(&meta, &e))?;
-                let mut cmd = encoder(ffmpeg, encode_args(&shape, None, &meta, &part, job));
-                cmd.stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                let started = idn_common::supervisor::spawn_owned_as_is(&mut cmd);
-                let mut child = started.map_err(|e| {
-                    let _ = std::fs::remove_file(&meta);
-                    Program::Ffmpeg.not_started(&e)
-                })?;
-                (
-                    Sink::Encoder(child.stdin.take(), watch.add(child)),
-                    Some(meta),
-                )
-            }
+            _ => Sink::Encoder(Encoder::open(&shape, &part, job).map_err(|e| of(dst, e))?),
         };
         let per_s = f64::from(rate);
         Ok(Stream {
             sink,
             dst: dst.to_owned(),
             part,
-            meta,
             channels,
             frames,
             at: 0,
@@ -858,12 +772,12 @@ impl Stream {
             fade_in: ((job.fades.in_s * per_s) as u64).min(frames),
             fade_out: ((job.fades.out_s * per_s) as u64).min(frames),
             buf: Vec::new(),
-            bytes: Vec::new(),
         })
     }
 
-    /// The first `n` frames of each of `ch` (a channel not given is silent) appended.
-    pub fn write(&mut self, ch: &[&[f32]], n: usize) -> Result<(), String> {
+    /// The first `n` frames of each of `ch` (a channel not given is silent) appended. An
+    /// encoder that is behind is waited for until `cancel` is set.
+    pub fn write(&mut self, ch: &[&[f32]], n: usize, cancel: &AtomicBool) -> Result<(), String> {
         self.buf.clear();
         for t in 0..n {
             let g = fade_gain(self.at + t as u64, self.frames, self.fade_in, self.fade_out);
@@ -873,55 +787,23 @@ impl Stream {
             }
         }
         self.at += n as u64;
-        let r = match &mut self.sink {
-            Sink::Wav(w) => w.write(&self.buf),
-            Sink::Encoder(input, watched) => {
-                self.bytes.clear();
-                for s in &self.buf {
-                    self.bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                *watched.until.lock_ok() = Some(Instant::now() + ENCODER_STILL);
-                let r = match input {
-                    Some(i) => i.write_all(&self.bytes),
-                    None => Err(io::ErrorKind::BrokenPipe.into()),
-                };
-                *watched.until.lock_ok() = None;
-                r
-            }
-        };
-        r.map_err(|e| match &self.sink {
-            Sink::Wav(_) => said(&self.part, &e),
-            Sink::Encoder(_, w) => w.stopped(&self.dst, &format!("ffmpeg stopped ({e})")),
-        })
+        match &mut self.sink {
+            Sink::Wav(w) => w.write(&self.buf).map_err(|e| said(&self.part, &e)),
+            Sink::Encoder(e) => e.write(&self.buf, cancel).map_err(|e| of(&self.dst, e)),
+        }
     }
 
-    /// All written: the file finished and given its name.
-    pub fn close(mut self) -> Result<(), String> {
-        let r = match &mut self.sink {
-            Sink::Wav(w) => w.sync().map_err(|e| said(&self.part, &e)),
-            Sink::Encoder(input, w) => {
-                // (Its input closed: it writes the file's end and leaves. A share may take
-                // long to have it all on its disk.)
-                drop(input.take());
-                match w.ended_within(encode_limit(self.seconds)) {
-                    Ok(Some(s)) if s.success() => Ok(()),
-                    Ok(Some(s)) => Err(w.stopped(&self.dst, &format!("ffmpeg failed ({s})"))),
-                    Ok(None) => Err(format!(
-                        "{}: ffmpeg took too long to end and was stopped",
-                        self.dst.display()
-                    )),
-                    Err(e) => Err(format!("ffmpeg: {e}")),
-                }
-            }
-        };
-        let r = r.and_then(|()| {
-            idn_common::fsutil::put_in_place(&self.part, &self.dst).map_err(|e| said(&self.dst, &e))
-        });
-        if r.is_ok() {
-            // (Nothing left for `drop` to take away.)
-            self.part = PathBuf::new();
+    /// All written: the file finished and given its name (`cancel` set: given up).
+    pub fn close(mut self, cancel: &AtomicBool) -> Result<(), String> {
+        let limit = encode_limit(self.seconds);
+        match &mut self.sink {
+            Sink::Wav(w) => w.sync().map_err(|e| said(&self.part, &e))?,
+            Sink::Encoder(e) => e.close(limit, cancel).map_err(|e| of(&self.dst, e))?,
         }
-        r
+        idn_common::fsutil::put_in_place(&self.part, &self.dst).map_err(|e| said(&self.dst, &e))?;
+        // (Nothing left for `drop` to take away.)
+        self.part = PathBuf::new();
+        Ok(())
     }
 }
 
@@ -929,13 +811,8 @@ impl Drop for Stream {
     /// Its encoder stopped if it still runs (given up before its end), and nothing but
     /// a finished file left behind.
     fn drop(&mut self) {
-        if let Sink::Encoder(input, w) = &mut self.sink {
-            drop(input.take());
-            let _ = w.child.lock_ok().kill();
-            let _ = w.ended_within(KILLED_WAIT);
-        }
-        if let Some(m) = self.meta.take() {
-            let _ = std::fs::remove_file(m);
+        if let Sink::Encoder(e) = &mut self.sink {
+            e.give_up();
         }
         if !self.part.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&self.part);

@@ -28,12 +28,6 @@ pub fn spawn_owned(cmd: &mut Command) -> io::Result<Child> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    spawn_owned_as_is(cmd)
-}
-
-/// [`spawn_owned`] with the creation flags `cmd` has (Windows; a command has one set of them,
-/// and [`spawn_owned`]'s replace it): for one [`crate::cmd::gently`] gave a low priority.
-pub fn spawn_owned_as_is(cmd: &mut Command) -> io::Result<Child> {
     let mut cmd = std::mem::replace(cmd, Command::new(""));
     scrub_secrets(&mut cmd);
     let child = start(cmd)?;
@@ -302,5 +296,35 @@ mod tests {
         scrub_secrets(&mut cmd);
         let o = cmd.output().unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "|3|given");
+    }
+
+    /// A child lives as long as the process, not as the thread that asked for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_outlives_the_thread_that_started_it() {
+        use std::io::{BufRead as _, Write as _};
+        let asked = std::thread::spawn(|| {
+            let mut cmd = Command::new("cat");
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            // SAFETY: only asks the calling thread's own number.
+            (spawn_owned(&mut cmd).unwrap(), unsafe { libc::gettid() })
+        });
+        let (mut child, thread) = asked.join().unwrap();
+        // (Joined a moment before the system has let it go: its children's signal is sent
+        // in between.)
+        let task = format!("/proc/self/task/{thread}");
+        crate::testing::wait_until(std::time::Duration::from_secs(10), || {
+            !std::path::Path::new(&task).exists()
+        });
+        // It still answers: a signal sent to it would have ended it first.
+        let mut to = child.stdin.take().unwrap();
+        writeln!(to, "still here").unwrap();
+        let mut line = String::new();
+        let mut from = std::io::BufReader::new(child.stdout.take().unwrap());
+        from.read_line(&mut line).unwrap();
+        assert_eq!(line, "still here\n");
+        drop(to);
+        assert!(child.wait().unwrap().success());
     }
 }

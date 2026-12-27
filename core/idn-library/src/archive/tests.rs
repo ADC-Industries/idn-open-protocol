@@ -1,12 +1,14 @@
-use super::jobs::Job;
+use super::jobs::{Job, What};
 use super::moves::NOT_WRITTEN;
 use super::*;
 use crate::index::Index;
 use crate::listened::ListenedPick;
 use crate::server::Caller;
 use crate::{META_DIR, kinds};
+use idn_common::code::Code;
 use idn_open_protocol::channel::{Peer, Reply};
 use idn_rclone::place::PutAs;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -19,6 +21,10 @@ struct Mem {
     refuse_deletes: AtomicBool,
     /// Every call is refused for its sign-in.
     refuse_sign_in: AtomicBool,
+    /// It says no more of an object than its size.
+    size_only: AtomicBool,
+    /// Objects put.
+    puts: AtomicU64,
     /// Puts of a key with this ending are refused.
     refuse_puts: Mutex<Option<String>>,
     /// Down as soon as the next put is done (its object there, nothing said after).
@@ -27,6 +33,8 @@ struct Mem {
     after_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Fetches wait while it is set; how many were begun.
     hold_fetches: AtomicBool,
+    /// A put or a fetch of a key with this in it waits half way, asking whether it goes on.
+    hold_halfway: Mutex<Option<String>>,
     fetches: AtomicU64,
     /// Bytes given out by `fetch` (what a resumed fetch didn't ask again).
     fetched: AtomicU64,
@@ -35,7 +43,7 @@ struct Mem {
 }
 
 impl Mem {
-    fn check(&self) -> io::Result<()> {
+    fn up(&self) -> io::Result<()> {
         if self.down.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
@@ -50,6 +58,31 @@ impl Mem {
             }));
         }
         Ok(())
+    }
+    /// Waits while `key` is held half way: whether it goes on after `done` of `size` bytes.
+    fn halfway(
+        &self,
+        key: &str,
+        (done, size): (u64, u64),
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        let held = || {
+            let of = self.hold_halfway.lock_ok();
+            of.as_ref().is_some_and(|of| key.contains(of.as_str()))
+        };
+        while held() {
+            if !progress(done, size) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+    fn hold(&self, of: &str) {
+        *self.hold_halfway.lock_ok() = Some(of.to_owned());
+    }
+    fn let_go(&self) {
+        *self.hold_halfway.lock_ok() = None;
     }
     fn has(&self, key: &str) -> bool {
         self.objects.lock_ok().contains_key(key)
@@ -72,14 +105,14 @@ impl Bucket for Mem {}
 
 impl Place for Mem {
     fn reach(&self, _folder: &str) -> io::Result<()> {
-        self.check()
+        self.up()
     }
     fn files(
         &self,
         dir: &str,
         each: &mut dyn FnMut(idn_rclone::place::Entry) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.check()?;
+        self.up()?;
         let under = format!("{dir}/");
         for (k, b) in self.objects.lock_ok().iter() {
             if let Some(path) = k.strip_prefix(under.trim_start_matches('/')) {
@@ -102,7 +135,7 @@ impl Place for Mem {
         with: PutAs<'_>,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
-        self.check()?;
+        self.up()?;
         if let Some(ending) = self.refuse_puts.lock_ok().as_deref()
             && key.ends_with(ending)
         {
@@ -110,10 +143,12 @@ impl Place for Mem {
         }
         let b = std::fs::read(path)?;
         let n = b.len() as u64;
+        self.halfway(key, (n / 2, n), progress)?;
         if !progress(n, n) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
         }
         self.objects.lock_ok().insert(key.to_owned(), b);
+        self.puts.fetch_add(1, Ordering::Relaxed);
         self.types
             .lock_ok()
             .insert(key.to_owned(), with.content_type.to_owned());
@@ -127,7 +162,7 @@ impl Place for Mem {
         Ok(())
     }
     fn read_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
-        self.check()?;
+        self.up()?;
         Ok(self.objects.lock_ok().get(key).map(|b| {
             let from = (start as usize).min(b.len());
             let to = (start.saturating_add(len) as usize).min(b.len());
@@ -140,7 +175,7 @@ impl Place for Mem {
         path: &Path,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<bool> {
-        self.check()?;
+        self.up()?;
         let Some(b) = self.objects.lock_ok().get(key).cloned() else {
             return Ok(false);
         };
@@ -156,6 +191,13 @@ impl Place for Mem {
         if have.len() > b.len() {
             have.clear();
         }
+        if have.len() < b.len() / 2 {
+            let more = &b[have.len()..b.len() / 2];
+            self.fetched.fetch_add(more.len() as u64, Ordering::Relaxed);
+            have.extend_from_slice(more);
+            std::fs::write(&part, &have)?;
+        }
+        self.halfway(key, (have.len() as u64, b.len() as u64), progress)?;
         let rest = &b[have.len()..];
         self.fetched.fetch_add(rest.len() as u64, Ordering::Relaxed);
         have.extend_from_slice(rest);
@@ -165,8 +207,31 @@ impl Place for Mem {
         Ok(true)
     }
     fn size(&self, key: &str) -> io::Result<Option<u64>> {
-        self.check()?;
+        self.up()?;
         Ok(self.objects.lock_ok().get(key).map(|b| b.len() as u64))
+    }
+    fn check_kept(
+        &self,
+        key: &str,
+        sent: &Sent<'_>,
+        read: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<Found> {
+        self.up()?;
+        let Some(b) = self.objects.lock_ok().get(key).cloned() else {
+            return Ok(Found::NotThere);
+        };
+        if !read(b.len() as u64) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        Ok(if b.len() as u64 != sent.size {
+            Found::Differs
+        } else if self.size_only.load(Ordering::Relaxed) {
+            Found::SameSize
+        } else if idn_common::hex::hex(&<sha2::Sha256 as sha2::Digest>::digest(&b)) == sent.sha256 {
+            Found::Same("sha256".into())
+        } else {
+            Found::Differs
+        })
     }
     fn rename(&self, _from: &str, _to: &str) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
@@ -179,7 +244,7 @@ impl Place for Mem {
         key: &str,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<Option<u64>> {
-        self.check()?;
+        self.up()?;
         let Some(b) = self.objects.lock_ok().get(key).cloned() else {
             return Ok(None);
         };
@@ -190,7 +255,7 @@ impl Place for Mem {
         false
     }
     fn remove(&self, key: &str) -> io::Result<()> {
-        self.check()?;
+        self.up()?;
         if self.refuse_deletes.load(Ordering::Relaxed) {
             return Err(denied());
         }
@@ -224,6 +289,8 @@ fn settings() -> ArchiveSettings {
         location: "loc-archive".into(),
         retry_min: Duration::from_secs(1),
         retry_max: Duration::from_secs(2),
+        // (An item read a moment ago is archived all the same, but where a test asks.)
+        drop_idle: Duration::ZERO,
         ..Default::default()
     }
 }
@@ -362,6 +429,12 @@ fn what_an_archive_keeps_stays_as_it_is() {
         let sha = index::sha256_of(&at, 0).unwrap();
         (f, m.len(), index::mtime_of(&m), sha)
     });
+    let small = [crate::recording::MARKERS, crate::recording::SESSION].map(|f| {
+        let at = dir.join(f);
+        let m = std::fs::metadata(&at).unwrap();
+        let sha = index::sha256_of(&at, 0).unwrap();
+        (f, m.len(), index::mtime_of(&m), sha)
+    });
     let (mut before, rec_before) = (entry(&clip), entry(&rec));
     let mut facts = crate::recording::listing(&dir, rec_before.size, rec_before.mtime);
     facts.as_object_mut().unwrap().remove("growing");
@@ -373,33 +446,43 @@ fn what_an_archive_keeps_stays_as_it_is() {
     assert!(is_new_key(&key, "Lib/Sunday/clip", &clip, ".mp4"), "{key}");
     assert!(is_new_key(&of, "Lib/Recordings/Sunday", &rec, ""), "{of}");
     let mut names = vec![key.clone()];
-    names.extend(files.iter().map(|(f, ..)| format!("{of}/{f}")));
+    names.extend(
+        files
+            .iter()
+            .chain(&small)
+            .map(|(f, ..)| format!("{of}/{f}")),
+    );
     names.sort();
     let sent: Vec<String> = mem.objects.lock_ok().keys().cloned().collect();
     assert_eq!(sent, names);
     let types = mem.types.lock_ok().clone();
     for (k, t) in &types {
-        let want = if *k == key { "video/mp4" } else { "audio/wav" };
+        let want = match k.rsplit('.').next() {
+            Some("mp4") => "video/mp4",
+            Some("json") => "application/json",
+            _ => "audio/wav",
+        };
         assert_eq!(t, want, "{k}");
     }
     let (a, b) = (entry(&clip), entry(&rec));
     let at = a.archived.as_ref().unwrap().at;
     assert_eq!(
         a.to_json()["archived"].to_string(),
-        format!(r#"{{"at":{at},"key":"{key}"}}"#)
+        format!(r#"{{"at":{at},"key":"{key}","verified":"sha256"}}"#)
     );
-    let listed: Vec<String> = files
-        .iter()
-        .map(|(f, size, mtime, sha)| {
+    let listed = |files: &[(&str, u64, u64, String)]| {
+        let one = |(f, size, mtime, sha): &(&str, u64, u64, String)| {
             format!(r#"{{"file":"{f}","mtime":{mtime},"sha256":"{sha}","size":{size}}}"#)
-        })
-        .collect();
+        };
+        files.iter().map(one).collect::<Vec<_>>().join(",")
+    };
     let rec_at = b.archived.as_ref().unwrap().at;
     assert_eq!(
         b.to_json()["archived"].to_string(),
         format!(
-            r#"{{"at":{rec_at},"facts":{facts},"files":[{}],"key":"{of}"}}"#,
-            listed.join(",")
+            r#"{{"at":{rec_at},"facts":{facts},"files":[{}],"key":"{of}","small":[{}],"verified":"sha256"}}"#,
+            listed(&files),
+            listed(&small)
         )
     );
     let (c, seq, _) = s.changes(seq, Duration::ZERO);
@@ -466,15 +549,60 @@ fn a_restore_checks_what_an_earlier_try_fetched() {
                 vec![9; own.len()]
             };
             std::fs::write(tmp.join(id).join(name), left).unwrap();
+            // (A recording's small files are in its folder still: not fetched.)
+            let small: u64 = {
+                let ix = s.index.lock_ok();
+                let a = ix.get(id).unwrap().archived.as_ref().unwrap();
+                a.small.iter().map(|f| f.size).sum()
+            };
             mem.fetched.store(0, Ordering::Relaxed);
             s.restore_one(id, &go).unwrap();
             let had = if right { own.len() as u64 } else { 0 };
-            assert_eq!(mem.fetched.load(Ordering::Relaxed), all - had, "{name}");
+            assert_eq!(
+                mem.fetched.load(Ordering::Relaxed),
+                all - had - small,
+                "{name}"
+            );
             assert!(!tmp.join(id).exists());
         }
     }
     assert_eq!(std::fs::read(s.path_of(&clip).unwrap()).unwrap(), bytes);
     assert_eq!(std::fs::read(dir.join("01 Vox.wav")).unwrap(), vox);
+}
+
+/// A restore looks at the free space before anything is fetched; the item stays where it is, and
+/// comes back once there is room.
+#[test]
+fn a_restore_with_no_room_fetches_nothing() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_base, s, id, bytes) = library("lib-archive-no-room", &mem, 3000, LONG_AGO);
+    s.archive_one(&id, &go).unwrap();
+    let size = |n: u64| s.index.lock_ok().items.get_mut(&id).unwrap().size = n;
+    size(1 << 60);
+    assert_eq!(code_of(s.restore_one(&id, &go)), Code::NoRoom);
+    assert_eq!(mem.fetches.load(Ordering::Relaxed), 0);
+    assert_eq!(state(&s, &id), "cloud");
+    assert!(!s.dir().join("Sunday/clip.mp4").exists());
+    size(3000);
+    s.restore_one(&id, &go).unwrap();
+    assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(), bytes);
+}
+
+/// Every code an item is refused or a job fails with is one of the list told to programs.
+#[test]
+fn a_call_for_no_such_item_says_so_by_its_code() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, ..) = library("lib-archive-no-item", &mem, 100, None);
+    for r in [
+        s.archive(Some("0123456789abcdef"), None),
+        s.archive_copy(Some("0123456789abcdef"), None),
+        s.archive_restore(Some("0123456789abcdef"), None, None),
+        s.archive_cancel(Some("0123456789abcdef"), None),
+    ] {
+        let why = r.unwrap_err();
+        assert_eq!(idn_common::code::Refusal::from(why).code, Code::NoSuchItem);
+    }
 }
 
 /// A file with an archived item's size and time at its place is not taken for the item by
@@ -621,13 +749,13 @@ fn a_restore_brings_the_file_back_and_goes_on_after_a_stop() {
     assert!(!s.rescan());
     assert!(s.item(&id).unwrap().sha256.is_some());
     // Queued by the request: refused when not archived.
-    let v = s.archive_restore(Some(&id), None).unwrap();
+    let v = s.archive_restore(Some(&id), None, None).unwrap();
     assert_eq!(v["skipped"][0]["why"], "not archived");
 }
 
 /// The rule: old, big, unpinned items not held in use; never a pinned one, a small one, a
-/// new one, one whose new bytes are coming in or a recording. Asked by hand, a pinned
-/// item is archived, a recording isn't.
+/// new one, one whose new bytes are coming in or a recording. Asked by hand, one held in use
+/// by a mark is archived; a pinned one and a recording aren't.
 #[test]
 fn the_rule_archives_only_what_it_may() {
     let mem = Arc::new(Mem::default());
@@ -670,9 +798,12 @@ fn the_rule_archives_only_what_it_may() {
     assert_eq!(queued, vec![id.clone()]);
     let _ = (&small, &new);
 
-    // By hand: a pinned item yes; a recording and one whose bytes are coming in, no.
+    // By hand: a marked item yes; a pinned one, a recording and one whose bytes are coming
+    // in, no.
+    let v = s.archive(Some(&held), None).unwrap();
+    assert_eq!(v["queued"], json!([held]));
     let v = s.archive(Some(&pinned), None).unwrap();
-    assert_eq!(v["queued"], json!([pinned]));
+    assert_eq!(v["skipped"][0]["code"], "pinned");
     let v = s.archive(Some(&rec_id), None).unwrap();
     assert!(
         v["skipped"][0]["why"]
@@ -1371,8 +1502,9 @@ fn an_archived_recording_keeps_its_small_files_and_comes_back_on_open() {
     let sent = mem
         .objects
         .lock_ok()
-        .values()
-        .map(|b| b.len() as u64)
+        .iter()
+        .filter(|(k, _)| k.ends_with(".wav"))
+        .map(|(_, b)| b.len() as u64)
         .sum::<u64>();
     assert_eq!(st["archived_bytes"], sent);
     // Listed as it was, its tracks marked archived.
@@ -1545,7 +1677,7 @@ fn a_deleted_archived_recording_goes_from_the_bucket_after_the_trash_days() {
     let id = s.id_of("Recordings/Sunday").unwrap();
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
     let n = mem.objects.lock_ok().len();
-    assert_eq!(n, 3);
+    assert_eq!(n, 5, "its three sound files, manifest and markers");
     s.delete(&id, "test", None).unwrap();
     assert!(!dir.exists(), "its folder into the trash");
     s.delete_due();
@@ -1743,7 +1875,7 @@ fn an_archived_recording_of_a_copy_comes_back_as_itself() {
     second.restore_one(&id, &go).unwrap();
     assert_eq!(std::fs::read(to.join("01 Vox.wav")).unwrap(), vox);
     assert!(!second.is_archived(&id));
-    assert_eq!(mem.objects.lock_ok().len(), 3, "the first library's");
+    assert_eq!(mem.objects.lock_ok().len(), 5, "the first library's");
     // The first library's own go once it is brought back there.
     first.restore_one(&id, &go).unwrap();
     assert!(mem.objects.lock_ok().is_empty());
@@ -2003,13 +2135,13 @@ fn a_job_waiting_for_the_bucket_keeps_its_key() {
     {
         let mut j = s.archive.jobs.lock_ok();
         j.wait_until = Some(Instant::now() + Duration::from_secs(600));
-        j.queue.push_front(Job {
+        j.up.queue.push_front(Job {
             id: other.clone(),
-            restore: false,
+            what: What::Archive,
         });
         assert!(j.sending.contains_key(&other));
     }
-    assert_eq!(s.archive_stop()["dropped"], 1);
+    assert_eq!(s.archive_stop()["dropped"], json!([other]));
     assert!(s.archive.jobs.lock_ok().sending.is_empty());
 
     cut_off(&other);
@@ -2018,14 +2150,23 @@ fn a_job_waiting_for_the_bucket_keeps_its_key() {
     assert!(s.archive.jobs.lock_ok().sending.is_empty());
 }
 
-/// A file written by hand at an archived item's place is an item of its own there, whatever
-/// its size; the archived item keeps its id, object, title, tags and marks under a free name
-/// beside it, and is brought back there.
+/// Gives the file at `path` the time `t`.
+fn set_time(path: &Path, t: u64) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(t))
+        .unwrap();
+}
+
+/// Another file put by hand at an archived item's place is a new item, whatever its size: the
+/// archived one keeps its id, title, marks and object, and goes beside it, from where it is
+/// brought back. Not while the file is still being written there: the item's own, copied back,
+/// is another file until it is whole.
 #[test]
-fn a_file_at_an_archived_items_place_is_an_item_of_its_own() {
-    for (name, same_size) in [
-        ("lib-archive-taken", false),
-        ("lib-archive-taken-same-size", true),
+fn another_file_at_an_archived_items_place_is_a_new_item() {
+    for (name, same_size, from_copy) in [
+        ("lib-archive-taken", false, false),
+        ("lib-archive-taken-same-size", true, false),
+        ("lib-archive-taken-copy", false, true),
     ] {
         let mem = Arc::new(Mem::default());
         let (_base, s, id, bytes) = library(name, &mem, 3000, None);
@@ -2036,53 +2177,119 @@ fn a_file_at_an_archived_items_place_is_an_item_of_its_own() {
         }
         s.archive_one(&id, &AtomicBool::new(false)).unwrap();
         let key = key_of(&s, &id);
+        if from_copy {
+            let mut ix = s.index.lock_ok();
+            let e = ix.items.get_mut(&id).unwrap();
+            e.archived.as_mut().unwrap().from_copy = true;
+        }
         let file = s.dir().join("Sunday/clip.mp4");
+        // Half of its own bytes there yet: nothing changes.
+        std::fs::write(&file, &bytes[..1500]).unwrap();
+        s.rescan();
+        assert_eq!(state(&s, &id), "cloud");
+        assert_eq!(s.item(&id).unwrap().path, "Sunday/clip.mp4");
+
         let other = vec![9u8; if same_size { 3000 } else { 40 }];
         std::fs::write(&file, &other).unwrap();
-        let (_, seq, _) = s.changes(0, Duration::ZERO);
+        set_time(&file, 1_700_000_000);
         if same_size {
             // (Not read yet: it may be the item's own.)
-            assert!(!s.index.lock_ok().rescan());
-            assert_eq!(s.id_of("Sunday/clip.mp4").as_ref(), Some(&id));
+            s.index.lock_ok().rescan();
+            assert_eq!(s.item(&id).unwrap().path, "Sunday/clip.mp4");
         }
-
         assert!(s.rescan(), "{name}");
         let new = s.id_of("Sunday/clip.mp4").unwrap();
-        assert_ne!(new, id);
-        let it = s.item(&new).unwrap();
-        assert!(!it.archived && it.size == other.len() as u64);
+        assert_ne!(new, id, "{name}");
+        s.rescan();
+        assert_eq!(s.id_of("Sunday/clip.mp4").as_ref(), Some(&new));
+        assert_eq!(state(&s, &new), "local");
+        assert_eq!(s.item(&new).unwrap().size, other.len() as u64);
         let it = s.item(&id).unwrap();
-        assert!(it.archived);
-        assert_eq!(it.path, "Sunday/clip (2).mp4");
-        {
-            let ix = s.index.lock_ok();
-            let e = ix.get(&id).unwrap();
-            assert_eq!(
-                (e.title.as_str(), e.tags.clone()),
-                ("The clip", vec!["easter".to_owned()])
-            );
-            assert_eq!(ix.holders(&id), ["show"]);
-            assert!(ix.holders(&new).is_empty());
-        }
+        assert_eq!(
+            (it.cloud.state.as_str(), it.path.as_str(), it.size),
+            ("cloud", "Sunday/clip (2).mp4", 3000)
+        );
+        assert_eq!(it.title, "The clip");
+        assert_eq!(s.index.lock_ok().holders(&id), ["show"]);
+        assert_eq!(s.index.lock_ok().items.len(), 2);
+        s.delete_due();
         assert_eq!(key_of(&s, &id), key);
-        let (c, _, _) = s.changes(seq, Duration::ZERO);
-        assert!(c.iter().any(|c| c.kind == "changed" && c.id == id));
-        assert!(c.iter().any(|c| c.kind == "added" && c.id == new));
-        assert!(!s.rescan(), "done once");
+        assert_eq!(mem.objects.lock_ok()[&key], bytes);
 
         s.restore_one(&id, &AtomicBool::new(false)).unwrap();
         let back = s.dir().join("Sunday/clip (2).mp4");
-        assert_eq!(std::fs::read(&back).unwrap(), bytes);
+        assert_eq!(std::fs::read(back).unwrap(), bytes);
         assert_eq!(std::fs::read(&file).unwrap(), other);
-        assert!(!mem.has(&key));
-        assert!(!s.rescan());
-        assert_eq!(s.id_of("Sunday/clip (2).mp4"), Some(id));
     }
 }
 
-/// An archived item's own file put back at its place by hand, with another time: the item is
-/// here again under its id, and its object is deleted; one taken from a copy of a library
-/// keeps its object.
+/// A recording in both places whose whole folder is deleted by hand is only in the bucket, and
+/// is brought back from there whole: its sound, its manifest and what people made in it.
+#[test]
+fn a_recording_whose_folder_is_gone_comes_back_whole() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_base, s, _, _) = library("lib-cloud-folder-gone", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    s.copy_one(&id, &go).unwrap();
+    let names = [
+        crate::recording::SESSION,
+        crate::recording::MARKERS,
+        "01 Vox.wav",
+    ];
+    let read = || names.map(|f| std::fs::read(dir.join(f)).unwrap());
+    let before = read();
+    std::fs::remove_dir_all(&dir).unwrap();
+    s.rescan();
+    assert_eq!(state(&s, &id), "cloud");
+
+    s.restore_from_cloud(&id, Some(true), &go).unwrap();
+    assert_eq!(read(), before);
+    s.rescan();
+    assert_eq!(state(&s, &id), "both");
+    assert_eq!(s.id_of("Recordings/Sunday").as_ref(), Some(&id));
+    assert_eq!(s.index.lock_ok().items.len(), 2, "no track an item");
+    s.recording(&id).unwrap();
+}
+
+/// A recording's small files brought back only with its folder gone: one deleted, or changed,
+/// in a folder that is there stays so. With its manifest in neither place it isn't brought
+/// back, and its objects stay.
+#[test]
+fn a_recordings_small_files_come_back_only_with_its_folder() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_base, s, _, _) = library("lib-cloud-small-files", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    s.archive_one(&id, &go).unwrap();
+    std::fs::remove_file(dir.join(crate::recording::MARKERS)).unwrap();
+    s.restore_from_cloud(&id, Some(true), &go).unwrap();
+    assert!(dir.join("01 Vox.wav").exists());
+    assert!(!dir.join(crate::recording::MARKERS).exists());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    s.rescan();
+    assert_eq!(state(&s, &id), "cloud");
+    {
+        let mut ix = s.index.lock_ok();
+        let e = ix.items.get_mut(&id).unwrap();
+        e.archived.as_mut().unwrap().small.clear();
+    }
+    let n = mem.objects.lock_ok().len();
+    let r = s.restore_from_cloud(&id, None, &go);
+    assert!(matches!(r, Err(JobError::Fail(_))), "{r:?}");
+    assert_eq!(state(&s, &id), "cloud");
+    assert_eq!(mem.objects.lock_ok().len(), n);
+    assert!(!dir.exists());
+}
+
+/// An archived item's own file put back at its place by hand, with another time: the item is in
+/// both places under its id with nothing fetched, its object kept; also one taken from a copy of
+/// a library.
 #[test]
 fn an_archived_items_own_file_put_back_is_that_item() {
     for (name, from_copy) in [
@@ -2090,7 +2297,7 @@ fn an_archived_items_own_file_put_back_is_that_item() {
         ("lib-archive-by-hand-copy", true),
     ] {
         let mem = Arc::new(Mem::default());
-        let (_base, s, id, bytes) = library(name, &mem, 3000, Some(1_600_000_000));
+        let (_base, s, id, bytes) = library(name, &mem, 3000, LONG_AGO);
         s.archive_one(&id, &AtomicBool::new(false)).unwrap();
         let key = key_of(&s, &id);
         if from_copy {
@@ -2105,34 +2312,164 @@ fn an_archived_items_own_file_put_back_is_that_item() {
         assert!(s.rescan());
         assert_eq!(s.id_of("Sunday/clip.mp4").as_ref(), Some(&id));
         let it = s.item(&id).unwrap();
+        assert_eq!(it.cloud.state, "both");
         assert!(!it.archived && it.sha256.is_some());
         let time = index::mtime_of(&std::fs::metadata(&file).unwrap());
         assert_eq!(s.index.lock_ok().get(&id).unwrap().mtime, time);
         assert_eq!(s.index.lock_ok().items.len(), 1);
-        let (c, _, _) = s.changes(seq, Duration::ZERO);
-        assert!(c.iter().any(|c| c.kind == "restored" && c.id == id));
+        assert_eq!(told(&s, seq, "restored", &id), [json!({"copy": true})]);
         assert!(!s.rescan());
-        if from_copy {
-            s.delete_due();
-            assert!(mem.has(&key), "another library may have it");
-        } else {
-            idn_common::testing::wait_for("its object deleted", Duration::from_secs(60), || {
-                s.delete_due();
-                !mem.has(&key)
-            });
-        }
+        assert_eq!(copy_key(&s, &id), key);
+        s.delete_due();
+        assert!(mem.has(&key));
+        assert_eq!(mem.fetches.load(Ordering::Relaxed), 0);
+        // Its copy is as good as any: dropped again with nothing sent.
+        s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+        assert_eq!(state(&s, &id), "cloud");
+        assert_eq!(mem.puts.load(Ordering::Relaxed), 1);
     }
 }
 
-/// Item `id` of `s` (`Sunday/clip.mp4`) archived, then its own file put back by hand while
-/// its bucket is out of reach (`gone` makes it so): its key.
-fn put_back_by_hand(s: &LibraryServer, id: &str, bytes: &[u8], gone: impl FnOnce()) -> String {
-    s.archive_one(id, &AtomicBool::new(false)).unwrap();
-    let key = key_of(s, id);
-    gone();
-    std::fs::write(s.dir().join("Sunday/clip.mp4"), bytes).unwrap();
+/// The sound files of an archived recording put back by hand: in both places once all of them
+/// are there with the bytes they had, not before.
+#[test]
+fn an_archived_recordings_sound_put_back_is_that_recording() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, _, _) = library("lib-archive-sound-by-hand", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
     s.rescan();
-    assert!(!s.is_archived(id));
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    let sound: Vec<(String, Vec<u8>)> = sound_files(&dir)
+        .into_iter()
+        .map(|(f, _)| (f.clone(), std::fs::read(dir.join(f)).unwrap()))
+        .collect();
+    assert!(sound.len() > 1);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let put = |n: usize, bytes: &[u8]| std::fs::write(dir.join(&sound[n].0), bytes).unwrap();
+    for (n, (_, bytes)) in sound.iter().enumerate().skip(1) {
+        put(n, bytes);
+    }
+    s.rescan();
+    assert_eq!(state(&s, &id), "cloud", "one is missing");
+    let mut wrong = sound[0].1.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    put(0, &wrong);
+    set_time(&dir.join(&sound[0].0), 1_600_000_000);
+    s.rescan();
+    s.rescan();
+    assert_eq!(state(&s, &id), "cloud", "one has other bytes");
+    put(0, &sound[0].1);
+    s.rescan();
+    assert_eq!(state(&s, &id), "both");
+    s.rescan();
+    assert_eq!(state(&s, &id), "both");
+    assert_eq!(mem.fetches.load(Ordering::Relaxed), 0);
+}
+
+/// The file of an item in both places deleted by hand: the item is only in the cloud, which the
+/// status says once for them all, and plays from there.
+#[test]
+fn a_file_gone_from_the_folder_leaves_its_item_in_the_cloud() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, bytes) = library("lib-cloud-file-gone", &mem, 3000, LONG_AGO);
+    let other = add(&base, &s, "other.mp4", 2000, LONG_AGO);
+    for i in [&id, &other] {
+        s.copy_one(i, &AtomicBool::new(false)).unwrap();
+    }
+    assert_eq!(s.archive_status()["problems"], json!([]));
+    s.rescan();
+    let (_, seq, _) = s.changes(0, Duration::ZERO);
+    for f in ["clip.mp4", "other.mp4"] {
+        std::fs::remove_file(s.dir().join("Sunday").join(f)).unwrap();
+    }
+    s.rescan();
+    for i in [&id, &other] {
+        assert_eq!(state(&s, i), "cloud");
+        assert_eq!(told(&s, seq, "archived", i)[0]["file_gone"], true);
+        assert!(told(&s, seq, "removed", i).is_empty());
+    }
+    let problems = s.archive_status()["problems"].clone();
+    assert_eq!(problems.as_array().unwrap().len(), 1, "{problems}");
+    assert_eq!(problems[0]["problem"], "files_gone");
+    assert_eq!(problems[0]["items"], 2);
+    let src = s.archived_source(&id).unwrap();
+    assert_eq!(src.read(0, 100).unwrap(), &bytes[..100]);
+}
+
+/// A copy of a library with items in both places taken in on an empty machine: one whose file
+/// comes is in both places, one whose file doesn't is only in the cloud once the restore is over
+/// and not before, as is one whose file the copy doesn't have. None's object is deleted until
+/// the library takes them over; then they are its own, also after it is opened again.
+#[test]
+fn a_restored_librarys_items_are_where_their_bytes_are() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (base, first, id, bytes) = library("lib-cloud-new-pc-first", &mem, 3000, LONG_AGO);
+    let late = add(&base, &first, "late.mp4", 2000, LONG_AGO);
+    let unheld = add(&base, &first, "unheld.mp4", 1000, LONG_AGO);
+    for i in [&id, &late, &unheld] {
+        first.copy_one(i, &go).unwrap();
+    }
+    let copy = copy_of(&first);
+    first.close().unwrap();
+
+    let (_b, s) = new_machine("lib-cloud-new-pc-second", &mem);
+    let pair = |f: &str| (format!("Sunday/{f}"), format!("Sunday/{f}"));
+    s.coming_clear();
+    let r = s
+        .expect_back(&copy, &[pair("clip.mp4"), pair("late.mp4")])
+        .unwrap();
+    assert_eq!((r.expected, r.archived), (2, 1));
+    assert_eq!(state(&s, &unheld), "cloud");
+    let to = s.dir().join("Sunday");
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(to.join("clip.mp4"), &bytes).unwrap();
+    set_time(&to.join("clip.mp4"), 1_600_000_000);
+    s.rescan();
+    assert_eq!(state(&s, &id), "both");
+    assert!(s.item(&late).is_none(), "it may still come");
+    s.coming_end();
+    assert_eq!(state(&s, &late), "cloud");
+    assert_eq!(state(&s, &id), "both");
+    assert_eq!(s.archive_status()["problems"][0]["items"], 1);
+    assert_eq!(s.archived_from_copy().len(), 2);
+
+    // Forgotten here: another library may have it.
+    let key = copy_key(&s, &id);
+    s.archive_forget_copy(Some(&id), None).unwrap();
+    s.delete_due();
+    assert!(mem.has(&key));
+
+    let who = |role: &str| Caller {
+        machine: "pc".into(),
+        fingerprint: "ab".into(),
+        user: "ann".into(),
+        role: role.into(),
+    };
+    let ask = |role: &str| request(&s, &who(role), kinds::ARCHIVE_TAKE_OVER, &json!({})).unwrap();
+    assert!(ask("operator").is_err() && ask("viewer").is_err());
+    assert_eq!(ask("admin").unwrap(), json!({"taken": 2}));
+    assert_eq!(ask("admin").unwrap(), json!({"taken": 0}));
+    assert!(s.archived_from_copy().is_empty());
+    let dir = s.dir().to_owned();
+    s.close().unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    let key = key_of(&s, &late);
+    s.delete(&late, "test", None).unwrap();
+    s.index.lock_ok().trash.get_mut(&late).unwrap().at = 1;
+    until_deleted(&s);
+    assert!(!mem.has(&key));
+}
+
+/// Item `id` of `s` (`Sunday/clip.mp4`) copied, then its copy let go of while its bucket is out
+/// of reach (`gone` makes it so): its key.
+fn copy_let_go_of(s: &LibraryServer, id: &str, gone: impl FnOnce()) -> String {
+    s.copy_one(id, &AtomicBool::new(false)).unwrap();
+    let key = copy_key(s, id);
+    gone();
+    s.archive_forget_copy(Some(id), None).unwrap();
+    assert_eq!(state(s, id), "local");
     key
 }
 
@@ -2144,14 +2481,14 @@ fn until_deleted(s: &LibraryServer) {
     });
 }
 
-/// The bucket out of reach when an item's own file is put back by hand: its object still
+/// The bucket out of reach when an item's copy is let go of: its object still
 /// waits to be deleted after a restart, is counted, and is deleted once the bucket answers.
 /// (It was kept in memory only, and stayed in the bucket for good.)
 #[test]
 fn an_unneeded_object_is_deleted_after_a_restart() {
     let mem = Arc::new(Mem::default());
-    let (_base, s, id, bytes) = library("lib-archive-unneeded-restart", &mem, 3000, None);
-    let key = put_back_by_hand(&s, &id, &bytes, || mem.down.store(true, Ordering::Relaxed));
+    let (_base, s, id, _) = library("lib-archive-unneeded-restart", &mem, 3000, None);
+    let key = copy_let_go_of(&s, &id, || mem.down.store(true, Ordering::Relaxed));
     s.delete_due();
     assert_eq!(s.archive_status()["delete_waiting"], 1);
     let dir = s.dir().to_owned();
@@ -2178,14 +2515,14 @@ fn an_unneeded_object_is_deleted_after_a_restart() {
 #[test]
 fn an_unneeded_object_gone_already_is_done_and_a_refused_one_is_counted() {
     let mem = Arc::new(Mem::default());
-    let (_base, s, id, bytes) = library("lib-archive-unneeded-gone", &mem, 3000, None);
-    let key = put_back_by_hand(&s, &id, &bytes, || mem.down.store(true, Ordering::Relaxed));
+    let (_base, s, id, _) = library("lib-archive-unneeded-gone", &mem, 3000, None);
+    let key = copy_let_go_of(&s, &id, || mem.down.store(true, Ordering::Relaxed));
     mem.objects.lock_ok().remove(&key);
     mem.down.store(false, Ordering::Relaxed);
     until_deleted(&s);
     assert_eq!(s.archive_status()["delete_failed"], 0);
 
-    let key = put_back_by_hand(&s, &id, &bytes, || {
+    let key = copy_let_go_of(&s, &id, || {
         mem.refuse_deletes.store(true, Ordering::Relaxed);
     });
     until_deleted(&s);
@@ -2193,7 +2530,7 @@ fn an_unneeded_object_gone_already_is_done_and_a_refused_one_is_counted() {
     assert_eq!(s.archive_status()["delete_failed"], 1);
 
     mem.refuse_deletes.store(false, Ordering::Relaxed);
-    let key = put_back_by_hand(&s, &id, &bytes, || s.clear_archive());
+    let key = copy_let_go_of(&s, &id, || s.clear_archive());
     s.delete_due();
     assert!(mem.has(&key));
     assert_eq!(s.archive_status()["delete_waiting"], 1);
@@ -2208,10 +2545,10 @@ fn an_unneeded_object_gone_already_is_done_and_a_refused_one_is_counted() {
 #[test]
 fn a_refused_sign_in_is_waited_out() {
     let mem = Arc::new(Mem::default());
-    let (base, s, id, bytes) = library("lib-archive-sign-in", &mem, 3000, None);
+    let (base, s, id, _) = library("lib-archive-sign-in", &mem, 3000, None);
     let other = add(&base, &s, "other.mp4", 3000, None);
     let refuse = |on: bool| mem.refuse_sign_in.store(on, Ordering::Relaxed);
-    let key = put_back_by_hand(&s, &id, &bytes, || refuse(true));
+    let key = copy_let_go_of(&s, &id, || refuse(true));
     // (More often than a refused delete is tried.)
     for _ in 0..5 {
         s.delete_due();
@@ -2267,10 +2604,9 @@ fn an_unneeded_object_is_deleted_where_it_is() {
     };
     let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
     let id = add(&base, &s, "clip.mp4", 3000, None);
-    let bytes = std::fs::read(s.path_of(&id).unwrap()).unwrap();
     s.set_archive(at("loc-a"), &storage).unwrap();
     let away = base.join("away");
-    let key = put_back_by_hand(&s, &id, &bytes, || {
+    let key = copy_let_go_of(&s, &id, || {
         std::fs::rename(base.join("loc-a"), &away).unwrap();
     });
     // Another file under the same key in the other location.
@@ -2407,7 +2743,10 @@ fn nothing_is_archived_while_the_index_cant_be_written() {
     let (_base, s, id, bytes) = library("lib-archive-unsaved", &mem, 3000, None);
     let not_written = || {
         let e = s.archive_one(&id, &AtomicBool::new(false)).unwrap_err();
-        assert!(matches!(&e, JobError::Fail(w) if w == NOT_WRITTEN), "{e}");
+        assert!(
+            matches!(&e, JobError::Fail(w) if w.text == NOT_WRITTEN),
+            "{e}"
+        );
     };
     let writable = unwritable(&s);
     not_written();
@@ -2520,4 +2859,942 @@ fn an_object_that_may_be_the_only_copy_is_never_deleted() {
     s.rescan();
     until_deleted(&s);
     assert!(mem.has(&sound) && mem.has("Lib/unknown.mp4") && !mem.has("Lib/unseen.mp4"));
+}
+
+/// Where item `id`'s bytes are, as it is listed.
+fn state(s: &LibraryServer, id: &str) -> String {
+    s.item(id).unwrap().cloud.state
+}
+
+/// The details of the events of `kind` item `id` had since `seq`.
+fn told(s: &LibraryServer, seq: u64, kind: &str, id: &str) -> Vec<Value> {
+    let (c, _, _) = s.changes(seq, Duration::ZERO);
+    c.iter()
+        .filter(|c| c.kind == kind && c.id == id)
+        .map(|c| c.detail.clone().unwrap_or_default())
+        .collect()
+}
+
+/// The key of the copy of item `id`, which is in both places.
+fn copy_key(s: &LibraryServer, id: &str) -> String {
+    let ix = s.index.lock_ok();
+    ix.get(id).unwrap().copy.as_ref().unwrap().key.clone()
+}
+
+/// The code a job failed with.
+fn code_of(r: Result<(), JobError>) -> Code {
+    match r {
+        Err(JobError::Fail(why)) => why.code,
+        r => panic!("{r:?}"),
+    }
+}
+
+/// A file's time long ago: any write changes it.
+const LONG_AGO: Option<u64> = Some(1_600_000_000);
+
+/// Copied, dropped, brought back with and without its copy: each state listed and told, one
+/// upload in all; the same for an item and for a recording.
+#[test]
+fn a_copy_is_dropped_and_brought_back_with_no_second_upload() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, clip, _) = library("lib-cloud-round", &mem, 3000, LONG_AGO);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let rec = s.id_of("Recordings/Sunday").unwrap();
+    for (id, file, n) in [
+        (&clip, s.dir().join("Sunday/clip.mp4"), 1),
+        (&rec, dir.join("01 Vox.wav"), 5),
+    ] {
+        let bytes = std::fs::read(&file).unwrap();
+        mem.puts.store(0, Ordering::Relaxed);
+        let (_, seq, _) = s.changes(0, Duration::ZERO);
+        assert_eq!(state(&s, id), "local");
+        s.copy_one(id, &AtomicBool::new(false)).unwrap();
+        let it = s.item(id).unwrap();
+        assert_eq!(it.cloud.state, "both");
+        assert_eq!(it.cloud.verified.as_deref(), Some("sha256"));
+        assert!(!it.archived && file.exists());
+        s.local_path(id).unwrap();
+        let key = copy_key(&s, id);
+        let d = told(&s, seq, "copied", id);
+        assert_eq!((d.len(), &d[0]["key"]), (1, &json!(key)));
+        // A look at the folder changes nothing; a second copy neither.
+        s.rescan();
+        s.copy_one(id, &AtomicBool::new(false)).unwrap();
+        assert_eq!(state(&s, id), "both");
+
+        s.archive_one(id, &AtomicBool::new(false)).unwrap();
+        assert_eq!(state(&s, id), "cloud");
+        assert!(!file.exists() && s.is_archived(id));
+        assert_eq!(key_of(&s, id), key);
+        assert_eq!(told(&s, seq, "archived", id).len(), 1);
+
+        s.restore_from_cloud(id, Some(true), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(state(&s, id), "both");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!(copy_key(&s, id), key);
+        s.rescan();
+        assert_eq!(state(&s, id), "both", "its file is the one that was sent");
+        s.archive_one(id, &AtomicBool::new(false)).unwrap();
+        assert_eq!(mem.puts.load(Ordering::Relaxed), n, "sent once");
+
+        s.restore_from_cloud(id, None, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(state(&s, id), "local");
+        assert_eq!(told(&s, seq, "restored", id).len(), 2);
+        assert!(mem.objects.lock_ok().is_empty());
+        assert_eq!(s.archive_status()["delete_waiting"], 0);
+    }
+    // As the settings say, where the call doesn't.
+    let keep = ArchiveSettings {
+        keep_copy_on_restore: true,
+        ..settings()
+    };
+    s.set_archive_bucket(keep, mem.clone()).unwrap();
+    s.archive_one(&clip, &AtomicBool::new(false)).unwrap();
+    s.restore_from_cloud(&clip, None, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(state(&s, &clip), "both");
+    s.archive_one(&clip, &AtomicBool::new(false)).unwrap();
+    s.restore_from_cloud(&clip, Some(false), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(state(&s, &clip), "local");
+}
+
+/// A file changed behind the library's back is never removed on the strength of its old
+/// copy: it is sent as it is now under a key of its own, and the old object goes.
+#[test]
+fn a_changed_file_is_sent_again_before_it_is_dropped() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-cloud-changed", &mem, 3000, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    let old = copy_key(&s, &id);
+    let file = s.dir().join("Sunday/clip.mp4");
+    // Refused while it is sent: the file stays, the item is only here.
+    std::fs::write(&file, vec![5; 2000]).unwrap();
+    *mem.refuse_puts.lock_ok() = Some(".mp4".into());
+    assert_eq!(
+        code_of(s.archive_one(&id, &AtomicBool::new(false))),
+        Code::RefusedByStore
+    );
+    assert_eq!(state(&s, &id), "local");
+    assert_eq!(std::fs::read(&file).unwrap(), vec![5; 2000]);
+    *mem.refuse_puts.lock_ok() = None;
+
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let new = key_of(&s, &id);
+    assert_ne!(new, old);
+    assert_eq!(mem.objects.lock_ok()[&new], vec![5; 2000]);
+    assert!(!file.exists());
+    until_deleted(&s);
+    assert!(!mem.has(&old) && mem.has(&new));
+}
+
+/// The object gone, cut short or another in the store: said, the item sent again, its file
+/// there until that is done.
+#[test]
+fn an_object_that_isnt_what_was_sent_is_said_and_sent_again() {
+    for (name, code) in [
+        ("lib-cloud-missing", "copy_missing"),
+        ("lib-cloud-short", "copy_differs"),
+        ("lib-cloud-other", "copy_differs"),
+    ] {
+        let mem = Arc::new(Mem::default());
+        let (_base, s, id, bytes) = library(name, &mem, 3000, LONG_AGO);
+        s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+        let old = copy_key(&s, &id);
+        {
+            let mut objects = mem.objects.lock_ok();
+            match name {
+                "lib-cloud-missing" => objects.remove(&old),
+                "lib-cloud-short" => objects.insert(old.clone(), bytes[..10].to_vec()),
+                _ => objects.insert(old.clone(), vec![1; 3000]),
+            };
+        }
+        let file = s.dir().join("Sunday/clip.mp4");
+        let (_, seq, _) = s.changes(0, Duration::ZERO);
+        *mem.refuse_puts.lock_ok() = Some(".mp4".into());
+        assert!(s.archive_one(&id, &AtomicBool::new(false)).is_err());
+        assert_eq!(state(&s, &id), "local");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        let d = told(&s, seq, "archive_failed", &id);
+        assert_eq!(
+            (&d[0]["what"], &d[0]["code"]),
+            (&json!("archive"), &json!(code))
+        );
+        *mem.refuse_puts.lock_ok() = None;
+        s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+        assert!(!file.exists());
+        assert_eq!(mem.objects.lock_ok()[&key_of(&s, &id)], bytes);
+    }
+}
+
+/// A store that doesn't answer: the job waits, the file stays and the item is in both places.
+#[test]
+fn a_drop_waits_for_the_store() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-cloud-drop-down", &mem, 3000, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    mem.down.store(true, Ordering::Relaxed);
+    let r = s.archive_one(&id, &AtomicBool::new(false));
+    assert!(matches!(r, Err(JobError::Wait(_))), "{r:?}");
+    assert_eq!(state(&s, &id), "both");
+    assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(), bytes);
+}
+
+/// A copy checked by its size alone is not dropped, unless the settings allow it.
+#[test]
+fn a_copy_checked_by_size_alone_is_not_dropped() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-cloud-size-only", &mem, 3000, LONG_AGO);
+    mem.size_only.store(true, Ordering::Relaxed);
+    let file = s.dir().join("Sunday/clip.mp4");
+    // Sent, and in both places: its file stays.
+    assert_eq!(
+        code_of(s.archive_one(&id, &AtomicBool::new(false))),
+        Code::CopyUnverified
+    );
+    let it = s.item(&id).unwrap();
+    assert_eq!(it.cloud.state, "both");
+    assert_eq!(it.cloud.verified.as_deref(), Some("size"));
+    assert_eq!(
+        code_of(s.archive_one(&id, &AtomicBool::new(false))),
+        Code::CopyUnverified
+    );
+    assert!(file.exists());
+    assert_eq!(mem.puts.load(Ordering::Relaxed), 1);
+    let any = ArchiveSettings {
+        drop_needs_content_check: false,
+        ..settings()
+    };
+    s.set_archive_bucket(any, mem.clone()).unwrap();
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    assert!(!file.exists());
+    assert_eq!(mem.puts.load(Ordering::Relaxed), 1);
+}
+
+/// A file with other bytes than were sent, though the same size and time (a bad disk): found
+/// by its SHA-256 worked out again, and neither it nor its copy is removed. Without that
+/// setting its size and time are gone by.
+#[test]
+fn a_damaged_file_and_its_copy_both_stay() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-cloud-damaged", &mem, 3000, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    let key = copy_key(&s, &id);
+    let file = s.dir().join("Sunday/clip.mp4");
+    std::fs::write(&file, vec![5; 3000]).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+        .unwrap();
+    assert_eq!(
+        code_of(s.archive_one(&id, &AtomicBool::new(false))),
+        Code::CopyDiffers
+    );
+    assert!(file.exists());
+    assert_eq!(state(&s, &id), "both");
+    assert_eq!(mem.objects.lock_ok()[&key], bytes);
+}
+
+/// A drop while the index can't be written: the file stays, the item is in both places, now
+/// and after a restart; and a copy sent then is no copy, its object deleted later.
+#[test]
+fn nothing_is_dropped_while_the_index_cant_be_written() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-cloud-unsaved", &mem, 3000, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    let key = copy_key(&s, &id);
+    let file = s.dir().join("Sunday/clip.mp4");
+    let writable = unwritable(&s);
+    assert_eq!(
+        code_of(s.archive_one(&id, &AtomicBool::new(false))),
+        Code::Failed
+    );
+    assert!(file.exists());
+    assert_eq!(state(&s, &id), "both");
+    writable();
+    assert!(s.saved_whether(&s.index.lock_ok()));
+    let back = Index::load(s.dir()).unwrap();
+    assert_eq!(back.get(&id).unwrap().cloud_state(), "both");
+    s.delete_due();
+    assert!(mem.has(&key));
+
+    let other = add(&base, &s, "other.mp4", 3000, LONG_AGO);
+    let writable = Arc::new(Mutex::new(None));
+    let (lib, w) = (Arc::downgrade(&s), writable.clone());
+    *mem.after_put.lock_ok() = Some(Box::new(move || {
+        let undo: Box<dyn FnOnce() + Send> = Box::new(unwritable(&lib.upgrade().unwrap()));
+        *w.lock_ok() = Some(undo);
+    }));
+    assert_eq!(
+        code_of(s.copy_one(&other, &AtomicBool::new(false))),
+        Code::Failed
+    );
+    assert_eq!(state(&s, &other), "local");
+    let writable = writable.lock_ok().take().unwrap();
+    writable();
+    assert!(s.saved_whether(&s.index.lock_ok()));
+    until_deleted(&s);
+    assert_eq!(mem.objects.lock_ok().len(), 1);
+}
+
+/// A program that ends between the index saying an item is only in the cloud and its file
+/// being removed: the file is found at its place, and nothing is lost either way.
+#[test]
+fn a_file_left_by_a_drop_cut_short_is_the_item_again() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-cloud-drop-cut", &mem, 3000, LONG_AGO);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let dir = s.dir().to_owned();
+    s.close().unwrap();
+    // (As such an end leaves it.)
+    let file = dir.join("Sunday/clip.mp4");
+    std::fs::write(&file, &bytes).unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.rescan();
+    assert_eq!(s.id_of("Sunday/clip.mp4"), Some(id.clone()));
+    assert_eq!(state(&s, &id), "both");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+/// The copy let go of: the item only here again, its object deleted; also after a restart
+/// that came between. A folder's are let go of together; one with no copy is said when asked
+/// for by itself.
+#[test]
+fn a_forgotten_copy_is_deleted_and_the_file_stays() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-cloud-forget", &mem, 3000, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    let (_, seq, _) = s.changes(0, Duration::ZERO);
+    mem.down.store(true, Ordering::Relaxed);
+    let v = s.archive_forget_copy(None, Some("Sunday")).unwrap();
+    assert_eq!(v["forgotten"], json!([id]));
+    assert_eq!(state(&s, &id), "local");
+    assert_eq!(told(&s, seq, "copy_forgotten", &id).len(), 1);
+    let v = s.archive_forget_copy(Some(&id), None).unwrap();
+    assert_eq!(v["skipped"][0]["id"], json!(id));
+    let dir = s.dir().to_owned();
+    s.close().unwrap();
+    mem.down.store(false, Ordering::Relaxed);
+
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    until_deleted(&s);
+    assert!(mem.objects.lock_ok().is_empty());
+    assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(), bytes);
+}
+
+/// Asked over the site: a copy, a restore that keeps it, and what is wrong with a request;
+/// how a job goes is said with the item.
+#[test]
+fn the_requests_copy_and_keep() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-cloud-requests", &mem, 3000, LONG_AGO);
+    let who = Caller::local(&Value::Null);
+    let ask = |kind: &str, v: Value| request(&s, &who, kind, &v).unwrap();
+    let until = |to: &str| {
+        idn_common::testing::wait_for(to, Duration::from_secs(20), || state(&s, &id) == to);
+    };
+    let v = ask(kinds::ARCHIVE_COPY, json!({"id": id})).unwrap();
+    assert_eq!(v["queued"], json!([id]));
+    until("both");
+    let v = ask(kinds::ARCHIVE_COPY, json!({"id": id})).unwrap();
+    assert_eq!(v["skipped"][0]["why"], "copied already");
+    assert_eq!(v["skipped"][0]["code"], "failed");
+    let v = ask(kinds::ARCHIVE_COPY, json!({"folder": ""})).unwrap();
+    assert_eq!(v, json!({"queued": [], "skipped": []}));
+    ask(kinds::ARCHIVE, json!({"id": id})).unwrap();
+    until("cloud");
+    assert!(ask(kinds::ARCHIVE_RESTORE, json!({"id": id, "keep": "yes"})).is_err());
+    ask(kinds::ARCHIVE_RESTORE, json!({"id": id, "keep": true})).unwrap();
+    until("both");
+    // One that fails says so with the item, until one works.
+    mem.objects.lock_ok().clear();
+    *mem.refuse_puts.lock_ok() = Some(".mp4".into());
+    ask(kinds::ARCHIVE, json!({"id": id})).unwrap();
+    idn_common::testing::wait_for("the failure", Duration::from_secs(20), || {
+        let f = s.item(&id).unwrap().cloud.failed;
+        f.is_some_and(|f| (f.what.as_str(), f.code.as_str()) == ("archive", "refused_by_store"))
+    });
+    *mem.refuse_puts.lock_ok() = None;
+    ask(kinds::ARCHIVE_COPY, json!({"id": id})).unwrap();
+    until("both");
+    assert!(s.item(&id).unwrap().cloud.failed.is_none());
+}
+
+/// Waits until item `id` is in the state `to`.
+fn until_state(s: &LibraryServer, id: &str, to: &str) {
+    idn_common::testing::wait_for(to, Duration::from_secs(20), || state(s, id) == to);
+}
+
+/// Waits until item `id` is being moved the way `way`.
+fn until_moving(s: &LibraryServer, id: &str, way: &str) {
+    idn_common::testing::wait_for(way, Duration::from_secs(20), || {
+        s.item(id).unwrap().cloud.moving.as_deref() == Some(way)
+    });
+}
+
+/// A restore asked for while an upload is half way: brought back at once, the upload resting
+/// meanwhile and then going on under its key; nothing half sent looks whole, and no failure is
+/// told of it.
+#[test]
+fn a_restore_runs_beside_an_upload_which_rests() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, bytes) = library("lib-lanes-beside", &mem, 3000, LONG_AGO);
+    let other = add(&base, &s, "other.mp4", 2000, LONG_AGO);
+    s.archive_one(&other, &AtomicBool::new(false)).unwrap();
+    let (_, seq, _) = s.changes(0, Duration::ZERO);
+    mem.hold(&id);
+    s.archive_copy(Some(&id), None).unwrap();
+    until_moving(&s, &id, "up");
+    // (Read by range beside it all.)
+    let src = s.archived_source(&other).unwrap();
+    assert_eq!(src.read(0, 5).unwrap(), b"other");
+    s.archive_restore(Some(&other), None, None).unwrap();
+    until_state(&s, &other, "local");
+    assert_eq!(state(&s, &id), "local");
+    assert!(!mem.objects.lock_ok().keys().any(|k| k.contains(&id)));
+    let begun = || s.archive.jobs.lock_ok().sending.get(&id).cloned();
+    idn_common::testing::wait_for("its key", Duration::from_secs(20), || begun().is_some());
+    let key = begun().unwrap();
+    mem.let_go();
+    until_state(&s, &id, "both");
+    assert_eq!(copy_key(&s, &id), key);
+    assert_eq!(mem.objects.lock_ok()[&key], bytes);
+    assert!(told(&s, seq, "archive_failed", &id).is_empty());
+}
+
+/// A recording's upload that rested between two of its files doesn't send the first again.
+#[test]
+fn an_upload_goes_on_after_the_files_it_has_sent() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, _, _) = library("lib-lanes-goes-on", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    let sound = recordings::sound_files(&dir);
+    let last = &sound.last().unwrap().0;
+    mem.hold(&format!("/{last}"));
+    s.archive_copy(Some(&id), None).unwrap();
+    idn_common::testing::wait_for("the first files", Duration::from_secs(20), || {
+        mem.puts.load(Ordering::Relaxed) == sound.len() as u64 + 1
+    });
+    s.archive_hold_uploads(true).unwrap();
+    idn_common::testing::wait_for("the rest", Duration::from_secs(20), || {
+        let c = s.item(&id).unwrap().cloud;
+        c.waiting && c.moving.is_none()
+    });
+    mem.let_go();
+    s.archive_hold_uploads(false).unwrap();
+    until_state(&s, &id, "both");
+    // (Its manifest and markers too.)
+    assert_eq!(mem.puts.load(Ordering::Relaxed), sound.len() as u64 + 2);
+}
+
+/// A small restore put ahead of a large one that is half way: it is brought back first, and the
+/// large one goes on from what it has.
+#[test]
+fn an_ordered_restore_makes_the_one_under_way_wait() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, large, bytes) = library("lib-lanes-order", &mem, 4000, LONG_AGO);
+    let small = add(&base, &s, "small.mp4", 100, LONG_AGO);
+    let third = add(&base, &s, "third.mp4", 200, LONG_AGO);
+    for id in [&large, &small, &third] {
+        s.archive_one(id, &AtomicBool::new(false)).unwrap();
+    }
+    mem.hold(&large);
+    for id in [&large, &third, &small] {
+        s.archive_restore(Some(id), None, None).unwrap();
+    }
+    until_moving(&s, &large, "down");
+    let (_, seq, _) = s.changes(0, Duration::ZERO);
+    let v = s.archive_order(&[small.clone(), "nothing-here".into()]);
+    assert_eq!(v["order"], json!([small, large, third]));
+    until_state(&s, &small, "local");
+    assert_eq!(state(&s, &third), "cloud");
+    until_moving(&s, &large, "down");
+    mem.let_go();
+    until_state(&s, &third, "local");
+    assert_eq!(state(&s, &large), "local");
+    assert_eq!(std::fs::read(s.path_of(&large).unwrap()).unwrap(), bytes);
+    assert_eq!(mem.fetched.load(Ordering::Relaxed), 4300, "nothing twice");
+    assert!(told(&s, seq, "archive_failed", &large).is_empty());
+}
+
+/// Given up: a job under way stops and says so, one that waits is taken out, and the items stay
+/// where they were, with nothing left of what was sent or fetched.
+#[test]
+fn a_job_given_up_leaves_its_item_where_it_was() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-lanes-cancel", &mem, 3000, LONG_AGO);
+    let other = add(&base, &s, "other.mp4", 2000, LONG_AGO);
+    let cloud = add(&base, &s, "cloud.mp4", 1000, LONG_AGO);
+    s.archive_one(&cloud, &AtomicBool::new(false)).unwrap();
+    let (_, seq, _) = s.changes(0, Duration::ZERO);
+    let given_up = |id: &str, what: &str| {
+        idn_common::testing::wait_for("the end", Duration::from_secs(20), || {
+            let t = told(&s, seq, "archive_failed", id);
+            t.iter()
+                .any(|t| t["code"] == "cancelled" && t["what"] == what)
+        });
+    };
+    mem.hold(&id);
+    s.archive(Some(&id), None).unwrap();
+    s.archive(Some(&other), None).unwrap();
+    until_moving(&s, &id, "up");
+    let v = s.archive_cancel(Some(&other), None).unwrap();
+    assert_eq!(v, json!({"stopped": [], "dropped": [other]}));
+    let v = s.archive_cancel(None, Some("Sunday")).unwrap();
+    assert_eq!(v, json!({"stopped": [id], "dropped": []}));
+    given_up(&id, "archive");
+    mem.hold(&cloud);
+    s.archive_restore(Some(&cloud), None, None).unwrap();
+    until_moving(&s, &cloud, "down");
+    assert_eq!(
+        s.archive_cancel(Some(&cloud), None).unwrap()["stopped"],
+        json!([cloud])
+    );
+    given_up(&cloud, "restore");
+    mem.let_go();
+    for (id, to) in [(&id, "local"), (&other, "local"), (&cloud, "cloud")] {
+        let c = s.item(id).unwrap().cloud;
+        assert_eq!((c.state.as_str(), c.waiting), (to, false));
+        assert!(c.moving.is_none() && c.failed.is_none());
+    }
+    assert!(told(&s, seq, "archive_failed", &other).is_empty());
+    assert_eq!(mem.objects.lock_ok().len(), 1);
+    let left = s.dir().join(META_DIR).join(ARCHIVE_DIR).join("restore");
+    assert!(!left.join(&cloud).exists());
+}
+
+/// Uploads held: nothing is sent, also after the library is opened anew, while a file whose
+/// bytes are in the bucket still goes and a restore still runs.
+#[test]
+fn held_uploads_wait_until_they_are_let_go_on() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-lanes-held", &mem, 3000, LONG_AGO);
+    let both = add(&base, &s, "both.mp4", 2000, LONG_AGO);
+    s.copy_one(&both, &AtomicBool::new(false)).unwrap();
+    let who = Caller::local(&Value::Null);
+    let ask =
+        |s: &LibraryServer, v: Value| request(s, &who, kinds::ARCHIVE_HOLD_UPLOADS, &v).unwrap();
+    assert!(ask(&s, json!({})).is_err());
+    assert_eq!(ask(&s, json!({"on": true})).unwrap()["uploads_held"], true);
+    s.archive_copy(Some(&id), None).unwrap();
+    s.archive(Some(&both), None).unwrap();
+    until_state(&s, &both, "cloud");
+    s.archive_restore(Some(&both), None, None).unwrap();
+    until_state(&s, &both, "local");
+    assert!(s.item(&id).unwrap().cloud.waiting);
+    assert_eq!(mem.puts.load(Ordering::Relaxed), 1);
+    let dir = s.dir().to_owned();
+    s.close().unwrap();
+
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    assert_eq!(s.archive_status()["uploads_held"], true);
+    s.archive_copy(Some(&id), None).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(state(&s, &id), "local");
+    assert_eq!(
+        ask(&s, json!({"on": false})).unwrap()["uploads_held"],
+        false
+    );
+    until_state(&s, &id, "both");
+}
+
+/// The library closed half way through an upload and a restore: opened anew, nothing half sent
+/// is there, the items are where they were, and a restore asked for again goes on from what it
+/// has. What was fetched of an item that is back by now goes.
+#[test]
+fn a_close_half_way_leaves_the_items_where_they_were() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-lanes-closed", &mem, 3000, LONG_AGO);
+    let cloud = add(&base, &s, "cloud.mp4", 1000, LONG_AGO);
+    s.archive_one(&cloud, &AtomicBool::new(false)).unwrap();
+    let dir = s.dir().to_owned();
+    mem.hold("mp4");
+    s.archive_copy(Some(&id), None).unwrap();
+    until_moving(&s, &id, "up");
+    s.archive_restore(Some(&cloud), None, None).unwrap();
+    until_moving(&s, &cloud, "down");
+    idn_common::testing::wait_for("half of it", Duration::from_secs(20), || {
+        mem.fetched.load(Ordering::Relaxed) == 500
+    });
+    s.close().unwrap();
+    mem.let_go();
+
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let left = dir.join(META_DIR).join(ARCHIVE_DIR).join("restore");
+    std::fs::create_dir_all(left.join(&id)).unwrap();
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    assert_eq!(
+        (state(&s, &id), state(&s, &cloud)),
+        ("local".into(), "cloud".into())
+    );
+    assert_eq!(mem.objects.lock_ok().len(), 1);
+    idn_common::testing::wait_for("the old rest", Duration::from_secs(20), || {
+        !left.join(&id).exists()
+    });
+    assert!(left.join(&cloud).exists(), "a young one is kept");
+    s.archive_restore(Some(&cloud), None, None).unwrap();
+    until_state(&s, &cloud, "local");
+    assert_eq!(mem.fetched.load(Ordering::Relaxed), 1000, "nothing twice");
+}
+
+/// The code item `id` is left out of an asked archive with; `None`: it is queued (and taken
+/// out again).
+fn left_with(s: &LibraryServer, id: &str) -> Option<String> {
+    let v = s.archive(Some(id), None).unwrap();
+    s.archive_stop();
+    v["skipped"][0]["code"].as_str().map(str::to_owned)
+}
+
+/// An item a program holds stays here until the last hold is released, said with the item; one
+/// whose file isn't here, or about to be another, gives no hold.
+#[test]
+fn a_held_item_stays_until_the_last_hold_is_released() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, bytes) = library("lib-hold", &mem, 3000, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    let droppable = || s.archive_status()["totals"]["droppable_bytes"].clone();
+    assert_eq!(droppable(), 3000);
+    let one = s.hold(&id, "the wall").unwrap();
+    let two = s.hold(&id, "the stage").unwrap();
+    assert_eq!(std::fs::read(one.path()).unwrap(), bytes);
+    assert_eq!(droppable(), 0);
+    assert_eq!(s.item(&id).unwrap().held_by.len(), 2);
+    drop(one);
+    assert_eq!(left_with(&s, &id).as_deref(), Some("in_use"));
+    assert_eq!(
+        code_of(s.archive_one(&id, &AtomicBool::new(false))),
+        Code::InUse
+    );
+    let held = s.item(&id).unwrap().held_by;
+    assert_eq!(held[0].why, "the stage");
+    drop(two);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(state(&s, &id), "cloud");
+    assert_eq!(s.hold(&id, "").unwrap_err().code, Code::Cloud);
+    assert_eq!(
+        s.hold("0011223344556677", "").unwrap_err().code,
+        Code::NoSuchItem
+    );
+    let coming = add(&base, &s, "coming.mp4", 2000, None);
+    let offer = json!({"id": coming, "size": 10});
+    assert!(matches!(
+        s.request(&peer(), kinds::REPLACE, offer.to_string().as_bytes()),
+        Some(Reply::Ok(_))
+    ));
+    assert_eq!(s.hold(&coming, "").unwrap_err().code, Code::Busy);
+}
+
+/// A hold given while the item is being sent wins: its file stays, in both places then.
+#[test]
+fn a_hold_given_during_an_upload_keeps_the_file() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-hold-wins", &mem, 3000, LONG_AGO);
+    let given = Arc::new(Mutex::new(None));
+    let (lib, of, to) = (s.clone(), id.clone(), given.clone());
+    *mem.after_put.lock_ok() = Some(Box::new(move || {
+        *to.lock_ok() = Some(lib.hold(&of, "played").unwrap());
+    }));
+    assert_eq!(
+        code_of(s.archive_one(&id, &AtomicBool::new(false))),
+        Code::InUse
+    );
+    assert_eq!(state(&s, &id), "both");
+    let hold = given.lock_ok().take().unwrap();
+    assert!(hold.path().is_file());
+}
+
+/// Asked by request: a hold is whoever's asked for it, released by them or an administrator,
+/// and a program's end as it goes.
+#[test]
+fn holds_by_request_end_with_their_program() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-hold-request", &mem, 3000, LONG_AGO);
+    let site = |kind: &str, v: Value| -> Value {
+        match s.request(&peer(), kind, v.to_string().as_bytes()) {
+            Some(Reply::Ok(b)) => serde_json::from_slice(&b).unwrap(),
+            r => panic!("{r:?}"),
+        }
+    };
+    let here = |v: Value| s.local_of(7, &v).unwrap();
+    let there = site(kinds::HOLD, json!({"id": id, "why": "booth"}));
+    assert_eq!(
+        there["path"],
+        json!(s.path_of(&id).unwrap().display().to_string())
+    );
+    let own = here(json!({"op": "hold", "id": id, "why": "panel"}));
+    let who: Vec<String> = s
+        .item(&id)
+        .unwrap()
+        .held_by
+        .into_iter()
+        .map(|h| h.machine)
+        .collect();
+    assert_eq!(who.len(), 2);
+    assert!(who.contains(&"BOOTH".to_owned()) && who.contains(&String::new()));
+    let release = json!({"hold": own["hold"]});
+    assert_eq!(site(kinds::RELEASE, release)["released"], false);
+    s.program_gone(7);
+    assert_eq!(s.item(&id).unwrap().held_by.len(), 1);
+    assert_eq!(left_with(&s, &id).as_deref(), Some("in_use"));
+    let release = json!({"hold": there["hold"]});
+    assert_eq!(site(kinds::RELEASE, release)["released"], true);
+    assert_eq!(left_with(&s, &id), None);
+}
+
+/// Read through the library a moment ago, by a fetch or a link: left, a copy of it sent all the
+/// same.
+#[test]
+fn an_item_read_lately_is_left() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-read-lately", &mem, 3000, LONG_AGO);
+    let other = add(&base, &s, "other.mp4", 2000, LONG_AGO);
+    let set = ArchiveSettings {
+        drop_idle: Duration::from_secs(60),
+        ..settings()
+    };
+    s.set_archive_bucket(set, mem.clone()).unwrap();
+    s.file_for(&peer(), &format!("{}{id}", crate::FILE_PREFIX), None)
+        .unwrap()
+        .unwrap();
+    let asked = json!({"op": "file", "id": other});
+    s.local(&asked).unwrap();
+    for i in [&id, &other] {
+        assert_eq!(left_with(&s, i).as_deref(), Some("in_use"));
+    }
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        code_of(s.archive_one(&id, &AtomicBool::new(false))),
+        Code::InUse
+    );
+    assert!(s.path_of(&id).unwrap().is_file());
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+}
+
+/// The jobs waiting to go up, by their items.
+fn waiting_up(s: &LibraryServer) -> Vec<(String, What)> {
+    let j = s.archive.jobs.lock_ok();
+    j.up.queue.iter().map(|q| (q.id.clone(), q.what)).collect()
+}
+
+/// A copy of each item that came in or changed long enough ago, whatever its size, pinned or
+/// marked too; not one that just came, one of another kind, one with a copy, or one whose job
+/// was given up a moment ago. A recording only when its kind is named.
+#[test]
+fn the_rule_copies_what_came_in_a_while_ago() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, small, _) = library("lib-rule-copy", &mem, 100, LONG_AGO);
+    let pinned = add(&base, &s, "pinned.mp4", 3000, LONG_AGO);
+    let new = add(&base, &s, "new.mp4", 3000, None);
+    let has = add(&base, &s, "has.mp4", 3000, LONG_AGO);
+    let other = add(&base, &s, "notes.txt", 3000, LONG_AGO);
+    let given_up = add(&base, &s, "given-up.mp4", 3000, LONG_AGO);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    crate::recording::age(&dir, Duration::from_secs(400 * 86_400));
+    s.rescan();
+    let rec = s.id_of("Recordings/Sunday").unwrap();
+    {
+        let mut ix = s.index.lock_ok();
+        for i in [&small, &pinned, &has, &other, &given_up, &rec] {
+            ix.items.get_mut(i.as_str()).unwrap().added = 1_500_000_000;
+        }
+    }
+    s.pin(&pinned, true).unwrap();
+    s.copy_one(&has, &AtomicBool::new(false)).unwrap();
+    s.archive_hold_uploads(true).unwrap();
+    s.archive_copy(Some(&given_up), None).unwrap();
+    s.archive_cancel(Some(&given_up), None).unwrap();
+    let left = || s.archive.jobs.lock_ok().left_alone(settings().rule_every);
+    let mut set = ArchiveSettings {
+        copy_after_min: 10,
+        copy_kinds: vec!["video".into()],
+        ..settings()
+    };
+    s.copy_by_rule(&set, &left());
+    let due = |ids: &[&String]| {
+        let mut ids: Vec<_> = ids.iter().map(|i| ((*i).clone(), What::Copy)).collect();
+        ids.sort_by(|a, b| a.0.cmp(&b.0));
+        ids
+    };
+    let queued = || {
+        let mut q = waiting_up(&s);
+        q.sort_by(|a, b| a.0.cmp(&b.0));
+        q
+    };
+    assert_eq!(queued(), due(&[&small, &pinned]));
+    let _ = (&new, &other);
+    set.copy_kinds = vec!["recording".into()];
+    s.copy_by_rule(&set, &left());
+    assert_eq!(queued(), due(&[&small, &pinned, &rec]));
+    set.copy_after_min = 0;
+    s.archive_stop();
+    s.copy_by_rule(&set, &HashSet::new());
+    assert!(waiting_up(&s).is_empty());
+}
+
+/// By default a recording is not copied by itself, everything else is; a kind there isn't is
+/// refused by name.
+#[test]
+fn the_kinds_copied_by_themselves() {
+    let set = ArchiveSettings {
+        location: "loc-archive".into(),
+        ..Default::default()
+    };
+    assert!(set.copy_kinds.iter().any(|k| k == "video"));
+    assert!(!set.copy_kinds.iter().any(|k| k == "recording"));
+    set.check().unwrap();
+    let odd = ArchiveSettings {
+        copy_kinds: vec!["recording".into(), "vidoe".into()],
+        ..set
+    };
+    assert!(odd.check().unwrap_err().contains("vidoe"));
+}
+
+/// The disk short of room: items in both places go, the longest unread first and no more than
+/// it takes, with nothing sent; never one pinned, held, marked, small, only here, or whose copy
+/// was checked by its size alone.
+#[test]
+fn room_is_made_of_the_longest_unread() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, local, _) = library("lib-rule-room", &mem, 5000, LONG_AGO);
+    let go = AtomicBool::new(false);
+    let mut all = Vec::new();
+    for (i, name) in ["pinned", "held", "marked", "by-size", "a", "b", "c"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = add(&base, &s, &format!("{name}.mp4"), 2000, LONG_AGO);
+        mem.size_only.store(name == "by-size", Ordering::Relaxed);
+        s.copy_one(&id, &go).unwrap();
+        let mut ix = s.index.lock_ok();
+        let e = ix.items.get_mut(&id).unwrap();
+        e.added = 1_500_000_000;
+        e.used = 1_600_000_000 + i as u64;
+        all.push(id);
+    }
+    mem.size_only.store(false, Ordering::Relaxed);
+    let tiny = add(&base, &s, "tiny.mp4", 10, LONG_AGO);
+    s.copy_one(&tiny, &go).unwrap();
+    s.pin(&all[0], true).unwrap();
+    let _hold = s.hold(&all[1], "").unwrap();
+    s.marks("show", "add", std::slice::from_ref(&all[2]))
+        .unwrap();
+    let puts = mem.puts.load(Ordering::Relaxed);
+    let set = ArchiveSettings {
+        free_min_gb: 1,
+        min_bytes: 1000,
+        ..settings()
+    };
+    s.make_room(&set, 1 << 30, &HashSet::new());
+    assert!(waiting_up(&s).is_empty());
+    s.make_room(&set, (1 << 30) - 2500, &HashSet::new());
+    until_state(&s, &all[4], "cloud");
+    until_state(&s, &all[5], "cloud");
+    std::thread::sleep(Duration::from_millis(700));
+    for i in [0, 1, 2, 3, 6] {
+        assert_eq!(state(&s, &all[i]), "both", "{i}");
+    }
+    assert_eq!(state(&s, &local), "local");
+    // Far too little: all that may go does.
+    s.make_room(&set, 0, &HashSet::new());
+    until_state(&s, &all[6], "cloud");
+    assert_eq!(state(&s, &all[0]), "both");
+    assert_eq!(mem.puts.load(Ordering::Relaxed), puts);
+}
+
+/// Unread for the rule's days, an item in both places is archived with no upload.
+#[test]
+fn the_rule_of_days_sends_nothing_twice() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-rule-days-both", &mem, 2 << 20, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    s.index.lock_ok().items.get_mut(&id).unwrap().added = 1_500_000_000;
+    let set = ArchiveSettings {
+        after_days: 30,
+        ..settings()
+    };
+    s.set_archive_bucket(set, mem.clone()).unwrap();
+    assert_eq!(s.archive_rule_now().unwrap(), vec![id.clone()]);
+    until_state(&s, &id, "cloud");
+    assert_eq!(mem.puts.load(Ordering::Relaxed), 1);
+}
+
+/// A hold is a use of its item, when it is given and for as long as it lasts: one held till a
+/// moment ago isn't unread for the rule's days, however long ago it was fetched.
+#[test]
+fn a_held_item_counts_as_used() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-hold-used", &mem, 2 << 20, LONG_AGO);
+    let used = |at: Option<u64>| {
+        let mut ix = s.index.lock_ok();
+        let e = ix.items.get_mut(&id).unwrap();
+        e.used = at.unwrap_or(e.used);
+        e.used
+    };
+    s.index.lock_ok().items.get_mut(&id).unwrap().added = 1_500_000_000;
+    let long_ago = 1_600_000_000;
+    let lately = || used(None) + 60 > idn_common::epoch::secs();
+    used(Some(long_ago));
+    let hold = s.hold(&id, "the wall").unwrap();
+    assert!(lately());
+    // Held since long ago: used still, at the next look (this one, or the archive's own).
+    used(Some(long_ago));
+    s.archive.jobs.lock_ok().looked_at = None;
+    s.look_at_rules(&settings());
+    idn_common::testing::wait_for("its use", Duration::from_secs(20), lately);
+    drop(hold);
+    let day = 86_400;
+    let set = ArchiveSettings {
+        after_days: 30,
+        ..settings()
+    };
+    s.set_archive_bucket(set, mem.clone()).unwrap();
+    assert!(s.archive_rule_now().unwrap().is_empty());
+    // Held yesterday; then not for longer than the days.
+    let now = idn_common::epoch::secs();
+    used(Some(now - day));
+    assert!(s.archive_rule_now().unwrap().is_empty());
+    used(Some(now - 31 * day));
+    s.archive_rule_now().unwrap();
+    until_state(&s, &id, "cloud");
+}
+
+/// The files an index in its readable form says are in the bucket alone: an item's own and a
+/// recording's sound, each as it was in the folder; none of an item in both places.
+#[test]
+fn the_files_in_the_bucket_alone_are_known_from_the_index() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (base, s, clip, _) = library("lib-in-bucket", &mem, 3000, LONG_AGO);
+    let both = add(&base, &s, "both.mp4", 2000, LONG_AGO);
+    let dir = crate::recording::fake(s.dir(), "Easter", 4800);
+    s.rescan();
+    let rec = s.id_of("Recordings/Easter").unwrap();
+    let there = || index::files_in_bucket(&index::readable_index(s.dir()).unwrap());
+    let mut want: Vec<_> = ["01 Vox.wav", "02 Keys part 2.wav", "02 Keys.wav"]
+        .into_iter()
+        .map(|f| {
+            let m = std::fs::metadata(dir.join(f)).unwrap();
+            let path = format!("Recordings/Easter/{f}");
+            (path, m.len(), index::mtime_of(&m))
+        })
+        .collect();
+    want.push(("Sunday/clip.mp4".into(), 3000, 1_600_000_000));
+    s.copy_one(&both, &go).unwrap();
+    assert!(there().is_empty());
+    s.archive_one(&clip, &go).unwrap();
+    s.archive_one(&rec, &go).unwrap();
+    let mut told = there();
+    told.sort();
+    assert_eq!(told, want);
+    assert!(index::files_in_bucket("not an index").is_empty());
 }

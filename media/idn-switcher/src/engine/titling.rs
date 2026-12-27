@@ -329,7 +329,7 @@ pub(super) fn title_value(sh: &Shared, now: &crate::clock::LocalTime, key: &str)
             (h + 11) % 12 + 1,
             if h < 12 { "am" } else { "pm" }
         ),
-        "date" => format!("{}-{:02}-{:02}", now.year, now.month, now.day),
+        "date" => now.date(),
         "date:long" => format!(
             "{} {} {} {}",
             DAYS[now.weekday as usize % 7],

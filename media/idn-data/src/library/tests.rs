@@ -649,3 +649,42 @@ fn nothing_is_put_where_the_librarys_disk_was() {
     l.upload("", "a.mp4", 0, b"aa", false).unwrap();
     assert!(dir.join("Easter").is_dir());
 }
+
+/// An item looked at without a media worker is looked at again once there is one, in one
+/// pass, though its file is as it was; not again after that.
+#[test]
+fn an_item_not_looked_at_is_once_it_can_be() {
+    // (This program's tools from here on: any other file is none of theirs.)
+    static LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    make::set_tools(make::MediaTools {
+        facts: |path, _, _| {
+            if !path.ends_with("Unprobed.mp4") {
+                return Err(std::io::Error::other("not media"));
+            }
+            LOOKS.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"height": 360, "duration": 5.0, "codec": "h264"}))
+        },
+        thumbnail: |_, _, _, _| Ok(b"jpeg".to_vec()),
+        can_copy: || Ok(()),
+        copy: |_, _, _, _, _, _, _| Err(std::io::Error::other("not media")),
+        listen: |_, _, _| Err(std::io::Error::other("not media")),
+    });
+    let (dir, s, l, _, _) = copies_library("data-unprobed");
+    std::fs::write(dir.join("Unprobed.mp4"), b"a talk").unwrap();
+    s.rescan();
+    let id = probed(&l, "Unprobed.mp4", 0, 0.0);
+    let why = "no media worker: this program was given none";
+    l.edit(|items| items[&id]["unprobed"] = json!(why)).unwrap();
+    assert_eq!(l.thumb(&id).unwrap_err(), format!("no thumbnail: {why}"));
+    l.refresh();
+    let facts = lib::read_meta(&dir)[&id].clone();
+    assert_eq!(
+        (&facts["height"], &facts["thumb"]),
+        (&json!(360), &json!(true))
+    );
+    assert!(facts["unprobed"].is_null(), "{facts}");
+    assert_eq!(l.thumb(&id).unwrap(), b"jpeg");
+    assert_eq!(l.no_worker(), None);
+    l.refresh();
+    assert_eq!(LOOKS.load(Ordering::SeqCst), 1);
+}

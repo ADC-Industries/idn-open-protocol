@@ -312,6 +312,7 @@ pub(super) fn read_ahead(
             g.read_at = to;
             g.ended = false;
             g.at_end = false;
+            g.fresh = true;
             wrapped = false;
             fade.stop();
             drop(g);
@@ -348,6 +349,8 @@ pub(super) fn read_ahead(
                 0
             };
             let gone = g.queue.split_off(kept);
+            // (Paused, all of it: the first block of the new plan is waited for.)
+            g.fresh |= g.queue.is_empty();
             // (Nothing dropped: on from the last block read ahead, not from where the
             // stretcher got to with a block it was making meanwhile, which is not played.)
             let here = gone.front().map_or(g.read_at, |&(at, _)| at);
@@ -417,6 +420,7 @@ pub(super) fn read_ahead(
             }
             match r {
                 Ok((pos, lanes)) => {
+                    g.fresh = false;
                     g.queue
                         .push_back((pos, order.iter().copied().zip(lanes).collect()));
                     g.read_at = l.place();
@@ -451,6 +455,7 @@ pub(super) fn read_ahead(
             Ok(Some(b)) => {
                 wrapped = false;
                 g.at_end = false;
+                g.fresh = false;
                 g.queue.push_back((at, b));
                 g.read_at = at + block as u64;
                 g.error = None;

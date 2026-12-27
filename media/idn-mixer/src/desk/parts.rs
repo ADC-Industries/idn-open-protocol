@@ -23,8 +23,8 @@ pub(super) struct Channels {
     /// The channels another's gate or compressor is keyed from (§M.28): their sound
     /// before processing, this block (only theirs is copied).
     pub(super) keys: Vec<Vec<f32>>,
-    /// A block's room for the dry sound of a channel's noise suppression.
-    pub(super) nr_scratch: Vec<f32>,
+    /// Room for a channel's or a bus's noise suppression to work in, two blocks.
+    pub(super) nr_room: [Vec<f32>; 2],
 }
 
 /// The buses' running state and block buffers.
@@ -52,10 +52,8 @@ pub(super) struct Metering {
     /// The other bus strips' loudness, by strip, run where a bus's `loudness` is on (made
     /// for all at the start: nothing is allocated when one is turned on).
     pub(super) bus_loudness: Vec<crate::dsp::Loudness>,
-    /// The channel whose sound the EQ analyzer shows, and its last samples (a ring).
-    pub(super) analyze: Option<usize>,
-    pub(super) scope: Vec<f32>,
-    pub(super) scope_at: usize,
+    /// The channels the EQ analyzer listens to.
+    pub(super) analyzers: Analyzers,
     /// Feedback detection (§M.31): per bus strip, its sound after its fader (its two
     /// sides' mean) as last heard, a ring of a frame's length (made with the desk:
     /// nothing is made on the clock thread), where the next sample goes, and the samples
@@ -63,6 +61,117 @@ pub(super) struct Metering {
     pub(super) fb_ring: Vec<Vec<f32>>,
     pub(super) fb_at: Vec<usize>,
     pub(super) fb_written: Vec<u64>,
+}
+
+/// The channels the EQ analyzer listens to, each with its own last samples (one for the
+/// whole desk made two panels on different channels take it from each other). Its places
+/// are made with the desk: nothing is made or freed on the clock thread.
+pub(super) struct Analyzers {
+    places: Vec<Analyzer>,
+    /// Counts the times a channel was asked for: which was asked for longest ago.
+    asks: u64,
+    /// How long a channel nobody asks for is kept, in samples.
+    keep: usize,
+}
+
+/// One place of [`Analyzers`].
+struct Analyzer {
+    /// The channel (from 0); none: a free place.
+    channel: Option<usize>,
+    /// Its last [`SCOPE`] processed samples (a ring), and where the next one goes.
+    scope: Vec<f32>,
+    at: usize,
+    /// The number of the last ask for it, and the samples the desk ran since.
+    asked: u64,
+    unasked: usize,
+}
+
+impl Analyzers {
+    pub(super) fn new(rate: f32) -> Analyzers {
+        let place = || Analyzer {
+            channel: None,
+            scope: vec![0.0; SCOPE],
+            at: 0,
+            asked: 0,
+            unasked: 0,
+        };
+        Analyzers {
+            places: (0..ANALYZERS).map(|_| place()).collect(),
+            asks: 0,
+            keep: (ANALYZER_KEEP_S * rate) as usize,
+        }
+    }
+
+    /// Channel `ch` asked for. Returns whether it joined now, its scope empty: in a free
+    /// place, else in that of the channel asked for longest ago.
+    pub(super) fn ask(&mut self, ch: usize) -> bool {
+        self.asks += 1;
+        let asked = self.asks;
+        if let Some(a) = self.places.iter_mut().find(|a| a.channel == Some(ch)) {
+            (a.asked, a.unasked) = (asked, 0);
+            return false;
+        }
+        let place = self
+            .places
+            .iter_mut()
+            .min_by_key(|a| (a.channel.is_some(), a.asked));
+        if let Some(a) = place {
+            a.channel = Some(ch);
+            a.scope.fill(0.0);
+            (a.at, a.asked, a.unasked) = (0, asked, 0);
+        }
+        true
+    }
+
+    /// Listens to no channel. Returns whether it listened to any.
+    pub(super) fn stop(&mut self) -> bool {
+        let mut any = false;
+        for a in &mut self.places {
+            any |= a.channel.take().is_some();
+        }
+        any
+    }
+
+    /// Whether channel `ch` is listened to.
+    pub(super) fn listens(&self, ch: usize) -> bool {
+        self.places.iter().any(|a| a.channel == Some(ch))
+    }
+
+    /// Channel `ch`'s last [`SCOPE`] samples, oldest first, into `out`; `false` while it
+    /// isn't listened to.
+    pub(super) fn scope_into(&self, ch: usize, out: &mut Vec<f32>) -> bool {
+        out.clear();
+        let Some(a) = self.places.iter().find(|a| a.channel == Some(ch)) else {
+            return false;
+        };
+        out.extend_from_slice(&a.scope[a.at..]);
+        out.extend_from_slice(&a.scope[..a.at]);
+        true
+    }
+
+    /// Channel `ch`'s processed block, kept if it is listened to.
+    #[inline]
+    pub(super) fn take(&mut self, ch: usize, x: &[f32]) {
+        if let Some(a) = self.places.iter_mut().find(|a| a.channel == Some(ch)) {
+            for &v in x {
+                a.scope[a.at] = v;
+                a.at = (a.at + 1) % SCOPE;
+            }
+        }
+    }
+
+    /// `block` samples have passed: a channel not asked for in [`ANALYZER_KEEP_S`] is let
+    /// go (its bank can then rest).
+    pub(super) fn pass(&mut self, block: usize) {
+        for a in &mut self.places {
+            if a.channel.is_some() {
+                a.unasked += block;
+                if a.unasked >= self.keep {
+                    a.channel = None;
+                }
+            }
+        }
+    }
 }
 
 /// The exchange with the plugin host: the chains, and the blocks sent and expected.
@@ -89,6 +198,8 @@ pub(super) struct Exchange {
     /// Whether the last block was sent, and the chains it held.
     pub(super) sent: bool,
     pub(super) expect: Vec<u32>,
+    /// The chains that may sleep while their strip is silent.
+    pub(super) sleep: sleep::Sleep,
 }
 
 /// The insert pipeline's line-up: the channels' and the bus stages' latency

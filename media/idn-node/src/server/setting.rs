@@ -499,16 +499,28 @@ impl NodeCore {
         Ok(())
     }
 
-    /// Puts new settings in place, `changing` held: `node.toml` saved, the settings
-    /// held swapped; then what the difference from `before` calls for, the same way for
-    /// every change (four copies of this went their own ways): a
-    /// site being asked ends once a site or server is set or the search is off; the
-    /// membership restarts when the name, server, active site or passphrase changed (or
-    /// the site being asked ended); then the slots
-    /// left go; the routes of the active site, the media library, the site clock when its
-    /// settings, the interface or hosting the server changed; and the programs told. A
-    /// save that fails changes nothing (what the caller made for the change is its own to
-    /// undo).
+    /// `s` saved in `node.toml`, then in force, `changing` held: a save that fails changes
+    /// nothing. Whoever reads the settings meanwhile has those before, at once. (They were
+    /// saved with the settings locked: on a busy disk every request, the report to the site
+    /// and the panel waited for it.)
+    pub(super) fn put_settings(&self, s: &Settings) -> io::Result<()> {
+        let _saving = self.saving_settings.lock_ok();
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(Code::NotRunning.io("the Node is stopping: nothing was changed"));
+        }
+        s.save(&self.dir.join(SETTINGS_FILE))?;
+        *self.settings.lock_ok() = s.clone();
+        Ok(())
+    }
+
+    /// Puts new settings in place, `changing` held: `node.toml` saved, the settings held swapped
+    /// ([`Self::put_settings`]); then what the difference from `before` calls for, the same way
+    /// for every change (four copies of this went their own ways): a site being asked ends once a
+    /// site or server is set or the search is off; the membership restarts when the name, server,
+    /// active site or passphrase changed (or the site being asked ended); then the slots left go;
+    /// the routes of the active site, the media library, the site clock when its settings, the
+    /// interface or hosting the server changed; and the programs told. A save that fails changes
+    /// nothing (what the caller made for the change is its own to undo).
     pub(super) fn commit(
         &self,
         before: &Settings,
@@ -516,14 +528,7 @@ impl NodeCore {
         opts: Commit<'_>,
     ) -> io::Result<()> {
         self.settings_known()?;
-        {
-            let mut held = self.settings.lock_ok();
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(Code::NotRunning.io("the Node is stopping: nothing was changed"));
-            }
-            s.save(&self.dir.join(SETTINGS_FILE))?;
-            *held = s.clone();
-        }
+        self.put_settings(&s)?;
         if let Some(f) = opts.saved {
             f();
         }
@@ -562,7 +567,7 @@ impl NodeCore {
             self.let_go_unjoined(opts.let_go.as_deref());
         }
         if site_changed {
-            *self.routes.lock_ok() = RouteTable::load(&self.site_file("routes.xml"));
+            self.load_routes();
         }
         self.apply_library();
         if s.clock != before.clock
@@ -820,6 +825,13 @@ impl NodeCore {
             for f in m.children_named("receiver_floor") {
                 self.set_receiver_floor(
                     f.attr("receiver").unwrap_or(""),
+                    f.attr("ms").and_then(|v| v.parse().ok()),
+                );
+            }
+            // Displays' sync groups' floors (idn-extensions.md §E.14), likewise.
+            for f in m.children_named("sync_floor") {
+                self.set_sync_floor(
+                    f.attr("group").unwrap_or(""),
                     f.attr("ms").and_then(|v| v.parse().ok()),
                 );
             }

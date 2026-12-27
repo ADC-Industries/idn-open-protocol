@@ -502,12 +502,108 @@ fn a_backup_input_takes_over_and_the_analyzer_listens() {
     // The analyzer: channel 1's sound, a 500 Hz peak.
     d.set_analyze(Some(0));
     let _ = run(&mut d, SCOPE / BLOCK + 1, input);
-    let spec = crate::dsp::spectrum(&d.scope(), d.rate(), 120);
+    let spec = crate::dsp::spectrum(&d.scope(0).unwrap(), d.rate(), 120);
     let k = (0..120)
         .max_by(|&a, &b| spec[a].total_cmp(&spec[b]))
         .unwrap();
     let f = 20.0 * 1000f32.powf((k as f32 + 0.5) / 120.0);
     assert!((f - 500.0).abs() < 40.0, "{f}");
+}
+
+/// The frequency of the highest band of channel `ch`'s spectrum.
+fn analyzed_peak(d: &Desk, ch: usize) -> f32 {
+    let spec = crate::dsp::spectrum(&d.scope(ch).unwrap(), d.rate(), 120);
+    let k = (0..120)
+        .max_by(|&a, &b| spec[a].total_cmp(&spec[b]))
+        .unwrap();
+    20.0 * 1000f32.powf((k as f32 + 0.5) / 120.0)
+}
+
+/// Blocks in which a channel nobody asks for leaves the analyzer.
+fn analyzer_keep_blocks() -> usize {
+    ((ANALYZER_KEEP_S * DEFAULT_RATE) as usize).div_ceil(BLOCK)
+}
+
+/// Two channels analyzed at once, one alone and one of a linked pair: each keeps its own
+/// full scope, and asking for one leaves the other's as it is.
+#[test]
+fn two_channels_are_analyzed_at_once() {
+    let mut d = Desk::new(4);
+    let mut s = plain(&d);
+    s.channels[2].link = true;
+    d.set(s, false);
+    let input = |b: usize| {
+        vec![
+            sine(500.0, 0.5, b * BLOCK),
+            vec![0.0; BLOCK],
+            vec![0.0; BLOCK],
+            sine(4000.0, 0.5, b * BLOCK),
+        ]
+    };
+    assert!(d.scope(0).is_none(), "nobody asked");
+    assert!(d.set_analyze(Some(0)), "joins");
+    let _ = run(&mut d, SCOPE / BLOCK + 1, input);
+    let before = d.scope(0).unwrap();
+    assert!(d.set_analyze(Some(3)), "joins beside it");
+    assert_eq!(d.scope(0).unwrap(), before, "the first keeps its scope");
+    assert_eq!(peak(&d.scope(3).unwrap()), 0.0, "the second starts empty");
+    let _ = run(&mut d, SCOPE / BLOCK + 1, input);
+    assert!(!d.set_analyze(Some(0)) && !d.set_analyze(Some(3)));
+    for (ch, hz) in [(0, 500.0), (3, 4000.0)] {
+        let x = d.scope(ch).unwrap();
+        assert_eq!(x.len(), SCOPE);
+        assert!(peak(&x[..BLOCK]) > 0.1, "channel {ch}: full");
+        let f = analyzed_peak(&d, ch);
+        assert!((f / hz - 1.0).abs() < 0.08, "channel {ch}: {f}");
+    }
+    // None: it stops listening to all.
+    assert!(d.set_analyze(None));
+    assert!(d.scope(0).is_none() && d.scope(3).is_none());
+    assert!(!d.set_analyze(None));
+}
+
+#[test]
+fn a_full_analyzer_replaces_the_channel_asked_for_longest_ago() {
+    let mut d = Desk::new(ANALYZERS + 2);
+    for ch in 0..ANALYZERS {
+        assert!(d.set_analyze(Some(ch)));
+    }
+    // The first asked for again: the second is now the one asked for longest ago.
+    assert!(!d.set_analyze(Some(0)));
+    assert!(d.set_analyze(Some(ANALYZERS)));
+    assert!(d.scope(1).is_none(), "replaced");
+    assert!((0..=ANALYZERS).all(|ch| ch == 1 || d.scope(ch).is_some()));
+    assert!(d.set_analyze(Some(ANALYZERS + 1)));
+    assert!(d.scope(2).is_none() && d.scope(0).is_some());
+}
+
+/// A channel nobody asks for leaves the analyzer after its time, on a silent desk too, and
+/// its bank can rest again.
+#[test]
+fn a_channel_nobody_asks_for_leaves_the_analyzer() {
+    let mut d = Desk::new(8);
+    let input = |b: usize| vec![sine(500.0, 0.5, b * BLOCK)];
+    // Channels 5-8 are silent for long: their bank rests, until one is asked for.
+    let _ = run(&mut d, REST_AFTER as usize + 50, input);
+    assert_eq!(d.resting_banks(), 1);
+    d.set_analyze(Some(0));
+    d.set_analyze(Some(4));
+    let keep = analyzer_keep_blocks();
+    let _ = run(&mut d, keep - 1, input);
+    assert_eq!(d.resting_banks(), 0, "kept running for the analyzer");
+    // Channel 1 is asked for again, channel 5 isn't.
+    assert!(!d.set_analyze(Some(0)));
+    let _ = run(&mut d, 1, input);
+    assert!(d.scope(0).is_some() && d.scope(4).is_none());
+    let _ = run(&mut d, 1, input);
+    assert_eq!(d.resting_banks(), 1, "at rest again");
+    // The whole desk silent and at rest: the time runs on.
+    let silence = |_| vec![vec![0.0; BLOCK]; 8];
+    let _ = run(&mut d, REST_AFTER as usize + 2000, silence);
+    assert!(d.rest.quiet_blocks >= REST_AFTER);
+    assert!(d.set_analyze(Some(0)), "it left meanwhile");
+    let _ = run(&mut d, keep, silence);
+    assert!(d.scope(0).is_none());
 }
 
 #[test]

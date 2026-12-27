@@ -17,10 +17,11 @@
 //! playing as `IDN_LIBRARY_PLAY_…` says, the listened-to log on,
 //! play links on `--links`, and whisper as its transcriber with the models in DIR
 //! (`ggml-NAME.bin`; in a worker program at the lowest priority, or in this process with
-//! `--in-process`), and thumbnails made with `ffmpeg` and `ffprobe` from `--programs DIR`
-//! (else the PATH). `thumb` writes an item's thumbnail (a JPEG) to TO. `fetch` fetches an item to TO as a
-//! program opens one, printing each refusal while it tries again. `ask` sends one request (`idn.library.KIND`, or a full kind) with JSON
-//! (default `{}`) and prints the answer. `recording` makes a finished recording NAME in the
+//! `--in-process`), and thumbnails made by the media worker `--programs DIR` has
+//! (its `idn-codec`, else the `IDN_MEDIA_WORKER` switch's program). `thumb` writes an item's
+//! thumbnail (a JPEG) to TO. `fetch` fetches an item to TO as a program opens one, printing
+//! each refusal while it tries again. `ask` sends one request (`idn.library.KIND`, or a
+//! full kind) with JSON (default `{}`) and prints the answer. `recording` makes a finished recording NAME in the
 //! library at FOLDER out of WAV files of one length at RATE (each a track, named as its
 //! file), as the desk leaves one: a served library finds it at its next scan.
 //!

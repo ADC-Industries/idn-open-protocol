@@ -228,6 +228,8 @@ impl LibraryServer {
         while left > 0 {
             // (The library closes: the client goes on from what it has, another time.)
             self.go_on().map_err(|e| Code::NotRunning.io(e))?;
+            // (Read still: its file isn't archived meanwhile.)
+            self.note_reading(id);
             let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
             let n = f.read(&mut buf[..want])?;
             if n == 0 {

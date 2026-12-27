@@ -13,8 +13,9 @@
 //! library_host links ADDR:PORT ITEM-ID
 //! ```
 //!
-//! `host` serves FOLDER and makes preview copies and thumbnails (`ffmpeg` and `ffprobe`
-//! from DIR, else the PATH), printing their state every 5 s; with `--links`, play links
+//! `host` serves FOLDER and makes preview copies and thumbnails (with the media worker
+//! `--programs DIR` has, its `idn-codec`, else the `IDN_MEDIA_WORKER` switch's program),
+//! printing their state every 5 s; with `--links`, play links
 //! too, on that address (`LibraryServer::serve_links`). `list` prints each item with its
 //! preview copy's state, `catalog` the whole catalog as JSON. `fetch` gets an item's
 //! preview copy (`Library::proxy_fetch`), `item` the item itself; `--stop-after` ends the

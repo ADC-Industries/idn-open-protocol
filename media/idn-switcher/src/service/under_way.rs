@@ -31,7 +31,7 @@ impl<K: Ord + Clone> Default for UnderWay<K> {
 
 impl<K: Ord + Clone> UnderWay<K> {
     /// Whether `what` is under way.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "ffmpeg"))]
     pub(super) fn has(&self, what: &K) -> bool {
         self.now.lock_ok().contains(what)
     }

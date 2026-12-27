@@ -1,11 +1,10 @@
 //! FFmpeg's programs (`ffmpeg`, `ffprobe`): where they are found, and the one answer when
-//! one is missing. Every feature that runs them (the library's previews, thumbnails and
-//! facts, the desk's exports, the downloads) looks for them here, so each says the same
-//! thing in the same words ([`Missing`]) and its state carries the same code
-//! ([`NOT_FOUND`], [`with_code`]).
+//! one is missing. Only the video downloads need them: yt-dlp starts them itself, to join a
+//! video and its sound. (All else IDN does with media files goes through FFmpeg's libraries,
+//! `idn-ffmpeg`, in the media worker: [`crate::media_worker`].) A state that says one is
+//! missing says it in the same words ([`Missing`]) with the same code ([`NOT_FOUND`]).
 
 use crate::paths;
-use serde_json::{Value, json};
 use std::path::PathBuf;
 
 /// The code of a missing FFmpeg program, beside the text in answers and states.
@@ -40,16 +39,6 @@ impl Program {
         Missing {
             program: self,
             folder: paths::programs_dir(),
-        }
-    }
-
-    /// Why starting it failed with `e`: [`Missing`]'s text when the file wasn't there (it
-    /// went after it was found, or a path given by hand is wrong).
-    pub fn not_started(self, e: &std::io::Error) -> String {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            self.missing().to_string()
-        } else {
-            format!("{}: {e}", self.name())
         }
     }
 }
@@ -93,18 +82,11 @@ pub fn code_of(said: &str) -> Option<&'static str> {
     said.contains(SAID).then_some(NOT_FOUND)
 }
 
-/// `v`, an answer or a state whose `error` is a text, with that error's `code` beside it
-/// when it has one ([`code_of`]).
-pub fn with_code(mut v: Value) -> Value {
-    if let Some(c) = v["error"].as_str().and_then(code_of) {
-        v["code"] = json!(c);
-    }
-    v
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code::with_code;
+    use serde_json::json;
 
     /// A missing program is named with where it was looked for, and known by its text
     /// wherever that went; other errors have no code.
@@ -130,19 +112,5 @@ mod tests {
         let v = with_code(json!({"ok": false, "error": "cancelled"}));
         assert!(v.get("code").is_none(), "{v}");
         assert_eq!(with_code(json!({"ok": true})), json!({"ok": true}));
-    }
-
-    /// A program that couldn't be started: missing only when its file wasn't there.
-    #[test]
-    fn a_failed_start_says_missing_only_when_it_is() {
-        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
-        assert_eq!(
-            code_of(&Program::Ffmpeg.not_started(&gone)),
-            Some(NOT_FOUND)
-        );
-        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        let said = Program::Ffmpeg.not_started(&denied);
-        assert!(said.starts_with("ffmpeg: "), "{said}");
-        assert_eq!(code_of(&said), None);
     }
 }

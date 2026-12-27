@@ -1,9 +1,10 @@
 //! The archive's objects that no item needs any more deleted, each in the location it is in.
 
+use super::jobs::LEFT_KEPT;
 use super::location::LocationBucket;
-use super::moves::objects_of;
-use super::{Archive, ArchiveSettings, Bucket, said, unreachable};
-use crate::index::{ObjectPlace, Unneeded, is_object_of};
+use super::{ARCHIVE_DIR, Archive, ArchiveSettings, Bucket, said, unreachable};
+use crate::META_DIR;
+use crate::index::{ObjectPlace, Unneeded, is_object_of, objects_of};
 use crate::server::LibraryServer;
 use idn_common::sync::LockOk as _;
 use idn_rclone::place::{Trouble, sign_in_refused, trouble};
@@ -180,6 +181,8 @@ impl LibraryServer {
                 }
             };
             if !keep {
+                // (And what is there of it in parts, not a whole object yet.)
+                bucket.forget_put(&u.key);
                 match bucket.remove(&u.key) {
                     Ok(()) => self.archive.reader.forget(&u.key),
                     Err(e) if unreachable(&e) || trouble(&e) == Trouble::Stopped => return Err(e),
@@ -253,6 +256,57 @@ impl LibraryServer {
                 e.next = done.is_err().then(|| Instant::now() + set.retry_max);
             }
         }
+    }
+
+    /// What no job goes on with cleared, once nothing has come to it for [`LEFT_KEPT`]: what a
+    /// program that ended in the middle of an upload left of it in the bucket, and what was
+    /// fetched of an item whose restore never ended. Of an item that isn't archived any more
+    /// it goes at once.
+    pub(super) fn clear_left(&self, set: &ArchiveSettings) {
+        if let Some(bucket) = self.archive.reader.bucket() {
+            let name = self.name.lock_ok().clone();
+            let before = idn_common::epoch::secs().saturating_sub(LEFT_KEPT.as_secs());
+            let stop = || self.work.stop.load(Ordering::Relaxed);
+            if let Err(e) = bucket.clear_unfinished(&set.library_folder(&name), before, &stop) {
+                idn_open_protocol::log::log(&format!(
+                    "library: what uploads cut short left in the bucket was not looked for: {}",
+                    said(&e)
+                ));
+            }
+        }
+        let dir = self.dir.join(META_DIR).join(ARCHIVE_DIR).join("restore");
+        for d in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let id = d.file_name().to_string_lossy().into_owned();
+            let archived = self.is_archived(&id);
+            let aged = |m: io::Result<std::fs::Metadata>| {
+                m.and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= LEFT_KEPT)
+            };
+            let old = aged(d.metadata())
+                && std::fs::read_dir(d.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .all(|f| aged(f.metadata()));
+            if !archived || old {
+                self.forget_fetched(&id);
+            }
+        }
+    }
+
+    /// What was fetched of item `id` to bring it back let go of, unless a restore of it waits
+    /// or is under way.
+    pub(super) fn forget_fetched(&self, id: &str) {
+        let j = self.archive.jobs.lock_ok();
+        let down = &j.down;
+        if down.running.iter().chain(&down.queue).any(|q| q.id == id) {
+            return;
+        }
+        // (With the jobs held: none begins meanwhile.)
+        let dir = self.dir.join(META_DIR).join(ARCHIVE_DIR).join("restore");
+        let _ = std::fs::remove_dir_all(dir.join(id));
     }
 
     /// The archived items in the trash past its days: their objects deleted (a

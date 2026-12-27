@@ -44,9 +44,15 @@ fn lost_blocks_are_silence_in_the_recording() {
     assert_eq!(rec.position(), 96, "nothing owed before the first block");
     // More than the writer's piece of silence at once, and not a multiple of it.
     rec.lost(10_000);
+    assert_eq!(rec.position(), 96 + 10_000, "what is lost counts at once");
     rec.push(&block);
     assert_eq!(rec.position(), 96 + 10_000 + 96);
+    // The place a marker would get now, whatever the writer has given the files so far.
+    let now = rec.status();
+    assert_eq!(now["position_s"].as_f64().unwrap(), 10_192.0 / 48_000.0);
+    assert!(now["seconds"].as_f64().unwrap() <= 10_192.0 / 48_000.0);
     let st = rec.stop();
+    assert_eq!(st["position_s"].as_f64().unwrap(), 10_192.0 / 48_000.0);
     assert_eq!(st["seconds"].as_f64().unwrap(), 10_192.0 / 48_000.0);
     assert_eq!(st["silence_s"].as_f64().unwrap(), 10_000.0 / 48_000.0);
     let mut w = WavIn::open(&root.join("Gap").join("01 Lead.wav")).unwrap();
@@ -92,6 +98,7 @@ fn samples_lost_before_the_stop_are_written() {
     rec.lost(5000);
     let st = rec.stop();
     assert_eq!(st["error"], Value::Null);
+    assert_eq!((&st["code"], &st["ended"]), (&Value::Null, &json!(false)));
     assert_eq!(st["seconds"].as_f64().unwrap(), 5096.0 / 48_000.0);
     assert_eq!(st["silence_s"].as_f64().unwrap(), 5000.0 / 48_000.0);
     let mut w = WavIn::open(&root.join("End").join("01 Lead.wav")).unwrap();
@@ -169,12 +176,79 @@ fn a_gap_too_long_ends_the_recording() {
     idn_common::testing::wait_for("the writer's end", Duration::from_secs(20), || {
         rec.ended.load(std::sync::atomic::Ordering::Acquire)
     });
+    // Its time stands still, as its state says it does.
+    let now = rec.status();
+    assert_eq!(
+        (&now["ended"], &now["code"]),
+        (&json!(true), &json!("gap_too_long"))
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rec.status()["running_s"], now["running_s"]);
     let st = rec.stop();
     assert_eq!(st["error"], e);
+    assert_eq!(st["ended"], true, "by itself, before the stop");
+    assert_eq!(st["running_s"], now["running_s"]);
     assert_eq!(st["seconds"].as_f64().unwrap(), at as f64 / 48_000.0);
     assert_eq!(st["silence_s"], 1.0);
     let w = WavIn::open(&root.join("Slept").join("01 Lead.wav")).unwrap();
     assert_eq!(w.frames, at);
+}
+
+/// A track that takes no more ends the recording: its numbers are what every track's file
+/// holds, not what was handed to them, and the headers say what the files hold before
+/// anything is stopped.
+#[test]
+fn a_write_that_fails_counts_what_the_files_hold() {
+    use super::recorder::{Files, Queued, write_loop};
+    let root = dir("cut");
+    let (a, b) = (root.join("01 A.wav"), root.join("02 B.wav"));
+    // Track 2: 100 frames in its file, and a writer that may not write there.
+    let mut w = wav_out(&b, 48_000, Format::Float32).unwrap();
+    w.write(&[0.5; 100]).unwrap();
+    w.sync().unwrap();
+    drop(w);
+    let shut = BufWriter::with_capacity(1 << 18, File::open(&b).unwrap());
+    let shut = WavWriter::new(shut, Pcm::F32, 1, 48_000).unwrap();
+    let outs = vec![
+        (
+            a.clone(),
+            wav_out(&a, 48_000, Format::Float32).unwrap(),
+            1u32,
+        ),
+        (b.clone(), shut, 1u32),
+    ];
+    let mut peaks = vec![None, None];
+    let files = Files {
+        outs,
+        peaks: &mut peaks,
+        rate: 48_000,
+        format: Format::Float32,
+        failing: None,
+    };
+    let (tx, rx) = sync_channel(4);
+    let (back, _spare) = sync_channel(4);
+    // The first is taken into the buffers, the second is more than they hold.
+    for n in [96, 70_000] {
+        let block = vec![vec![0.25f32; n]; 2];
+        tx.send(Queued { gap: 0, block }).unwrap();
+    }
+    let (frames, filled, tail, beat) = Default::default();
+    let (ended, over, at) = Default::default();
+    let error = Mutex::new(None);
+    write_loop(
+        rx,
+        back,
+        files,
+        (&frames, &filled, &tail, &beat),
+        &error,
+        (&ended, &over, &at),
+        None,
+    );
+    assert!(error.lock_ok().is_some() && ended.load(Ordering::Acquire));
+    assert!(at.get().is_some());
+    assert_eq!(frames.load(Ordering::Relaxed), 100, "the shortest track's");
+    let frames_of = |p: &Path| WavIn::open(p).unwrap().frames;
+    assert_eq!((frames_of(&a), frames_of(&b)), (70_096, 100));
 }
 
 /// Recorded tracks read back as they went in; the session maps them to their inputs;
@@ -239,6 +313,8 @@ fn record_then_play_back() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let b = got.expect("a block");
+    // (Waiting for the first block after the load is not a block read late.)
+    assert_eq!(sc.underruns(), 0);
     let on = |i: usize| {
         b.iter()
             .find(|(k, _)| *k == i)
@@ -261,6 +337,8 @@ fn record_then_play_back() {
     }
     let b = got.unwrap();
     assert!((b.iter().find(|(k, _)| *k == 2).unwrap().1[0] - 0.48).abs() < 1e-6);
+    // (Nor is waiting for the first block at a place asked for.)
+    assert_eq!(sc.underruns(), 0);
     // Wrong rate: refused.
     assert!(Soundcheck::open(&folder, 96, 8, 44_100).is_err());
 }
@@ -288,6 +366,7 @@ fn an_empty_recording_ends_rather_than_spinning() {
             locate: None,
             played: 0,
             underruns: 0,
+            fresh: true,
             ended: false,
             error: None,
             section: None,
@@ -612,5 +691,102 @@ fn the_sound_of_odd_wavs() {
             (w.rate, w.frame_bytes(), w.data_at, w.frames, by_size)
         });
         assert_eq!(got, want, "{name}");
+    }
+}
+
+/// A block the writer has no room for (its buffers all waiting, or its queue full) is
+/// dropped and counted, and silence as long as it is written in its place: what follows
+/// stays where it was played.
+#[test]
+fn a_block_dropped_is_silence_in_the_recording() {
+    let root = dir("dropped");
+    let tracks = vec![Track {
+        input: 0,
+        channel: 1,
+        name: "Lead".into(),
+    }];
+    let mut rec = Recorder::start(&root, Some("Drop"), tracks, 48_000, 96).unwrap();
+    let block = vec![vec![0.25f32; 96]];
+    rec.push(&block);
+    // No buffer given back: the next one is dropped.
+    let (_none_back, none) = sync_channel(1);
+    let spare = std::mem::replace(&mut rec.spare, none);
+    rec.push(&block);
+    rec.spare = spare;
+    // A buffer, and no room in the queue: so is this one.
+    let (full, _unread) = sync_channel::<recorder::Queued>(0);
+    let tx = rec.tx.replace(full);
+    rec.push(&block);
+    rec.tx = tx;
+    rec.push(&block);
+    assert_eq!(rec.position(), 4 * 96);
+    let st = rec.stop();
+    assert_eq!(st["dropped_blocks"], 2);
+    assert_eq!(st["silence_s"].as_f64().unwrap(), 192.0 / 48_000.0);
+    let mut w = WavIn::open(&root.join("Drop").join("01 Lead.wav")).unwrap();
+    assert_eq!(w.frames, 4 * 96);
+    let mut out = vec![Vec::new()];
+    w.read(4 * 96, &mut out).unwrap();
+    assert!(out[0][..96].iter().all(|v| *v == 0.25));
+    assert!(out[0][96..288].iter().all(|v| *v == 0.0));
+    assert!(out[0][288..].iter().all(|v| *v == 0.25));
+}
+
+/// A channel kept out of the recording (for the musicians' ears only) is silent in its own
+/// track, by its number, whatever input it takes and wherever its track is in the list.
+#[test]
+fn a_quiet_channel_is_silent_in_its_own_track() {
+    let root = dir("quiet");
+    let track = |input: usize, channel: usize, name: &str| Track {
+        input,
+        channel,
+        name: name.into(),
+    };
+    let tracks = vec![track(0, 2, "Click"), track(1, 1, "Lead")];
+    let rec = Recorder::start(&root, Some("Quiet"), tracks, 48_000, 96).unwrap();
+    rec.push_except(&[vec![0.5f32; 96], vec![0.25f32; 96]], &[false, true], None);
+    rec.stop();
+    for (file, level) in [("01 Lead.wav", 0.25), ("02 Click.wav", 0.0)] {
+        let mut w = WavIn::open(&root.join("Quiet").join(file)).unwrap();
+        let mut out = vec![Vec::new()];
+        w.read(96, &mut out).unwrap();
+        assert_eq!(out[0], [level; 96], "{file}");
+    }
+}
+
+/// A recording whose list of tracks names a file outside its folder isn't opened, and
+/// nothing outside is written when markers are put into its files.
+#[test]
+fn a_track_outside_the_recordings_folder_is_not_touched() {
+    let root = dir("outside");
+    let folder = root.join("Take");
+    std::fs::create_dir(&folder).unwrap();
+    let outside = root.join("out.wav");
+    let wav = |path: &Path| {
+        let mut w = wav_out(path, 48_000, Format::Float32).unwrap();
+        w.write(&[0.5; 96]).unwrap();
+        w.sync().unwrap();
+    };
+    wav(&outside);
+    wav(&folder.join("01 Lead.wav"));
+    let was = std::fs::read(&outside).unwrap();
+    let list = |file: &str| {
+        let v = json!({"rate": 48_000, "tracks": [
+            {"file": "01 Lead.wav", "input": 1, "channel": 1},
+            {"file": file, "input": 2, "channel": 2},
+        ]});
+        std::fs::write(folder.join(SESSION), v.to_string()).unwrap();
+    };
+    let mut marks = markers::MarkerList::new(48_000);
+    marks
+        .add(10, markers::MarkerFields::default(), None)
+        .unwrap();
+    let whole = outside.to_string_lossy().into_owned();
+    for name in ["../out.wav", whole.as_str()] {
+        list(name);
+        let e = Session::open(&folder).map(|_| ()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{name}: {e}");
+        let _ = markers::write_wavs(&folder, &marks);
+        assert!(std::fs::read(&outside).unwrap() == was, "{name}");
     }
 }

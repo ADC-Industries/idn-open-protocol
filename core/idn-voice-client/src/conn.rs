@@ -259,7 +259,7 @@ pub(crate) async fn websocket(
                 .1
                 .peer_certificates()
                 .and_then(|c| c.first())
-                .is_some_and(|leaf| tls::sha256(leaf.as_ref()) == pin)
+                .is_some_and(|leaf| *idn_pin::CertFingerprint::of(leaf.as_ref()).as_bytes() == pin)
         });
         Box::new(tls)
     } else {

@@ -11,8 +11,9 @@
 //!
 //! Other things named `code` are no refusals: a join, link or pairing code, the answer to
 //! a typed pairing code (`code="wrong"`), the states of a machine's own join
-//! (`code_expired` there is a state), the health of a storage location, and what a
-//! program says when it refuses an inbox item.
+//! (`code_expired` there is a state), the health of a storage location, what ended a
+//! desk's recording (`disk_full`, …), and what a program says when it refuses an inbox
+//! item.
 
 use std::fmt;
 use std::io;
@@ -97,8 +98,36 @@ codes! {
     OutsideFailed = "outside_failed",
     /// The file is in the archive: restored first.
     Archived = "archived",
+    /// The item's file isn't on the library's machine: its bytes are only in the library's
+    /// cloud storage.
+    Cloud = "cloud",
+    /// The library has no such item.
+    NoSuchItem = "no_such_item",
+    /// The item is pinned: its file stays on the library's machine.
+    Pinned = "pinned",
+    /// The storage place refuses the sign-in (a key replaced, an account signed out).
+    SignInRefused = "sign_in_refused",
+    /// The storage place is full.
+    StoreFull = "store_full",
+    /// The storage place doesn't answer.
+    StoreUnreachable = "store_unreachable",
+    /// The copy in the storage place isn't there.
+    CopyMissing = "copy_missing",
+    /// The copy in the storage place, or the file here, isn't what was sent.
+    CopyDiffers = "copy_differs",
+    /// Only the size of the copy in the storage place could be checked.
+    CopyUnverified = "copy_unverified",
+    /// Stopped by whoever asked, or by another.
+    Cancelled = "cancelled",
+    /// The storage place's rules refuse this read, write or delete.
+    RefusedByStore = "refused_by_store",
+    /// It failed for a reason with no code of its own: the text says it.
+    Failed = "failed",
     /// FFmpeg is missing.
     FfmpegNotFound = "ffmpeg_not_found",
+    /// There is no media worker, the program media files are read and made in, or what was
+    /// given isn't one.
+    NoMediaWorker = "no_media_worker",
     /// A fault of our own.
     Internal = "internal",
 }
@@ -122,6 +151,18 @@ pub const LIBRARY_VIEWER: &str = "not_allowed: a viewer changes nothing in the l
 /// that it can't check, with why after it: [`Code::NotSignedIn`], said as text alone too. The
 /// program signs in again.
 pub const LIBRARY_TOKEN: &str = "not_signed_in: the library doesn't take this site token";
+/// What the media library refuses a hold with for an item whose file isn't on its machine:
+/// [`Code::Cloud`], said as text alone too.
+pub const LIBRARY_ITEM_AWAY: &str = "cloud: the item's file isn't on the library's machine, its \
+                                     bytes are only in the library's cloud storage: bring it \
+                                     back first";
+/// What the media library refuses a hold with for an item whose file is about to change or to
+/// go: [`Code::Busy`], said as text alone too.
+pub const LIBRARY_ITEM_BUSY: &str = "busy: the item's new bytes are coming in: ask again once \
+                                     they are";
+/// What the media library refuses a hold with for an id it has no item for:
+/// [`Code::NoSuchItem`], said as text alone too.
+pub const LIBRARY_NO_ITEM: &str = "no_such_item: the library has no such item";
 /// What a write into a folder outside the library whose disk isn't there is refused with,
 /// after the folder: [`Code::Busy`], said as text alone too.
 pub const FOLDER_AWAY: &str = "its disk isn't there now: nothing is written in it until it is back";
@@ -162,7 +203,7 @@ impl Code {
             | Code::CodeUsed
             | Code::CodeExpired
             | Code::CodeRevoked => K::PermissionDenied,
-            Code::NotFound => K::NotFound,
+            Code::NotFound | Code::NoSuchItem => K::NotFound,
             Code::BadRequest => K::InvalidInput,
             Code::MachineOffline | Code::NoSite | Code::NoLink => K::NotConnected,
             Code::Timeout => K::TimedOut,
@@ -202,17 +243,24 @@ impl Code {
         Code::of_text(text).unwrap_or_else(|| Code::of_status(status))
     }
 
-    /// The codes a text alone tells: a missing FFmpeg program's, the media library's
+    /// The codes a text alone tells: a missing FFmpeg program's, a missing media worker's
+    /// ([`media_worker`](crate::media_worker)) and its [`NO_SOUND`](crate::media_worker::NO_SOUND),
+    /// the media library's
     /// [`LIBRARY_AWAY`], [`LIBRARY_FOLDER_AWAY`], [`LIBRARY_UNSAVED`], [`LIBRARY_VIEWER`],
-    /// [`LIBRARY_TOKEN`] and [`LIBRARY_CLOSING`], and [`FOLDER_AWAY`], which pass through many
-    /// hands as their text.
+    /// [`LIBRARY_TOKEN`], [`LIBRARY_CLOSING`], [`LIBRARY_ITEM_AWAY`], [`LIBRARY_ITEM_BUSY`] and
+    /// [`LIBRARY_NO_ITEM`], and [`FOLDER_AWAY`], which pass through many hands as their text.
     fn of_text(text: &str) -> Option<Code> {
         if crate::ffmpeg::code_of(text).is_some() {
             Some(Code::FfmpegNotFound)
+        } else if text.contains(crate::media_worker::SAID) {
+            Some(Code::NoMediaWorker)
+        } else if text.contains(crate::media_worker::NO_SOUND) {
+            Some(Code::Unsupported)
         } else if [
             LIBRARY_AWAY,
             LIBRARY_FOLDER_AWAY,
             LIBRARY_UNSAVED,
+            LIBRARY_ITEM_BUSY,
             FOLDER_AWAY,
         ]
         .iter()
@@ -225,6 +273,10 @@ impl Code {
             Some(Code::NotSignedIn)
         } else if text.contains(LIBRARY_CLOSING) {
             Some(Code::NotRunning)
+        } else if text.contains(LIBRARY_ITEM_AWAY) {
+            Some(Code::Cloud)
+        } else if text.contains(LIBRARY_NO_ITEM) {
+            Some(Code::NoSuchItem)
         } else {
             None
         }
@@ -415,6 +467,15 @@ pub fn code_of(e: &io::Error) -> Code {
     Code::of_text(&e.to_string()).unwrap_or_else(|| Code::of_kind(e))
 }
 
+/// `v`, an answer or a state whose `error` is a text, with that error's `code` beside it
+/// when the text alone tells one (a missing program's, the media library's).
+pub fn with_code(mut v: serde_json::Value) -> serde_json::Value {
+    if let Some(c) = v["error"].as_str().and_then(Code::of_text) {
+        v["code"] = c.as_str().into();
+    }
+    v
+}
+
 /// `e` said as `text` (its own words with more around them), its kind and code kept.
 pub fn said_as(e: &io::Error, text: impl fmt::Display) -> io::Error {
     code_of(e).io_as(e.kind(), text)
@@ -460,7 +521,7 @@ mod tests {
         }
         words.sort_unstable();
         words.dedup();
-        assert_eq!(words.len(), 29);
+        assert_eq!(words.len(), 42);
         assert_eq!("denied".parse::<Code>(), Err(UnknownCode));
         assert!(serde_json::from_str::<Code>("\"Internal\"").is_err());
         assert_eq!(Code::FfmpegNotFound.as_str(), crate::ffmpeg::NOT_FOUND);
@@ -515,6 +576,9 @@ mod tests {
             (LIBRARY_VIEWER, Code::NotAllowed),
             (LIBRARY_TOKEN, Code::NotSignedIn),
             (LIBRARY_CLOSING, Code::NotRunning),
+            (LIBRARY_ITEM_AWAY, Code::Cloud),
+            (LIBRARY_ITEM_BUSY, Code::Busy),
+            (LIBRARY_NO_ITEM, Code::NoSuchItem),
         ] {
             assert!(text.starts_with(&format!("{code}: ")));
             assert_eq!(Refusal::from(text), code.why(text));

@@ -6,6 +6,7 @@
 //! starts. While it is copied the hidden folder is marked growing, so a backup passes
 //! over it.
 
+use idn_common::fsutil::{copied_instead, sync_folder_of};
 use idn_library::recording::{DEPTH_MAX, STALE, touched_within};
 use std::fs::{File, TryLockError};
 use std::io;
@@ -26,7 +27,8 @@ fn hidden(dir: &Path, prefix: &str) -> PathBuf {
 }
 
 /// Moves the recording in `from` to `to` (which must not exist; its parent is made). Refused
-/// when a copy would leave less than `keep` bytes free on the new place's disk.
+/// when a copy would leave less than `keep` bytes free on the new place's disk. A rename
+/// refused on one disk is the answer, with nothing changed.
 pub fn move_dir(from: &Path, to: &Path, keep: u64) -> io::Result<()> {
     if to.exists() {
         return Err(taken(to));
@@ -34,10 +36,14 @@ pub fn move_dir(from: &Path, to: &Path, keep: u64) -> io::Result<()> {
     if let Some(p) = to.parent() {
         std::fs::create_dir_all(p)?;
     }
-    if std::fs::rename(from, to).is_ok() {
-        return Ok(());
+    match std::fs::rename(from, to) {
+        Ok(()) => {
+            sync_folder_of(to);
+            return Ok(());
+        }
+        Err(e) if !copied_instead(&e, from, to) => return Err(e),
+        Err(_) => {}
     }
-    // (Another file system, or a rename refused: copied.)
     if let Some(p) = to.parent() {
         let files = idn_library::recording::files(from);
         let size: u64 = files.iter().map(|(_, n)| n).sum();
@@ -154,10 +160,9 @@ impl Arriving {
             return Err(taken(to));
         }
         std::fs::rename(&dir, to)?;
-        match to.parent() {
-            Some(p) => idn_common::fsutil::sync_dir(p),
-            None => Ok(()),
-        }
+        // (Not every share can sync a folder: an error here left the recording in both places.)
+        sync_folder_of(to);
+        Ok(())
     }
 }
 
@@ -202,7 +207,9 @@ fn copy_checked(from: &Path, to: &Path) -> io::Result<()> {
             )));
         }
     }
-    idn_common::fsutil::sync_dir(to)
+    // (Where it can be: not every share can sync a folder.)
+    let _ = idn_common::fsutil::sync_dir(to);
+    Ok(())
 }
 
 /// The files under `from` copied to `to` (each pair noted in `files`), folders made.

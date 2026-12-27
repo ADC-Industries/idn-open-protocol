@@ -241,6 +241,17 @@ fn audio_timecodes_count_samples_exactly() {
 }
 
 #[test]
+fn sound_at_a_rate_receivers_dont_play_is_refused() {
+    let at = |rate: u32| check_audio(&AudioBlock::new(rate, vec![vec![0.0; 480]; 2]));
+    for rate in [0, 7_999, 384_001] {
+        assert!(at(rate).is_err(), "{rate} Hz");
+    }
+    for rate in [8_000, 44_100, 384_000] {
+        assert!(at(rate).is_ok(), "{rate} Hz");
+    }
+}
+
+#[test]
 fn audio_blocks_receivers_would_reject_are_refused() {
     let block = |c: usize, n: usize| AudioBlock::new(48_000, vec![vec![0.0; n]; c]);
     let total = crate::media::MAX_AUDIO_TOTAL;

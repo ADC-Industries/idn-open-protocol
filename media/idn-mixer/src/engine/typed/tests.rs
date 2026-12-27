@@ -62,6 +62,43 @@ fn typed_commands_are_the_dispatchers() {
     assert_eq!(d, variants());
 }
 
+/// What runs while the desk is locked, whole: a command let through a locked desk is added
+/// here with care (it changes nothing of the desk's sound but what a service needs).
+#[test]
+fn these_commands_alone_run_on_a_locked_desk() {
+    let run: Vec<String> = variants()
+        .into_iter()
+        .filter(|c| crate::engine::works_locked(c))
+        .collect();
+    let mut want = [
+        "lock",
+        "iem_mix",
+        "identify_input",
+        "identify_receiver",
+        "latency_test",
+        "osc_clients",
+        "record_marker",
+        "marker_add",
+        "marker_set",
+        "marker_delete",
+        "player_load",
+        "player_play",
+        "player_pause",
+        "player_stop",
+        "player_next",
+        "player_jump",
+        "player_loop",
+        "player_count_in",
+        "recording_desk",
+        "peaks_make",
+        "moves",
+        "edit_get",
+        "edit_history",
+    ];
+    want.sort_unstable();
+    assert_eq!(run, want);
+}
+
 /// One of every variant.
 fn samples() -> Vec<Command> {
     let name = || "A".to_owned();
@@ -108,18 +145,17 @@ fn samples() -> Vec<Command> {
             on: Some(true),
             color: Some("#ff8800".into()),
         },
-        Command::Talkback {
+        Command::Talkback(TalkbackPatch {
             channel: Some(8),
-            on: None,
             level: Some(-6.0),
             aux: Some(vec![Some(true), None]),
-            main: None,
             dim_main: Some(-10.0),
             to_iem: Some(true),
             iem_mixes: Some(vec!["bass".into()]),
             iem_db: Some(-3.0),
             iem_dim_db: Some(-12.0),
-        },
+            ..Default::default()
+        }),
         Command::Button {
             button: 1,
             label: Some("Mute 1".into()),
@@ -139,6 +175,14 @@ fn samples() -> Vec<Command> {
             group: None,
             matrix: None,
             fx: None,
+        },
+        Command::DenoiseLearn {
+            strip: Strip::Channel(1),
+            step: LearnStep::Start,
+        },
+        Command::DenoiseLearn {
+            strip: Strip::Bus(BusRef::Named(BusName::Stream)),
+            step: LearnStep::Clear,
         },
         Command::RecordStart {
             channels: None,
@@ -235,12 +279,12 @@ fn samples() -> Vec<Command> {
             to: "library".into(),
             replace: Some(false),
         },
-        Command::Edit {
+        Command::Edit(EditStep {
             ops: vec![json!({"op": "split", "at_s": 12.5, "lanes": "all", "snap": "zero"})],
             description: Some("Cut the welcome".into()),
             rev: Some(41),
-            gesture: None,
-        },
+            ..Default::default()
+        }),
         Command::EditOpen {
             name: Some("podcast".into()),
             store: Some("library".into()),
@@ -292,7 +336,7 @@ fn samples() -> Vec<Command> {
             n: 1,
             live: Some(false),
         },
-        Command::Render {
+        Command::Render(RenderAsk {
             recording: Some("Sunday".into()),
             from: json!(12.5),
             to: json!({"marker": 3}),
@@ -300,12 +344,12 @@ fn samples() -> Vec<Command> {
             format: json!({"type": "mp3", "kbps": 192}),
             loudness: json!({"lufs": -16}),
             fades: json!({"out_s": 2}),
-            name: None,
             tags: json!({"title": "Sunday"}),
             chapters: Some(true),
             store: Some("library".into()),
             edit: json!("podcast"),
-        },
+            ..Default::default()
+        }),
         Command::RenderCancel { id: None },
         Command::PlayerLoad {
             tracks: vec!["Opener".into(), "Closer".into()],
@@ -335,19 +379,16 @@ fn samples() -> Vec<Command> {
             source: Some("bus:1".into()),
             delay: Some(10.0),
         },
-        Command::Desk {
+        Command::Desk(DeskPatch {
             solo_afl: Some(true),
             auto_park: Some(false),
-            automix: None,
             duckers: Some(vec![json!({"on": true}), Value::Null]),
             afv: Some(AfvPatch {
                 on: Some(true),
                 fade: Some(500.0),
                 ..Default::default()
             }),
-            block: None,
             rate: Some(Rate::Text(String::new())),
-            output_delay: None,
             x32: Some(X32Patch {
                 address: Some("auto".into()),
             }),
@@ -367,7 +408,11 @@ fn samples() -> Vec<Command> {
             osc_client_keep_s: Some(600),
             behind_ms: Some(2.5),
             record_gap_max_s: Some(120),
-        },
+            plugins_run_without_failed: Some(true),
+            plugins_sleep: Some(false),
+            plugins_sleep_after_s: Some(20.0),
+            ..Default::default()
+        }),
         Command::Preamp {
             n: 1,
             gain_db: Some(24.0),
@@ -498,6 +543,13 @@ fn samples() -> Vec<Command> {
         Command::Insert {
             strip: Strip::Fx(1),
             op: InsertOp::Remove { index: 1 },
+        },
+        Command::Insert {
+            strip: Strip::Fx(1),
+            op: InsertOp::Sleep {
+                index: 0,
+                when_silent: Some(true),
+            },
         },
         Command::PluginSet {
             strip: Strip::Matrix(1),
@@ -634,29 +686,13 @@ fn typed_round_trips() {
             json!({"channel": 4, "index": 1, "param": 7, "value": 0.5}),
         ),
         (
-            Command::Desk {
-                solo_afl: None,
-                auto_park: None,
+            Command::Desk(DeskPatch {
                 automix: Some(true),
-                duckers: None,
-                afv: None,
                 block: Some(64),
                 rate: Some(Rate::Hz(96000)),
                 output_delay: Some(vec![None, Some(5.0)]),
-                x32: None,
-                clock: None,
-                clock_device: None,
-                iem_control: None,
-                iem_meter_hz: None,
-                feedback: None,
-                record_format: None,
-                recordings_place: None,
-                edit_history_max: None,
-                edit_cut_fade_ms: None,
-                osc_client_keep_s: None,
-                behind_ms: None,
-                record_gap_max_s: None,
-            },
+                ..Default::default()
+            }),
             json!({"automix": true, "block": 64, "rate": 96000, "output_delay": [null, 5.0]}),
         ),
         (
@@ -778,6 +814,44 @@ fn the_typed_meters_say_what_the_json_meters_say() {
     assert_eq!(v.buses[0].loudness, Some(v.main));
 }
 
+/// Each typed level is its own channel's and its own reading: with a loud and a quiet
+/// channel, the loud one's fader down, no level is another's.
+#[test]
+fn the_typed_meters_tell_the_channels_and_the_readings_apart() {
+    let c = Console::start(crate::engine::ConsoleConfig {
+        name: "Typed levels".into(),
+        channels: 8,
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    c.set_fader(1, -30.0).unwrap();
+    // Sines of 100 Hz (whole ones in the 20 ms fed at a time): the peak 3 dB over the RMS.
+    let tone = |level: f32| -> Vec<f32> {
+        (0..960)
+            .map(|i| level * (std::f32::consts::TAU * i as f32 / 480.0).sin())
+            .collect()
+    };
+    let block = [tone(0.5), tone(0.05)];
+    let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+    idn_common::testing::wait_for(
+        "the levels of both channels",
+        std::time::Duration::from_secs(20),
+        || {
+            c.feed("tones", 1, 48_000, &block).unwrap();
+            let v = c.meters_view();
+            let ch = &v.channels;
+            // −6 and −26 dBFS in, −36 and −26 out (each side at the pan's centre, lower).
+            near(ch[0].input.peak, -6.0)
+                && near(ch[0].input.rms, -9.0)
+                && near(ch[1].input.peak, -26.0)
+                && near(ch[1].input.rms, -29.0)
+                && near(ch[0].output.peak - ch[0].output.rms, 3.0)
+                && near(ch[1].output.peak - ch[0].output.peak, 10.0)
+        },
+    );
+}
+
 #[test]
 fn the_typed_routing_reads_the_matrix() {
     use idn_open_protocol::node::routing::{matrix_json, with_lock};
@@ -864,16 +938,20 @@ fn the_typed_routing_reads_the_matrix() {
 #[test]
 fn talkback_takes_all_for_every_mix() {
     let all = parse("talkback", &json!({"on": true, "iem_mixes": "all"})).unwrap();
-    assert!(matches!(&all, Command::Talkback { iem_mixes: Some(m), .. } if m.is_empty()));
+    assert!(
+        matches!(&all, Command::Talkback(TalkbackPatch { iem_mixes: Some(m), .. }) if m.is_empty())
+    );
     let some = parse("talkback", &json!({"iem_mixes": ["drums"]})).unwrap();
-    assert!(matches!(&some, Command::Talkback { iem_mixes: Some(m), .. } if m == &["drums"]));
+    assert!(
+        matches!(&some, Command::Talkback(TalkbackPatch { iem_mixes: Some(m), .. }) if m == &["drums"])
+    );
     let none = parse("talkback", &json!({"on": false})).unwrap();
     assert!(matches!(
         &none,
-        Command::Talkback {
+        Command::Talkback(TalkbackPatch {
             iem_mixes: None,
             ..
-        }
+        })
     ));
     assert!(parse("talkback", &json!({"iem_mixes": "some"})).is_err());
 }

@@ -2,7 +2,6 @@
 //! something to a recording that such a use forbids, and where it says why it doesn't.
 
 use super::super::Console;
-use idn_common::sync::LockOk as _;
 use std::path::Path;
 
 /// What is to be done with a recording. Each minds other uses of it ([`To::minds`]).
@@ -77,7 +76,7 @@ impl Console {
         // (About to go from where it is: its WAVs first given the markers they are owed.)
         if to == To::Taken {
             crate::record::markers::settle(dir);
-            super::super::moves::save_touches(&self.shared);
+            super::super::moves::touches_written(&self.shared, dir);
         }
         Ok(())
     }

@@ -212,7 +212,7 @@ impl Console {
     pub fn identify_input(&self, input: usize, seconds: u32, tone: bool) -> Result<(), String> {
         check_identify_seconds(seconds)?;
         check_identify_tone(tone, self.locked())?;
-        let inputs = self.shared.desk.lock_ok().io().0;
+        let inputs = self.shared.said.io().0;
         if input == 0 || input > inputs {
             return Err(format!("input: a desk input, 1 to {inputs}"));
         }

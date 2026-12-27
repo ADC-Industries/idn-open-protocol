@@ -223,6 +223,8 @@ pub(crate) fn start(
                     return;
                 }
             };
+            // (Late, its 20 ms buffer runs over; it waits for its event each round.)
+            idn_common::rt::audio_this_thread();
             // The program itself, to notice when it exits (a restarted program is a new
             // process: whoever runs this starts again and finds it).
             let program = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok();

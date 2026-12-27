@@ -9,7 +9,7 @@
 //! connection with its credential); should a listener ask anyway (the link's other modes
 //! tell peers apart by them), the client shows a throwaway Ed25519 one.
 
-use idn_pin::Pin;
+use idn_pin::{CertFingerprint, Pin};
 use rustls::SignatureScheme;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -24,6 +24,7 @@ pub(crate) const ALPN_VOICE: &[u8] = idn_voice_audio::link::ALPN.as_bytes();
 /// first on processors without AES instructions (32-bit ARM handsets).
 pub(crate) use idn_pin::crypto_provider as provider;
 
+#[cfg(test)]
 pub(crate) use idn_pin::sha256;
 
 /// What a pin that no longer matches says (the link has no other trust).
@@ -37,11 +38,12 @@ fn public_roots() -> rustls::RootCertStore {
     }
 }
 
-/// The pin first; then, where allowed, public authorities (idn-pin's check).
+/// The pin (a whole certificate's SHA-256) first; then, where allowed, public authorities
+/// (idn-pin's check).
 fn pinned(pin: Option<[u8; 32]>, public: bool, provider: &Arc<CryptoProvider>) -> io::Result<Pin> {
     let mut p = Pin::new(provider.clone()).refusal(changed());
     if let Some(fp) = pin {
-        p = p.sha256(fp);
+        p = p.sha256(CertFingerprint::from_bytes(fp));
     }
     if public {
         p = p

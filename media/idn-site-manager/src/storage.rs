@@ -1075,11 +1075,8 @@ impl State {
         let b = idn_storage::recovery::export(self.storage.here.locations(), pass)
             .map_err(|e| place_error(&e, ""))?;
         self.log("storage: a recovery file made");
-        let t = idn_open_protocol::localtime::now();
-        let name = format!(
-            "storage-recovery-{:04}{:02}{:02}.idnstorage",
-            t.year, t.month, t.day
-        );
+        let day = idn_open_protocol::localtime::now().day_stamp();
+        let name = format!("storage-recovery-{day}.idnstorage");
         Ok(json!({"ok": true, "name": name, "data": idn_common::text::base64(b)}))
     }
 

@@ -74,11 +74,13 @@ impl Console {
         if sh.render.pending() {
             return Err(super::render::NO_RECORDING.into());
         }
-        let (s, active, inputs) = {
+        let ((n, _), (inputs, _)) = (sh.said.shape(), sh.said.io());
+        // (The list made before the desk is taken: only filled with it held.)
+        let mut active: Vec<bool> = Vec::with_capacity(n);
+        let s = {
             let d = sh.desk.lock_ok();
-            let s = d.settings_arc();
-            let active: Vec<bool> = (0..s.channels.len()).map(|i| d.active(i)).collect();
-            (s, active, d.io().0)
+            active.extend((0..n).map(|i| d.active(i)));
+            d.settings_arc()
         };
         let chosen: Vec<usize> = match channels {
             // Each channel once, in order: one given twice wrote two tracks into one file.
@@ -113,7 +115,7 @@ impl Console {
         let root = self.recordings_dir();
         sh.places.ready(&root)?;
         std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-        let block = self.shared.desk.lock_ok().block();
+        let block = sh.said.block();
         // The desk's settings as it starts, kept with it (§M.34).
         let setup = crate::record::Setup {
             format: crate::record::Format::of(&s.record_format).unwrap_or_default(),
@@ -182,12 +184,7 @@ impl Console {
                 if sh.player.lock_ok().is_some() {
                     return Err(super::player::BUSY_PLAYER.into());
                 }
-                // (The desk let go before the files are opened: its guard in the call's
-                // arguments lived until all were, and the clock made no block meanwhile.)
-                let (block, inputs) = {
-                    let d = sh.desk.lock_ok();
-                    (d.block(), d.io().0)
-                };
+                let (block, inputs) = (sh.said.block(), sh.said.io().0);
                 Some(
                     crate::record::Soundcheck::open(&dir, block, inputs, sh.rate)
                         .map_err(|e| e.to_string())?,
@@ -212,21 +209,11 @@ impl Console {
     /// Keeps channel `n`'s input live during the soundcheck (or not).
     pub fn soundcheck_live(&self, n: usize, live: bool) -> Result<(), String> {
         let sh = &self.shared;
-        let (input, inputs) = {
-            let d = sh.desk.lock_ok();
-            let c = d
-                .settings()
-                .channels
-                .get(n.wrapping_sub(1))
-                .ok_or("no such channel")?;
-            (
-                c.source
-                    .unwrap_or(n)
-                    .checked_sub(1)
-                    .ok_or("the channel has no input")?,
-                d.io().0,
-            )
-        };
+        let s = sh.said.settings();
+        let c = s.channels.get(n.wrapping_sub(1)).ok_or("no such channel")?;
+        let input = c.source.unwrap_or(n).checked_sub(1);
+        let input = input.ok_or("the channel has no input")?;
+        let inputs = sh.said.io().0;
         let mut l = sh.live.lock_ok();
         l.resize(inputs, false);
         if let Some(x) = l.get_mut(input) {

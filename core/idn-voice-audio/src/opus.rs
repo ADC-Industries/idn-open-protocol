@@ -339,8 +339,23 @@ impl Decoder {
         fec: bool,
         out: &mut [f32],
     ) -> io::Result<()> {
+        self.mono(packet, fec, out).map_err(|e| bad("decode", e))
+    }
+
+    /// [`decode_mono`](Self::decode_mono) for an audio thread: whether it decoded, no
+    /// error made (its text was allocated there).
+    pub fn decode_mono_quiet(&mut self, packet: Option<&[u8]>, fec: bool, out: &mut [f32]) -> bool {
+        self.mono(packet, fec, out).is_ok()
+    }
+
+    fn mono(
+        &mut self,
+        packet: Option<&[u8]>,
+        fec: bool,
+        out: &mut [f32],
+    ) -> Result<(), opusic_c::ErrorCode> {
         let stereo = self.stereo;
-        let pcm = self.decode(packet, fec, out.len())?;
+        let pcm = self.decode_coded(packet, fec, out.len())?;
         let n = if stereo { pcm.len() / 2 } else { pcm.len() };
         for (i, o) in out.iter_mut().enumerate() {
             *o = if i >= n {
@@ -366,8 +381,33 @@ impl Decoder {
         l: &mut Vec<f32>,
         r: &mut Vec<f32>,
     ) -> io::Result<()> {
+        self.sides(packet, fec, samples, l, r)
+            .map_err(|e| bad("decode", e))
+    }
+
+    /// [`decode_stereo`](Self::decode_stereo) for an audio thread: whether it decoded, no
+    /// error made.
+    pub fn decode_stereo_quiet(
+        &mut self,
+        packet: Option<&[u8]>,
+        fec: bool,
+        samples: usize,
+        l: &mut Vec<f32>,
+        r: &mut Vec<f32>,
+    ) -> bool {
+        self.sides(packet, fec, samples, l, r).is_ok()
+    }
+
+    fn sides(
+        &mut self,
+        packet: Option<&[u8]>,
+        fec: bool,
+        samples: usize,
+        l: &mut Vec<f32>,
+        r: &mut Vec<f32>,
+    ) -> Result<(), opusic_c::ErrorCode> {
         let stereo = self.stereo;
-        let pcm = self.decode(packet, fec, samples)?;
+        let pcm = self.decode_coded(packet, fec, samples)?;
         l.clear();
         r.clear();
         if stereo {
@@ -569,5 +609,42 @@ mod tests {
             .unwrap();
         assert_eq!((l.len(), r.len()), (960, 960));
         assert!(r.iter().any(|v| v.abs() > 0.01), "sound on the right too");
+    }
+
+    /// Left stays left and right stays right through a feed's encoder: a tone of its own on
+    /// each side comes out on that side alone.
+    #[test]
+    fn a_feeds_left_and_right_stay_apart() {
+        let tone = |f: f32| -> Vec<f32> {
+            (0..48_000)
+                .map(|i| 0.25 * (i as f32 * 2.0 * std::f32::consts::PI * f / 48_000.0).sin())
+                .collect()
+        };
+        let level = |x: &[f32], f: f32| -> f32 {
+            let (mut re, mut im) = (0.0f32, 0.0f32);
+            for (i, v) in x.iter().enumerate() {
+                let a = i as f32 * 2.0 * std::f32::consts::PI * f / 48_000.0;
+                re += v * a.cos();
+                im += v * a.sin();
+            }
+            2.0 * (re * re + im * im).sqrt() / x.len() as f32
+        };
+        let mut enc = StreamEncoder::new(EncoderConfig::feed(96), 20).unwrap();
+        let mut dec = Decoder::new(true).unwrap();
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for p in enc.push(&[tone(500.0), tone(2_000.0)]).unwrap() {
+            dec.decode_stereo(Some(p.as_slice()), false, 0, &mut l, &mut r)
+                .unwrap();
+            left.extend_from_slice(&l);
+            right.extend_from_slice(&r);
+        }
+        assert_eq!((left.len(), right.len()), (48_000, 48_000));
+        // (Past the encoder's start.)
+        let (left, right) = (&left[9_600..], &right[9_600..]);
+        assert!(level(left, 500.0) > 0.15, "{}", level(left, 500.0));
+        assert!(level(right, 2_000.0) > 0.15, "{}", level(right, 2_000.0));
+        assert!(level(left, 2_000.0) < 0.05, "{}", level(left, 2_000.0));
+        assert!(level(right, 500.0) < 0.05, "{}", level(right, 500.0));
     }
 }

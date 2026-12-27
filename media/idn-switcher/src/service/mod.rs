@@ -24,6 +24,9 @@ mod commands;
 pub(crate) use commands::{ADMIN_NAMES, barred_from_cues, is_command};
 mod destinations;
 mod format;
+#[cfg(feature = "ffmpeg")]
+mod give_way;
+mod held;
 mod http;
 mod library;
 mod media;
@@ -87,6 +90,9 @@ struct Streams {
     _program_tap: idn_open_protocol::api::Tap,
     #[cfg(feature = "ffmpeg")]
     ff: Arc<idn_ffmpeg::Ffmpeg>,
+    /// What the timecodes of all its recordings count from: one for all its gateways.
+    #[cfg(feature = "ffmpeg")]
+    starts: Arc<idn_ffmpeg::gateway::StartClock>,
     /// ISO recordings by id (their file destination's id): each input's own encoder.
     #[cfg(feature = "ffmpeg")]
     isos: Mutex<std::collections::BTreeMap<u64, Iso>>,
@@ -94,6 +100,9 @@ struct Streams {
     /// one whose file couldn't be until it is removed again (the state shows it).
     #[cfg(feature = "ffmpeg")]
     stopped: Mutex<Vec<Stopped>>,
+    /// The inputs' own recordings giving way to the program.
+    #[cfg(feature = "ffmpeg")]
+    give_way: Mutex<give_way::GiveWay>,
     /// Changes to the streams, for the long poll.
     version: Mutex<u64>,
     /// Backup ingests (§S.30), by id: the stream they back up.
@@ -126,6 +135,8 @@ struct Streams {
     recordings: Option<std::path::PathBuf>,
     /// The library on this machine, and whether recordings go in it.
     places: Mutex<recordings::Places>,
+    /// How recordings are made (the `recordings` command's settings but the place).
+    settings: Mutex<state_schema::RecordingSettings>,
     /// The look at the library's disk under way.
     look: recordings::Look,
     /// Says and takes away the marks of the recordings in the library.
@@ -152,6 +163,8 @@ const STREAM_FLOOR_MBPS: f64 = 1.5;
 struct Iso {
     /// The input recorded on its own (ISO), else `None` (the program with tracks, or a mix).
     input: Option<u32>,
+    /// That input's label, as last seen (`""`: none).
+    label: String,
     /// The mix streamed or recorded (§S.15), if it is one, and its name: a mix removed
     /// and made again under that name (a setup loaded) is taken up again.
     mix: Option<u32>,
@@ -164,7 +177,12 @@ struct Iso {
 /// An own-encoder recording or stream stopped ([`Streams::stopped`]).
 #[cfg(feature = "ffmpeg")]
 struct Stopped {
+    /// The destination's id, and as in its [`Iso`].
+    dest: u64,
     input: Option<u32>,
+    label: String,
+    /// The pictures its tap left out.
+    skipped: u64,
     mix: Option<u32>,
     gateway: Arc<idn_ffmpeg::gateway::Gateway>,
 }
@@ -173,13 +191,24 @@ struct Stopped {
 #[cfg(feature = "ffmpeg")]
 enum IsoTaps {
     /// Held for their `Drop`: dropping stops what feeds the recording.
-    Input { _tap: crate::InputTap },
+    Input { tap: crate::InputTap },
     Tracks {
         _pictures: idn_open_protocol::api::Tap,
         _sound: crate::TracksTap,
     },
     /// A mix's output (§S.15), streamed or recorded on its own encoder.
     Mix { _tap: idn_open_protocol::api::Tap },
+}
+
+#[cfg(feature = "ffmpeg")]
+impl IsoTaps {
+    /// The pictures left out before the encoder (an input's own recording).
+    fn skipped(&self) -> u64 {
+        match self {
+            IsoTaps::Input { tap } => tap.skipped_pictures(),
+            _ => 0,
+        }
+    }
 }
 
 /// Settings by input, by the name of the file they are kept in.
@@ -381,6 +410,9 @@ struct UndoLog {
 
 /// Why a saved input whose making waits on the network isn't here, until it was tried.
 const NOT_ANSWERED: &str = "waiting for its address, or the site's library, to answer";
+/// The same of one at an address this side listens at, until its sender has come: nothing is
+/// wrong with it.
+const WAITS_FOR_SENDER: &str = "waiting for its sender";
 /// The same of one made from a file whose disk doesn't answer.
 const DISK_NOT_ANSWERED: &str = "waiting for the disk its file is on to answer";
 
@@ -546,6 +578,8 @@ struct MediaFiles {
     asking: Arc<UnderWay<u32>>,
     /// Those of them that open a file on this machine, [`FILE_TRIES`] at most.
     opening: Arc<UnderWay<u32>>,
+    /// The holds on the library's files the inputs are made from.
+    held: held::HeldFiles,
 }
 
 /// The starters built in (G6, §S.32).

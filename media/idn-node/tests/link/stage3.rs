@@ -1126,6 +1126,47 @@ fn an_alert_over_the_link_is_journalled_once() {
     h.rt.shutdown_timeout(Duration::from_secs(2));
 }
 
+/// A crash report of a machine on the link alone is listed once, as that machine's; what is
+/// none, or has a name that is no report's, is refused.
+#[test]
+fn a_crash_report_over_the_link_is_kept_once() {
+    use idn_link::wire;
+    use idn_open_protocol::xml::Element;
+    let d = dir("link-crash");
+    let h = hub(&d);
+    let n = node(&d, &h, "Booth");
+    let slot = n.site_slot().unwrap();
+    let ask = |m: Element| {
+        let payload = m.to_xml().into_bytes();
+        n.ask_site(
+            &slot,
+            idn_link::crash::KIND,
+            payload,
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .0
+    };
+    let report = |name: &str, text: &str| {
+        Element::new("idn_node_crash")
+            .with_attr("name", name)
+            .with_attr("app", "idn-switcher")
+            .with_text(text)
+    };
+    let long = "a line <&> of it\n".repeat(16 << 10);
+    let name = "crash-idn-switcher-20260102-101010-1.txt";
+    assert_eq!(ask(report(name, &long)), wire::ST_OK);
+    assert_eq!(ask(report(name, "again")), wire::ST_OK);
+    assert_eq!(ask(report("../x.txt", "t")), wire::ST_REFUSED);
+    assert_eq!(ask(Element::new("idn_node_alert")), wire::ST_REFUSED);
+    let fp = h.sm.machines().unwrap()[0].fingerprint.clone();
+    assert_eq!(h.sm.authority().crash_reports().len(), 1);
+    let kept = h.sm.authority().crash_report(&fp, name).unwrap();
+    assert_eq!(kept.trim_end(), long.trim_end());
+    n.stop();
+    h.rt.shutdown_timeout(Duration::from_secs(2));
+}
+
 /// A machine on the link alone (no trust connection): the Site Manager reads its Node's
 /// report there, the one its settings are read from, as it sets them there; a machine
 /// not on the link is offline; a link store with no Node says so.

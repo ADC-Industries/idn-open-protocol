@@ -109,7 +109,7 @@ impl LibraryServer {
                 return Ok(json!({"token": token, "file_id": format!("{UPLOAD_PREFIX}{token}")}));
             }
         }
-        let (free, _) = idn_open_protocol::diag::free_space(&self.dir).unwrap_or((u64::MAX, 0));
+        let free = idn_open_protocol::diag::free_room(&self.dir).unwrap_or(u64::MAX);
         self.fits_in(free, Some(&from.fingerprint), size)?;
         let token = idn_common::hex::hex(&idn_open_protocol::random::secure_random::<12>());
         let mut ups = self.inbound.uploads.lock_ok();
@@ -429,8 +429,8 @@ impl FileSink for Counting {
         self.unlooked += data.len() as u64;
         if self.unlooked >= ROOM_EVERY {
             self.unlooked = 0;
-            let free = idn_open_protocol::diag::free_space(&self.dir);
-            if free.is_some_and(|(free, _)| free < KEEP_FREE / 2) {
+            let free = idn_open_protocol::diag::free_room(&self.dir);
+            if free.is_some_and(|free| free < KEEP_FREE / 2) {
                 return Err(own_side(io::Error::new(
                     io::ErrorKind::StorageFull,
                     "no room left on the library's disk",
@@ -501,19 +501,34 @@ pub(super) fn state_after(e: &io::Error) -> &'static str {
     if own || final_kind { "failed" } else { "cut" }
 }
 
+/// The items the uploads `ups` still open bring new bytes for.
+fn replaced_by(ups: &BTreeMap<String, Upload>) -> std::collections::BTreeSet<String> {
+    ups.values()
+        .filter(|u| u.open())
+        .filter_map(|u| match &u.then {
+            Some(crate::replace::Then::Replace { id, .. }) => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 impl LibraryServer {
     /// The items whose new bytes are coming in now (an upload replacing them, offered and
     /// not yet in or failed): never archived meanwhile ([`crate::archive`]).
     pub(crate) fn replacing(&self) -> std::collections::BTreeSet<String> {
-        self.inbound
-            .uploads
-            .lock_ok()
-            .values()
-            .filter(|u| u.open())
-            .filter_map(|u| match &u.then {
-                Some(crate::replace::Then::Replace { id, .. }) => Some(id.clone()),
-                _ => None,
-            })
-            .collect()
+        replaced_by(&self.inbound.uploads.lock_ok())
+    }
+
+    /// `then` done while no upload is taken or ends and no edit list is opened elsewhere or
+    /// let go of, with what those say is in use ([`crate::archive::Busy`]): for a file about to
+    /// be removed. `then` may take the index (these are taken before it everywhere), and asks
+    /// nothing of a store.
+    pub(crate) fn held_still<T>(&self, then: impl FnOnce(&crate::archive::Busy) -> T) -> T {
+        let holds = self.inbound.holds.lock_ok();
+        let uploads = self.inbound.uploads.lock_ok();
+        then(&crate::archive::Busy {
+            arriving: replaced_by(&uploads),
+            edits: held_open(&holds),
+        })
     }
 }

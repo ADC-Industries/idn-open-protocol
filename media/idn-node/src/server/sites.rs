@@ -27,6 +27,7 @@ mod settings;
 mod switch;
 mod turns;
 
+pub(super) use link::kept_numbers;
 pub(super) use record::{RecordCache, SiteRecord};
 pub(super) use settings::{make_own_settings, pushed_service_key};
 

@@ -17,6 +17,8 @@ opus = ["idn-voice-audio/opus"]
 [dependencies]
 idn-common = { path = "../idn-common", features = ["tokio"] }
 idn-open-protocol = { path = "../idn-open-protocol" }
+# A certificate's fingerprint, read and written.
+idn-pin = { path = "../idn-pin" }
 idn-web = { path = "../idn-web", features = ["axum"] }
 # The sound frame's bytes, as the clients read them (one definition); Opus coding with the
 # `opus` feature; the queue of transcript jobs, the media library's too.

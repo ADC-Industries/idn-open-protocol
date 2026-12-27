@@ -66,7 +66,7 @@ impl Play {
             let t = self.last_video_t + period.max(1);
             self.last_video_t = t;
             self.loop_offset = t;
-            self.queue.insert((t, 0), Item::Video(f));
+            self.due.put((t, 0), Item::Video(f));
             return Ok(true);
         }
         // The pass's end, from the file's duration or else its last picture (a
@@ -98,6 +98,7 @@ impl Play {
             return Ok(true);
         }
         self.demux.rewind()?;
+        self.due.state.lock_ok().start_us = self.demux.start_us;
         self.away_waits.reset();
         self.park_retiring();
         self.coded.clear();
@@ -134,10 +135,22 @@ impl Play {
         for d in [&mut self.vdec, &mut self.adec].into_iter().flatten() {
             d.flush();
         }
-        self.queue.clear();
         if let Some(dl) = self.downloads.as_mut() {
             dl.clear();
         }
+        // Nothing goes out until the new place is ready.
+        // Pre-roll: decode a few pictures before the clock starts again, or the first
+        // ones after the seam come out late (decoder delay) and the loop shows a gap of
+        // a few hundred ms.
+        // (What waited is freed with the lock let go.)
+        let _old = {
+            let mut g = self.due.state.lock_ok();
+            (g.held, g.started, g.downloading) = (true, false, None);
+            g.start_us = self.demux.start_us;
+            // Timecodes keep going up.
+            g.tc0 = g.last_tc + 400_000 - at * 10;
+            std::mem::take(&mut g.queue)
+        };
         self.coded.clear();
         self.coded_audio.clear();
         self.at_end = false;
@@ -146,15 +159,15 @@ impl Play {
         self.last_video_t = at;
         self.last_audio_t = at;
         self.skip_until = at;
-        // Timecodes keep going up.
-        self.tc0 = self.last_tc + 400_000 - at * 10;
-        // Pre-roll: decode a few pictures before the clock starts again, or the first
-        // ones after the seam come out late (decoder delay) and the loop shows a gap of
-        // a few hundred ms.
-        self.clock_started = false;
         let mut reads = 0;
         let pictures = |p: &Self| {
-            p.queue.keys().filter(|k| k.1 == 0).count()
+            p.due
+                .state
+                .lock_ok()
+                .queue
+                .keys()
+                .filter(|k| k.1 == 0)
+                .count()
                 + p.downloads.as_ref().map_or(0, |d| d.len())
         };
         while !self.at_end && reads < 64 && pictures(self) < 8 && self.pictures_fit() {
@@ -166,9 +179,11 @@ impl Play {
         while self.downloads.as_ref().is_some_and(|d| !d.is_empty()) && Instant::now() < end {
             self.collect_downloads(Some(Duration::from_millis(20)));
         }
-        self.media0 = self.queue.keys().next().map_or(at, |k| k.0);
-        self.wall0 = self.clock.elapsed();
-        self.clock_started = true;
+        let mut g = self.due.state.lock_ok();
+        let first = g.queue.keys().next().map_or(at, |k| k.0);
+        g.start_at(first);
+        g.held = false;
+        self.due.changed.notify_all();
         Ok(())
     }
 
@@ -184,11 +199,16 @@ impl Play {
             return Err(e);
         }
         // A start that failed on the way: the little it read isn't played.
-        if !self.clock_started {
-            self.queue.clear();
+        let started = self.due.state.lock_ok().started;
+        if !started {
             if let Some(dl) = self.downloads.as_mut() {
                 dl.clear();
             }
+            let _old = {
+                let mut g = self.due.state.lock_ok();
+                (g.held, g.downloading) = (false, None);
+                std::mem::take(&mut g.queue)
+            };
         }
         if self.away.is_none() {
             idn_open_protocol::log::log(&format!(
@@ -220,13 +240,19 @@ impl Play {
         self.away = None;
         idn_open_protocol::log::log("player: the file can be read again: playing on");
         // Paused: show where it now is.
-        self.show_next = self.paused;
+        self.show_here();
         self.ctl.status.lock_ok().state = if self.paused {
             PlayerState::Paused
         } else {
             PlayerState::Playing
         };
         Ok(())
+    }
+
+    /// Paused, the picture at the new place is shown.
+    fn show_here(&self) {
+        self.due.state.lock_ok().show = self.paused;
+        self.due.changed.notify_all();
     }
 
     pub(super) fn commands(&mut self) -> io::Result<()> {
@@ -238,12 +264,17 @@ impl Play {
                 Cmd::Pause if !self.paused => {
                     self.paused = true;
                     // Where it stopped, to carry on from there.
-                    self.media0 += self.clock.since(self.wall0).as_micros() as i64;
+                    let mut g = self.due.state.lock_ok();
+                    g.media0 = g.now_media();
+                    g.paused = true;
                     self.ctl.status.lock_ok().state = PlayerState::Paused;
                 }
                 Cmd::Resume if self.paused => {
                     self.paused = false;
-                    self.wall0 = self.clock.elapsed();
+                    let mut g = self.due.state.lock_ok();
+                    g.wall0 = g.clock.elapsed();
+                    g.paused = false;
+                    self.due.changed.notify_all();
                 }
                 // A later seek already waiting: this one is skipped (a slider dragged sends
                 // dozens, and each pre-rolls the decoder: the player lagged behind it).
@@ -264,7 +295,7 @@ impl Play {
                     let at = to.as_micros() as i64;
                     match self.restart(at) {
                         // Paused: show where it now is, not stay on the old picture.
-                        Ok(()) => self.show_next = self.paused,
+                        Ok(()) => self.show_here(),
                         // A looped file gone: it starts there once it can be read (it
                         // started from 0).
                         Err(e) => self.lost(e, at)?,

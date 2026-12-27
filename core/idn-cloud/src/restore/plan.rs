@@ -8,6 +8,7 @@ use super::work::{FETCH_TRIES, pause};
 use crate::backup::READABLE_INDEX;
 use crate::own::Filter;
 use idn_common::code::Code;
+use idn_open_protocol::localtime::utc_offset_s;
 use idn_rclone::path::{self, join, under};
 use idn_rclone::place::{
     Entry, Place, Trouble, folder_on_its_way, on_its_way, replaced_by, stopped as cut, trouble,
@@ -19,7 +20,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 /// A file to bring back: where it is in the remote, and what the remote says of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,25 +31,6 @@ pub(crate) struct Version {
     pub size: u64,
     /// Its time there ([`Entry::modified`]).
     pub modified: u64,
-}
-
-/// How many seconds this machine's clock is ahead of the world's (behind: negative), to
-/// the minute: a run's stamp and a day asked for are by this clock, file times by the
-/// world's.
-fn local_ahead() -> i64 {
-    let t = idn_open_protocol::localtime::now();
-    let world = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let Some(days) = crate::backup::days_since_1970(&t.date()) else {
-        return 0;
-    };
-    let here = days as i64 * 86_400
-        + i64::from(t.hour) * 3600
-        + i64::from(t.minute) * 60
-        + i64::from(t.second);
-    // (To the minute; never more than a day.)
-    (((here - world) as f64 / 60.0).round() as i64 * 60).clamp(-86_400, 86_400)
 }
 
 /// The day `YYYY-MM-DD` a `removed` run's stamp (`YYYY-MM-DD/HHMMSS[-n]`) begins with.
@@ -97,7 +79,7 @@ fn put_settled(out: &mut BTreeMap<String, Version>, e: &Entry) {
 ///   sent), which was no file of the copy then.
 ///
 /// The day ends by this machine's clock, as the stamps are written (`ahead`: how many
-/// seconds its clock is ahead of the world's, [`local_ahead`]). The library's index
+/// seconds its clock is ahead of the world's, [`utc_offset_s`]). The library's index
 /// ([`READABLE_INDEX`]) is written again before each run, so its time says nothing of
 /// when its content held: it is always as the first later run left it.
 pub(crate) fn state_at(
@@ -591,7 +573,7 @@ pub(crate) fn copy_as_of(
         removed,
         as_of,
         place.keeps_times(),
-        local_ahead(),
+        utc_offset_s(),
     ))
 }
 
@@ -635,7 +617,7 @@ pub(super) fn todo(
                 // seconds.)
                 day_end: as_of
                     .and_then(crate::backup::days_since_1970)
-                    .map(|d| ((d as i64 + 1) * 86_400 - local_ahead()).max(0) as u64),
+                    .map(|d| ((d as i64 + 1) * 86_400 - utc_offset_s()).max(0) as u64),
                 known,
                 stopped,
             };

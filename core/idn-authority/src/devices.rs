@@ -361,7 +361,7 @@ impl Authority {
     ) -> io::Result<(Vec<u8>, EnrolledDevice)> {
         idn_open_protocol::trust::pki::public_from_spki(spki)
             .ok_or_else(|| Code::BadRequest.io_as(io::ErrorKind::Other, "not an Ed25519 key"))?;
-        let fp = idn_open_protocol::trust::pki::fingerprint(spki);
+        let fp = idn_open_protocol::trust::pki::key_fingerprint(spki);
         let name = display_name(name);
         if self.is_denied(&fp) {
             self.refused(name, fp);

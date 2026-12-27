@@ -185,6 +185,35 @@ fn the_cpu_h264_encoder_encodes() {
     eprintln!("{b:?}: {} access units", out.len());
 }
 
+/// Closed captions given for the next picture are in that picture's access unit (an SEI
+/// message with the A/53 captions) and in no other.
+#[test]
+fn a_pictures_captions_are_in_its_access_unit() {
+    let Ok(mut e) = open_encoder(&None, Backend::X264, &test_config(Codec::H264)) else {
+        idn_common::testing::skip("ffmpeg", "no libx264 in this FFmpeg");
+        return;
+    };
+    let pair = [0xfc, 0x94, 0x2c];
+    let mut units = Vec::new();
+    for i in 0..4 {
+        if i % 2 == 1 {
+            e.captions_next(&pair);
+        }
+        units.extend(e.encode(&test_picture(), Fourcc::Shq2, i, i == 0).unwrap());
+    }
+    // (Tuned for no delay: a unit for each picture.)
+    assert_eq!(units.len(), 4);
+    for (i, u) in units.iter().enumerate() {
+        // "GA94", captions (3), how many pairs in the low five bits, a byte unused.
+        let at = u.data.windows(5).position(|w| w == b"GA94\x03");
+        assert_eq!(at.is_some(), i % 2 == 1, "picture {i}");
+        if let Some(at) = at {
+            assert_eq!(u.data[at + 5] & 0x1f, 1, "one pair");
+            assert_eq!(u.data[at + 7..at + 10], pair);
+        }
+    }
+}
+
 /// The 4:2:2 and 4:2:0 fast paths give what the general average gives.
 #[test]
 fn nv12_fast_paths_match_the_general_average() {

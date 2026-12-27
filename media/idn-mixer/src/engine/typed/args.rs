@@ -1,5 +1,6 @@
 //! The values the commands take: routes, IEM sends, buses and strips by name or number,
-//! inserts, transport, audio-follow-video and X32 patches, rates, snapshot scopes.
+//! inserts, transport, audio-follow-video and X32 patches, rates, snapshot scopes; and what the
+//! commands with many keys take.
 
 use super::*;
 
@@ -125,9 +126,22 @@ pub enum Strip {
     Fx(usize),
 }
 
-/// A change to a strip's plugin chain.
+/// A step of learning a strip's room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LearnStep {
+    /// What is heard from now on is the room's noise.
+    Start,
+    /// Learned: used from now on, and kept.
+    Stop,
+    /// Nothing learned any more: the noise is found by itself.
+    Clear,
+}
+
+/// A change to a strip's plugin chain. (More may come: match with a `_` arm.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum InsertOp {
     /// Adds a plugin.
     Add {
@@ -158,6 +172,15 @@ pub enum InsertOp {
         index: usize,
         /// Bypassed.
         on: bool,
+    },
+    /// Says whether a plugin may stop being run while its strip is silent.
+    Sleep {
+        /// Its place, from 0.
+        index: usize,
+        /// `true`: also when it reports no tail; `false`: never; absent or null: once the
+        /// tail it reports is over, never when it reports none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when_silent: Option<bool>,
     },
 }
 
@@ -285,4 +308,188 @@ pub enum ScopeChannels {
     All(bool),
     /// These channels, from 1.
     List(Vec<usize>),
+}
+
+/// `talkback`'s `iem_mixes` when given: a list of mix ids, or `"all"` for every mix (as
+/// an empty list).
+fn mixes_given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    crate::desk::mixes_or_all(d).map(Some)
+}
+
+/// What `talkback` changes: only the keys given. Build it with
+/// `..Default::default()`: a key added later doesn't break it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TalkbackPatch {
+    /// The talkback microphone's channel, from 1; 0: none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<usize>,
+    /// Talking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    /// Its level, dB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<f32>,
+    /// The aux buses it goes to, one flag per bus (null: unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aux: Option<Vec<Option<bool>>>,
+    /// It goes to the main bus.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main: Option<bool>,
+    /// The main bus turned down this much while talkback is on, dB (−40 to 0; 0: not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim_main: Option<f32>,
+    /// The talkback microphone in the IEM flow, heard there while talkback is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_iem: Option<bool>,
+    /// The IEM mixes it reaches, by id (empty, or the word `"all"`: every mix).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "mixes_given"
+    )]
+    pub iem_mixes: Option<Vec<String>>,
+    /// Its level on the phones it reaches, dB (−40 to +10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iem_db: Option<f32>,
+    /// The rest of a reached phone's mix turned down this much while it is heard, dB
+    /// (−40 to 0; 0: not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iem_dim_db: Option<f32>,
+}
+
+/// One step of an edit list ([`Command::Edit`]): its ops, all done or none. Build it with
+/// `..Default::default()`: a key added later doesn't break it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct EditStep {
+    /// The ops in order, each `{"op": NAME, …}`: `split`, `trim`, `slip`, `stretch`, `move`, `delete`, `duplicate`, `insert`, `set`, `crossfade`, `marker_add`, `marker_set`, `marker_delete`, `region_marker_add`, `region_marker_set`, `region_marker_delete`; places in samples on the timeline, or in seconds with `_s` after their name (`at_s`).
+    pub ops: Vec<Value>,
+    /// The step's description in the history; absent: made from its ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The list's `rev` the client has; another is refused. Absent: not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<u64>,
+    /// A drag's id (1 to 40 characters): commands that follow each other with the same one are one step of the history, each in place of the one before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture: Option<String>,
+}
+
+/// What an export is made of ([`Command::Render`]). Build it with
+/// `..Default::default()`: a key added later doesn't break it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RenderAsk {
+    /// The recording's folder name; absent: the one the soundcheck has loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<String>,
+    /// Where the range starts: seconds, or `{"marker": id}`; absent: the start.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub from: Value,
+    /// Where the range ends: seconds, or `{"marker": id}`; absent: the end.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub to: Value,
+    /// What to make, one or a list of: `"main"`, `{"bus": n}`, `"stems"` (every channel the recording feeds, after its processing and fader), `"tracks"` (the recorded tracks, cut); absent: `"main"`.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub what: Value,
+    /// `"wav"` (32-bit float), `"mp3"`, `"opus"` or `"flac"`, or `{"type", "bits"?: 24 | 32, "kbps"?}`; absent: `"wav"`.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub format: Value,
+    /// A loudness target for the mixes: `{"lufs": -16, "true_peak": -1}`; absent: levels as they are.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub loudness: Value,
+    /// Fades at the range's ends: `{"in_s", "out_s"}`, seconds.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub fades: Value,
+    /// The export's folder name; absent: the recording's and the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Tags for MP3, Opus and FLAC, by name (`title`, `artist`, `album`, `date`, …).
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub tags: Value,
+    /// The markers in the range as chapters of the mixes; absent: on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<bool>,
+    /// Where the files go: `"local"`, a new folder of the desk's exports folder, on this machine only (refused when that folder is in the media library); `"library"`, a new folder of the media library's `Exports/`, written there once (hidden until done) as new items that stay on this campus, the end's `library` saying where (`{"folder", "items": [{"what", "file", "path"}]}`), refused when the desk has no library. Absent: `"local"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// The edit list it is made through (§M.37): absent, the one open on the recording (when one is; else as recorded); `false`, as recorded; a name, that list of the recording (refused when it has none). `from`, `to` and the chapters are then on the list's timeline.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub edit: Value,
+}
+
+/// What `desk` changes: only the keys given; `rate` and `clock_device` have a value that clears. Build it with
+/// `..Default::default()`: a key added later doesn't break it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DeskPatch {
+    /// Solo is after the fader (AFL) rather than before it (PFL).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solo_afl: Option<bool>,
+    /// Automatic parking: channels follow their routing on and off the desk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_park: Option<bool>,
+    /// The automix on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automix: Option<bool>,
+    /// The duckers, each a merge patch (name, on, keys, targets, threshold, depth, attack, hold, release; null: unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duckers: Option<Vec<Value>>,
+    /// Audio follows video (only the keys given change).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub afv: Option<AfvPatch>,
+    /// Samples per block from the desk's next start: 32, 64, 128 or 256.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<usize>,
+    /// The desk's sample rate from its next start: 44100, 48000 or 96000; `""` (`Rate::Text(String::new())`) for the machine's (null in JSON too). Absent (`None`): unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<Rate>,
+    /// Each desk output's delay, ms (null: unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_delay: Option<Vec<Option<f32>>>,
+    /// The Behringer X32 whose preamps the desk controls over Ethernet (§M.23.1); kept with the desk, not in snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x32: Option<X32Patch>,
+    /// The clock the desk follows (R.26): `auto`, `card`, `site`, `own` or `device` (the transmitter `clock_device`); kept with the desk, not in snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<String>,
+    /// The IDN audio transmitter (`HOST (name)`) the clock follows when `clock` is `device` (`""` or null: none); one the desk receives, not the desk's own output or one of its endpoints; at most 256 characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_device: Option<String>,
+    /// Whether phones may use a `control` token on the IEM flow (§M.26).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iem_control: Option<bool>,
+    /// Meter messages a second to phones that asked for them (§M.26): 0 (off), 1, 2, 4, 5, 10 or 20.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iem_meter_hz: Option<u32>,
+    /// Feedback detection's thresholds and notches (§M.31; only the keys given change); kept with the desk, not in snapshots. Each bus's `feedback` (off, detect, notch) is a bus setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<FeedbackPatch>,
+    /// The recorder's track format: `"float32"` (the default) or `"pcm24"`, from the next recording; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_format: Option<String>,
+    /// Where new recordings go: `"library"` (the default; the media library's recordings when this machine has one, else the folder) or `"folder"`; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recordings_place: Option<String>,
+    /// The steps an edit list's history keeps, 1 to 10000 (500 by default), from the next list opened; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_history_max: Option<usize>,
+    /// The fade an edit list's cut edge with no fade of its own is played and exported with, 0 to 50 ms (5 by default), so a cut doesn't click; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_cut_fade_ms: Option<u64>,
+    /// How long the OSC port remembers a sender after its last message, 10 to 86400 s (300 by default), unless it subscribes; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub osc_client_keep_s: Option<u64>,
+    /// How late a block may start before the desk counts itself behind real time, 0.5 to 50 ms (5 by default): the state's `behind` and the `behind` event; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind_ms: Option<f32>,
+    /// The most silence a recording has written for sound lost in one go, 1 to 3600 s (60 by default); a longer gap ends the recording with an error; from the next recording; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_gap_max_s: Option<u64>,
+    /// Whether a strip plays with its other plugins while one of them can't be loaded (`false` by default: the whole strip plays without its plugins until all of them load); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins_run_without_failed: Option<bool>,
+    /// Whether a strip's plugins stop being run while the strip is silent (`true` by default), where every one of them may (its tail over, or marked with the insert's `sleep`); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins_sleep: Option<bool>,
+    /// How long a strip is silent before its plugins sleep, 1 to 3600 s (10 by default), or their tails when those are longer; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins_sleep_after_s: Option<f32>,
 }

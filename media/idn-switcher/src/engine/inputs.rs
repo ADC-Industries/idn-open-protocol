@@ -643,21 +643,11 @@ fn receive(
                         lane.push_timed(a.header.sample_rate, &a.channels, None, at);
                     }
                 }
-                // Its own sound for ISO recording, up to a second held.
+                // Its own sound for ISO recording, held back as its pictures are.
                 if !slot.rec.iso.lock_ok().is_empty() {
                     let rate = a.header.sample_rate.max(1);
-                    slot.rec.iso_rate.store(rate, Ordering::Relaxed);
-                    let mut buf = slot.rec.iso_audio.lock_ok();
-                    if buf.len() != a.channels.len() {
-                        *buf = vec![Vec::new(); a.channels.len()];
-                    }
-                    for (b, c) in buf.iter_mut().zip(&a.channels) {
-                        b.extend_from_slice(c);
-                        if b.len() > rate as usize {
-                            let extra = b.len() - rate as usize;
-                            b.drain(..extra);
-                        }
-                    }
+                    let (hold, now) = (sound_hold(slot), Instant::now());
+                    slot.rec.sound.lock_ok().push(&a.channels, rate, hold, now);
                 }
                 // Its sound into the sound-track recordings that take it.
                 for (_, lane, _) in slot.sound.track_lanes.lock_ok().iter() {
@@ -698,6 +688,15 @@ fn receive(
                     );
                 }
             }
+            // A desk's own output says how late its processing has each channel: its first
+            // two are heard.
+            Some(InputEvent::Metadata { xml, .. }) if xml.contains("idn_late") => {
+                if let Some(late) = parse_late(&xml) {
+                    let ms = late.iter().take(2).copied().fold(0.0, f32::max);
+                    let us = (ms * 1000.0).round() as u32;
+                    slot.sound.desk_late_us.store(us, Ordering::Relaxed);
+                }
+            }
             // The source's capabilities: whether it takes PTZ commands.
             Some(InputEvent::Metadata { xml, .. }) if xml.contains("ndi_capabilities") => {
                 slot.status
@@ -720,6 +719,12 @@ fn receive(
                         *slot.status.lost.lock_ok() = None
                     }
                     _ => {}
+                }
+                // What a desk said of its lateness goes with the connection: the next
+                // sender may be another, or one that says nothing (the desk says it again
+                // within 2 s; kept, the old figure stayed taken off another's sound).
+                if matches!(st, ConnectionState::Lost(_) | ConnectionState::Connected(_)) {
+                    slot.sound.desk_late_us.store(0, Ordering::Relaxed);
                 }
                 // Lost, it may have been switched off and on, as VISCA over UDP can't tell: a
                 // PTZ camera's preset is sent again.
@@ -1070,11 +1075,25 @@ pub(super) fn delays_of(slot: &Slot) -> (u32, i32) {
     )
 }
 
+/// An input's own sound against its delays (its picture delay, and its sound delay above
+/// zero): held back by them less what its source, a desk, says it is late.
+pub(super) fn input_lined_up(slot: &Slot) -> LinedUp {
+    LinedUp::of(
+        slot.sound.audio_offset_ms.load(Ordering::Relaxed),
+        slot.sound.desk_late_us.load(Ordering::Relaxed) as f32 / 1000.0,
+    )
+}
+
+/// How long an input's own sound is held back ([`input_lined_up`]).
+pub(super) fn sound_hold(slot: &Slot) -> Duration {
+    Duration::from_micros((input_lined_up(slot).held_ms * 1000.0).round() as u64)
+}
+
 /// The latency of a lane of an input's own sound, ms: the sound buffer's, and what its
-/// delays hold its sound back by (its picture delay, and its sound delay above zero).
+/// delays hold its sound back by ([`input_lined_up`]).
 /// The delay of the sound that comes without pictures (`State::delay_ms`) is not in it.
 pub(super) fn sound_latency_ms(slot: &Slot) -> u32 {
-    SOUND_BUFFER_MS + slot.sound.audio_offset_ms.load(Ordering::Relaxed)
+    SOUND_BUFFER_MS + input_lined_up(slot).held_ms.round() as u32
 }
 
 /// The pictures an input holds back now, and their memory in bytes (here and on the GPU).
@@ -1119,24 +1138,26 @@ fn release(
         .count()
         .max(at_least);
     if let Some(h) = held.drain(..due.min(held.len())).next_back() {
-        // (One sent on early has waited less than the hold: stamped by what it waited.
-        // One the frame synchroniser placed: by all it waited; of its delay as the
-        // state says it reached, no more than the hold.)
-        let all = now.saturating_duration_since(h.came);
-        let waited = if h.not_before.is_some() {
-            all
-        } else {
-            all.min(wait)
-        };
+        let waited = stamped_wait(now.saturating_duration_since(h.came), wait);
         slot.pics
             .reached_ms
-            .store(all.min(wait).as_millis() as u32, Ordering::Relaxed);
+            .store(waited.as_millis() as u32, Ordering::Relaxed);
         let waited = waited.as_micros() as i64 * 10;
         show(slot, h.shown, h.raw, h.ts.map(|t| t + waited));
     }
     if held.is_empty() {
         slot.pics.holding.store(false, Ordering::Relaxed);
     }
+}
+
+/// What a held picture's time is moved by when it is shown after `all`, its input's hold
+/// being `wait`: what it waited, and no more than the hold. One sent on early has waited
+/// less. One the frame synchroniser placed has waited longer, up to a frame: that wait is
+/// not a delay that was asked for, and the input's sound isn't held by it, so a time moved
+/// by it too put the program's sound that much too early for whoever lines sound and
+/// pictures up by their times.
+fn stamped_wait(all: Duration, wait: Duration) -> Duration {
+    all.min(wait)
 }
 
 /// The inputs' held pictures whose time has come, shown: by the frame clock before each

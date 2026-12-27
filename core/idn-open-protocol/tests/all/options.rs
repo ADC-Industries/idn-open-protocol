@@ -101,7 +101,12 @@ fn options_reach_devices() {
         .expect("on connect");
     assert_eq!(got.version, 3);
     drop(late);
-    let kept = std::fs::read_to_string(site.dir.join("Late (App)/options.xml")).unwrap();
+    // (In force first, then written: whoever reads the options doesn't wait for the disk.)
+    let file = site.dir.join("Late (App)/options.xml");
+    idn_common::testing::wait_for("the options kept", Duration::from_secs(10), || {
+        file.exists()
+    });
+    let kept = std::fs::read_to_string(&file).unwrap();
     assert_eq!(SiteOptions::from_xml(&kept).unwrap().version, 3);
 
     // Unset: the version counts up and the value is gone.

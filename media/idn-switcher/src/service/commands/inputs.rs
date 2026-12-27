@@ -4,6 +4,35 @@
 
 use super::*;
 
+/// How long an address must have been listened at without an error for `add_input` to answer
+/// (a port that is taken, or a key that is refused, says so at once).
+#[cfg(feature = "ffmpeg")]
+const LISTENS_AFTER: Duration = Duration::from_millis(300);
+/// The longest `add_input` waits for that: the thread that listens may be busy.
+#[cfg(feature = "ffmpeg")]
+const LISTEN_WAIT: Duration = Duration::from_secs(2);
+/// How long `remove_input` waits for the input's player to end (its port and file are free
+/// then); one whose file doesn't answer ends by itself.
+#[cfg(feature = "ffmpeg")]
+const PLAYER_END_WAIT: Duration = Duration::from_millis(500);
+
+/// Lets go of `gone` on a thread of its own, waited for `most` at the most: a player that
+/// reads a share whose server is gone takes seconds to end. `alive`: the engine hasn't ended
+/// before it has.
+#[cfg(feature = "ffmpeg")]
+fn let_go<T: Send + 'static>(gone: T, alive: crate::engine::Alive, most: Duration) {
+    // (No thread to be had: let go here, with the closure.)
+    let spawned = std::thread::Builder::new()
+        .name("idn-switcher-let-go".into())
+        .spawn(move || {
+            let _alive = alive;
+            drop(gone);
+        });
+    if let Ok(t) = spawned {
+        idn_common::worker::join_within(t, most);
+    }
+}
+
 impl Service {
     /// An input added: the kind of source by the keys given (`stream`, `list`, `file`,
     /// `template`, else the others), in that order.
@@ -119,9 +148,57 @@ impl Service {
     /// A file as an input: a video or sound played, or a picture held.
     #[cfg(feature = "ffmpeg")]
     fn add_file_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        if MediaFiles::listens(c.v) {
+            return self.add_listening_input(c);
+        }
         let name = c.v["file"].as_str().unwrap_or_default();
-        let file = self.media.files.open_file(name)?;
+        let file = self.media.files.open_file(name, &|| false)?;
         self.add_open_file(c, file)
+    }
+
+    /// A file input at an address this side listens at: it has its place at once, as a saved
+    /// input still to be made has, and is made there when its sender comes. Answers once it
+    /// listens; refused when it can't (its port taken). (It answered only when a sender had
+    /// come, and nothing ended that wait.)
+    #[cfg(feature = "ffmpeg")]
+    fn add_listening_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let path = v["file"].as_str().unwrap_or_default();
+        self.media.files.resolve(path)?;
+        let label = v["label"]
+            .as_str()
+            .map_or_else(|| stream_label(path), str::to_owned);
+        let x = json!({"uid": c.uid(), "label": label, "file": path,
+            "loop": v["loop"].as_bool().unwrap_or(false)});
+        let id = self
+            .hold_place(x, WAITS_FOR_SENDER.to_owned())
+            .ok_or("the input couldn't be added (the log says why)")?;
+        self.ask_retry();
+        let (asked, mut since) = (Instant::now(), None);
+        while asked.elapsed() < LISTEN_WAIT {
+            let error = {
+                let all = self.unrestored.lock_ok();
+                all.iter().find(|u| u.id == id).map(|u| u.error.clone())
+            };
+            match error {
+                // (Its sender was there already.)
+                None => break,
+                Some(e) if e != WAITS_FOR_SENDER => {
+                    self.unrestored.lock_ok().retain(|u| u.id != id);
+                    let _ = c.sw.remove_input(id);
+                    return Err(e);
+                }
+                Some(_) => {}
+            }
+            if since.is_none() && self.media.files.trying.has(&id) {
+                since = Some(Instant::now());
+            }
+            if since.is_some_and(|s| s.elapsed() >= LISTENS_AFTER) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(json!({"id": id}))
     }
 
     /// As [`add_file_input`](Self::add_file_input), its `file` open.
@@ -404,11 +481,11 @@ impl Service {
             self.media.lists.lock_ok().remove(&i),
         );
         let stream = self.media.streams_in.lock_ok().remove(&i);
-        // (Saved first: a player that reads a share that hangs takes a while to stop.)
+        // (Saved first: a player takes a moment to stop.)
         self.save_scenes();
         self.save_sources();
         #[cfg(feature = "ffmpeg")]
-        drop(gone);
+        let_go(gone, sw.alive(), PLAYER_END_WAIT);
         drop(stream);
         done(r)
     }
@@ -440,5 +517,34 @@ impl Service {
         let picture = ms("picture_ms", i64::from(picture), 0, 2000)? as u32;
         let sound = ms("sound_ms", i64::from(sound), -500, 2000)? as i32;
         self.set_kept("delay", id, || c.sw.input_delays(id, picture, sound))
+    }
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod tests {
+    use super::*;
+
+    /// A player that ends only when its file answers.
+    struct Hangs(std::sync::mpsc::Receiver<()>);
+
+    impl Drop for Hangs {
+        fn drop(&mut self) {
+            let _ = self.0.recv();
+        }
+    }
+
+    /// One whose file doesn't answer isn't waited for past the limit; the engine hasn't
+    /// ended until it has.
+    #[test]
+    fn a_player_that_hangs_isnt_waited_for() {
+        let (answer, waits) = std::sync::mpsc::channel();
+        let alive = crate::engine::Alive::default();
+        let end = alive.end();
+        let begun = std::time::Instant::now();
+        let_go(Hangs(waits), alive, Duration::from_millis(50));
+        assert!(begun.elapsed() >= Duration::from_millis(50));
+        assert!(!end.ended(), "it still ends");
+        drop(answer);
+        assert!(end.wait(Duration::from_secs(20)));
     }
 }

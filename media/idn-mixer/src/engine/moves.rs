@@ -35,7 +35,7 @@ use playback::*;
 pub(super) use playback::{ExportMoves, own_settings, placed_again, start};
 use versions::*;
 pub(super) use versions::{
-    places, save_touches, stored, touch_moved, touch_turn, unwritten, versions_on_list,
+    places, stored, touch_moved, touch_turn, touches_written, unwritten, versions_on_list,
 };
 
 /// Changes waiting for the writer, at most (more dropped and counted).
@@ -110,11 +110,11 @@ enum Msg {
     Change(Change),
     /// An edit list's ripple: `first` (the mix versions on its timeline moved), then the
     /// moves of the touch under way moved by `place`, on the thread (no save of the touch
-    /// between the two); then told on `done`.
+    /// between the two); then told on `done`, `place` given back.
     Moved {
         first: Box<dyn FnOnce() + Send>,
         place: Place,
-        done: SyncSender<()>,
+        done: SyncSender<Place>,
     },
 }
 
@@ -140,9 +140,10 @@ pub(super) struct Moves {
     capturing: AtomicBool,
     live: AtomicBool,
     writer: Mutex<Option<Writer>>,
-    /// Changes dropped (the writer behind), and moves written by the writer running.
+    /// Changes dropped (the writer behind), and moves written by the writer running (each
+    /// writer counts its own: one whose touch ended may still be at work).
     dropped: AtomicU64,
-    written: Arc<AtomicU64>,
+    written: Mutex<Arc<AtomicU64>>,
     /// An offline desk's: the moves played back; the recording the soundcheck has loaded
     /// (its name and folder); what is left to the hand; what was changed by hand.
     play: AtomicBool,
@@ -155,7 +156,8 @@ pub(super) struct Moves {
     /// first write goes): played over the recorded moves, and where a touch is written.
     /// `None`: the recorded moves themselves.
     version: Mutex<Option<(String, Store)>>,
-    touched: Arc<Mutex<Touched>>,
+    /// (Each touch's own, as `written`.)
+    touched: Mutex<Arc<Mutex<Touched>>>,
     /// The moves the playback has loaded.
     loaded: AtomicU64,
     /// The loaded recording's moves changed on disk: read again (and set whole).
@@ -171,9 +173,14 @@ pub(super) struct Moves {
     /// A touch's end and an edit list's ripple (§M.37) take turns here: a touch is never
     /// written where its moves were before a ripple moved them.
     touch_turn: Mutex<()>,
-    /// Touches ended, not written yet: those that couldn't be are tried again. Changed
-    /// only with `touch_turn` held.
+    /// Touches ended, not written yet: those that couldn't be are tried again. Taken out
+    /// and changed only with `touch_turn` held; a touch that ends is added without it.
     unwritten: Mutex<Vec<Touch>>,
+    /// The recordings of the touches taken out of `unwritten` to be written now. Locked
+    /// with `unwritten` held.
+    writing: Mutex<Vec<PathBuf>>,
+    /// The thread that writes the touches ended.
+    saver: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Where the moves of changes made now go: the recording's sample now (`None`: none).
@@ -205,7 +212,7 @@ pub(super) fn changed(sh: &Shared, before: &Arc<Settings>) {
     let Some(at) = here(sh) else {
         return;
     };
-    let after = sh.desk.lock_ok().settings_arc();
+    let after = sh.said.settings();
     if Arc::ptr_eq(before, &after) {
         return;
     }
@@ -304,7 +311,7 @@ fn writing(
                 for (k, at) in touched.lock_ok().iter_mut() {
                     *at = place(k.as_slice(), *at);
                 }
-                let _ = done.send(());
+                let _ = done.send(place);
             }
             Ok(Msg::Change(c)) => {
                 let before = if live {

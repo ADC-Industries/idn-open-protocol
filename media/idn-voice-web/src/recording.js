@@ -23,12 +23,12 @@
 // core, the stretcher, the worklet, the waveform helpers and the context handling.
 
 import { VoiceError } from './client.js';
-import { Emitter } from './events.js';
 import { SoundStore } from './fetching.js';
 import { parsePeaks, summarize, summaryRange } from './level.js';
 import { PCM_SCALE, segmentLength } from './recording-engine.js';
 import { Resampler } from './resample.js';
 import { clampSpeed } from './stretch.js';
+import { Transport, markerKey } from './transport.js';
 import { WorkletHost, decode, errText, toArrayBuffer } from './worklet-host.js';
 
 export const RECORDING_DEFAULTS = Object.freeze({
@@ -179,16 +179,12 @@ function rangesOf(ks, segMs, durationMs) {
   return out;
 }
 
-function markerKey(m) {
-  return m.id !== undefined && m.id !== null ? `id:${m.id}` : `${m.kind}:${m.atMs}`;
-}
-
-export class RecordingPlayer extends Emitter {
+export class RecordingPlayer extends Transport {
   /**
    * @param {import('../index').RecordingPlayerOptions} opts
    */
   constructor(opts) {
-    super();
+    super('player');
     if (!opts || typeof opts.sound !== 'function') throw new TypeError('RecordingPlayer needs { sound }');
     this._soundFn = opts.sound;
     this.options = { ...RECORDING_DEFAULTS, ...(opts.options || {}) };
@@ -207,21 +203,15 @@ export class RecordingPlayer extends Emitter {
       },
       onError: (e) => this.emit('error', e),
     });
-    this._state = 'stopped';
-    this._playing = false;
     this._speed = clampSpeed(this.options.speed);
     /** The recording loaded: mode, length, grid, tracks. */
     this._rec = null;
     this._tracks = [];
     this._byId = new Map();
     this._mixPeaks = null;
-    this._markers = [];
     this._masterDb = 0;
     this._pos = 0;
-    this._holding = null;
     this._waiting = [];
-    this._seq = 0;
-    this._gen = 0;
     /** @type {Map<number, {key: number, t: object, k: number, state: string, bytes: number, summary: object | null, error: string | null}>} */
     this._segs = new Map();
     /** The segments' sounds: on their way, and held decoded. */
@@ -229,27 +219,15 @@ export class RecordingPlayer extends Emitter {
       limitMs: () => this.options.fetchTimeoutMs,
       dropped: (e) => this._post({ type: 'drop', gen: this._gen, id: e.t.id, k: e.k }),
     });
-    this._lastPosClock = -Infinity;
-    this._lastSchedClock = -Infinity;
     this._rangesQueued = false;
     this._rangesSig = '';
-    this._closed = false;
   }
 
   // ------------------------------------------------------------------ state to read
 
-  /** `playing`, `paused`, `stopped` or `buffering`. */
-  get state() {
-    return this._state;
-  }
-
   /** `mix` or `tracks`, or null before a load. */
   get mode() {
     return this._rec ? this._rec.mode : null;
-  }
-
-  get speed() {
-    return this._speed;
   }
 
   /** The playhead, ms from the recording's start. */
@@ -274,11 +252,6 @@ export class RecordingPlayer extends Emitter {
     return this._masterDb;
   }
 
-  /** The markers, by time. */
-  get markers() {
-    return this._markers.slice();
-  }
-
   /** While buffering: the tracks the playhead waits for. */
   get waiting() {
     return this._waiting.slice();
@@ -289,26 +262,7 @@ export class RecordingPlayer extends Emitter {
     return this._sounds.bytes;
   }
 
-  /** The AudioContext played through (the page's, or one made here), or null before there is one. */
-  get audioContext() {
-    return this._host.ctx;
-  }
-
   // ------------------------------------------------------------------ helpers
-
-  _checkOpen() {
-    if (this._closed) throw new VoiceError('this player was closed', 'closed');
-  }
-
-  _setState(s, detail = {}) {
-    if (this._state === s) return;
-    this._state = s;
-    this.emit('state', s, detail);
-  }
-
-  _post(m, transfer) {
-    this._host.post(m, transfer);
-  }
 
   _engineSettings() {
     const o = this.options;
@@ -398,25 +352,11 @@ export class RecordingPlayer extends Emitter {
       else this._setState('playing');
     }
     if (this._playing && this._pos > prev) this._crossMarkers(prev, this._pos);
-    if (!m.playing || m.clockMs - this._lastPosClock >= this.options.positionEveryMs) {
-      this._lastPosClock = m.clockMs;
-      this._emitPosition();
-    }
-    if (!m.playing || m.clockMs - this._lastSchedClock >= 100) {
-      this._lastSchedClock = m.clockMs;
-      this._schedule();
-    }
+    this._reported(m);
   }
 
   _emitPosition() {
     this.emit('position', { ms: this._pos, durationMs: this.durationMs, speed: this._speed });
-  }
-
-  _crossMarkers(a, b) {
-    for (const mk of this._markers) {
-      if (mk.atMs > b) break;
-      if (mk.atMs > a) this.emit('marker', mk);
-    }
   }
 
   // ------------------------------------------------------------------ loading
@@ -695,18 +635,9 @@ export class RecordingPlayer extends Emitter {
 
   // ------------------------------------------------------------------ the transport
 
-  /**
-   * Call from a user's click or key press: starts the sound output (made now if none
-   * was given). Rejects with code `audio-locked` when the browser keeps it stopped.
-   */
-  unlock() {
-    if (this._closed) return Promise.reject(new VoiceError('this player was closed', 'closed'));
-    return this._host.unlock(this.options.unlockTimeoutMs);
-  }
-
   /** Plays from the playhead (from the start when at the end). Call it from a click the first time. */
   play() {
-    if (this._closed) return Promise.reject(new VoiceError('this player was closed', 'closed'));
+    if (this._closed) return Promise.reject(this._closedError());
     if (!this._rec) return Promise.reject(new VoiceError('nothing is loaded', 'not-loaded'));
     const unlocked = this.unlock();
     return (async () => {
@@ -755,17 +686,6 @@ export class RecordingPlayer extends Emitter {
     this._checkOpen();
     if (!Number.isFinite(ms) || !this._rec) return;
     this._seekTo(Math.min(Math.max(0, ms), this._rec.durationMs), true);
-  }
-
-  /** 0.5–2.0, the pitch kept (held to the range); every track the same. */
-  setSpeed(x) {
-    this._checkOpen();
-    const s = clampSpeed(x);
-    if (s === this._speed) return;
-    this._speed = s;
-    this._post({ type: 'speed', speed: s });
-    this._emitPosition();
-    this._schedule();
   }
 
   // ------------------------------------------------------------------ the mixer

@@ -22,7 +22,7 @@ impl Console {
     /// How long the OSC port remembers a sender after its last message, unless it
     /// subscribes (the desk's `osc_client_keep_s`).
     pub(crate) fn osc_client_keep(&self) -> Duration {
-        Duration::from_secs(self.shared.desk.lock_ok().settings().osc_client_keep_s)
+        Duration::from_secs(self.shared.said.settings().osc_client_keep_s)
     }
 
     /// The state's `osc`: `{"port", "clients", "subscribers"}` (counts; the port null with

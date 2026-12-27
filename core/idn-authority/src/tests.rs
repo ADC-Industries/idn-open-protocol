@@ -155,6 +155,43 @@ fn an_alert_over_the_link_is_taken_once_at_the_machines_rate() {
     assert_eq!(got.lock_ok().len(), taken + 2);
 }
 
+/// A crash report that came over a machine's link is kept once, under that machine; over
+/// the machine's notice rate it isn't taken, and one kept before is answered as kept all the
+/// same; a name that is no report's is refused.
+#[test]
+fn a_crash_report_over_the_link_is_kept_once_at_the_machines_rate() {
+    let dir = idn_common::testing::TempDir::new("auth-crash-link");
+    let a = authority_on(&dir, Arc::default());
+    let report = |name: &str, text: &str| {
+        Element::new("idn_node_crash")
+            .with_attr("name", name)
+            .with_text(text)
+    };
+    assert!(
+        a.take_crash_report("abc", &report("crash-x-1.txt", "first"))
+            .unwrap()
+    );
+    assert!(
+        a.take_crash_report("abc", &report("crash-x-1.txt", "again"))
+            .unwrap()
+    );
+    assert_eq!(a.crash_report("abc", "crash-x-1.txt").unwrap(), "first");
+    let e = a
+        .take_crash_report("abc", &report("../x", "t"))
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    let over = (2..1000)
+        .map(|k| format!("crash-x-{k}.txt"))
+        .find(|n| !a.take_crash_report("abc", &report(n, "t")).unwrap())
+        .expect("the rate reached");
+    assert!(a.crash_report("abc", &over).is_err());
+    assert!(
+        a.take_crash_report("abc", &report("crash-x-1.txt", "t"))
+            .unwrap()
+    );
+    assert!(a.take_crash_report("def", &report(&over, "t")).unwrap());
+}
+
 /// An application whose code panics over one alert gets the machine's next ones.
 #[test]
 fn an_alert_that_panics_is_lost_alone() {
@@ -846,6 +883,13 @@ fn a_store_being_read_doesnt_hold_the_options() {
             Ok(Some(self.doc.clone()))
         }
         fn save(&self, doc: &SiteOptions) -> io::Result<()> {
+            // (Another thread may be reading them just now.)
+            let free = || {
+                let a = &self.authority.0;
+                a.options.try_lock().is_ok() && a.lists.try_lock().is_ok()
+            };
+            let within = std::time::Duration::from_secs(5);
+            assert!(idn_common::testing::wait_until(within, free), "held up");
             *self.saved.lock_ok() = Some(doc.clone());
             Ok(())
         }
@@ -867,6 +911,21 @@ fn a_store_being_read_doesnt_hold_the_options() {
     let kept = a.options();
     assert!(kept.to_xml().contains("75"), "{}", kept.to_xml());
     assert_eq!(store.saved.lock_ok().as_ref(), Some(&kept));
+    // A change is saved with the options free too, and several at once are all kept.
+    let ids = ["a", "b", "c", "d"];
+    std::thread::scope(|s| {
+        for id in ids {
+            let a = &a;
+            s.spawn(move || {
+                let scope = OptionScope::Device(id.to_owned());
+                a.set_option(&scope, "quality", "60").unwrap();
+            });
+        }
+    });
+    let now = a.options();
+    assert_eq!(now.version, kept.version + ids.len() as u64);
+    assert_eq!(now.entries().len(), kept.entries().len() + ids.len());
+    assert_eq!(store.saved.lock_ok().as_ref(), Some(&now));
 }
 
 #[test]
@@ -2085,4 +2144,64 @@ fn a_reports_name_cannot_leave_its_folder() {
     assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
     keep("ab12", "crash-1.txt").unwrap();
     assert!(site.join("reports/ab12/crash-1.txt").is_file());
+}
+
+/// A gateway's word for an address is good for ten minutes around its time, no more: a
+/// copy kept is worth nothing later. A remote site's link end may vouch as a marked relay
+/// may, until it is revoked.
+#[test]
+fn a_relayed_address_is_believed_while_fresh_and_from_a_site_s_link_end() {
+    let dir = idn_common::testing::TempDir::new("auth-relayed-old");
+    let a = authority_on(&dir, Arc::default());
+    let gw = KeyFile::generate().unwrap();
+    let (cert, d) = a.enrol_approved(&gw.spki(), "Campus", "app").unwrap();
+    let far: IpAddr = "203.0.113.7".parse().unwrap();
+    let said_at = |at: u64| {
+        let (at, n) = (
+            at.to_string(),
+            idn_open_protocol::random::secure_random::<16>(),
+        );
+        let sig = gw
+            .sign(&proto::relayed_message("203.0.113.7", &at, &n))
+            .unwrap();
+        Element::new("idn_trust")
+            .with_attr("version", "2")
+            .with_attr("relayed_from", "203.0.113.7")
+            .with_attr("relayed_at", &at)
+            .with_attr("relayed_n", &b64(&n))
+            .with_attr("relayed_cert", &b64(&cert))
+            .with_attr("relayed_sig", &b64(&sig))
+    };
+    let now = idn_common::epoch::secs();
+    assert_eq!(a.relayed_from(&said_at(now), None), None, "not a link end");
+    a.set_option(
+        &idn_open_protocol::trust::options::OptionScope::Device(d.fingerprint.clone()),
+        "sitelink.mode",
+        "remote",
+    )
+    .unwrap();
+    assert_eq!(a.relayed_from(&said_at(now), None), Some(far));
+    // (Well past the ten minutes on both sides, and well within them.)
+    assert_eq!(a.relayed_from(&said_at(now - 540), None), Some(far));
+    assert_eq!(a.relayed_from(&said_at(now - 700), None), None, "too old");
+    assert_eq!(a.relayed_from(&said_at(now + 700), None), None, "ahead");
+    a.revoke(&d.fingerprint).unwrap();
+    assert_eq!(a.relayed_from(&said_at(now), None), None, "revoked");
+}
+
+/// A machine gets one certificate for its HTTPS ports in ten seconds on a connection.
+#[test]
+fn https_certificates_asked_for_in_a_row_are_refused() {
+    let dir = idn_common::testing::TempDir::new("auth-lan-rate");
+    let a = authority_on(&dir, Arc::default());
+    let dev = KeyFile::generate().unwrap();
+    let (cert, _) = a.enrol_approved(&dev.spki(), "Booth", "app").unwrap();
+    let (mut tls, _t) = device_tls(&a, &dev, &cert, "<idn_starttls/>");
+    let ask = r#"<idn_lan_cert><name v="booth.local"/></idn_lan_cert>"#;
+    proto::send(&mut tls, ask).unwrap();
+    assert!(heard_named(&mut tls, "idn_lan_cert").attr("cert").is_some());
+    proto::send(&mut tls, ask).unwrap();
+    let second = heard_named(&mut tls, "idn_lan_cert");
+    assert_eq!(second.attr("code"), Some("too_many"));
+    assert!(second.attr("cert").is_none());
 }

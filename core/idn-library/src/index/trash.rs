@@ -392,7 +392,17 @@ impl Index {
 
     /// Keeps `was` (an item's or set's JSON as kept) as the version an overwrite of `of`
     /// by `by` replaced: its id.
-    pub(crate) fn keep_replaced(&mut self, what: &str, of: &str, was: Value, by: &str) -> String {
+    pub(crate) fn keep_replaced(
+        &mut self,
+        what: &str,
+        of: &str,
+        mut was: Value,
+        by: &str,
+    ) -> String {
+        // (Its copy in the bucket goes with the change: a version put back is only here.)
+        if let Some(o) = was.as_object_mut() {
+            o.remove("copy");
+        }
         let id = new_id();
         self.replaced.insert(
             id.clone(),
@@ -482,7 +492,11 @@ impl Index {
         let ids: Vec<(String, PathBuf)> = ids.collect();
         for (id, dir) in ids {
             if self.removed_for_good(&dir) {
-                self.trash.remove(&id);
+                // (Its copy in the bucket is deleted after it.)
+                let copy = self.trash.remove(&id).and_then(|t| t.entry.copy);
+                if let Some(a) = copy {
+                    self.let_go_of_copy(&a, &id);
+                }
             } else {
                 kept += 1;
             }
@@ -570,8 +584,8 @@ impl Index {
             .collect()
     }
 
-    /// Whether an item but `id`, here, in the trash or kept aside, is archived under `key`, or
-    /// `key` is one of the objects of a recording that is.
+    /// Whether an item but `id`, here, in the trash or kept aside, is archived or has its copy
+    /// under `key`, or `key` is one of the objects of a recording that is or has.
     /// (Kept aside: an archived recording of a copy, until its small files are here. Its
     /// sound could be deleted with the trash's entry of it during a long restore.)
     pub(crate) fn holds_object(&self, key: &str, id: &str) -> bool {
@@ -581,9 +595,10 @@ impl Index {
             .chain(self.gone.iter().map(|(e, ..)| e))
             .any(|e| {
                 e.id != id
-                    && e.archived
-                        .as_ref()
-                        .is_some_and(|a| is_object_of(key, &a.key))
+                    && [&e.archived, &e.copy]
+                        .into_iter()
+                        .flatten()
+                        .any(|a| is_object_of(key, &a.key))
             })
     }
 
@@ -633,7 +648,7 @@ impl Index {
     /// another library's). `None`: not to be said now (its file isn't to be seen).
     pub(crate) fn has_its_bytes(&self, id: &str) -> Option<bool> {
         let there = |e: &Entry, at: Option<PathBuf>| {
-            if e.archived.is_some() {
+            if e.archived.is_some() || e.copy.is_some() {
                 return Some(true);
             }
             let (at, was) = (at?, (e.size, e.mtime));

@@ -71,11 +71,25 @@ impl AudioReader {
     /// Opens `path`'s first sound stream.
     pub fn open(path: impl AsRef<Path>, cfg: AudioReaderConfig) -> io::Result<AudioReader> {
         let path = path.as_ref().to_string_lossy().into_owned();
-        let demux = Demuxer::open(&path)?;
+        AudioReader::of(Demuxer::open(&path)?, cfg)
+    }
+
+    /// The first sound stream of the file `demux` has just opened.
+    pub(crate) fn of(demux: Demuxer, cfg: AudioReaderConfig) -> io::Result<AudioReader> {
+        AudioReader::of_stream(demux, 0, cfg)
+    }
+
+    /// Sound stream `nth` (from 0) of the file `demux` has just opened.
+    pub(crate) fn of_stream(
+        demux: Demuxer,
+        nth: usize,
+        cfg: AudioReaderConfig,
+    ) -> io::Result<AudioReader> {
         let s = demux
             .streams
             .iter()
-            .find(|s| !s.video && s.channels > 0)
+            .filter(|s| !s.video && s.channels > 0)
+            .nth(nth)
             .ok_or_else(|| io::Error::other("no sound in the file"))?;
         let dec = FileDecoder::open(s, None)?;
         let file_len = demux
@@ -111,6 +125,18 @@ impl AudioReader {
         };
         r.seek(0)?;
         Ok(r)
+    }
+
+    /// Just opened, and from here on read once to where its sound ends, whatever length the
+    /// file says it has (one without an index only guesses): nothing cut, no silence after
+    /// it. The file's other streams aren't read with it.
+    pub(crate) fn until_its_end(mut self) -> AudioReader {
+        // (Now, not before the seek to the in point: a video's index finds that.)
+        self.demux.read_only(self.index);
+        self.span.len = None;
+        self.span.plays = Some(1);
+        self.ended = false;
+        self
     }
 
     /// The file's sound stream.
@@ -330,8 +356,4 @@ impl AudioReader {
         }
         Ok(())
     }
-}
-
-fn gcd(a: u64, b: u64) -> u64 {
-    if b == 0 { a.max(1) } else { gcd(b, a % b) }
 }

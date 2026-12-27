@@ -95,7 +95,7 @@ impl NodeCore {
                 *self.settings.lock_ok() = s;
                 if let Some(slot) = one {
                     self.forget_site_unknown();
-                    *self.routes.lock_ok() = RouteTable::load(&self.site_file("routes.xml"));
+                    self.load_routes();
                     self.log(&format!(
                         "sites: the settings were damaged: the machine's own are in force again, \
                          in the one site it remembers ({slot})"

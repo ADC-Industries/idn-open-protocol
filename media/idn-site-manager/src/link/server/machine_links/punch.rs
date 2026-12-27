@@ -95,7 +95,19 @@ impl SiteManager {
                 )
             }
             // An alert of a machine with no trust connection (idn-site-manager.md §SM.7.1).
-            idn_link::alert::KIND => self.link_alert(fp, &it.payload).await,
+            idn_link::alert::KIND => {
+                self.link_notice(fp, &it.payload, "idn_node_alert", |a, fp, m| {
+                    Ok(a.take_alert(fp, m))
+                })
+                .await
+            }
+            // A crash report of one (idn-node.md §N.16).
+            idn_link::crash::KIND => {
+                self.link_notice(fp, &it.payload, "idn_node_crash", |a, fp, m| {
+                    a.take_crash_report(fp, m)
+                })
+                .await
+            }
             // The machine leaves the site (idn-link.md §L.4.4): as its `idn_leave` on the
             // trust connection, its certificates revoked and the machine free to join
             // again; the authority's `Left` marks its record and closes this link.
@@ -113,41 +125,57 @@ impl SiteManager {
 }
 
 impl SiteManager {
-    /// An alert of the machine `fp` (its link's certificate says who it is) that came over
-    /// its link: taken as one from its trust connection is, at the same rate, and answered
-    /// once it is.
-    async fn link_alert(&self, fp: &str, payload: &[u8]) -> (u8, Vec<u8>) {
+    /// An alert or a crash report (the element `name`) of the machine `fp` (its link's
+    /// certificate says who it is) that came over its link: given to `take`, which takes it
+    /// as one from its trust connection, at the same rate (false: over it), and answered
+    /// once it is taken.
+    async fn link_notice(
+        &self,
+        fp: &str,
+        payload: &[u8],
+        name: &str,
+        take: fn(
+            &idn_authority::Authority,
+            &str,
+            &idn_open_protocol::xml::Element,
+        ) -> io::Result<bool>,
+    ) -> (u8, Vec<u8>) {
         use idn_open_protocol::trust::proto::MAX_MESSAGE;
         if payload.len() > MAX_MESSAGE {
-            let why = Code::TooLarge.why(format_args!("an alert has {MAX_MESSAGE} bytes at most"));
+            let why = Code::TooLarge.why(format_args!("{MAX_MESSAGE} bytes at most"));
             return wire::refused(wire::ST_REFUSED, why);
         }
-        let alert = std::str::from_utf8(payload)
+        let notice = std::str::from_utf8(payload)
             .ok()
             .and_then(idn_open_protocol::xml::parse)
-            .filter(|m| m.name == "idn_node_alert");
-        let Some(alert) = alert else {
-            return wire::refused(wire::ST_REFUSED, Code::BadRequest.why("not an alert"));
+            .filter(|m| m.name == name);
+        let Some(notice) = notice else {
+            return wire::refused(
+                wire::ST_REFUSED,
+                Code::BadRequest.why(format_args!("not {name}")),
+            );
         };
-        // (The journal's commit: off the runtime's workers.)
+        // (Written to disk: off the runtime's workers.)
         let (me, fp) = (self.clone(), fp.to_owned());
         let taken = tokio::task::spawn_blocking(move || {
             // (Revoked meanwhile, its link not closed yet: nothing of it is taken.)
             me.still_admitted(&fp)?;
-            Ok::<_, &'static str>(me.0.authority.take_alert(&fp, &alert))
+            Ok::<_, &'static str>(take(&me.0.authority, &fp, &notice))
         })
         .await;
         match taken {
-            Ok(Ok(true)) => (wire::ST_OK, Vec::new()),
-            Ok(Ok(false)) => wire::refused(
+            Ok(Ok(Ok(true))) => (wire::ST_OK, Vec::new()),
+            Ok(Ok(Ok(false))) => wire::refused(
                 wire::ST_LATER,
-                Code::TooMany.why("too many alerts from this machine: try again later"),
+                Code::TooMany.why("too many notices from this machine: try again later"),
             ),
+            // (A bad name: never taken, however often it is sent.)
+            Ok(Ok(Err(e))) if e.kind() == io::ErrorKind::InvalidInput => {
+                wire::refused(wire::ST_REFUSED, Code::BadRequest.why(e))
+            }
+            Ok(Ok(Err(e))) => wire::refused(wire::ST_ERROR, e),
             Ok(Err(why)) => wire::refused(wire::ST_ERROR, Code::NotAllowed.why(why)),
-            Err(_) => wire::refused(
-                wire::ST_ERROR,
-                Code::Internal.why("the alert couldn't be taken"),
-            ),
+            Err(_) => wire::refused(wire::ST_ERROR, Code::Internal.why("it couldn't be taken")),
         }
     }
 

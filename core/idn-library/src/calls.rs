@@ -151,16 +151,22 @@ impl Library {
     }
 
     /// `holder`'s "in use" marks: `how` is `set` (replace all of them: after a restart),
-    /// `add` or `remove`. A marked item can't be deleted without its name typed back. The
-    /// holder's marks now.
-    pub fn marks(&self, holder: &str, how: &str, ids: &[String]) -> io::Result<usize> {
+    /// `add` or `remove`. A marked item can't be deleted without its name typed back. How
+    /// many marks the holder has now, and the ids no item has: nothing was marked for them.
+    pub fn marks(&self, holder: &str, how: &str, ids: &[String]) -> io::Result<Marks> {
         let v = self.ask_json(
             kinds::MARKS,
             json!({"holder": holder, "how": how, "ids": ids})
                 .to_string()
                 .as_bytes(),
         )?;
-        Ok(v["count"].as_u64().unwrap_or(0) as usize)
+        let unknown = v["unknown"].as_array().into_iter().flatten();
+        Ok(Marks {
+            count: v["count"].as_u64().unwrap_or(0) as usize,
+            unknown: unknown
+                .filter_map(|i| i.as_str().map(str::to_owned))
+                .collect(),
+        })
     }
 
     /// The items `holder` holds in use, by id, without changing them

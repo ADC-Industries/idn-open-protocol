@@ -99,6 +99,7 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         measured: false,
         settled_from: None,
         published: (None, 0.0),
+        others_ms: None,
         group_ms: 0.0,
         ramp: Ramp::default(),
         cost_window: CostWindow::default(),

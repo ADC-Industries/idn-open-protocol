@@ -129,6 +129,10 @@ const WINDOW: u32 = 200;
 const CALM: u32 = 2000;
 /// Frames kept at most (5 s).
 const MAX_SLOTS: usize = 1000;
+/// Frames played that wait to be freed at most: a list with this room, never grown (it is
+/// filled on the audio thread). A packet comes about as often as a frame is played, and
+/// takes them all.
+pub(crate) const SPENT_ROOM: usize = 32;
 
 /// The musicians' buffer. Not `idn_voice_audio::Jitter`: that one holds whole Opus
 /// packets of one size and adapts in whole frames with integer settings; this one gathers
@@ -143,6 +147,8 @@ pub(crate) struct Jitter {
     /// What the buffer keeps beyond the frame playing (the target is a frame and this).
     margin_ms: f32,
     slots: BTreeMap<u64, Frame>,
+    /// Frames played or passed over, for the thread that puts packets in to free.
+    spent: Vec<Frame>,
     /// The newest seq seen, unwrapped (from 2^32 so earlier ones stay positive).
     last_ext: Option<u64>,
     newest: Option<u64>,
@@ -170,6 +176,7 @@ impl Jitter {
             max_ms,
             margin_ms: start - frame_ms,
             slots: BTreeMap::new(),
+            spent: Vec::with_capacity(SPENT_ROOM),
             last_ext: None,
             newest: None,
             play: None,
@@ -280,6 +287,36 @@ impl Jitter {
         self.loss_ema += (x - self.loss_ema) * 0.005;
     }
 
+    /// The audio thread's frames played, moved here to be freed by the thread that puts
+    /// packets in (as many as there is room for; nothing is made or freed here).
+    pub fn give_back(&mut self, played: &mut Vec<Frame>) {
+        while self.spent.len() < SPENT_ROOM
+            && let Some(f) = played.pop()
+        {
+            self.spent.push(f);
+        }
+    }
+
+    /// The frames given back, for `empty` (an empty list with [`SPENT_ROOM`]): the caller
+    /// frees them once the buffer's lock is let go.
+    pub fn swap_spent(&mut self, empty: &mut Vec<Frame>) {
+        debug_assert!(empty.is_empty() && empty.capacity() >= SPENT_ROOM);
+        std::mem::swap(&mut self.spent, empty);
+    }
+
+    /// Frames before `to` passed over, given back as those played (past the room for them:
+    /// freed here).
+    fn pass_over(&mut self, to: u64) {
+        while let Some(e) = self.slots.first_entry()
+            && *e.key() < to
+        {
+            let f = e.remove();
+            if self.spent.len() < SPENT_ROOM {
+                self.spent.push(f);
+            }
+        }
+    }
+
     /// The next frame to play.
     pub fn pop(&mut self) -> Pop {
         let Some(n) = self.newest else {
@@ -299,7 +336,7 @@ impl Jitter {
                 }
                 let start = n + 1 - keep;
                 self.counters.skips += start - first;
-                self.slots.retain(|&k, _| k >= start);
+                self.pass_over(start);
                 self.play = Some(start);
                 self.window = 0;
                 self.window_min = f32::MAX;
@@ -332,7 +369,7 @@ impl Jitter {
             let keep = (self.target_ms() / self.frame_ms).ceil() as u64;
             let to = n + 1 - keep.max(1);
             self.counters.skips += to - p;
-            self.slots.retain(|&k, _| k >= to);
+            self.pass_over(to);
             p = to;
             self.play = Some(p);
             ahead_ms = (n - p + 1) as f32 * self.frame_ms;
@@ -447,6 +484,25 @@ mod tests {
         assert_eq!(f.entries[0].1.as_ptr(), ptr, "moved, not copied");
         assert!(j.insert(pkt(2)).is_some(), "late: given back");
         assert_eq!(j.counters.late, 1);
+    }
+
+    /// Frames played go back to the thread that puts packets in, in lists whose room never
+    /// grows; so do those passed over at a start.
+    #[test]
+    fn frames_played_are_given_back() {
+        let mut j = Jitter::new(5.0, 5.0, 5.0, 80.0);
+        for s in 0..3 {
+            j.insert(pkt(s));
+        }
+        assert_eq!(seq_of(&j.pop()), Some(2), "the newest");
+        let mut mine = Vec::with_capacity(SPENT_ROOM);
+        j.swap_spent(&mut mine);
+        assert_eq!(mine.iter().map(|f| f.seq).collect::<Vec<_>>(), [0, 1]);
+        let mut played: Vec<Frame> = (0..SPENT_ROOM + 3).map(|_| Frame::default()).collect();
+        let room = j.spent.capacity();
+        j.give_back(&mut played);
+        assert_eq!((j.spent.len(), played.len()), (SPENT_ROOM, 3));
+        assert_eq!(j.spent.capacity(), room, "never grown");
     }
 
     fn seq_of(p: &Pop) -> Option<u32> {

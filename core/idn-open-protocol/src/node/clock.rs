@@ -15,6 +15,7 @@ use crate::ptp::{Mapping, Ns, State, Status, identity_str, mono_ns};
 use crate::xml::Element;
 use idn_common::sync::RwLockOk as _;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 /// The clock as a program last heard it from the Node.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +130,154 @@ struct Heard {
 
 static HEARD: RwLock<Option<Heard>> = RwLock::new(None);
 
+/// [`HEARD`]'s numbers for the sound's threads, which read them several times a block: a
+/// read waits for nobody. (A writer waiting for one slow reader of the lock held up every
+/// clock and lane behind it.) Written with `HEARD` held for writing.
+static QUICK: Quick = Quick::new();
+
+/// Two copies of the numbers, one read while the other is written.
+struct Quick {
+    /// The copy to read.
+    at: AtomicUsize,
+    copies: [Copied; 2],
+}
+
+struct Copied {
+    /// Odd while it is written.
+    turn: AtomicU64,
+    words: [AtomicU64; WORDS],
+}
+
+const WORDS: usize = 7;
+
+/// What [`Quick`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Numbers {
+    /// The mapping, when site time is usable ([`ClockInfo::usable`]).
+    mapping: Option<Mapping>,
+    /// When it was heard.
+    at: i64,
+    /// [`ClockInfo::site_usable`].
+    ptp: bool,
+    /// The grandmaster ([`gm_mark`]).
+    gm: u64,
+}
+
+impl Numbers {
+    fn of(h: &Heard) -> Numbers {
+        Numbers {
+            mapping: h.info.mapping.filter(|_| h.info.usable()),
+            at: h.at,
+            ptp: h.info.site_usable(),
+            gm: gm_mark(&h.info.grandmaster),
+        }
+    }
+
+    fn words(&self) -> [u64; WORDS] {
+        let m = self.mapping.unwrap_or(Mapping {
+            mono_ns: 0,
+            site_ns: 0,
+            rate: 1.0,
+        });
+        [
+            u64::from(self.mapping.is_some()) | (u64::from(self.ptp) << 1),
+            m.mono_ns as u64,
+            m.site_ns as u64,
+            (m.site_ns >> 64) as u64,
+            m.rate.to_bits(),
+            self.at as u64,
+            self.gm,
+        ]
+    }
+
+    fn from_words(w: [u64; WORDS]) -> Numbers {
+        Numbers {
+            mapping: (w[0] & 1 != 0).then(|| Mapping {
+                mono_ns: w[1] as i64,
+                site_ns: ((w[3] as i64 as Ns) << 64) | w[2] as Ns,
+                rate: f64::from_bits(w[4]),
+            }),
+            at: w[5] as i64,
+            ptp: w[0] & 2 != 0,
+            gm: w[6],
+        }
+    }
+}
+
+impl Quick {
+    const fn new() -> Quick {
+        Quick {
+            at: AtomicUsize::new(0),
+            copies: [const {
+                Copied {
+                    turn: AtomicU64::new(0),
+                    words: [const { AtomicU64::new(0) }; WORDS],
+                }
+            }; 2],
+        }
+    }
+
+    /// One writer at a time (the caller holds [`HEARD`] for writing).
+    fn put(&self, n: Numbers) {
+        let next = 1 - self.at.load(Ordering::Relaxed);
+        let c = &self.copies[next];
+        let turn = c.turn.load(Ordering::Relaxed);
+        c.turn.store(turn.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        for (to, w) in c.words.iter().zip(n.words()) {
+            to.store(w, Ordering::Relaxed);
+        }
+        c.turn.store(turn.wrapping_add(2), Ordering::Release);
+        self.at.store(next, Ordering::Release);
+    }
+
+    /// The numbers last put. (Read again only when one was put meanwhile: a writer
+    /// stopped half-way holds up nobody, the other copy is whole.) Never older than what
+    /// an earlier call gave: the copy read must still be the one to read afterwards. A
+    /// copy written whole but not yet named as the one to read was given once, and the
+    /// one before it by the next call.
+    fn get(&self) -> Numbers {
+        loop {
+            let at = self.at.load(Ordering::Acquire);
+            let c = &self.copies[at];
+            let turn = c.turn.load(Ordering::Acquire);
+            let mut w = [0; WORDS];
+            for (to, from) in w.iter_mut().zip(&c.words) {
+                *to = from.load(Ordering::Relaxed);
+            }
+            fence(Ordering::Acquire);
+            if turn.is_multiple_of(2)
+                && self.at.load(Ordering::Acquire) == at
+                && c.turn.load(Ordering::Relaxed) == turn
+            {
+                return Numbers::from_words(w);
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// A grandmaster's identity as a number, to compare without the lock or a copy (FNV-1a;
+/// upper and lower case alike: an identity's hexadecimal digits).
+pub(crate) fn gm_mark(gm: &str) -> u64 {
+    gm.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// The grandmaster's [`gm_mark`] when site time is usable.
+pub(crate) fn usable_gm_mark() -> Option<u64> {
+    let n = QUICK.get();
+    n.mapping.map(|_| n.gm)
+}
+
+/// Whether `gm` is the grandmaster this machine follows, by the site's PTP clock
+/// ([`ptp_grandmaster`]): no copy and no wait, for a sound thread.
+pub fn is_ptp_grandmaster(gm: &str) -> bool {
+    let n = QUICK.get();
+    n.ptp && n.gm == gm_mark(gm)
+}
+
 /// The clock not heard for this long (ns): the Node is gone (three of its 10 s sends
 /// missed), not restarting, for [`site_usable_mapping`].
 const GONE_NS: i64 = 30_000_000_000;
@@ -142,17 +291,26 @@ pub(crate) fn heard(e: &Element) {
 /// and the Node itself): its programs' senders and receivers here read site time as
 /// those in other processes hear it.
 pub fn set_here(info: ClockInfo) {
-    let mut h = HEARD.write_ok();
-    *h = Some(Heard {
+    let new = Heard {
         info,
         at: mono_ns(),
-    });
+    };
+    // (The one before freed with the lock let go.)
+    let _was = {
+        let mut h = HEARD.write_ok();
+        QUICK.put(Numbers::of(&new));
+        h.replace(new)
+    };
 }
 
 /// The Node running in this process stopped ([`set_here`]): no clock heard, so
 /// [`site_now`] says `None` rather than extrapolating from the last mapping.
 pub fn clear_here() {
-    *HEARD.write_ok() = None;
+    let _was = {
+        let mut h = HEARD.write_ok();
+        QUICK.put(Numbers::default());
+        h.take()
+    };
 }
 
 /// The clock as last heard from the Node; `None` when this program doesn't use the Node
@@ -193,17 +351,15 @@ impl HeardMapping {
 
 /// The mapping of the clock last heard, when site time is usable ([`ClockInfo::usable`]),
 /// however long ago that was, and when: the one place every reader of the mapping goes
-/// through. Read without copying the rest (no allocation, for clocks that look at it every
-/// block on a real-time thread).
+/// through. No allocation and no lock, for clocks that look at it every block on a real-time
+/// thread.
 pub fn heard_mapping() -> Option<HeardMapping> {
-    when_usable(|h| {
-        Some(HeardMapping {
-            mapping: h.info.mapping?,
-            heard_at: h.at,
-            ptp: h.info.site_usable(),
-        })
+    let n = QUICK.get();
+    n.mapping.map(|mapping| HeardMapping {
+        mapping,
+        heard_at: n.at,
+        ptp: n.ptp,
     })
-    .flatten()
 }
 
 /// [`heard_mapping`] of any age: once the Node is gone, its last mapping is kept (sound and
@@ -255,9 +411,7 @@ pub fn on_our_clock(metadata: Option<&str>) -> bool {
 /// idn-clock.md §C.3). One look at the metadata.
 pub fn our_clock_mark(metadata: Option<&str>) -> Option<bool> {
     let (gm, paced) = crate::ext::parse_clock_mark(metadata)?;
-    with_grandmaster(|g| g == gm)
-        .unwrap_or(false)
-        .then_some(paced)
+    (usable_gm_mark()? == gm_mark(&gm)).then_some(paced)
 }
 
 /// For tests: this machine's site clock usable, master on grandmaster `gm`, in step with
@@ -381,6 +535,47 @@ mod tests {
             }
             .site_usable()
         );
+    }
+
+    /// The numbers the sound's threads read come out as they were put, and a read while they
+    /// are written is never half of one and half of another.
+    #[test]
+    fn the_quick_numbers_are_whole() {
+        let n = |k: i64| Numbers {
+            mapping: Some(Mapping {
+                mono_ns: -k,
+                site_ns: (Ns::from(k) << 70) - 1 - Ns::from(k),
+                rate: 1.0 + k as f64 * 1e-9,
+            }),
+            at: k,
+            ptp: k % 2 == 0,
+            gm: k as u64,
+        };
+        let q = Quick::new();
+        assert_eq!(q.get().mapping, None);
+        q.put(n(1));
+        assert_eq!(q.get(), n(1));
+        q.put(Numbers::default());
+        assert_eq!(q.get().mapping, None);
+        q.put(n(0));
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    let mut last = 0;
+                    while last < 20_000 {
+                        let got = q.get();
+                        assert_eq!(got, n(got.at));
+                        assert!(got.at >= last, "never back");
+                        last = got.at;
+                    }
+                });
+            }
+            for k in 1..=20_000 {
+                q.put(n(k));
+            }
+        });
+        assert_eq!(gm_mark("00-1D-aa"), gm_mark("00-1d-AA"));
+        assert_ne!(gm_mark("00-1d-aa"), gm_mark("00-1d-ab"));
     }
 
     /// The Node sends its clock at least every 10 s: one not heard for 30 s is gone (a

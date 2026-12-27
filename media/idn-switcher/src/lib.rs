@@ -51,7 +51,7 @@ pub use compose::{Direction, Kind};
 pub use engine::{
     AudioSource, EngineEnd, FileStamp, InputTap, MAX_GLOBAL_LAYERS, MAX_SLIDES, MIXES,
     PictureLoader, STINGERS, SlideAction, Slideshow, Source, Stinger, Switcher, SwitcherConfig,
-    TimerAction, TimerMode, TitlePictureLoader, TitlePictureStamp, TracksTap, Trigger,
+    TapLevel, TimerAction, TimerMode, TitlePictureLoader, TitlePictureStamp, TracksTap, Trigger,
     TriggerAction, TriggerEvent, View,
 };
 pub use frame::{Frame, Ycc};

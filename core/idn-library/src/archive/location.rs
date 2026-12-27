@@ -5,7 +5,7 @@
 //! its speed limit.
 
 use super::Bucket;
-use idn_rclone::place::{Entry, Place, PutAs};
+use idn_rclone::place::{Entry, Found, Place, PutAs, Sent};
 use idn_storage::kept::Here;
 use idn_storage::{Kept, Storage};
 use serde_json::{Value, json};
@@ -137,6 +137,35 @@ impl Place for LocationBucket {
     ) -> io::Result<bool> {
         self.ask(|n| n.fetch(path, to, moved))
     }
+
+    /// (With no limit: [`Bucket::check`] keeps to it.)
+    fn check_kept(
+        &self,
+        path: &str,
+        sent: &Sent<'_>,
+        read: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<Found> {
+        self.ask(|n| n.check_kept(path, sent, read))
+    }
+
+    /// (Of the location as it is open now, if it is: nothing is kept over by another.)
+    fn forget_put(&self, path: &str) {
+        if let Some(n) = self.kept.opened() {
+            n.forget_put(path);
+        }
+    }
+
+    /// (A store that won't say what is unfinished there works all the same.)
+    fn clear_unfinished(
+        &self,
+        dir: &str,
+        before: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<usize> {
+        let here = self.kept.place()?;
+        self.kept
+            .ask(&here, |_| true, |n| n.clear_unfinished(dir, before, stop))
+    }
 }
 
 impl Bucket for LocationBucket {
@@ -182,6 +211,10 @@ impl Bucket for LocationBucket {
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<bool> {
         self.ask(|n| n.bring(path, to, go_on, moved))
+    }
+
+    fn check(&self, path: &str, sent: &Sent<'_>, go_on: &dyn Fn() -> bool) -> io::Result<Found> {
+        self.ask(|n| n.check(path, sent, go_on))
     }
 }
 

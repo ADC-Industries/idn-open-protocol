@@ -784,3 +784,56 @@ async fn credentials_never_cross_plain_http() {
         person(addr, credential).await;
     }
 }
+
+/// Connections still to sign in: eight at once from one address, one more refused as too
+/// many; one that signs in, or goes, lets its place go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_signed_in_lets_its_waiting_place_go() {
+    let (addr, _v, _told) = server().await;
+    let ann = login(addr, "ann").await;
+    let (st, r) = as_admin(
+        addr,
+        &ann,
+        "POST",
+        "/voice/api/person",
+        json!({"person": {"id": "U17", "name": "Lee Ann", "roles": [], "channels": []}, "ttl_s": 3600}),
+    )
+    .await;
+    assert_eq!(st, 200, "{r}");
+    let cred = r["credential"].as_str().unwrap();
+    let open = || tokio_tungstenite::connect_async(format!("ws://{addr}/voice/ws?auth=first"));
+    // Each signed in: more of them than there are places.
+    let mut signed = Vec::new();
+    for _ in 0..10 {
+        signed.push(person(addr, cred).await);
+    }
+    let mut waiting = Vec::new();
+    for k in 0..8 {
+        let (ws, _) = open().await.unwrap_or_else(|e| panic!("{k}: {e}"));
+        waiting.push(ws);
+    }
+    match open().await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 429),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("one more than its limit"),
+    }
+    // One signs in: its place is another's.
+    let mut ws = waiting.pop().unwrap();
+    let first = json!({"t": "auth", "credential": cred}).to_string();
+    ws.send(Message::Text(first.into())).await.unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) if t.contains("\"hello\"") => break,
+            Ok(Some(Ok(_))) => {}
+            other => panic!("not signed in: {other:?}"),
+        }
+    }
+    waiting.push(open().await.unwrap().0);
+    // They go without a word: their places are free once the server has seen it.
+    drop(waiting);
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Err(e) = open().await {
+        assert!(tokio::time::Instant::now() < end, "{e}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

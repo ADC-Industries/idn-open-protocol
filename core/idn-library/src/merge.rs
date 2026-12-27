@@ -25,6 +25,7 @@ use crate::index::{self, Entry, Index, MAX_MARKS, MAX_SET_ITEMS, MAX_TAGS, Repla
 use crate::kinds;
 use crate::server::{Caller, LibraryServer, entry_item};
 use idn_common::code::{Code, LIBRARY_CLOSING, LIBRARY_VIEWER};
+use idn_common::fsutil::{copied_instead, sync_folder_of};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -283,14 +284,6 @@ fn last_written(m: &std::fs::Metadata) -> Option<u64> {
     Some(at)
 }
 
-/// Whether what couldn't be renamed from `from` to `to` (`e`) is copied instead: only where a
-/// rename can't be, on another disk. (Any refused rename was taken for one: a recording with
-/// a file open in another program was copied whole, on its own disk.)
-fn copied_instead(e: &io::Error, from: &Path, to: &Path) -> bool {
-    use io::ErrorKind as K;
-    matches!(e.kind(), K::CrossesDevices | K::Unsupported) || crate::copies::other_disk(from, to)
-}
-
 /// Moves the file `from` to `to`: renamed, or (another disk: an indexed share) copied with
 /// its time kept and the original removed then. A folder (a recording) the same, whole.
 /// A rename refused on one disk is the answer, with nothing changed.
@@ -476,13 +469,6 @@ pub(crate) fn put_in_place(tmp: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(tmp, to)?;
     sync_folder_of(to);
     Ok(())
-}
-
-/// The folder `path` is in synced, where it can be (not every share can sync a folder).
-fn sync_folder_of(path: &Path) {
-    if let Some(d) = path.parent() {
-        let _ = idn_common::fsutil::sync_dir(d);
-    }
 }
 
 /// The folder `from` copied to `to` (made), its files' times kept, each synced; links not

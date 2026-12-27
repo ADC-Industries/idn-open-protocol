@@ -26,9 +26,7 @@ fn quic_retry_from(v: Option<&str>) -> Duration {
 /// The wait before QUIC try `n` (0: the first) while on the WebSocket: 10 s, doubling,
 /// at most `max`. A try missed while the network came back is made again within seconds.
 pub(super) fn quic_recheck_wait(n: u32, max: Duration) -> Duration {
-    QUIC_RECHECK_FIRST
-        .saturating_mul(1u32 << n.min(16))
-        .min(max)
+    idn_common::backoff::after(QUIC_RECHECK_FIRST, max, n.saturating_add(1))
 }
 
 impl LinkClient {

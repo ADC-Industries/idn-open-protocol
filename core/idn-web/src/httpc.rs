@@ -499,7 +499,6 @@ fn download_inner(
             break;
         }
     }
-    f.sync_all()?;
     drop(f);
     if length.is_some_and(|l| got != l) {
         let _ = std::fs::remove_file(&part);
@@ -521,7 +520,7 @@ fn download_inner(
             )));
         }
     }
-    std::fs::rename(&part, to)?;
+    idn_common::fsutil::put_in_place(&part, to)?;
     guard.1 = true;
     Ok(got)
 }

@@ -3,7 +3,7 @@
 //! Both are drift-corrected to this machine's clock by `idn-audio`.
 
 use idn_audio::{Capture, CaptureConfig, Lane, Playback, PlaybackConfig};
-use idn_common::sync::LockOk as _;
+use idn_common::sync::{BoostMutex, LockOk as _};
 use idn_open_protocol::audio::{LaneConfig, Mixer};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,8 +35,9 @@ pub struct CardOut {
 pub type CardTime = idn_open_protocol::audio::pace::ClockRef;
 
 /// What the desk's outputs play on: the output card's lane while it is open (`None` while
-/// it is not), changed when the card is opened again.
-pub type CardOutLane = Arc<Mutex<Option<Arc<Lane>>>>;
+/// it is not), changed when the card is opened again. (The desk's output thread, real-time,
+/// takes it every block: a holder is lent its priority.)
+pub type CardOutLane = Arc<BoostMutex<Option<Arc<Lane>>>>;
 
 /// The cards, running on a thread of their own (some audio systems tie a device's stream
 /// to the thread that opened it); stopped when dropped.
@@ -53,7 +54,7 @@ pub struct Cards {
 /// atomics could be read as a new time with the old count, a block off in the clock's
 /// fit; set once a period, read every 100 ms, it is never contended).
 #[derive(Default)]
-struct Counted(Mutex<(u64, i64)>);
+struct Counted(BoostMutex<(u64, i64)>);
 
 /// Keeps one card open, the input and the output alike: opened again
 /// when lost (unplugged, its driver ended the stream) or when it couldn't be opened at
@@ -101,8 +102,8 @@ impl Cards {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(json!({})));
         let counted = Arc::new(Counted::default());
-        // The output card's device, while it is open: its clock.
-        let out_clock: Arc<Mutex<Option<Arc<Mixer>>>> = Arc::default();
+        // The output card's device, while it is open: its clock (read by the desk's).
+        let out_clock: Arc<BoostMutex<Option<Arc<Mixer>>>> = Arc::default();
         let time: Option<CardTime> = if output.is_some() {
             // The output card while it is open (opened again: its count starts afresh,
             // which the clock's fit takes as a new start). Before it ever opened, the

@@ -263,3 +263,88 @@ fn a_table_that_cant_be_read_is_not_saved_over() {
     assert_eq!(t.read_again(&p), Ok(false));
     t.save(&p).unwrap();
 }
+
+/// A machine's report with displays' sync groups: (name, need, floor held), "" for none.
+fn groups_report(groups: &[(&str, &str, &str)]) -> Element {
+    let mut r = Element::new("idn_node_report");
+    for (name, need, floor) in groups {
+        let mut g = Element::new("sync_group").with_attr("name", name);
+        if !need.is_empty() {
+            g = g.with_attr("need_ms", need);
+        }
+        if !floor.is_empty() {
+            g = g.with_attr("floor_ms", floor);
+        }
+        r = r.with_child(g);
+    }
+    r
+}
+
+/// (machine, group, the floor it holds, the one it should hold).
+type FloorRow = (String, String, Option<u32>, Option<u32>);
+
+fn picture_rows(reports: &[(&str, &Element)]) -> Vec<FloorRow> {
+    picture_group_floors(reports.iter().copied())
+        .into_iter()
+        .map(|p| (p.fingerprint, p.group, p.have, p.want))
+        .collect()
+}
+
+fn floor_row(fp: &str, group: &str, have: Option<u32>, want: Option<u32>) -> FloorRow {
+    (fp.to_owned(), group.to_owned(), have, want)
+}
+
+#[test]
+fn picture_groups_on_several_machines_share_the_largest_need() {
+    let a = groups_report(&[("stage", "42.5", ""), ("wall", "80", "90")]);
+    let b = groups_report(&[("stage", "0", "50"), ("lobby", "", "30")]);
+    // Its own displays gone, the site's floor still held.
+    let c = groups_report(&[("stage", "", "43")]);
+    assert_eq!(
+        picture_rows(&[("A", &a), ("B", &b), ("C", &c)]),
+        [
+            floor_row("B", "lobby", Some(30), None),
+            floor_row("A", "stage", None, Some(43)),
+            floor_row("B", "stage", Some(50), Some(43)),
+            floor_row("C", "stage", Some(43), Some(43)),
+            floor_row("A", "wall", Some(90), None),
+        ]
+    );
+    // One need left: no floor, for the machine still holding one either.
+    assert_eq!(
+        picture_rows(&[("A", &groups_report(&[("stage", "42.5", "43")])), ("C", &c)]),
+        [
+            floor_row("A", "stage", Some(43), None),
+            floor_row("C", "stage", Some(43), None),
+        ]
+    );
+}
+
+#[test]
+fn picture_groups_odd_reports() {
+    // One machine on two connections isn't two: its later report counts.
+    let old = groups_report(&[("stage", "90", "")]);
+    let new = groups_report(&[("stage", "40", "")]);
+    assert_eq!(
+        picture_rows(&[("A", &old), ("A", &new)]),
+        [floor_row("A", "stage", None, None)]
+    );
+    // Held to 10 s; what is no number, and a group with no name, left out.
+    let far = groups_report(&[("stage", "99999", ""), ("", "5", ""), ("wall", "NaN", "x")]);
+    assert_eq!(
+        picture_rows(&[("A", &new), ("B", &far)]),
+        [
+            floor_row("A", "stage", None, Some(10_000)),
+            floor_row("B", "stage", None, Some(10_000)),
+        ]
+    );
+    // Nothing needed anywhere: no floor.
+    let none = groups_report(&[("stage", "0", "")]);
+    assert_eq!(
+        picture_rows(&[("A", &none), ("B", &none)]),
+        [
+            floor_row("A", "stage", None, None),
+            floor_row("B", "stage", None, None),
+        ]
+    );
+}

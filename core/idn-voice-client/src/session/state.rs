@@ -262,8 +262,9 @@ impl Shared {
             joining: VecDeque::new(),
             rejoining: Vec::new(),
         };
-        let outbox =
-            Mutex::new(Outbox::new(cfg.hold_mic_s, 20).with_cmd_limits(CmdLimits::of(&cfg)));
+        let outbox = Mutex::new(
+            Outbox::new(Outbox::held_for(cfg.hold_mic_s), 20).with_cmd_limits(CmdLimits::of(&cfg)),
+        );
         let mic = Mutex::new(Mic::new(cfg.fec_loss_pct));
         let busy = Mutex::new(idn_nat::upgrade::Busy::new(cfg.link_busy));
         Shared {

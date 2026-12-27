@@ -59,6 +59,7 @@ fn on_quic(answer: &Value, name: Option<&str>) -> Value {
 /// site's places among the connections being set up, until closed.
 async fn holder(at: SocketAddr, site: &str, pin: [u8; 32]) -> (quinn::Endpoint, quinn::Connection) {
     let provider = idn_pin::crypto_provider();
+    let pin = idn_pin::CertFingerprint::from_bytes(pin);
     let check = idn_pin::Pin::new(provider.clone()).sha256(pin);
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])

@@ -5,11 +5,11 @@
 use crate::card::{CardIn, CardOut, Cards};
 use crate::desk::{
     BUS_STRIPS, BUTTONS, Bus, Button, Channel, ChannelPreset, DCA, Dca, Desk, Insert, MUTE_GROUPS,
-    MuteGroup, Settings, Talkback, bus_strip_name, named_bus,
+    MuteGroup, Said, Settings, Talkback, bus_strip_name, named_bus,
 };
 use crate::dsp::to_db;
 use crate::plugins::{self, Plugins};
-use idn_common::sync::LockOk as _;
+use idn_common::sync::{BoostMutex, LockOk as _};
 use idn_open_protocol::api::{
     AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
 };
@@ -29,6 +29,10 @@ use std::time::{Duration, Instant};
 mod workers;
 use workers::*;
 
+mod closing;
+use closing::final_save;
+mod command_as;
+pub use command_as::works_locked;
 mod commands;
 pub mod controls;
 pub mod describe;
@@ -53,15 +57,23 @@ mod endpoints;
 mod front;
 mod iem_api;
 mod iem_link;
+mod late_node;
+mod learn;
 mod markers;
+mod merge_patch;
+use merge_patch::patched;
 mod moves;
 mod offline;
 pub use offline::OfflineConfig;
 mod player;
+mod recall;
+pub use recall::*;
 mod recording;
 mod render;
 mod snapshots;
 mod startup;
+mod state_dir;
+pub use state_dir::*;
 mod state_files;
 mod switcher_link;
 pub mod typed;
@@ -204,11 +216,20 @@ pub(crate) type Talkers = BTreeMap<String, (Vec<(String, Option<String>)>, Insta
 type HostFeed = (Arc<Lane>, Arc<[(usize, u16)]>);
 
 struct Shared {
+    /// As it started ([`late_node::secure`]: the encryption in use now).
     cfg: ConsoleConfig,
+    /// What a desk that started without its Node takes from it once it answers.
+    late_node: late_node::LateNode,
     /// The desk's sample rate, Hz ([`Desk::rate_hz`]): chosen at the start, the same for
     /// the Console's life.
     rate: u32,
-    desk: Mutex<Desk>,
+    /// The desk itself. The clock thread takes it every block: a lock that lends its holder
+    /// the clock's priority while the clock waits (as every one here that the clock waits
+    /// for). Held by the rest to change it, or for what only it knows, for as short as can
+    /// be: its settings, sizes, plugin latency and meters are read from `said`.
+    desk: BoostMutex<Desk>,
+    /// What the desk says of itself ([`Desk::said`]), read without taking it.
+    said: Arc<Said>,
     /// Changes of the settings take turns here, the desk itself held only to swap them in.
     /// Always taken before `desk`, never while it is held.
     editing: Mutex<()>,
@@ -259,10 +280,10 @@ struct Shared {
     /// card opens).
     card_out: crate::card::CardOutLane,
     /// The card the desk's clock follows (roadmap R.26), when it has one.
-    card_time: Mutex<Option<crate::card::CardTime>>,
+    card_time: BoostMutex<Option<crate::card::CardTime>>,
     /// What the desk's clock follows now, and the followed reference's (card's or
     /// device's) rate against its label (ppm).
-    clock_source: Mutex<(&'static str, f64)>,
+    clock_source: BoostMutex<(&'static str, f64)>,
     /// The desk's clock follows site time: its blocks are cut by the site clock, and the
     /// outputs' clock marks say so (`paced="site"`, idn-clock.md §C.3).
     paced_by_site: AtomicBool,
@@ -319,7 +340,7 @@ struct Shared {
     afv: Mutex<AfvStatus>,
     /// A multitrack recording under way, and a recording played in place of the inputs
     /// (§M.13), with the desk inputs kept live while it plays.
-    recorder: Mutex<Option<crate::record::Recorder>>,
+    recorder: BoostMutex<Option<crate::record::Recorder>>,
     /// Recordings starting or finishing now (a rate restart waits for them).
     recording_busy: std::sync::atomic::AtomicUsize,
     /// The channel count kept for the next start (0: none), as its file has it: read
@@ -331,12 +352,12 @@ struct Shared {
     restart_wanted: AtomicBool,
     /// The last round-trip test's result (§M.28.2), for the state.
     round_trip_last: Mutex<Option<Value>>,
-    soundcheck: Mutex<Option<crate::record::Soundcheck>>,
-    live: Mutex<Vec<bool>>,
+    soundcheck: BoostMutex<Option<crate::record::Soundcheck>>,
+    live: BoostMutex<Vec<bool>>,
     /// The track player (§M.32), while a set list is loaded. Never taken while `desk` is
     /// held; a command runs on a copy taken out (it waits for the player's thread, and the
     /// clock takes this lock every block).
-    player: Mutex<Option<Arc<crate::player::Player>>>,
+    player: BoostMutex<Option<Arc<crate::player::Player>>>,
     /// The X32 the desk controls over Ethernet (§M.23.1), while its setting names one.
     x32: Mutex<x32_link::Slot>,
     /// The IEM flow on the network and its phones (§M.26).
@@ -421,78 +442,6 @@ fn parse_tally(xml: &str) -> Option<(String, Vec<String>, Vec<String>)> {
     ))
 }
 
-/// A desk's hold on its `state_dir`: one running desk a folder, of this process and of any
-/// other program of the machine ([`STATE_LOCK`]). (Two on one folder each saved its own
-/// settings over the other's.)
-struct StateKept(Option<PathBuf>, #[allow(dead_code)] Option<std::fs::File>);
-
-/// The file in a desk's `state_dir` its running desk holds locked. (A folder that isn't
-/// there yet, or a file system without locks, is held within the process alone.)
-const STATE_LOCK: &str = "desk.lock";
-
-/// The lock on the folder `at` taken: `Err` while another program's desk holds it.
-fn lock_state(at: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
-    if !at.is_dir() {
-        return Ok(None);
-    }
-    let Ok(f) = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(at.join(STATE_LOCK))
-    else {
-        return Ok(None);
-    };
-    match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(()),
-        Err(std::fs::TryLockError::Error(_)) => Ok(None),
-    }
-}
-
-/// The folders the process's running desks keep their state in.
-static STATES: Mutex<std::collections::BTreeSet<PathBuf>> =
-    Mutex::new(std::collections::BTreeSet::new());
-
-impl StateKept {
-    fn take(dir: Option<&std::path::Path>) -> io::Result<StateKept> {
-        let Some(dir) = dir else {
-            return Ok(StateKept(None, None));
-        };
-        let at = std::fs::canonicalize(dir).or_else(|_| std::path::absolute(dir))?;
-        if !STATES.lock_ok().insert(at.clone()) {
-            return Err(idn_common::code::Code::InUse.io_as(
-                io::ErrorKind::AddrInUse,
-                format!(
-                    "another desk of this program keeps its state in {}: drop it before this one \
-                     starts, or give this one a `state_dir` of its own",
-                    dir.display()
-                ),
-            ));
-        }
-        let Ok(lock) = lock_state(&at) else {
-            STATES.lock_ok().remove(&at);
-            return Err(idn_common::code::Code::InUse.io_as(
-                io::ErrorKind::AddrInUse,
-                format!(
-                    "another program's desk keeps its state in {}: end it before this one \
-                     starts, or give this one a `state_dir` of its own",
-                    dir.display()
-                ),
-            ));
-        };
-        Ok(StateKept(Some(at), lock))
-    }
-}
-
-impl Drop for StateKept {
-    fn drop(&mut self) {
-        if let Some(at) = &self.0 {
-            STATES.lock_ok().remove(at);
-        }
-    }
-}
-
 /// Tells the desk's threads to end, unless its start got to its end.
 struct StopOnDrop(Option<Arc<Shared>>);
 
@@ -544,37 +493,6 @@ pub struct Console {
     _state_kept: StateKept,
 }
 
-/// A merge patch (RFC 7386: `patch`'s members replace `target`'s, objects recursively,
-/// `null` removes), except that arrays merge element by element, `null` keeping an
-/// element: `"eq": [null, {"gain": 3}]` changes band 2 alone.
-fn merge(target: &mut Value, patch: &Value) {
-    if let (Value::Array(t), Value::Array(p)) = (&mut *target, patch) {
-        for (i, v) in p.iter().enumerate() {
-            match t.get_mut(i) {
-                Some(_) if v.is_null() => {}
-                Some(x) => merge(x, v),
-                None => t.push(v.clone()),
-            }
-        }
-        return;
-    }
-    if let Value::Object(p) = patch {
-        if !target.is_object() {
-            *target = json!({});
-        }
-        let t = target.as_object_mut().expect("made an object");
-        for (k, v) in p {
-            if v.is_null() {
-                t.remove(k);
-            } else {
-                merge(t.entry(k.clone()).or_insert(Value::Null), v);
-            }
-        }
-    } else {
-        *target = patch.clone();
-    }
-}
-
 /// The desk inputs' labels on the routing matrix: the names of the channels that take
 /// each, else `In N`.
 fn input_labels(s: &Settings, inputs: usize) -> Vec<String> {
@@ -596,308 +514,16 @@ fn input_labels(s: &Settings, inputs: usize) -> Vec<String> {
         .collect()
 }
 
-/// Parking, manual or automatic, stays as the desk has it when a snapshot is recalled
-/// (with automatic parking a recalled snapshot showed as changed at once).
-fn keep_parking(s: &mut Settings, desk: &Settings) {
-    s.auto_park = desk.auto_park;
-    s.block = desk.block;
-    s.rate = desk.rate;
-    s.x32 = desk.x32.clone();
-    // The clock too (R.26): the desk's, not taken from snapshots.
-    s.clock = desk.clock.clone();
-    s.clock_device = desk.clock_device.clone();
-    s.iem_control = desk.iem_control;
-    s.iem_meter_hz = desk.iem_meter_hz;
-    // The track player's patch too (§M.32).
-    s.player_patch = desk.player_patch.clone();
-    // The recorder's format and place too (§M.34).
-    (s.record_format, s.recordings_place) =
-        (desk.record_format.clone(), desk.recordings_place.clone());
-    // The edit lists' history kept (§M.37).
-    s.edit_history_max = desk.edit_history_max;
-    s.edit_cut_fade_ms = desk.edit_cut_fade_ms;
-    // How long the OSC port remembers a sender (§M.38).
-    s.osc_client_keep_s = desk.osc_client_keep_s;
-    // How late a block may start before the desk counts itself behind.
-    s.behind_ms = desk.behind_ms;
-    // The most silence a recording has for one gap.
-    s.record_gap_max_s = desk.record_gap_max_s;
-    // The output endpoints too: the desk's (an endpoint edited showed the snapshot changed).
-    s.endpoints = desk.endpoints.clone();
-    // The IEM mixes and marks: the desk's, unless the snapshot holds them (§M.26).
-    if !s.includes_iem {
-        s.iem_mixes = desk.iem_mixes.clone();
-        for (c, d) in s.channels.iter_mut().zip(&desk.channels) {
-            c.iem = d.iem;
-        }
-    }
-    s.includes_iem = desk.includes_iem;
-    // The recall safes too: the desk's, not the snapshot's (a safe set after the snapshot was
-    // saved showed it changed after a recall).
-    for (c, d) in s.channels.iter_mut().zip(&desk.channels) {
-        c.shown = d.shown;
-        c.safe = d.safe;
-        // (A snapshot never puts a click on the PA, §M.32.)
-        c.iem_only = d.iem_only;
-    }
-    // Feedback detection too (§M.31): which buses are watched and how, the desk's.
-    s.feedback = desk.feedback;
-    for k in 0..BUS_STRIPS {
-        if let (Some(b), Some(d)) = (s.bus_mut(k), desk.bus(k)) {
-            b.safe = d.safe;
-            b.feedback = d.feedback;
-        }
-    }
-}
-
-/// What a snapshot's recall takes (§M.15); outside it, the desk stays as it is.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SnapshotRecallScope {
-    /// The channels (from 1); `None`: all.
-    pub channels: Option<Vec<usize>>,
-    /// The buses (main, aux, groups, matrix, FX, headphones), DCAs, mute groups, talkback,
-    /// the user keys, the automix, duckers and audio follows video.
-    pub buses: bool,
-    /// The output patch and its delays.
-    pub outputs: bool,
-    /// What of each channel it takes (§M.28); `None`: all of it.
-    pub parts: Option<Vec<RecallPart>>,
-    /// Faders, sends and pans moved to the snapshot's over this many seconds (0–10);
-    /// `None`: 0.2 s.
-    pub fade_s: Option<f32>,
-}
-
-/// A part of a channel a snapshot recall takes (§M.28).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum RecallPart {
-    /// Fader, mute, pan, solo.
-    Levels,
-    /// Aux, FX and stream sends; main, groups, DCA and mute-group membership.
-    Sends,
-    /// Trim, polarity, delay, filters, gate, EQ, compressor, de-esser, limiter, noise
-    /// suppression, inserts.
-    Processing,
-    /// Its inputs (source, backup input, failover).
-    Inputs,
-    /// Its name and colour.
-    Names,
-}
-
-impl Default for SnapshotRecallScope {
-    fn default() -> Self {
-        SnapshotRecallScope {
-            channels: None,
-            buses: true,
-            outputs: true,
-            parts: None,
-            fade_s: None,
-        }
-    }
-}
-
-/// `sc`'s `parts` put on `o` (§M.28).
-fn take_parts(o: &mut Channel, sc: &Channel, parts: &[RecallPart]) {
-    for p in parts {
-        match p {
-            RecallPart::Levels => {
-                (o.fader, o.mute, o.pan, o.solo) = (sc.fader, sc.mute, sc.pan, sc.solo);
-            }
-            RecallPart::Sends => {
-                o.sends = sc.sends.clone();
-                o.fx_sends = sc.fx_sends.clone();
-                o.stream = sc.stream.clone();
-                (o.main, o.groups) = (sc.main, sc.groups.clone());
-                (o.dca, o.mute_groups) = (sc.dca.clone(), sc.mute_groups.clone());
-            }
-            RecallPart::Processing => {
-                (o.trim, o.polarity, o.delay) = (sc.trim, sc.polarity, sc.delay);
-                (o.hpf, o.lpf, o.hpf_last, o.lpf_last) = (sc.hpf, sc.lpf, sc.hpf_last, sc.lpf_last);
-                (o.hpf_slope, o.lpf_slope) = (sc.hpf_slope, sc.lpf_slope);
-                o.gate = sc.gate.clone();
-                (o.eq_on, o.eq) = (sc.eq_on, sc.eq.clone());
-                o.comp = sc.comp.clone();
-                o.deesser = sc.deesser.clone();
-                o.limiter = sc.limiter.clone();
-                (o.denoise, o.denoise_amount) = (sc.denoise, sc.denoise_amount);
-                (o.inserts, o.insert_point) = (sc.inserts.clone(), sc.insert_point);
-            }
-            RecallPart::Inputs => {
-                (o.source, o.input_b) = (sc.source, sc.input_b);
-                (o.use_b, o.failover) = (sc.use_b, sc.failover);
-            }
-            RecallPart::Names => {
-                o.name = sc.name.clone();
-                o.color = sc.color.clone();
-            }
-        }
-    }
-}
-
-/// `snapshot` recalled onto `desk` within `scope`, safes kept (§M.15): a safe channel or bus,
-/// and anything outside the scope, as the desk has it; parking and the safes themselves
-/// are the desk's.
-fn recalled(snapshot: &Settings, desk: &Settings, scope: &SnapshotRecallScope) -> Settings {
-    let mut out = desk.clone();
-    let named = |i: usize| scope.channels.as_ref().is_none_or(|c| c.contains(&(i + 1)));
-    // A stereo pair (on the desk or in the snapshot) recalls, or stays safe, as one: either
-    // side named or safe stands for both (one side alone would be put back to the other).
-    let pair = |s: &Settings, i: usize| {
-        let first = i & !1;
-        first + 1 < s.channels.len() && s.channels[first].link
-    };
-    let other = |i: usize| (pair(desk, i) || pair(snapshot, i)).then_some(i ^ 1);
-    for (i, (o, sc)) in out.channels.iter_mut().zip(&snapshot.channels).enumerate() {
-        let wanted = named(i) || other(i).is_some_and(named);
-        let safe = o.safe || other(i).is_some_and(|j| desk.channels[j].safe);
-        if wanted && !safe {
-            match &scope.parts {
-                None => {
-                    *o = Channel {
-                        shown: o.shown,
-                        safe: o.safe,
-                        iem_only: o.iem_only,
-                        ..sc.clone()
-                    }
-                }
-                Some(parts) => take_parts(o, sc, parts),
-            }
-        }
-    }
-    if scope.buses {
-        // (A bus's feedback detection is the desk's, §M.31.)
-        let take = |o: &mut Bus, sc: &Bus| {
-            if !o.safe {
-                *o = Bus {
-                    safe: o.safe,
-                    feedback: o.feedback,
-                    ..sc.clone()
-                };
-            }
-        };
-        take(&mut out.main, &snapshot.main);
-        take(&mut out.monitor, &snapshot.monitor);
-        take(&mut out.stream, &snapshot.stream);
-        for (list, from) in [
-            (&mut out.aux, &snapshot.aux),
-            (&mut out.groups, &snapshot.groups),
-            (&mut out.matrix, &snapshot.matrix),
-            (&mut out.fx, &snapshot.fx),
-        ] {
-            for (o, sc) in list.iter_mut().zip(from) {
-                take(o, sc);
-            }
-        }
-        out.dca = snapshot.dca.clone();
-        out.mute_groups = snapshot.mute_groups.clone();
-        out.talkback = snapshot.talkback.clone();
-        out.buttons = snapshot.buttons.clone();
-        out.solo_afl = snapshot.solo_afl;
-        out.automix = snapshot.automix;
-        out.duckers = snapshot.duckers.clone();
-        out.afv = snapshot.afv.clone();
-    }
-    if scope.outputs {
-        out.outputs = snapshot.outputs.clone();
-        out.output_delay = snapshot.output_delay.clone();
-    }
-    // The IEM mixes and every channel's mark, as one, from a snapshot that holds them
-    // (§M.26, whatever the scope and the safes: the phones' setup); else the desk's.
-    for (o, (sc, d)) in out
-        .channels
-        .iter_mut()
-        .zip(snapshot.channels.iter().zip(&desk.channels))
-    {
-        o.iem = if snapshot.includes_iem { sc.iem } else { d.iem };
-    }
-    if snapshot.includes_iem {
-        out.iem_mixes = snapshot.iem_mixes.clone();
-    }
-    out.includes_iem = false;
-    out.auto_park = desk.auto_park;
-    out
-}
-
-/// Whether command `cmd` runs while the desk is locked (§M.11): the lock itself, and a
-/// musician's own IEM mix and which mix a phone plays (§M.26: the phones keep working
-/// through a locked service),
-/// asking a device to identify itself and measuring the round trip (§M.28; neither
-/// changes the desk), a recording's markers (§M.13: they change no sound), and who is
-/// on the OSC port (§M.38: a read).
-pub fn works_locked(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "lock"
-            | "iem_mix"
-            | "iem_playing"
-            | "identify_input"
-            | "identify_receiver"
-            | "latency_test"
-            | "osc_clients"
-    ) || markers::is_marker_command(cmd)
-        || player::works_locked(cmd)
-        || recording::works_locked(cmd)
-        || moves::works_locked(cmd)
-        || edit::works_locked(cmd)
-}
-
-/// Settings without the plugins' saved states (they change by themselves), to compare.
-fn without_states(s: &Settings) -> Settings {
-    let mut s = s.clone();
-    for c in &mut s.channels {
-        c.inserts.iter_mut().for_each(|i| i.state.clear());
-    }
-    for k in 0..BUS_STRIPS {
-        if let Some(b) = s.bus_mut(k) {
-            b.inserts.iter_mut().for_each(|i| i.state.clear());
-        }
-    }
-    s
-}
-
-fn patched<T: serde::Serialize + serde::de::DeserializeOwned>(
-    v: &T,
-    patch: &Value,
-) -> Result<T, String> {
-    /// Settings left out of what is written while they are as from the start.
-    const LEFT_OUT: [&str; 2] = ["tap", "source_names"];
-    let mut j = serde_json::to_value(v).map_err(|e| e.to_string())?;
-    merge(&mut j, patch);
-    let new: T = serde_json::from_value(j).map_err(|e| format!("bad settings: {e}"))?;
-    // (A misspelled setting was passed over.)
-    let mut asked = patch.clone();
-    without_keys(&mut asked, &LEFT_OUT);
-    let now = serde_json::to_value(&new).map_err(|e| e.to_string())?;
-    match typed::not_taken(&asked, &now) {
-        Some(field) => Err(format!("no such setting {field:?}")),
-        None => Ok(new),
-    }
-}
-
 /// The encryption of a desk whose encryption is the IDN Node's while no Node has answered:
 /// every connection is refused, none is left unencrypted (for [`ConsoleConfig::secure`];
-/// the state says it as `waiting_for_node`).
+/// the state says it as `waiting_for_node`), until [`Console::take_encryption`].
 pub fn waiting_config() -> idn_open_protocol::secure::SecureConfig {
     idn_open_protocol::secure::SecureConfig::refusing()
 }
 
-/// Whether `cfg` is a desk's that waits for the IDN Node ([`waiting_config`]).
+/// Whether `cfg` is a desk's that starts without the IDN Node ([`waiting_config`]).
 fn waits_for_node(cfg: &ConsoleConfig) -> bool {
     cfg.secure.as_ref().is_some_and(|s| s.is_refusing())
-}
-
-/// `v` without these keys, at any depth.
-fn without_keys(v: &mut Value, keys: &[&str]) {
-    match v {
-        Value::Object(o) => {
-            o.retain(|k, _| !keys.contains(&k.as_str()));
-            o.values_mut().for_each(|x| without_keys(x, keys));
-        }
-        Value::Array(a) => a.iter_mut().for_each(|x| without_keys(x, keys)),
-        _ => {}
-    }
 }
 
 impl Console {
@@ -916,12 +542,7 @@ impl Console {
         let files = state_files::StateFiles::as_found(cfg.state_dir.as_deref());
         let aside_before = state_files::StateFiles::aside_in(cfg.state_dir.as_deref());
         let (desk, block) = startup::desk_as_saved(&cfg, n, inputs, outputs, &mut unread);
-        let publisher = Publisher::new(PublisherConfig {
-            mdns: cfg.mdns,
-            secure: cfg.secure.clone(),
-            discovery_server: cfg.discovery_server.clone(),
-            ..offline::publisher(&cfg)
-        })?;
+        let publisher = late_node::publisher(&cfg)?;
         let out = startup::desk_output(&publisher, &cfg, &desk, outputs)?;
         let snapshots = startup::snapshots(&cfg, n, outputs, &mut unread);
         let input = Mixer::new(desk.rate_hz(), inputs as u16, &cfg.name);
@@ -1008,7 +629,7 @@ impl Console {
             _on_stop: on_stop,
             _state_kept: state_kept,
         };
-        console.clear_left();
+        console.clear_left(true);
         console.tell_folders();
         Ok(console)
     }
@@ -1022,133 +643,6 @@ impl Console {
     /// ([`idn_web::PasswordGate::with_tokens`]).
     pub fn token_check(&self) -> Option<Arc<idn_web::TokenCheck>> {
         self.tokens.clone()
-    }
-
-    /// A command run for `who`, written in the audit as theirs (HTTP, the push channel,
-    /// OSC, a snapshot cue; §M.25). Locked (§M.11), only `lock`. Refused outside their
-    /// scope ([`Console::permits`]: read-only, one bus); their front checks that first
-    /// for its own answer (HTTP's 403).
-    pub fn command_as(&self, who: &idn_web::Who, cmd: &str, v: &Value) -> Result<(), String> {
-        let done = if let Err(e) = self.permits(who, cmd, v) {
-            Err(e)
-        } else if cmd == "iem_playing" {
-            // (Whose phone it is matters: not a command of the desk's own.)
-            self.iem_playing(who, v)
-        } else if markers::is_marker_command(cmd) {
-            // (Placed by them: a marker says who.)
-            self.marker_command(cmd, v, markers::by_of(who)).map(|_| ())
-        } else if self.locked() && !works_locked(cmd) {
-            Err("the desk is locked".to_owned())
-        } else if edit::is_edit_command(cmd) {
-            // (Done by them: an edit's event says who.)
-            self.edit_command(cmd, v, markers::by_of(who)).map(|_| ())
-        } else {
-            self.command(cmd, v)
-        };
-        self.audit
-            .record(who, cmd, v, done.as_ref().err().map(String::as_str));
-        done
-    }
-
-    /// [`Console::command_as`] with the command's answer: `{"id"}` for `iem_mix_add` (the
-    /// new mix's), `{"marker"}` for a marker command (§M.13: the marker as it is now, or
-    /// as it was for `marker_delete`), `{"desk"}` for `recording_desk` (§M.34), a moves
-    /// command's (§M.35), an edit command's (§M.37), `{"id"}` for `render` (the export's,
-    /// §M.33), `{"recording"}` for `record_start` (its folder's name), how it went for
-    /// `record_stop`, who is on the OSC port for
-    /// `osc_clients` (§M.38), `{"states_old"}` for `snapshot_save` and `preset_save` when a
-    /// plugin's state couldn't be read ([`Console::snapshot_save`]), else `{}`.
-    pub fn command_answer_as(
-        &self,
-        who: &idn_web::Who,
-        cmd: &str,
-        v: &Value,
-    ) -> Result<Value, String> {
-        if markers::is_marker_command(cmd) {
-            let done = self
-                .permits(who, cmd, v)
-                .and_then(|()| self.marker_command(cmd, v, markers::by_of(who)));
-            self.audit
-                .record(who, cmd, v, done.as_ref().err().map(String::as_str));
-            return done.map(|m| json!({ "marker": m }));
-        }
-        if let Some(done) = self.recording_answer_as(who, cmd, v) {
-            return done;
-        }
-        if let Some(done) = self.moves_answer_as(who, cmd, v) {
-            return done;
-        }
-        if let Some(done) = self.edit_answer_as(who, cmd, v) {
-            return done;
-        }
-        if cmd == "osc_clients" {
-            // (A read: answered while locked too.)
-            let done = self.permits(who, cmd, v).map(|()| self.osc_clients());
-            self.audit
-                .record(who, cmd, v, done.as_ref().err().map(String::as_str));
-            return done;
-        }
-        if matches!(cmd, "render" | "record_start" | "record_stop") {
-            let done = self.permits(who, cmd, v).and_then(|()| {
-                if self.locked() && !works_locked(cmd) {
-                    return Err("the desk is locked".to_owned());
-                }
-                typed::parse(cmd, v)?;
-                match cmd {
-                    "render" => self.render(v),
-                    "record_start" => self
-                        .record_start_command(v)
-                        .map(|name| json!({ "recording": name })),
-                    _ => self.record_stop(),
-                }
-            });
-            self.audit
-                .record(who, cmd, v, done.as_ref().err().map(String::as_str));
-            return done;
-        }
-        if matches!(cmd, "snapshot_save" | "preset_save") {
-            let done = self.permits(who, cmd, v).and_then(|()| {
-                if self.locked() {
-                    return Err("the desk is locked".to_owned());
-                }
-                self.save_command(cmd, v)
-            });
-            self.audit
-                .record(who, cmd, v, done.as_ref().err().map(String::as_str));
-            return done.map(|old| {
-                if old.is_empty() {
-                    json!({})
-                } else {
-                    json!({ "states_old": old })
-                }
-            });
-        }
-        if cmd != "iem_mix_add" && cmd != "endpoint_add" && cmd != "latency_test" {
-            return self.command_as(who, cmd, v).map(|()| json!({}));
-        }
-        if cmd == "latency_test" {
-            // (Its answer is the measurement; a locked desk may still be measured.)
-            let done = self
-                .permits(who, cmd, v)
-                .and_then(|()| self.latency_test(v));
-            self.audit
-                .record(who, cmd, v, done.as_ref().err().map(String::as_str));
-            return done;
-        }
-        let done = if let Err(e) = self.permits(who, cmd, v) {
-            Err(e)
-        } else if self.locked() {
-            Err("the desk is locked".to_owned())
-        } else if let Err(e) = typed::parse(cmd, v) {
-            Err(e)
-        } else if cmd == "endpoint_add" {
-            self.endpoint_add(v)
-        } else {
-            self.iem_mix_add(v["name"].as_str().unwrap_or(""), v["id"].as_str())
-        };
-        self.audit
-            .record(who, cmd, v, done.as_ref().err().map(String::as_str));
-        done.map(|id| json!({ "id": id }))
     }
 
     /// The output (its port, its receivers).
@@ -1185,9 +679,7 @@ impl Console {
 
     /// The settings now.
     pub fn settings(&self) -> Settings {
-        // Cloned with the desk let go (the clock thread takes it every block).
-        let s = self.shared.desk.lock_ok().settings_arc();
-        (*s).clone()
+        (*self.shared.said.settings()).clone()
     }
 
     fn bump(&self) {
@@ -1222,7 +714,7 @@ impl Console {
 
     /// The channel count kept for the next start, when it isn't the one running.
     pub(super) fn channels_next(&self) -> Option<usize> {
-        let now = self.shared.desk.lock_ok().settings_arc().channels.len();
+        let now = self.shared.said.shape().0;
         Some(self.shared.channels_saved.load(Ordering::Relaxed)).filter(|&n| n != 0 && n != now)
     }
 
@@ -1315,83 +807,6 @@ impl Console {
     }
 }
 
-/// The longest a desk that stops while it records asks its plugins for their states, for the
-/// settings kept with the recording: its files are finished after that, in the time a
-/// program's stop has.
-const STATES_AT_CLOSE: Duration = Duration::from_secs(1);
-
-/// The longest a desk that stops waits for the markers finished recordings are still owed.
-const MARKERS_AT_CLOSE: Duration = Duration::from_secs(10);
-
-/// On a stop (a signal through `shutdown`, or the console dropped): the desk saved, a
-/// recording finished, its headers written, then the plugins' states and the desk saved
-/// with them.
-fn final_save(shared: &Shared) {
-    // (First: a recording's disk that hangs is waited for below, and the time a stop has
-    // may end there.)
-    let mut saved = workers::SavedDesk::default();
-    save_desk(shared, &mut saved);
-    // A recording finished, its headers written (the
-    // Node's restart of its network desk, on a rate change, cut its last
-    // seconds).
-    let _ = recording::end_recording(shared, Some(STATES_AT_CLOSE), || {});
-    // (On a thread of its own: a disk that hangs holds the stop up no longer than that.)
-    let markers = std::thread::Builder::new()
-        .name("idn-mixer-markers-end".into())
-        .spawn(crate::record::markers::settle_all);
-    if let Ok(t) = markers {
-        idn_common::worker::join_within(t, MARKERS_AT_CLOSE);
-    }
-    store_states(shared, false, None);
-    save_desk(shared, &mut saved);
-}
-
-impl Drop for Console {
-    fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.clock.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.watch.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.follow.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.switcher_outputs.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.x32_watch.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.feedback.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.following.take() {
-            let _ = t.join();
-        }
-        for t in self.iem_threads.drain(..) {
-            let _ = t.join();
-        }
-        // An export under way stops with the desk.
-        self.shared.render.stop();
-        render::keep(&self.shared);
-        // The mix moves being written finished (§M.35).
-        self.moves_stop();
-        // The edit list open let go: another desk may open it (§M.37).
-        edit::let_go(&self.shared);
-        // (Its client stops with it: the X32 forgets the subscription 10 s later.)
-        self.shared.x32.lock_ok().client.take();
-        // An embedder that drops the console without `shutdown::run_hooks` loses nothing.
-        final_save(&self.shared);
-    }
-}
-
-/// Where the desk's current settings are kept, beside the snapshots.
-const DESK_FILE: &str = "desk.json";
-/// Switchers' outputs the desk knows (§M.17).
-const SWITCHERS_FILE: &str = "switcher-inputs.json";
-
 /// When each of `routes`' transmitters was last heard, copied out in one go: every block
 /// that comes in takes the map, and never waits for a report's work on it.
 fn heard_at(
@@ -1406,96 +821,7 @@ fn unix_now() -> u64 {
     idn_common::epoch::now().as_secs()
 }
 
-/// The saved snapshots.
-const SNAPSHOTS_FILE: &str = "snapshots.json";
-/// The name of the snapshot last saved or recalled.
-const SNAPSHOT_FILE: &str = "snapshot.txt";
-/// The channel count for the next start (§M.28, `channel_count`).
-const SHAPE_FILE: &str = "desk-shape.json";
-
-/// The channel count `channel_count` kept in `dir` for the next start, if any (1–64).
-/// A damaged file is set aside and said (the start then takes the channels asked for).
-pub fn saved_channel_count(dir: &std::path::Path) -> Option<usize> {
-    kept_channels(dir).ok().flatten()
-}
-
-/// [`saved_channel_count`]; the error: the file can't be read now.
-fn kept_channels(dir: &std::path::Path) -> Result<Option<usize>, String> {
-    let v: Value = load_state(Some(dir), SHAPE_FILE, |b| serde_json::from_slice(b).ok())?;
-    Ok(v["channels"]
-        .as_u64()
-        .map(|n| n as usize)
-        .filter(|n| (1..=64).contains(n)))
-}
-
-/// The snapshots' order (§M.28).
-const SNAPSHOT_ORDER_FILE: &str = "snapshot-order.json";
-
-/// Channel presets.
-const PRESETS_FILE: &str = "presets.json";
-
 #[cfg(test)]
 mod iem_tests;
 #[cfg(test)]
 mod tests;
-
-/// The desk's files that are there but couldn't be read, and why. None is saved over; the
-/// snapshots, their order and the presets are read again ([`file_known`]), the desk and its
-/// switchers when it starts again.
-type UnreadFiles = BTreeMap<&'static str, String>;
-
-/// A saved file of the desk's (`file` in `dir`): empty when there is none, or a damaged one,
-/// which is set aside and said. The error (said once): it can't be read now, and isn't to be
-/// saved over (every preset would be lost for the one new).
-fn load_state<T: Default>(
-    dir: Option<&std::path::Path>,
-    file: &str,
-    parse: impl FnOnce(&[u8]) -> Option<T>,
-) -> Result<T, String> {
-    let Some(dir) = dir else {
-        return Ok(T::default());
-    };
-    let say = |why: &str| idn_open_protocol::log::log(&format!("mixer: {why}"));
-    let read = idn_common::fsutil::read_or_busy(&dir.join(file), say, parse)?;
-    Ok(read.unwrap_or_default())
-}
-
-/// The saved snapshots, each on its own: one this build can't read is left out (said, and
-/// the file copied aside first so it isn't lost at the next save); a damaged file is set
-/// aside whole (one bad snapshot, or a cut-off file, lost every snapshot before, then the
-/// next save wrote the empty list). Each made what the settings of a desk of `n` channels
-/// and `outputs` are made on loading (one that wasn't showed "changed" right after its
-/// recall). The error: as [`load_state`]'s.
-fn load_snapshots(
-    dir: Option<&std::path::Path>,
-    n: usize,
-    outputs: usize,
-) -> Result<BTreeMap<String, Settings>, String> {
-    let all: BTreeMap<String, Value> =
-        load_state(dir, SNAPSHOTS_FILE, |b| serde_json::from_slice(b).ok())?;
-    let mut out = BTreeMap::new();
-    let mut bad = Vec::new();
-    for (name, v) in all {
-        match serde_json::from_value::<Settings>(v) {
-            Ok(s) => {
-                out.insert(name, s.normalised(n, outputs));
-            }
-            Err(e) => bad.push(format!("{name} ({e})")),
-        }
-    }
-    if !bad.is_empty()
-        && let Some(dir) = dir
-    {
-        // A copy of its own (one per second before: a second load in the same second
-        // replaced the first copy).
-        let kept = match idn_common::fsutil::copy_aside(&dir.join(SNAPSHOTS_FILE)) {
-            Ok(copy) => format!("the file kept as {}", copy.display()),
-            Err(e) => format!("couldn't copy the file aside: {e}"),
-        };
-        idn_open_protocol::log::log(&format!(
-            "mixer: snapshots this build can't read, left out ({kept}): {}",
-            bad.join(", ")
-        ));
-    }
-    Ok(out)
-}

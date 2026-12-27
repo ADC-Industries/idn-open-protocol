@@ -16,6 +16,10 @@ pub(super) trait Sink {
         tb: (i32, i32),
         key: bool,
     ) -> io::Result<()>;
+
+    /// Before the part's first packets, and again after a pause: it starts on the keyframe
+    /// `key`.
+    fn start(&mut self, key: &Pkt) -> io::Result<()>;
 }
 
 /// What [`Part::take`] did with a packet.
@@ -196,6 +200,7 @@ impl Part {
                     let a = self.held_audio.remove(i).expect("found above");
                     let (rv, ra) = self.resume.take().unwrap_or((0, 0));
                     self.base = Some((a.pts * 90_000 / rate - rv, a.pts - ra));
+                    out.start(&p)?;
                     self.sound(out, 1, &a, ra)?;
                     // The sound after it that came before the keyframe. The later tracks'
                     // packets of its time came before it (they are handed out first):
@@ -226,6 +231,7 @@ impl Part {
                 None => {
                     let (rv, ra) = self.resume.take().unwrap_or((0, 0));
                     self.base = Some((p.pts - rv, key_in_samples - ra));
+                    out.start(&p)?;
                 }
             }
             started = true;
@@ -280,9 +286,10 @@ const MAX_PASSED: u32 = 3;
 mod tests {
     use super::*;
 
-    /// What a part wrote: (stream, pts, keyframe, source packet's pts).
+    /// What a part wrote: (stream, pts, keyframe, source packet's pts); and the stamps of the
+    /// keyframes it started on.
     #[derive(Default)]
-    struct Written(Vec<(usize, i64, bool, i64)>);
+    struct Written(Vec<(usize, i64, bool, i64)>, Vec<i64>);
 
     impl Sink for Written {
         fn put(
@@ -295,7 +302,13 @@ mod tests {
             key: bool,
         ) -> io::Result<()> {
             let src = i64::from_le_bytes(data[..8].try_into().unwrap());
+            assert!(!self.1.is_empty(), "written before its start");
             self.0.push((stream, pts, key, src));
+            Ok(())
+        }
+
+        fn start(&mut self, key: &Pkt) -> io::Result<()> {
+            self.1.push(key.stamp);
             Ok(())
         }
     }
@@ -308,6 +321,7 @@ mod tests {
             data: pts.to_le_bytes().to_vec(),
             pts,
             key,
+            stamp: if video { pts + 7 } else { 0 },
         })
     }
 
@@ -363,6 +377,8 @@ mod tests {
         for w in &parts {
             let v: Vec<_> = w.0.iter().filter(|x| x.0 == 0).collect();
             assert!(v[0].2, "a part starts on a keyframe");
+            // Said once, before anything is written, with that keyframe's own stamp.
+            assert_eq!(w.1, [v[0].3 + 7]);
             seen.extend(v.iter().map(|x| x.3));
         }
         assert_eq!(seen.len(), pictures, "pictures in = pictures out");
@@ -403,6 +419,7 @@ mod tests {
                     data: p.data.clone(),
                     pts: p.pts,
                     key: true,
+                    stamp: 0,
                 }));
             }
             packets.push(p);

@@ -442,6 +442,52 @@ fn trust_socket(server: SocketAddr) -> io::Result<TcpStream> {
 }
 
 impl Enrollment {
+    /// A membership with these settings and this device key, and nothing known yet: no site,
+    /// no credentials, no Node. What starts one ([`Enrollment::start`], or from the IDN
+    /// Node) sets what it knows before it is shared.
+    fn empty(cfg: EnrollmentConfig, key: KeyFile) -> Enrollment {
+        Enrollment {
+            node: None,
+            node_interface: None,
+            open_identity: std::sync::OnceLock::new(),
+            endpoint: Mutex::new(None),
+            directory: Mutex::new(None),
+            site_devices: Mutex::new(None),
+            site_txs: Mutex::new((Vec::new(), None)),
+            trust_writer: Mutex::new(None),
+            cfg,
+            key,
+            site: RwLock::new(None),
+            creds: RwLock::new(None),
+            state: Mutex::new(TrustState::Starting),
+            lookup_error: Mutex::new(None),
+            creds_unread: Mutex::new(None),
+            events: Default::default(),
+            sessions: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+            me: Default::default(),
+            options: Default::default(),
+            options_ca: Mutex::new(String::new()),
+            options_cv: Condvar::new(),
+            key_answers: Mutex::new((1, Default::default())),
+            pairing_codes: Default::default(),
+            key_code_wrong: Default::default(),
+            kick: AtomicBool::new(false),
+            node_require: AtomicBool::new(false),
+            node_sets: Default::default(),
+            pairs: Default::default(),
+            pair_uses: Default::default(),
+            pair_sessions: Default::default(),
+            confirm_codes: AtomicBool::new(false),
+            confirmation: Default::default(),
+            typed_code: Mutex::new(None),
+            code_in_use: Mutex::new(None),
+            code_tried: AtomicBool::new(false),
+            site_mode: Mutex::new(None),
+            lan: Default::default(),
+        }
+    }
+
     /// Ends this membership now: its connection to the site closed at once and nothing
     /// more acted on (no certificate written or forgotten), its background work ending. For
     /// a holder that replaces it with another (the IDN Node switching sites, idn-node.md

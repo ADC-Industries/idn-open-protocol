@@ -1,7 +1,7 @@
 //! `idn audio recv`: an IDN source played on a sound card; and the routable receiver
 //! (`recv --routable`, and `mic`'s).
 
-use super::{Aside, finish, jumps, level, through};
+use super::{Aside, finish, held_silent, jumps, level, through};
 use crate::{Playback, PlaybackConfig};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery;
@@ -86,7 +86,7 @@ pub(super) fn recv_routable(
                     } else {
                         Follow::Held(b.latency_ms.unwrap_or(own_ms))
                     };
-                    lanes.lock_ok().play(&b, follow, || {
+                    RoutedLanes::play_in(&lanes, &b, follow, || {
                         // The device away: the block dropped.
                         let m = maker.lock_ok().clone()?;
                         // Adapting (no latency asked for, R.30): from the path's start,
@@ -104,8 +104,8 @@ pub(super) fn recv_routable(
                 }
                 // A transmitter asks this receiver to identify itself: it plays sound, so
                 // the tone when asked, on its channels only, on the device as it is now.
-                // (Aside: it writes a line and starts threads, and every route's blocks
-                // wait for this callback.)
+                // (Aside: it writes a line and starts threads, and that transmitter's
+                // blocks wait for this handler.)
                 RouterEvent::Identify { tx, identify } => {
                     let m = maker.lock_ok().clone();
                     let (identifier, tx) = (identifier.clone(), tx.to_owned());
@@ -177,7 +177,7 @@ pub(super) fn recv_routable(
             // blocks go through them, and an output that blocked stopped all the sound.)
             for (tx, st) in RoutedLanes::stats_of(&lanes) {
                 println!(
-                    "      {tx}: {} blocks ({} ch {} Hz), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms, {}{}",
+                    "      {tx}: {} blocks ({} ch {} Hz), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms, {}{}{}",
                     st.blocks_in,
                     st.source_channels,
                     st.source_rate,
@@ -188,6 +188,7 @@ pub(super) fn recv_routable(
                     st.dropped_ms,
                     jumps(&st),
                     through(&st),
+                    held_silent(&st),
                 );
             }
             next += Duration::from_secs(10);
@@ -391,7 +392,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
             };
             let st = p.stats();
             aside.say(format!(
-                "{:4.0} s: {} blocks in ({} ch {} Hz), {} frames out (device block {}), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms, errors {}, {}{}",
+                "{:4.0} s: {} blocks in ({} ch {} Hz), {} frames out (device block {}), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms, errors {}, {}{}{}",
                 start.elapsed().as_secs_f64(),
                 st.blocks_in,
                 st.source_channels,
@@ -406,6 +407,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
                 st.errors,
                 jumps(&st),
                 through(&st),
+                held_silent(&st),
             ));
             next += Duration::from_secs(10);
         }

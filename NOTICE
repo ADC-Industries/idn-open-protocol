@@ -53,6 +53,17 @@ core/idn-asio-abi
     (https://github.com/s13n/cwASIO), Copyright (c) 2024 Stefan Heinzmann. MIT
     (core/idn-asio-abi/NOTICE-cwASIO.txt). It contains nothing of Steinberg's ASIO SDK.
 
+Libraries built in from their own source (not in this repository)
+-----------------------------------------------------------------
+
+core/idn-voice-audio
+    libopus 1.6, the Opus codec (https://opus-codec.org), built from the source the
+    opusic-sys crate bundles. Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
+    Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding,
+    Erik de Castro Lopo, Mozilla, Amazon. BSD-3-Clause, with the royalty-free patent
+    licences it names (core/idn-voice-audio/NOTICE-libopus.txt; that file goes with every
+    package that has the codec in it).
+
 Data
 ----
 

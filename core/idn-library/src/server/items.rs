@@ -1,6 +1,7 @@
 //! The catalog and the items: listing, reading and changing them, the folders and the trash.
 
 use super::*;
+use crate::index::Marks;
 use crate::index::reach::Answer;
 use std::collections::BTreeSet;
 
@@ -50,6 +51,11 @@ pub(crate) fn entry_item(
         tags: e.tags.clone(),
         archived: e.archived.is_some(),
         archived_at: e.archived.as_ref().map_or(0, |a| a.at),
+        cloud: crate::Cloud {
+            state: e.cloud_state().to_owned(),
+            verified: e.cloud_verified().map(str::to_owned),
+            ..Default::default()
+        },
         pinned: e.pinned,
         protected: e.protected.clone(),
         ..Default::default()
@@ -72,6 +78,9 @@ pub(crate) fn entry_item(
         it.audio_tracks = it
             .audio_tracks
             .or(f["audio_tracks"].as_u64().map(|x| x as u32));
+        if it.sound_tracks.is_empty() {
+            it.sound_tracks = crate::SoundTrack::of_facts(f);
+        }
     }
     // A copy being made: the bytes made so far (by IDN Data or here alike).
     if let Some(p) = it.proxy.as_mut()
@@ -195,6 +204,7 @@ impl LibraryServer {
             c
         };
         self.annotate_transcripts(&mut c.items);
+        self.annotate_cloud(&mut c.items);
         c
     }
 
@@ -215,6 +225,7 @@ impl LibraryServer {
             }
         };
         self.annotate_transcripts(std::slice::from_mut(&mut it));
+        self.annotate_cloud(std::slice::from_mut(&mut it));
         Some(it)
     }
 
@@ -287,6 +298,8 @@ impl LibraryServer {
     /// its file is away, a recording's folder or, through a link, outside the library's
     /// folder and its indexed one.
     pub(super) fn file_answer(&self, id: &str) -> Result<Value, String> {
+        // (About to be opened by whoever asks; for longer it takes a hold.)
+        self.note_item_read(id);
         let found = {
             let ix = self.index.lock_ok();
             ix.get(id).map(|e| {
@@ -393,9 +406,8 @@ impl LibraryServer {
 
     /// The library's size, the disk's free and total bytes, and its settings; while it
     /// makes its thumbnails here ([`make_thumbnails`](Self::make_thumbnails)),
-    /// `"thumbnails": {"made_here": true, "error"?, "code"?}` (`error`: the
-    /// program missing; `code`: [`idn_common::ffmpeg::NOT_FOUND`]). While its folder is out of
-    /// reach `"away"`, and while its index can't be written `"unsaved"`: why.
+    /// `"thumbnails": {"made_here": true, "error"?, "code"?}` (`error`: why none can be
+    /// made; `code`: `no_media_worker`). While its folder is out of reach `"away"`, and while its index can't be written `"unsaved"`: why.
     pub fn space(&self) -> Value {
         let (free, total) = idn_open_protocol::diag::free_space(&self.dir).unwrap_or((0, 0));
         let ix = self.index.lock_ok();
@@ -410,7 +422,7 @@ impl LibraryServer {
             if let Err(e) = r {
                 t["error"] = json!(e);
             }
-            v["thumbnails"] = idn_common::ffmpeg::with_code(t);
+            v["thumbnails"] = idn_common::code::with_code(t);
         }
         drop(ix);
         self.with_trouble(v)
@@ -418,7 +430,7 @@ impl LibraryServer {
 
     /// Whether `size` more bytes fit (leaving [`KEEP_FREE`]).
     pub(crate) fn fits(&self, size: u64) -> Result<(), String> {
-        let (free, _) = idn_open_protocol::diag::free_space(&self.dir).unwrap_or((u64::MAX, 0));
+        let free = idn_open_protocol::diag::free_room(&self.dir).unwrap_or(u64::MAX);
         self.fits_in(free, None, size)
     }
 
@@ -663,8 +675,9 @@ impl LibraryServer {
 
     /// The marks of `holder` changed (`set` replaces all of them). Refused when that marks an
     /// item of an indexed folder out of reach, or lets one go; those there already may be
-    /// named again.
-    pub fn marks(&self, holder: &str, how: &str, ids: &[String]) -> Result<usize, String> {
+    /// named again. Ids no item has are passed over, the others marked: [`Marks::unknown`]
+    /// says which. (Only the count was answered, as if they had been marked.)
+    pub fn marks(&self, holder: &str, how: &str, ids: &[String]) -> Result<Marks, String> {
         if holder.trim().is_empty() || holder.len() > crate::index::MAX_HOLDER_NAME {
             return Err(format!(
                 "holder: a name of up to {} characters",
@@ -685,9 +698,10 @@ impl LibraryServer {
         let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
         self.items_there(&changed)?;
         let mut ix = self.index.lock_ok();
-        let n = ix.mark(holder.trim(), how, ids)?;
+        let unknown = ix.unknown_marks(holder.trim(), how, ids);
+        let count = ix.mark(holder.trim(), how, ids)?;
         self.saved(&ix);
-        Ok(n)
+        Ok(Marks { count, unknown })
     }
 
     /// Indexes the folder `path` (a NAS share) in place as `name` (read-only; its items

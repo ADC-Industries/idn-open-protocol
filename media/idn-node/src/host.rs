@@ -14,6 +14,7 @@ use crate::server::offline_desk::DeskAsker;
 /// host: see [`crate::update::on_host_release`].
 pub use crate::update::on_host_release;
 use crate::{awake, ipc, panel, service};
+use idn_common::code::{Code, code_of};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::node;
 use std::path::PathBuf;
@@ -227,7 +228,44 @@ async fn serve_with(
     // (every hosted Node counted as the service).
     let service = cfg.service;
     crate::update::at_start(&place.state, service);
-    let core = NodeCore::start_as(&place.state, service)?;
+    let stopped = async {
+        match stop {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            // Ctrl+C, or (Unix) SIGTERM: a Node started by hand and stopped with `kill`
+            // stops its services too, rather than leaving them running.
+            #[cfg(unix)]
+            None => match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                Ok(mut term) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            },
+            #[cfg(not(unix))]
+            None => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    };
+    tokio::pin!(stopped);
+    let core = match ready {
+        // (A host is told: it has its own way to say so, and to start it again.)
+        Some(_) => NodeCore::start_as(&place.state, service)?,
+        None => {
+            let start = || NodeCore::start_as(&place.state, service);
+            match once_there_is_room(start, ROOM_LOOK_EVERY, stopped.as_mut()).await? {
+                Some(core) => core,
+                None => return Ok(()),
+            }
+        }
+    };
     *LOG_CORE.lock_ok() = Some(Arc::downgrade(&core));
     ending.core = Some(core.clone());
     // The Site Manager the host runs beside it, before the link, the panel or the site
@@ -337,34 +375,8 @@ async fn serve_with(
             .name("idn-node-services".into())
             .spawn(move || node_services(core, stop, endpoint, relay_at))?
     };
-    let stopped = async {
-        match stop {
-            Some(rx) => {
-                let _ = rx.await;
-            }
-            // Ctrl+C, or (Unix) SIGTERM: a Node started by hand and stopped with `kill`
-            // stops its services too, rather than leaving them running.
-            #[cfg(unix)]
-            None => match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                Ok(mut term) => {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = term.recv() => {}
-                    }
-                }
-                Err(_) => {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
-            },
-            #[cfg(not(unix))]
-            None => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    };
     let ended = tokio::select! {
-        _ = stopped => Ok(()),
+        _ = &mut stopped => Ok(()),
         r = ipc_task => listener_ended(r).inspect_err(|e| core.log(&e.to_string())),
     };
     core.log("stopping");
@@ -389,6 +401,42 @@ async fn serve_with(
     // The core's shutdown, the endpoint's cleanup, the clock and the rest cleared: `ending`.
     drop(ending);
     ended
+}
+
+/// How often a Node with no room for its first files tries to start again.
+const ROOM_LOOK_EVERY: Duration = Duration::from_secs(5);
+
+/// What `start` makes, tried again `every` so often while the disk has no room for it; `None`:
+/// `stopped` came first. Any other error is the start's. (A new machine's Node ends without a
+/// key: on a full disk the program exited, and once the service manager had started it a few
+/// times in vain it stayed off.)
+async fn once_there_is_room<T>(
+    mut start: impl FnMut() -> std::io::Result<T>,
+    every: Duration,
+    mut stopped: std::pin::Pin<&mut impl Future<Output = ()>>,
+) -> std::io::Result<Option<T>> {
+    let mut said = false;
+    loop {
+        let e = match start() {
+            Ok(t) => {
+                if said {
+                    idn_open_protocol::log::log("there is room on the disk: starting");
+                }
+                return Ok(Some(t));
+            }
+            Err(e) if code_of(&e) == Code::NoRoom => e,
+            Err(e) => return Err(e),
+        };
+        if !std::mem::replace(&mut said, true) {
+            idn_common::log::log_or_stderr(&format!(
+                "idn-node: no room on the disk for the Node's own files ({e}): it starts once there is"
+            ));
+        }
+        tokio::select! {
+            _ = stopped.as_mut() => return Ok(None),
+            _ = tokio::time::sleep(every) => {}
+        }
+    }
 }
 
 /// How the listener for programs ended, which ends the Node: always an error, as it is to run
@@ -1345,6 +1393,29 @@ pub fn problems_now(core: &NodeCore) -> Vec<Notice> {
 
 #[cfg(test)]
 mod start_tests {
+    /// A start with no room on the disk is tried until there is, or until the Node is
+    /// stopped; one that fails for another reason is over at once.
+    #[tokio::test]
+    async fn a_start_waits_for_room_on_the_disk() {
+        use std::io::{Error, ErrorKind};
+        let every = std::time::Duration::from_millis(1);
+        let full = || Error::from(ErrorKind::StorageFull);
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        let mut tries = 0;
+        let start = || {
+            tries += 1;
+            if tries < 4 { Err(full()) } else { Ok(tries) }
+        };
+        let up = super::once_there_is_room(start, every, never.as_mut()).await;
+        assert_eq!(up.unwrap(), Some(4));
+        let denied = || Err::<(), _>(Error::from(ErrorKind::PermissionDenied));
+        let e = super::once_there_is_room(denied, every, never.as_mut()).await;
+        assert_eq!(e.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        let stop = std::pin::pin!(tokio::time::sleep(every * 20));
+        let none = super::once_there_is_room(|| Err::<(), _>(full()), every, stop).await;
+        assert!(none.unwrap().is_none());
+    }
+
     /// Beside the hosting program's Site Manager the Node's own isn't among what it runs,
     /// whatever its settings say.
     #[test]

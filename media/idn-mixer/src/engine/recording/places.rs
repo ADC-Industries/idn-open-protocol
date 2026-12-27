@@ -44,7 +44,7 @@ fn library_recordings(sh: &Shared) -> Option<PathBuf> {
 
 /// [`Console::recordings_dir`].
 pub(in crate::engine) fn recordings_dir(sh: &Shared) -> PathBuf {
-    let library = sh.desk.lock_ok().settings().recordings_place == "library";
+    let library = sh.said.settings().recordings_place == "library";
     library_recordings(sh)
         .filter(|_| library)
         .unwrap_or_else(|| own_recordings(&sh.cfg))
@@ -180,20 +180,71 @@ fn name_ok(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The wait before the desk's own folder is looked at again for a recording left unfinished
+/// whose mark was still too fresh to tell: a little more than a mark takes to go stale.
+const LOOK_AGAIN: Duration = idn_library::recording::STALE.saturating_add(Duration::from_secs(5));
+
+/// The recording in `dir`, if its desk left it unfinished, put right
+/// ([`idn_library::recording::finish_abandoned`]) and said.
+fn put_right(dir: &Path) {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    match idn_library::recording::finish_abandoned(dir) {
+        Ok(true) => idn_open_protocol::log::log(&format!(
+            "mixer: recording {name:?} left unfinished by its desk: its tracks' headers put right"
+        )),
+        Ok(false) => {}
+        Err(e) => idn_open_protocol::log::log(&format!(
+            "mixer: recording {name:?} left unfinished by its desk: its tracks' headers not put right: {e}"
+        )),
+    }
+}
+
+/// Every recording of the desk's own folder `root` left unfinished put right: not one made
+/// by this program, nor one being moved (`moving`), nor a move's hidden folder. Whether one
+/// is marked and still too fresh to tell.
+pub(super) fn finish_all_left(root: &Path, moving: &Mutex<BTreeSet<PathBuf>>) -> bool {
+    let mut fresh = false;
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let dir = e.path();
+        // (Most have no mark: one look each.)
+        if name_ok(&e.file_name().to_string_lossy()).is_err()
+            || RecordingFolder::new(&dir).finished()
+            || record::made_here(&dir)
+            || moving.lock_ok().contains(&dir)
+        {
+            continue;
+        }
+        if idn_library::recording::growing(&dir) {
+            fresh = true;
+        } else {
+            put_right(&dir);
+        }
+    }
+    fresh
+}
+
 impl Console {
     /// The media library's root folder on this machine set or replaced (§M.34; `None`:
     /// none): new recordings go in its `Recordings` while the desk's `recordings_place` is
     /// `"library"`.
     pub fn use_library(&self, root: Option<PathBuf>) {
         *self.shared.places.library.lock_ok() = root;
-        self.clear_left();
+        self.clear_left(false);
         self.bump();
     }
 
     /// What moves and deletions of recordings cut short by a stop left in the places
-    /// taken away, in the background.
-    pub(in crate::engine) fn clear_left(&self) {
+    /// taken away, in the background. As the desk starts (`start`), the recordings of its
+    /// own folder a desk left unfinished are put right too, now or, one still too fresh to
+    /// tell from one being made, once its mark would be stale ([`LOOK_AGAIN`]). (It was
+    /// only done when the desk opened one: a copy made before that was read short.)
+    pub(in crate::engine) fn clear_left(&self, start: bool) {
         let (places, disks) = (self.recording_places(), self.shared.places.disks());
+        // (Not an offline desk's: its folder may be a copy whose mark is another's.)
+        let own = (start && !self.shared.cfg.offline).then(|| self.folder_recordings());
+        let moving = self.shared.places.moving.clone();
+        // (The desk may be gone by the second look: not kept alive for it.)
+        let desk = Arc::downgrade(&self.shared);
         // (No thread: cleared at the next start.)
         let _ = std::thread::Builder::new()
             .name("idn-mixer-left".into())
@@ -211,6 +262,15 @@ impl Console {
                              in {} taken away",
                             dir.display()
                         ));
+                    }
+                }
+                let Some(own) = own.filter(|d| disks.there(d).is_ok()) else {
+                    return;
+                };
+                if finish_all_left(&own, &moving) {
+                    std::thread::sleep(LOOK_AGAIN);
+                    if desk.strong_count() > 0 && disks.there(&own).is_ok() {
+                        finish_all_left(&own, &moving);
                     }
                 }
             });
@@ -311,16 +371,7 @@ impl Console {
         {
             return;
         }
-        let name = dir.file_name().unwrap_or_default().to_string_lossy();
-        match idn_library::recording::finish_abandoned(dir) {
-            Ok(true) => idn_open_protocol::log::log(&format!(
-                "mixer: recording {name:?} left unfinished by its desk: its tracks' headers put right"
-            )),
-            Ok(false) => {}
-            Err(e) => idn_open_protocol::log::log(&format!(
-                "mixer: recording {name:?} left unfinished by its desk: its tracks' headers not put right: {e}"
-            )),
-        }
+        put_right(dir);
     }
 
     /// The recordings' places a new recording isn't made in, `root` being the one it is.
@@ -388,7 +439,7 @@ impl Console {
         let name = name.trim();
         file_known(&self.shared, SNAPSHOTS_FILE)?;
         snapshots::check_new(&*self.shared.snapshots.lock_ok(), name, "snapshot")?;
-        let (n, outputs) = self.shared.desk.lock_ok().shape();
+        let (n, outputs) = self.shared.said.shape();
         let s = snapshots::as_snapshot(s.normalised(n, outputs), include_iem);
         self.keep_snapshot(name, s)?;
         self.changed();

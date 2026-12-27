@@ -227,8 +227,14 @@ impl Core {
         // a packet it didn't keep let go after: the audio thread takes this lock for each
         // frame it plays.
         let part = super::jitter::Part::from(a);
-        let unkept = self.jitter.lock_ok().insert(part);
-        drop(unkept);
+        // (The frames the audio thread has played are freed here too, not on it.)
+        let mut spent = Vec::with_capacity(super::jitter::SPENT_ROOM);
+        let unkept = {
+            let mut j = self.jitter.lock_ok();
+            j.swap_spent(&mut spent);
+            j.insert(part)
+        };
+        drop((unkept, spent));
     }
 
     pub(super) fn reply(&self, r: wire::Reply) {

@@ -345,4 +345,93 @@ mod tests {
         super::read_said(out, &said);
         assert_eq!(*said.lock().unwrap(), "last \u{fffd}");
     }
+
+    /// A screen's process that is this shell script: its arguments come after it.
+    #[cfg(target_os = "linux")]
+    fn started(script: &str) -> Box<dyn super::ChildLink> {
+        use super::Driver as _;
+        let mut programs = super::Programs::next_to_me();
+        programs.exe = idn_common::paths::Helper {
+            program: "/bin/sh".into(),
+            before: vec!["-c".into(), script.into(), "sh".into()],
+            env: Vec::new(),
+        };
+        let screen = super::ScreenInfo {
+            name: "DP-2".into(),
+            ..Default::default()
+        };
+        programs.start(&screen).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// A process that goes on after its input has closed is killed (a second later).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_screens_process_that_doesnt_end_is_killed() {
+        use crate::proto::FromChild;
+        // (`exec`: the process whose number it says is the one that stays.)
+        let mut link =
+            started(r#"printf '{"t":"thumbnail","id":%d}\n' $$; exec sleep 600 <&- >&- 2>&-"#);
+        let mut said = Vec::new();
+        idn_common::testing::wait_until(LONG, || {
+            said.extend(link.recv());
+            !said.is_empty()
+        });
+        let Some(FromChild::Thumbnail { id, .. }) = said.first() else {
+            panic!("{said:?}");
+        };
+        let there = std::path::PathBuf::from(format!("/proc/{id}"));
+        assert!(there.exists());
+        assert_eq!(link.ended(), None);
+        drop(link);
+        idn_common::testing::wait_until(LONG, || !there.exists());
+        assert!(!there.exists(), "it goes on");
+    }
+
+    /// A process is told which screen is its own and what to do, a line each, and has the
+    /// time to end by itself once its input closes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_screens_process_ends_by_itself_once_its_input_closes() {
+        use crate::proto::ToChild;
+        let dir = idn_common::testing::TempDir::new("display-child");
+        let (args, got) = (dir.join("args"), dir.join("got"));
+        let mut link = started(&format!(
+            "echo \"$*\" > '{}'; cat > '{got}.part'; mv '{got}.part' '{got}'",
+            args.display(),
+            got = got.display()
+        ));
+        for source in ["CAM (one)", "CAM (two)"] {
+            let source = source.to_owned();
+            link.send(&ToChild::Feed { source }).unwrap();
+        }
+        drop(link);
+        idn_common::testing::wait_until(LONG, || got.exists());
+        let lines = std::fs::read_to_string(&got).unwrap();
+        let sources: Vec<serde_json::Value> = (lines.lines())
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["source"].clone())
+            .collect();
+        assert_eq!(sources, ["CAM (one)", "CAM (two)"]);
+        assert_eq!(
+            std::fs::read_to_string(&args).unwrap().trim(),
+            "--commands --screen DP-2 --name Display DP-2"
+        );
+    }
+
+    /// A process that ended is told with how it ended and what it said last.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_screens_process_that_ended_is_told_with_its_last_words() {
+        let mut link = started("echo 'idn-display: no such screen' >&2; exit 3");
+        let mut why = String::new();
+        // (Its words are read on a thread of their own: a moment after its end, perhaps.)
+        idn_common::testing::wait_until(LONG, || {
+            why = link.ended().unwrap_or_default();
+            why.contains("it last said")
+        });
+        assert!(why.contains("exit status: 3"), "{why}");
+        assert!(why.ends_with("it last said: no such screen"), "{why}");
+    }
 }

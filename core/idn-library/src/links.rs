@@ -14,7 +14,8 @@ use idn_web::{Request, Response};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// The links made, by token: the file and when the link ends (Unix seconds).
 pub(crate) struct Links {
@@ -30,6 +31,13 @@ pub(crate) struct Links {
 #[derive(Clone, Debug)]
 pub(crate) enum Target {
     File(PathBuf),
+    /// An item's file: each read of it noted, by the item's id, where the archive looks
+    /// ([`crate::archive`]).
+    Item {
+        file: PathBuf,
+        id: String,
+        reads: Arc<Mutex<BTreeMap<String, Instant>>>,
+    },
     Archived(crate::archive::ArchivedSource),
 }
 
@@ -99,16 +107,23 @@ impl Links {
             Some(_) => return Response::json_err("403 Forbidden", "the link has ended"),
             None => return not_found(),
         };
-        match file {
-            Target::File(file) => crate::proxy::file_answer(
-                &r.method,
-                r.header("range"),
-                &file,
-                content_type(&file),
-                crate::proxy::CHUNK,
-            ),
-            Target::Archived(src) => src.answer(&r.method, r.header("range"), crate::proxy::CHUNK),
-        }
+        let file = match file {
+            Target::File(file) => file,
+            Target::Item { file, id, reads } => {
+                crate::archive::note_read_in(&reads, &id);
+                file
+            }
+            Target::Archived(src) => {
+                return src.answer(&r.method, r.header("range"), crate::proxy::CHUNK);
+            }
+        };
+        crate::proxy::file_answer(
+            &r.method,
+            r.header("range"),
+            &file,
+            content_type(&file),
+            crate::proxy::CHUNK,
+        )
     }
 }
 

@@ -31,7 +31,7 @@ pub use routed::{AudioSink, RoutedSide};
 pub use settings::{
     NetSettings, OutputSettings, RoutedSettings, SettingsRead, SourceSettings, Timing, Value, keys,
 };
-pub use source::{SourceSide, SourceSink, Tally, TallyHandle};
+pub use source::{SoundSink, SourceSide, SourceSink, Tally, TallyHandle};
 
 /// A log line's level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

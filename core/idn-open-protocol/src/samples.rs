@@ -215,6 +215,27 @@ impl SamplePool {
         }))
     }
 
+    /// `channel` made `len` samples again, for `write` to fill (what is in them is not said):
+    /// the same buffer, with no allocation and no lock, when nothing else holds it; else one
+    /// of this pool's in its place ([`take`](Self::take), [`share`](Self::share)). For a
+    /// block handed out by reference, over and over.
+    pub fn refill(&self, channel: &mut Samples, len: usize, write: impl FnOnce(&mut [f32])) {
+        if let Some(b) = Arc::get_mut(&mut channel.0)
+            && b.data.capacity() <= len.max(SMALL) * 4
+        {
+            b.data.resize(len, 0.0);
+            // (Sent on after all, it comes back here.)
+            if b.home.is_none() {
+                b.home = Some(Arc::downgrade(&self.0));
+            }
+            write(&mut b.data);
+            return;
+        }
+        let mut v = self.take(len);
+        write(&mut v);
+        *channel = self.share(v);
+    }
+
     /// A buffer not sent after all, given back.
     pub fn give_back(&self, data: Vec<f32>) {
         self.0.put(data);
@@ -272,6 +293,24 @@ mod tests {
         assert_ne!(copy.as_ptr(), at);
         let own = b.into_vec();
         assert_eq!(own.as_ptr(), at);
+    }
+
+    /// A block refilled is the same buffer while only its owner holds it; sent on, the next
+    /// one is another, and the one sent comes back.
+    #[test]
+    fn a_block_only_read_is_filled_in_place() {
+        let pool = SamplePool::new(4);
+        let mut s = Samples::default();
+        pool.refill(&mut s, 64, |b| b.fill(1.0));
+        let at = s.as_ptr();
+        pool.refill(&mut s, 32, |b| b.fill(2.0));
+        assert_eq!((s.as_ptr(), s.len(), s[31]), (at, 32, 2.0));
+        let sent = s.clone();
+        pool.refill(&mut s, 32, |b| b.fill(3.0));
+        assert_ne!(s.as_ptr(), at);
+        assert_eq!((sent[0], s[0]), (2.0, 3.0));
+        drop(sent);
+        assert_eq!(pool.spare(), 1, "back in the pool");
     }
 
     /// A pool's buffer comes back when the last holder drops it, and is handed out

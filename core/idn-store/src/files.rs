@@ -1395,4 +1395,29 @@ mod tests {
         let then = SystemTime::now() - Duration::from_secs(60);
         assert!(of(then).modified.is_none(), "just written then");
     }
+
+    /// What is made of a key, and a row sealed under it before, as bytes: a store that made
+    /// them otherwise would refuse its own key at the start, and open none of its files.
+    #[test]
+    fn a_row_sealed_before_opens_and_its_key_is_known() {
+        let key = Sealer::new(&[7; 32]);
+        assert_eq!(key.check(), "534661bf0efda6da");
+        // `IDNSEAL1`, the nonce (1 to 12), the sealed bytes, their tag.
+        let mut row = b"IDNSEAL1\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c".to_vec();
+        row.extend_from_slice(&[
+            0x93, 0xc9, 0xf3, 0x2b, 0x3b, 0x4c, 0xeb, 0x4e, 0xe9, 0x0d, 0x6b, 0x3a, 0xb7, 0x82,
+            0xb0, 0x3e, 0x71, 0x34, 0x6e, 0x6e, 0x31, 0xc0,
+        ]);
+        let opened = key.open("authority/ca.key", &row);
+        assert_eq!(opened.as_deref(), Some(&b"secret"[..]));
+        let hex = |b: Vec<u8>| idn_common::hex::hex(&b);
+        assert_eq!(
+            hex(digest(Some(&key), b"x")),
+            "8a7671a30b877b40f84c3f950be0343c03827eb0b22585bac5845f4b860a38f7"
+        );
+        assert_eq!(
+            hex(digest(None, b"x")),
+            "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+        );
+    }
 }

@@ -63,7 +63,7 @@ fn said(e: &str) -> Option<Code> {
         render::EDIT_BUSY,
         render::RECORDING,
         render::NO_RECORDING,
-        state::ANALYZER_TAKEN,
+        state::ANALYZERS_FULL,
         player::BUSY_PLAYER,
         edit::NONE_OPEN,
         "already recording",
@@ -76,6 +76,7 @@ fn said(e: &str) -> Option<Code> {
         "no export is under way",
         "nothing to undo",
         "nothing to redo",
+        "noise learning: ",
     ];
     let starts = |l: &[&str]| l.iter().any(|t| e.starts_with(t));
     if e.starts_with("busy: ") {

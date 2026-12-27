@@ -294,6 +294,14 @@ pub(super) fn being_written(name: &str) -> bool {
     name.ends_with(".tmp")
 }
 
+/// Whether the crash report `m` of the machine `fingerprint` is kept already.
+pub(super) fn report_kept(dir: &std::path::Path, fingerprint: &str, m: &Element) -> bool {
+    let name = m.attr("name").unwrap_or("");
+    safe_name(fingerprint)
+        && safe_name(name)
+        && dir.join("reports").join(fingerprint).join(name).is_file()
+}
+
 /// Keeps a Node's crash report under `reports/<device>/` once (the newest 500 a device).
 pub(super) fn keep_report(dir: &std::path::Path, fingerprint: &str, m: &Element) -> io::Result<()> {
     let name = m.attr("name").unwrap_or("");

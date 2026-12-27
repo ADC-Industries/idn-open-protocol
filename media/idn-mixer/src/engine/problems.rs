@@ -6,10 +6,13 @@
 //! - Routed sources: `lost` (`reason`, `cause`), `recovered`.
 //! - A backup input taking over (`failover`), and back (`over`).
 //! - Plugins: `plugin_failed` (the plugin host stopped and started again; a strip's
-//!   plugins failing, with the plugin's `index`, `name` and `key` where it is one), `over`
-//!   when that error clears.
+//!   plugins failing, with the plugin's `index`, `name` and `key` where it is one, and
+//!   whether it alone is out or the whole strip's: `scope`), `over` when that error clears.
 //! - The multitrack recorder: `recorder_failed` (it stopped at an error, or a recording was
-//!   refused as its folder's disk isn't there), `disk_low` (`over` with room again).
+//!   refused as its folder's disk isn't there), `disk_low` (its disk, or while
+//!   nothing records the next one's; `over` with room again).
+//! - The virtual soundcheck: `soundcheck_late` (its files not read in time, so blocks of it
+//!   were silent; `over`).
 //! - The X32's control link: `x32_unreachable` (`over` once it answers).
 //! - The desk's sound card (or network-audio device): `card_lost` (`over`).
 //! - The DSP: `overloaded` (blocks skipped, or taking longer than their time; `over`).
@@ -45,10 +48,16 @@ pub const CARD_CALM: Duration = Duration::from_secs(5);
 pub const CLOCK_GRACE: Duration = Duration::from_secs(6);
 /// Blocks a round (about 1 s) over their time that make the DSP overloaded.
 pub const SLOW_PER_ROUND: u64 = 10;
+/// While nothing records, the disk the next recording goes to is asked for its free space
+/// this often (a recording's own every 2 s: it fills).
+pub const NEXT_DISK_LOOK: Duration = Duration::from_secs(10);
 /// Overloaded ends after this long without a late or slow block.
 pub use idn_web::problems::CALM_AFTER;
 /// The desk is on time again (`behind` told) after this long within its threshold.
 pub const BEHIND_SETTLE: Duration = Duration::from_secs(1);
+
+/// A soundcheck is read in time again after this long without a block that came late.
+pub const SOUNDCHECK_CALM: Duration = Duration::from_secs(30);
 
 /// One event: its name, level, text and fields.
 pub type Ev = (&'static str, &'static str, String, Value);
@@ -75,10 +84,21 @@ pub struct RecordLook {
     pub folder: String,
     pub path: String,
     pub error: Option<String>,
+    /// The error's code ([`crate::record::Cause`]).
+    pub code: Option<&'static str>,
     /// It ended at its error: else it goes on recording.
     pub ended: bool,
     /// Its disk's free space and size, bytes.
     pub free: Option<(u64, u64)>,
+}
+
+/// The recording playing in place of the inputs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SoundcheckLook {
+    /// Its folder's name.
+    pub recording: String,
+    /// The blocks not read in time so far, silent.
+    pub underruns: u64,
 }
 
 /// The X32 the settings name.
@@ -115,6 +135,10 @@ pub struct Look {
     pub record: Option<RecordLook>,
     /// The folder a recording was refused in, its disk not there, and why.
     pub record_away: Option<(String, String)>,
+    /// While nothing records, the folder the next recording goes in and its disk's free
+    /// space and size, bytes.
+    pub next_disk: Option<(String, Option<(u64, u64)>)>,
+    pub soundcheck: Option<SoundcheckLook>,
     pub x32: Option<X32Look>,
     pub cards: Vec<CardLook>,
     /// The transmitter chosen as the desk's clock (`clock` "device"), and whether the
@@ -143,6 +167,15 @@ struct BehindEpisode {
     quiet_since: Option<Instant>,
 }
 
+/// A soundcheck's files read too late, going on.
+#[derive(Debug)]
+struct SoundcheckLate {
+    /// The silent blocks counted before it began.
+    count0: u64,
+    last_rise: Instant,
+    problem: Value,
+}
+
 /// A card side as the watch keeps it.
 #[derive(Debug, Default)]
 struct CardSeen {
@@ -161,8 +194,14 @@ pub struct Watcher {
     restarts: Option<u64>,
     plugin_errors: BTreeMap<(String, Option<u64>), Value>,
     record_error: Option<Value>,
+    /// The recordings' disk: its level, the folder of recordings it was looked at for, and
+    /// its problem.
     disk: &'static str,
+    disk_root: String,
     disk_problem: Option<Value>,
+    /// The soundcheck at the last look, and its files read too late.
+    soundcheck: Option<SoundcheckLook>,
+    soundcheck_late: Option<SoundcheckLate>,
     x32_since: Option<Instant>,
     x32_problem: Option<Value>,
     cards: BTreeMap<&'static str, CardSeen>,
@@ -186,6 +225,8 @@ impl Watcher {
         self.failovers(l, &mut out);
         self.plugins(l, &mut out);
         self.recorder(l, &mut out);
+        self.disk(l, &mut out);
+        self.soundcheck(l, now, &mut out);
         self.x32(l, now, &mut out);
         self.cards(l, now, &mut out);
         self.clock(l, now, &mut out);
@@ -408,7 +449,8 @@ impl Watcher {
                     "the plugin host stopped: started again (restart {})",
                     l.plugin_restarts
                 ),
-                json!({"strip": "host", "restarts": l.plugin_restarts}),
+                json!({"strip": "host", "restarts": l.plugin_restarts,
+                       "scope": plugins::Scope::Strip.as_str()}),
             ));
         }
         self.restarts = Some(l.plugin_restarts);
@@ -441,15 +483,14 @@ impl Watcher {
 
     fn recorder(&mut self, l: &Look, out: &mut Vec<Ev>) {
         let Some(r) = &l.record else {
-            // Stopped: what it had is over with it.
-            self.disk = "";
-            self.disk_problem = None;
-            // Refused, its folder's disk not there: until it is back.
+            // Stopped: what it had is over with it. Refused, its folder's disk not there:
+            // until it is back.
             let Some((path, e)) = &l.record_away else {
                 self.record_error = None;
                 return;
             };
-            let f = json!({"folder": "", "path": path, "error": e});
+            let code = crate::record::Cause::DiskGone.as_str();
+            let f = json!({"folder": "", "path": path, "error": e, "code": code});
             let text = format!("nothing can be recorded: {e}");
             let p = problem("recorder_failed", "error", &text, f.clone());
             if self
@@ -480,37 +521,127 @@ impl Watcher {
                     .as_ref()
                     .is_none_or(|p| p["error"] != *e || p["level"] != level)
                 {
-                    let f = json!({"folder": r.folder, "path": r.path, "error": e});
+                    let f = json!({"folder": r.folder, "path": r.path, "error": e,
+                                   "code": r.code});
                     self.record_error = Some(problem("recorder_failed", level, &text, f.clone()));
                     out.push(("recorder_failed", level, text, f));
                 }
             }
             None => self.record_error = None,
         }
-        // Its disk.
-        if let Some((free, total)) = r.free {
-            let disk = disk_level(free, total, self.disk);
-            if disk != self.disk {
-                self.disk = disk;
-                let gb = (free as f64 / 1e8).round() / 10.0;
-                let f = json!({"folder": r.folder, "path": r.path, "free_gb": gb,
-                               "free_bytes": free});
-                if disk.is_empty() {
-                    self.disk_problem = None;
-                    let mut f = f;
-                    f["over"] = json!(true);
-                    out.push((
-                        "disk_low",
-                        "ok",
-                        format!("the recording's disk has room again ({gb} GB left)"),
-                        f,
-                    ));
-                } else {
-                    let text = format!("the recording's disk is almost full ({gb} GB left)");
-                    self.disk_problem = Some(problem("disk_low", disk, &text, f.clone()));
-                    out.push(("disk_low", disk, text, f));
-                }
+    }
+
+    /// The disk of the recording under way, or of the folder the next one goes in: an event
+    /// at each change of its level, and while it is low a problem with what is free now.
+    fn disk(&mut self, l: &Look, out: &mut Vec<Ev>) {
+        let (folder, path, root, whose, seen) = match (&l.record, &l.next_disk) {
+            (Some(r), _) => {
+                let root = std::path::Path::new(&r.path).parent();
+                let root = root.map(|p| p.to_string_lossy().into_owned());
+                (
+                    r.folder.as_str(),
+                    &r.path,
+                    root.unwrap_or_default(),
+                    "the recording's",
+                    r.free,
+                )
             }
+            (None, Some((dir, free))) => ("", dir, dir.clone(), "the recordings'", *free),
+            (None, None) => {
+                self.disk = "";
+                self.disk_root.clear();
+                self.disk_problem = None;
+                return;
+            }
+        };
+        // (A share may say 0 of 0: it doesn't say.)
+        let Some((free, total)) = seen.filter(|(_, total)| *total > 0) else {
+            return;
+        };
+        // (Another folder than at the last look may be another disk: its level its own.)
+        let was = if self.disk_root == root {
+            self.disk
+        } else {
+            ""
+        };
+        self.disk_root = root;
+        let level = disk_level(free, total, was);
+        let changed = std::mem::replace(&mut self.disk, level) != level;
+        let gb = (free as f64 / 1e8).round() / 10.0;
+        let mut f = json!({"folder": folder, "path": path, "free_gb": gb, "free_bytes": free});
+        if level.is_empty() {
+            self.disk_problem = None;
+            if changed {
+                f["over"] = json!(true);
+                let text = format!("{whose} disk has room again ({gb} GB left)");
+                out.push(("disk_low", "ok", text, f));
+            }
+            return;
+        }
+        let text = format!("{whose} disk is almost full ({gb} GB left)");
+        // (At every look: it kept what was free when the level changed.)
+        self.disk_problem = Some(problem("disk_low", level, &text, f.clone()));
+        if changed {
+            out.push(("disk_low", level, text, f));
+        }
+    }
+
+    /// The soundcheck's blocks not read in time: a problem from the first, its numbers
+    /// brought up to date at every look, until [`SOUNDCHECK_CALM`] without another or the
+    /// soundcheck's stop. (They were only counted: holes were heard with no reason shown.)
+    fn soundcheck(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
+        const NAME: &str = "soundcheck_late";
+        let was = std::mem::replace(&mut self.soundcheck, l.soundcheck.clone());
+        // (A count gone down: the same recording loaded again.)
+        let same = match (&was, &l.soundcheck) {
+            (Some(a), Some(b)) => a.recording == b.recording && b.underruns >= a.underruns,
+            _ => false,
+        };
+        if !same
+            && let Some(late) = self.soundcheck_late.take()
+            && let Some(w) = &was
+        {
+            let text = format!(
+                "the playback of {} stopped: {} in all",
+                w.recording,
+                silent(w.underruns)
+            );
+            out.push((NAME, "ok", text, late_fields(w, late.count0, true)));
+        }
+        let Some(sc) = &l.soundcheck else {
+            return;
+        };
+        let before = was.filter(|_| same).map_or(0, |w| w.underruns);
+        let rose = sc.underruns > before;
+        let (count0, last_rise) = match &self.soundcheck_late {
+            Some(late) => (late.count0, if rose { now } else { late.last_rise }),
+            None if rose => (before, now),
+            None => return,
+        };
+        if now.duration_since(last_rise) >= SOUNDCHECK_CALM {
+            self.soundcheck_late = None;
+            let text = format!(
+                "the files of {} are read in time again: {} in all",
+                sc.recording,
+                silent(sc.underruns)
+            );
+            out.push((NAME, "ok", text, late_fields(sc, count0, true)));
+            return;
+        }
+        let f = late_fields(sc, count0, false);
+        let text = format!(
+            "the files of {} could not be read in time for its playback (a slow or busy disk, or a busy machine): {}",
+            sc.recording,
+            silent(sc.underruns - count0)
+        );
+        let first = self.soundcheck_late.is_none();
+        self.soundcheck_late = Some(SoundcheckLate {
+            count0,
+            last_rise,
+            problem: problem(NAME, "warning", &text, f.clone()),
+        });
+        if first {
+            out.push((NAME, "warning", text, f));
         }
     }
 
@@ -649,6 +780,7 @@ impl Watcher {
         }));
         out.extend(self.record_error.iter().cloned());
         out.extend(self.disk_problem.iter().cloned());
+        out.extend(self.soundcheck_late.iter().map(|s| s.problem.clone()));
         out.extend(self.x32_problem.iter().cloned());
         out.extend(self.cards.values().filter_map(|c| c.down.clone()));
         out.extend(self.clock_problem.iter().map(|(_, p)| p.clone()));
@@ -665,6 +797,32 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
+/// So many blocks silent, in words.
+fn silent(blocks: u64) -> String {
+    match blocks {
+        1 => "1 block was silent".to_owned(),
+        n => format!("{n} blocks were silent"),
+    }
+}
+
+/// The fields of `soundcheck_late`: `count0` blocks were silent before it began.
+fn late_fields(sc: &SoundcheckLook, count0: u64, over: bool) -> Value {
+    let mut f = json!({"recording": sc.recording, "underruns": sc.underruns,
+                       "new": sc.underruns - count0});
+    if over {
+        f["over"] = json!(true);
+    }
+    f
+}
+
+/// The free space and size of the disk the recordings' folder `dir` is on, or, while there
+/// is no such folder yet, would be made on. Asked on a thread of its own, never waited for.
+fn space_for(dir: &std::path::Path) -> Option<(u64, u64)> {
+    dir.ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .find_map(|p| idn_open_protocol::diag::free_space_seen(p, NEXT_DISK_LOOK))
+}
+
 /// The desk as one round looks at it.
 pub(super) fn look(sh: &Shared) -> Look {
     let mut l = Look::default();
@@ -679,12 +837,14 @@ pub(super) fn look(sh: &Shared) -> Look {
     }
     l.listed = sh.listed.lock_ok().clone();
     let x32_address = {
-        // (Only which inputs play is asked of the desk; the rest with it let go.)
-        let (s, on_b) = {
+        // (Only which inputs play is asked of the desk, into a list made before; the rest
+        // with it let go.)
+        let n = sh.said.shape().0;
+        let mut on_b: Vec<bool> = Vec::with_capacity(n);
+        let s = {
             let d = sh.desk.lock_ok();
-            let s = d.settings_arc();
-            let on_b: Vec<bool> = (0..s.channels.len()).map(|i| d.uses_b(i)).collect();
-            (s, on_b)
+            on_b.extend((0..n).map(|i| d.uses_b(i)));
+            d.settings_arc()
         };
         for (i, c) in s.channels.iter().enumerate() {
             if on_b[i] && !c.use_b {
@@ -720,17 +880,22 @@ pub(super) fn look(sh: &Shared) -> Look {
     }
     // (Its two names and its error alone: its whole status copies every marker with the
     // recorder held, which the clock takes every block.)
-    l.record = sh.recorder.lock_ok().as_ref().map(|r| RecordLook {
-        folder: r
-            .dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        path: r.dir.to_string_lossy().into_owned(),
+    l.record = sh.recorder.lock_ok().as_ref().map(|r| {
         // (Before the error: ended is never said of an error not read yet.)
-        ended: !r.writing(),
-        error: r.error(),
-        free: None,
+        let ended = !r.writing();
+        let failure = r.failure();
+        RecordLook {
+            folder: r
+                .dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path: r.dir.to_string_lossy().into_owned(),
+            ended,
+            code: failure.as_ref().map(|f| f.code.as_str()),
+            error: failure.map(|f| f.text),
+            free: None,
+        }
     });
     // (The disk asked with the recorder let go.)
     if let Some(r) = &mut l.record {
@@ -744,7 +909,17 @@ pub(super) fn look(sh: &Shared) -> Look {
             .places
             .away(&recording::recordings_dir(sh))
             .map(|(dir, e)| (dir.to_string_lossy().into_owned(), e));
+        // (Not a disk that isn't there; an offline desk records nothing.)
+        if l.record_away.is_none() && !sh.cfg.offline {
+            let dir = recording::recordings_dir(sh);
+            l.next_disk = Some((dir.to_string_lossy().into_owned(), space_for(&dir)));
+        }
     }
+    // (Its name and one number: the clock takes it every block.)
+    l.soundcheck = sh.soundcheck.lock_ok().as_ref().map(|sc| SoundcheckLook {
+        recording: sc.name.clone(),
+        underruns: sc.underruns(),
+    });
     let cards = sh.cards_status.lock_ok().clone();
     if let Some(st) = cards.map(|c| c.lock_ok().clone()) {
         for (part, count) in [("input", "errors"), ("output", "device_errors")] {
@@ -769,9 +944,8 @@ pub(super) fn look(sh: &Shared) -> Look {
             errors: 0,
         });
     }
-    // The transmitter chosen as the clock, and whether the clock follows it (the settings
-    // and the clock's source asked with the desk let go).
-    let st = sh.desk.lock_ok().settings_arc();
+    // The transmitter chosen as the clock, and whether the clock follows it.
+    let st = sh.said.settings();
     if st.clock == "device" && !st.clock_device.is_empty() {
         // A clock that isn't running (stuck, or waiting to be started again after a
         // panic) follows nothing, whatever it said last.
@@ -782,7 +956,7 @@ pub(super) fn look(sh: &Shared) -> Look {
     l.late_blocks = sh.late.load(Ordering::Relaxed);
     l.slow_blocks = sh.slow_blocks.load(Ordering::Relaxed);
     l.block_ms = sh.block_us.load(Ordering::Relaxed) as f64 / 1000.0;
-    l.period_ms = sh.desk.lock_ok().block() as f64 * 1000.0 / f64::from(sh.rate);
+    l.period_ms = sh.said.block() as f64 * 1000.0 / f64::from(sh.rate);
     l.behind = sh.behind.state(sh.rate);
     l.behind_round_worst_ms = sh.behind.take_round_worst_ms();
     l.samples_run = sh.behind.samples_run();
@@ -797,6 +971,11 @@ pub(super) fn watch(sh: &Shared) {
     // (No `desk` field: it would be every event's subject in the log's deduplication;
     // the Node says which program.)
     for (name, level, text, f) in evs {
+        // (In the desk's own log too: holes in a playback are looked into there. The clock,
+        // which counts them, says nothing.)
+        if name == "soundcheck_late" {
+            idn_open_protocol::log::log(&format!("mixer: {text}"));
+        }
         sh.events.emit(name, level, &text, f);
     }
     tell_origin(sh);
@@ -806,10 +985,7 @@ pub(super) fn watch(sh: &Shared) {
 /// The desk's outputs' origin (idn-routing.md §A.16): a desk, its name, each output's
 /// bus or channel; said again when a name changes.
 pub(super) fn tell_origin(sh: &Shared) {
-    let (s, outputs) = {
-        let d = sh.desk.lock_ok();
-        (d.settings_arc(), d.io().1)
-    };
+    let (s, outputs) = (sh.said.settings(), sh.said.io().1);
     let labels: Vec<String> = (0..outputs).map(|o| s.output_label(o)).collect();
     let mut sent = sh.origin.lock_ok();
     if *sent == labels {

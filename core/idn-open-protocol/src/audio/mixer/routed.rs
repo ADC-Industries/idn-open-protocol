@@ -18,11 +18,12 @@ pub enum Follow {
 }
 
 /// The lanes routed sound plays on, by transmitter. Kept in a mutex by its receiver (the
-/// router's callback pushes; a status or a change of device looks in): a receiver that
-/// must decide something together with a block does it under the same lock. Whoever only
-/// reports takes the lanes out ([`handles`](Self::handles)) or asks
-/// [`stats_of`](Self::stats_of), and formats, prints or logs with the mutex let go: every
-/// route's sound waits for it.
+/// router's handler pushes, from each transmitter's thread at once; a status or a change
+/// of device looks in). The handler plays with [`play_in`](Self::play_in), which holds the
+/// mutex only to find or make the lane and pushes with it let go: no route's sound waits
+/// for another's push. Whoever only reports takes the lanes out
+/// ([`handles`](Self::handles)) or asks [`stats_of`](Self::stats_of), and formats, prints
+/// or logs with the mutex let go.
 #[derive(Default)]
 pub struct RoutedLanes {
     lanes: BTreeMap<String, Arc<Lane>>,
@@ -71,23 +72,47 @@ impl RoutedLanes {
         follow: Follow,
         make: impl FnOnce() -> Option<Lane>,
     ) -> bool {
-        let lane = match self.lanes.get_mut(b.tx) {
-            Some(lane) => lane,
-            None => {
-                let Some(lane) = make() else {
-                    return false;
-                };
-                self.lanes.entry(b.tx.to_owned()).or_insert(Arc::new(lane))
+        match self.lane_for(b.tx, make) {
+            Some(lane) => {
+                push(&lane, b, follow);
+                true
             }
-        };
-        match follow {
-            Follow::Held(ms) => lane.follow_latency(ms),
-            Follow::Site(ms) => lane.follow_site(ms),
+            None => false,
         }
-        let h = &b.audio.header;
-        let (at, paced) = site_stamp(h.timestamp, h.metadata.as_deref());
-        lane.push_timed_paced(h.sample_rate, &b.audio.channels, Some(b.map), at, paced);
-        true
+    }
+
+    /// [`play`](Self::play) for lanes kept in a mutex, from a router's handler: `lanes` is
+    /// held only while the transmitter's lane is found (or made by `make`, the first
+    /// time), and let go before the latency is followed and the block pushed. Blocks of
+    /// one transmitter come one at a time (its thread's); those of different transmitters
+    /// are pushed at the same time. A lane let go meanwhile ([`gone`](Self::gone),
+    /// [`clear`](Self::clear)) takes this one block and fades out with it.
+    pub fn play_in(
+        lanes: &Mutex<RoutedLanes>,
+        b: &RoutedBlock<'_>,
+        follow: Follow,
+        make: impl FnOnce() -> Option<Lane>,
+    ) -> bool {
+        // (A statement of its own: the push is made with the lanes let go.)
+        let lane = lanes.lock_ok().lane_for(b.tx, make);
+        match lane {
+            Some(lane) => {
+                push(&lane, b, follow);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The transmitter's lane, made by `make` when there is none yet (`None`: it had none
+    /// to give).
+    fn lane_for(&mut self, tx: &str, make: impl FnOnce() -> Option<Lane>) -> Option<Arc<Lane>> {
+        if let Some(lane) = self.lanes.get(tx) {
+            return Some(lane.clone());
+        }
+        let lane = Arc::new(make()?);
+        self.lanes.insert(tx.to_owned(), lane.clone());
+        Some(lane)
     }
 
     /// A transmitter no longer routed: its lane let go (what it holds fades out).
@@ -119,6 +144,18 @@ impl RoutedLanes {
             .max()
             .unwrap_or(0)
     }
+}
+
+/// A routed block onto its lane: the latency followed, then the push with its site time
+/// and its sender's pacing.
+fn push(lane: &Lane, b: &RoutedBlock<'_>, follow: Follow) {
+    match follow {
+        Follow::Held(ms) => lane.follow_latency(ms),
+        Follow::Site(ms) => lane.follow_site(ms),
+    }
+    let h = &b.audio.header;
+    let (at, paced) = site_stamp(h.timestamp, h.metadata.as_deref());
+    lane.push_timed_paced(h.sample_rate, &b.audio.channels, Some(b.map), at, paced);
 }
 
 /// What each program did with its blocks before it used [`RoutedLanes`]: the expected
@@ -358,6 +395,55 @@ mod tests {
         drop(figures);
         assert!(free, "the lanes held while the status waits");
         assert_eq!(answer.recv_timeout(wait).expect("answered").len(), 1);
+    }
+
+    /// A push under way on one transmitter's lane holds up neither another transmitter's
+    /// block nor whoever looks in: the lanes are held for the lookup alone.
+    #[test]
+    fn one_routes_push_never_holds_anothers() {
+        let mixer = Mixer::new(48_000, 2, "test");
+        let a = audio(None);
+        let lanes = Arc::new(Mutex::new(RoutedLanes::default()));
+        let make = || Some(mixer.lane(&LaneConfig::default()));
+        assert!(RoutedLanes::play_in(
+            &lanes,
+            &block(&a, None, Path::Wired),
+            Follow::Held(60),
+            make
+        ));
+        let (_, lane) = lanes.lock_ok().handles().remove(0);
+        // The first transmitter's push under way, and a second block of it waiting on it.
+        let pushing = lane.inner.lock_ok();
+        let (said, waits) = std::sync::mpsc::channel();
+        let second = {
+            let (lanes, a) = (lanes.clone(), audio(None));
+            std::thread::spawn(move || {
+                let b = block(&a, None, Path::Wired);
+                said.send(()).unwrap();
+                RoutedLanes::play_in(&lanes, &b, Follow::Held(60), || panic!("made again"))
+            })
+        };
+        waits.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Another transmitter's block gets in meanwhile.
+        let other = RoutedBlock {
+            tx: "OTHER (Main)",
+            ..block(&a, None, Path::Wired)
+        };
+        assert!(RoutedLanes::play_in(&lanes, &other, Follow::Held(60), make));
+        assert_eq!(
+            lanes
+                .lock_ok()
+                .get("OTHER (Main)")
+                .unwrap()
+                .stats()
+                .blocks_in,
+            1
+        );
+        assert_eq!(lane.stats().blocks_in, 1, "the second still waits");
+        drop(pushing);
+        assert!(second.join().unwrap());
+        assert_eq!(lane.stats().blocks_in, 2);
     }
 
     /// The samples and where they lie in the lane are those of the calls the programs made

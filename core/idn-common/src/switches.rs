@@ -503,9 +503,39 @@ pub const ALL: &[Switch] = &[
         "IDN Node's library: items not read and not changed for this many days are moved into its bucket (default 0: the rule is off)",
     ),
     s(
+        "IDN_LIBRARY_ARCHIVE_COPY_AFTER_MIN",
+        Value,
+        "IDN Node's library: a copy of each item is sent to its bucket this many minutes after it came in or last changed, its file kept (default 0: never by itself)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_COPY_KINDS",
+        Value,
+        "IDN Node's library: the kinds of item IDN_LIBRARY_ARCHIVE_COPY_AFTER_MIN sends, joined by commas (default all but recording)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_DROP_IDLE_S",
+        Value,
+        "IDN Node's library: an item's file isn't archived until it has gone unread through the library for this many seconds (default 60)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_DROP_NEEDS_CONTENT_CHECK",
+        Default,
+        "IDN Node's library: the file of an item whose copy in the bucket could be checked by its size alone is never removed; off: it may be",
+    ),
+    s(
         "IDN_LIBRARY_ARCHIVE_FOLDER",
         Value,
         "IDN Node's library: the folder at its archive's storage location its items go into (default idn-library; /: the location's top)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_FREE_MIN_GB",
+        Value,
+        "IDN Node's library: while its disk has fewer GiB free than this, files of items with a copy in the bucket are removed, the longest unread first (default 0: never)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_KEEP_COPY_ON_RESTORE",
+        Opt,
+        "IDN Node's library: an archived item brought back keeps its copy in the bucket",
     ),
     s(
         "IDN_LIBRARY_ARCHIVE_LOCATION",
@@ -536,6 +566,11 @@ pub const ALL: &[Switch] = &[
         "IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN_MAX_MB",
         Value,
         "IDN Node's library: archived items bigger than this many MiB are not brought back on open, the open refused for the application to ask first (default 0: no limit)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_VERIFY_BEFORE_DROP",
+        Default,
+        "IDN Node's library: before the file of an item with a copy in the bucket is removed its SHA-256 is worked out again; off: only when its size or time has changed",
     ),
     s(
         "IDN_LIBRARY_BENCH_MB",
@@ -718,6 +753,11 @@ pub const ALL: &[Switch] = &[
         "media ports, one per connection: FIRST-LAST (default 29300-29499), or off (the system picks)",
     ),
     s(
+        "IDN_MEDIA_WORKER",
+        Value,
+        "the program media files are read and made in, started with the argument media-worker (default: what the host gave, else idn-codec in IDN's programs folder)",
+    ),
+    s(
         "IDN_MESSAGING",
         Value,
         "Site Manager: text messages in IDN Voice (on/off; unset: as IDN_VOICE); on with IDN_VOICE off: Voice runs with messages alone",
@@ -840,7 +880,7 @@ pub const ALL: &[Switch] = &[
     s(
         "IDN_PUBLIC_SCAN",
         Script,
-        "export-public.sh: the scan pattern file (default ../build-kit/public-scan.pattern)",
+        "export-public.sh: the file saying what an export must not contain",
     ),
     s(
         "IDN_PUBLIC_URLS",
@@ -1094,6 +1134,11 @@ pub const ALL: &[Switch] = &[
         "IDN_SWITCHER_GPU_COPIES",
         Opt,
         "switcher: on an integrated GPU, copy pictures as on a card of its own",
+    ),
+    s(
+        "IDN_SWITCHER_GPU_FAIL_TEST",
+        Test,
+        "idn-switcher: the compositor's GPU given up as failed about 5 s in, once, to see it taken again",
     ),
     s(
         "IDN_SWITCHER_GPU_INPUTS",

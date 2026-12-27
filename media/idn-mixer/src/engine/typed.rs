@@ -16,20 +16,19 @@ mod args;
 mod methods;
 pub mod views;
 pub use args::{
-    AfvPatch, BusName, BusRef, FeedbackPatch, IemSendPatch, InsertOp, NumText, Rate, RouteChange,
-    ScopeChannels, SendBus, SendBusName, SnapshotScope, Strip, Transport, X32Patch,
+    AfvPatch, BusName, BusRef, DeskPatch, EditStep, FeedbackPatch, IemSendPatch, InsertOp,
+    LearnStep, NumText, Rate, RenderAsk, RouteChange, ScopeChannels, SendBus, SendBusName,
+    SnapshotScope, Strip, TalkbackPatch, Transport, X32Patch,
 };
 
-/// `talkback`'s `iem_mixes` when given: a list of mix ids, or `"all"` for every mix (as
-/// an empty list).
-fn mixes_given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
-    crate::desk::mixes_or_all(d).map(Some)
-}
-
-/// One desk command (the body of `POST /api/v1/<cmd>`).
+/// One desk command (the body of `POST /api/v1/<cmd>`). Commands are added, so a `match` on
+/// one has a `_` arm. Those with many keys take a struct with a `Default`
+/// (`Command::Desk(DeskPatch { block: Some(64), ..Default::default() })`); a key added to one
+/// of the others breaks a program that builds it, which [`Console::command`] with JSON doesn't.
 // (One command at a time, parsed and applied: the size difference costs nothing worth a
 // box, and boxing would show in the JSON schema's Rust users.)
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "cmd", content = "body", rename_all = "snake_case")]
 pub enum Command {
@@ -87,7 +86,7 @@ pub enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
     },
-    /// Changes a group bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
+    /// Changes a group bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, denoise, denoise_amount, denoise_kind ("speech" or "low_delay"), denoise_print (the learned room, as text; empty: none), mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
     Group {
         /// The group bus, from 1.
         group: usize,
@@ -95,7 +94,7 @@ pub enum Command {
         #[serde(flatten)]
         patch: Map<String, Value>,
     },
-    /// Changes a matrix mix by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
+    /// Changes a matrix mix by a merge patch (keys: name, color, eq_on, eq, comp, limiter, denoise, denoise_amount, denoise_kind ("speech" or "low_delay"), denoise_print (the learned room, as text; empty: none), mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
     Matrix {
         /// The matrix mix, from 1.
         matrix: usize,
@@ -103,7 +102,7 @@ pub enum Command {
         #[serde(flatten)]
         patch: Map<String, Value>,
     },
-    /// Changes an FX return bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
+    /// Changes an FX return bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, denoise, denoise_amount, denoise_kind ("speech" or "low_delay"), denoise_print (the learned room, as text; empty: none), mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
     Fx {
         /// The FX bus, from 1.
         fx: usize,
@@ -126,43 +125,7 @@ pub enum Command {
         color: Option<String>,
     },
     /// Changes talkback (only the keys given change).
-    Talkback {
-        /// The talkback microphone's channel, from 1; 0: none.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        channel: Option<usize>,
-        /// Talking.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        on: Option<bool>,
-        /// Its level, dB.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        level: Option<f32>,
-        /// The aux buses it goes to, one flag per bus (null: unchanged).
-        #[serde(skip_serializing_if = "Option::is_none")]
-        aux: Option<Vec<Option<bool>>>,
-        /// It goes to the main bus.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        main: Option<bool>,
-        /// The main bus turned down this much while talkback is on, dB (−40 to 0; 0: not).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dim_main: Option<f32>,
-        /// The talkback microphone in the IEM flow, heard there while talkback is on.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        to_iem: Option<bool>,
-        /// The IEM mixes it reaches, by id (empty, or the word `"all"`: every mix).
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "mixes_given"
-        )]
-        iem_mixes: Option<Vec<String>>,
-        /// Its level on the phones it reaches, dB (−40 to +10).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        iem_db: Option<f32>,
-        /// The rest of a reached phone's mix turned down this much while it is heard, dB
-        /// (−40 to 0; 0: not).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        iem_dim_db: Option<f32>,
-    },
+    Talkback(TalkbackPatch),
     /// Changes a user button (only the keys given change).
     Button {
         /// The button, 1 to 8.
@@ -197,6 +160,14 @@ pub enum Command {
         /// An FX bus, from 1.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fx: Option<usize>,
+    },
+    /// Learns the room on a strip whose noise suppression is on with `denoise_kind` "low_delay": what is heard between "start" and "stop" is its noise (nobody speaks or plays meanwhile; at least half a second of sound, a few seconds are better), kept in its settings (`denoise_print`). "clear" takes it away, and gives up a learning under way.
+    DenoiseLearn {
+        /// The strip (a linked pair's either channel: both sides, as one).
+        #[serde(flatten)]
+        strip: Strip,
+        /// What to do.
+        step: LearnStep,
     },
     /// Starts a multitrack recording.
     RecordStart {
@@ -383,19 +354,7 @@ pub enum Command {
         replace: Option<bool>,
     },
     /// One step of the edit list open on an offline desk's loaded recording (§M.37): its ops all done or none, one step of the history. Answered with `{"rev", "changed", "removed", "added", "markers", "places", "description"}` (the new `rev`, and the regions the step changed, removed and made by id); event `edit_changed`. Refused with a stale `rev` ("stale (the list's rev is N)").
-    Edit {
-        /// The ops in order, each `{"op": NAME, …}`: `split`, `trim`, `slip`, `stretch`, `move`, `delete`, `duplicate`, `insert`, `set`, `crossfade`, `marker_add`, `marker_set`, `marker_delete`, `region_marker_add`, `region_marker_set`, `region_marker_delete`; places in samples on the timeline, or in seconds with `_s` after their name (`at_s`).
-        ops: Vec<Value>,
-        /// The step's description in the history; absent: made from its ops.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        description: Option<String>,
-        /// The list's `rev` the client has; another is refused. Absent: not checked.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rev: Option<u64>,
-        /// A drag's id (1 to 40 characters): commands that follow each other with the same one are one step of the history, each in place of the one before.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        gesture: Option<String>,
-    },
+    Edit(EditStep),
     /// An offline desk opens an edit list of the loaded recording: one it has where it is kept (this machine first, then the recording's folder), else a new one made where `store` says (absent: refused, nothing made). Refused while another desk of the machine has that list open, and, for one not kept on this machine, while another machine has a list of that name open. Without `name`: none, the recording as recorded. Answered `{"made": true}` when the list was made, else `{}`. Event `edit_opened {name, made?}`.
     EditOpen {
         /// The list's name: 1 to 40 letters, digits, `-` or `_`.
@@ -474,7 +433,7 @@ pub enum Command {
         /// On.
         on: bool,
     },
-    /// An offline desk writes changes made by hand while the soundcheck plays into the loaded recording's mix moves ("touch"), or stops and writes them now.
+    /// An offline desk writes changes made by hand while the soundcheck plays into the loaded recording's mix moves ("touch"), or ends that: answered at once, written after (`moves.saving` in the state until then).
     MovesRecord {
         /// On.
         on: bool,
@@ -514,44 +473,7 @@ pub enum Command {
         on: Option<bool>,
     },
     /// Asks an offline desk for an export of a recording: its range run through the desk faster than real time and written as files in a new folder of the exports folder; `render_done` or `render_failed` tells its end, `GET /api/v1/render` its progress. One at a time; more wait their turn.
-    Render {
-        /// The recording's folder name; absent: the one the soundcheck has loaded.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        recording: Option<String>,
-        /// Where the range starts: seconds, or `{"marker": id}`; absent: the start.
-        #[serde(default, skip_serializing_if = "Value::is_null")]
-        from: Value,
-        /// Where the range ends: seconds, or `{"marker": id}`; absent: the end.
-        #[serde(default, skip_serializing_if = "Value::is_null")]
-        to: Value,
-        /// What to make, one or a list of: `"main"`, `{"bus": n}`, `"stems"` (every channel the recording feeds, after its processing and fader), `"tracks"` (the recorded tracks, cut); absent: `"main"`.
-        #[serde(default, skip_serializing_if = "Value::is_null")]
-        what: Value,
-        /// `"wav"` (32-bit float), `"mp3"`, `"opus"` or `"flac"`, or `{"type", "bits"?: 24 | 32, "kbps"?}`; absent: `"wav"`.
-        #[serde(default, skip_serializing_if = "Value::is_null")]
-        format: Value,
-        /// A loudness target for the mixes: `{"lufs": -16, "true_peak": -1}`; absent: levels as they are.
-        #[serde(default, skip_serializing_if = "Value::is_null")]
-        loudness: Value,
-        /// Fades at the range's ends: `{"in_s", "out_s"}`, seconds.
-        #[serde(default, skip_serializing_if = "Value::is_null")]
-        fades: Value,
-        /// The export's folder name; absent: the recording's and the range.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        /// Tags for MP3, Opus and FLAC, by name (`title`, `artist`, `album`, `date`, …).
-        #[serde(default, skip_serializing_if = "Value::is_null")]
-        tags: Value,
-        /// The markers in the range as chapters of the mixes; absent: on.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        chapters: Option<bool>,
-        /// Where the files go: `"local"`, a new folder of the desk's exports folder, on this machine only (refused when that folder is in the media library); `"library"`, a new folder of the media library's `Exports/`, written there once (hidden until done) as new items that stay on this campus, the end's `library` saying where (`{"folder", "items": [{"what", "file", "path"}]}`), refused when the desk has no library. Absent: `"local"`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        store: Option<String>,
-        /// The edit list it is made through (§M.37): absent, the one open on the recording (when one is; else as recorded); `false`, as recorded; a name, that list of the recording (refused when it has none). `from`, `to` and the chapters are then on the list's timeline.
-        #[serde(default, skip_serializing_if = "Value::is_null")]
-        edit: Value,
-    },
+    Render(RenderAsk),
     /// Gives up an export: the one with this id (waiting or under way), or the one under way.
     RenderCancel {
         /// The export's id (`render`'s answer); absent: the one under way.
@@ -631,71 +553,7 @@ pub enum Command {
         delay: Option<f64>,
     },
     /// Changes desk-wide settings (only the keys given change; null leaves a key unchanged, but for `rate` and `clock_device`, where it clears).
-    Desk {
-        /// Solo is after the fader (AFL) rather than before it (PFL).
-        #[serde(skip_serializing_if = "Option::is_none")]
-        solo_afl: Option<bool>,
-        /// Automatic parking: channels follow their routing on and off the desk.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        auto_park: Option<bool>,
-        /// The automix on.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        automix: Option<bool>,
-        /// The duckers, each a merge patch (name, on, keys, targets, threshold, depth, attack, hold, release; null: unchanged).
-        #[serde(skip_serializing_if = "Option::is_none")]
-        duckers: Option<Vec<Value>>,
-        /// Audio follows video (only the keys given change).
-        #[serde(skip_serializing_if = "Option::is_none")]
-        afv: Option<AfvPatch>,
-        /// Samples per block from the desk's next start: 32, 64, 128 or 256.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        block: Option<usize>,
-        /// The desk's sample rate from its next start: 44100, 48000 or 96000; `""` (`Rate::Text(String::new())`) for the machine's (null in JSON too). Absent (`None`): unchanged.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        rate: Option<Rate>,
-        /// Each desk output's delay, ms (null: unchanged).
-        #[serde(skip_serializing_if = "Option::is_none")]
-        output_delay: Option<Vec<Option<f32>>>,
-        /// The Behringer X32 whose preamps the desk controls over Ethernet (§M.23.1); kept with the desk, not in snapshots.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        x32: Option<X32Patch>,
-        /// The clock the desk follows (R.26): `auto`, `card`, `site`, `own` or `device` (the transmitter `clock_device`); kept with the desk, not in snapshots.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        clock: Option<String>,
-        /// The IDN audio transmitter (`HOST (name)`) the clock follows when `clock` is `device` (`""` or null: none); one the desk receives, not the desk's own output or one of its endpoints; at most 256 characters.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        clock_device: Option<String>,
-        /// Whether phones may use a `control` token on the IEM flow (§M.26).
-        #[serde(skip_serializing_if = "Option::is_none")]
-        iem_control: Option<bool>,
-        /// Meter messages a second to phones that asked for them (§M.26): 0 (off), 1, 2, 4, 5, 10 or 20.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        iem_meter_hz: Option<u32>,
-        /// Feedback detection's thresholds and notches (§M.31; only the keys given change); kept with the desk, not in snapshots. Each bus's `feedback` (off, detect, notch) is a bus setting.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        feedback: Option<FeedbackPatch>,
-        /// The recorder's track format: `"float32"` (the default) or `"pcm24"`, from the next recording; kept with the desk, not in snapshots.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        record_format: Option<String>,
-        /// Where new recordings go: `"library"` (the default; the media library's recordings when this machine has one, else the folder) or `"folder"`; kept with the desk, not in snapshots.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        recordings_place: Option<String>,
-        /// The steps an edit list's history keeps, 1 to 10000 (500 by default), from the next list opened; kept with the desk, not in snapshots.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        edit_history_max: Option<usize>,
-        /// The fade an edit list's cut edge with no fade of its own is played and exported with, 0 to 50 ms (5 by default), so a cut doesn't click; kept with the desk, not in snapshots.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        edit_cut_fade_ms: Option<u64>,
-        /// How long the OSC port remembers a sender after its last message, 10 to 86400 s (300 by default), unless it subscribes; kept with the desk, not in snapshots.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        osc_client_keep_s: Option<u64>,
-        /// How late a block may start before the desk counts itself behind real time, 0.5 to 50 ms (5 by default): the state's `behind` and the `behind` event; kept with the desk, not in snapshots.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        behind_ms: Option<f32>,
-        /// The most silence a recording has written for sound lost in one go, 1 to 3600 s (60 by default); a longer gap ends the recording with an error; from the next recording; kept with the desk, not in snapshots.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        record_gap_max_s: Option<u64>,
-    },
+    Desk(DeskPatch),
     /// Sets the X32 preamp behind input channel `n` (§M.23.1; at least one of the values). Not a channel setting: never saved, snapshotted or copied. Refused while the desk is locked, or when the channel's input is not an X32 USB channel carrying a preamp.
     Preamp {
         /// The channel, from 1.
@@ -760,7 +618,7 @@ pub enum Command {
         /// The channel copied onto, from 1.
         n: usize,
     },
-    /// Changes an input channel by a merge patch (keys: name, color, source, input_b, use_b, failover, shown, trim, polarity, delay, hpf, lpf, hpf_on, lpf_on, hpf_last, lpf_last, hpf_slope, lpf_slope, gate, eq_on, eq, comp, deesser, limiter, denoise, denoise_amount, mute, fader (dB), pan, link, solo, sends, fx_sends, stream, inserts, insert_point, dca, main, groups, mute_groups, automix, automix_weight, follows, safe, iem, iem_only). `hpf_on`/`lpf_on` switch a filter at its last frequency. A linked pair's second channel keeps its name, source, input_b, use_b and failover; the rest goes to the pair's first, whose settings it is given. Only an odd-numbered channel takes link: true.
+    /// Changes an input channel by a merge patch (keys: name, color, source, input_b, use_b, failover, shown, trim, polarity, delay, hpf, lpf, hpf_on, lpf_on, hpf_last, lpf_last, hpf_slope, lpf_slope, gate, eq_on, eq, comp, deesser, limiter, denoise, denoise_amount, denoise_kind ("speech" or "low_delay"), denoise_print (the learned room, as text; empty: none), mute, fader (dB), pan, link, solo, sends, fx_sends, stream, inserts, insert_point, dca, main, groups, mute_groups, automix, automix_weight, follows, safe, iem, iem_only). `hpf_on`/`lpf_on` switch a filter at its last frequency. A linked pair's second channel keeps its name, source, input_b, use_b and failover; the rest goes to the pair's first, whose settings it is given. Only an odd-numbered channel takes link: true.
     Channel {
         /// The channel, from 1.
         n: usize,
@@ -776,7 +634,7 @@ pub enum Command {
         #[serde(flatten)]
         patch: Map<String, Value>,
     },
-    /// Changes the main bus, an aux bus, the stream bus or the headphones by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
+    /// Changes the main bus, an aux bus, the stream bus or the headphones by a merge patch (keys: name, color, eq_on, eq, comp, limiter, denoise, denoise_amount, denoise_kind ("speech" or "low_delay"), denoise_print (the learned room, as text; empty: none), mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
     Bus {
         /// The bus: "main", an aux bus from 1, "stream" or "headphones".
         bus: BusRef,

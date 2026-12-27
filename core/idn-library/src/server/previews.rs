@@ -7,16 +7,18 @@ impl LibraryServer {
     /// the IDN Node's library ([`crate::proxy`]): for a library a program serves itself,
     /// with no IDN Data. One at a time on a thread of its own, at the lowest priority,
     /// with the library's settings ([`set_previews`](Self::set_previews)); a copy under
-    /// way is stopped when this library closes, and made again at the next start. FFmpeg's
-    /// `ffmpeg` is used from IDN's programs folder (`idn_common::paths::set_programs_dir`),
-    /// else the system's; a video's facts come from the prober
-    /// ([`set_prober`](Self::set_prober)), else from FFmpeg's `ffprobe` (then also the
-    /// prober, the facts listed in the catalog). An item IDN Data has looked at is left to
-    /// it. Off: none made from now (those made stay until their item goes or changes).
+    /// way is stopped when this library closes, and made again at the next start. They are
+    /// made by the media worker, a program of its own that this one names
+    /// ([`idn_common::media_worker::set_program`]); a video's facts come from the prober
+    /// ([`set_prober`](Self::set_prober)), else from the worker too (then also the prober,
+    /// the facts listed in the catalog). An item IDN Data has looked at is left to it. Off:
+    /// none made from now (those made stay until their item goes or changes).
     ///
-    /// An error names the program missing (or an `ffmpeg` without an H.264 encoder):
-    /// copies stay on, and none is attempted until it is there (looked for again every
-    /// [`RESCAN_EVERY`]); [`space`](Self::space)'s `previews` says so meanwhile (`"error"`).
+    /// An error says why none can be made here (no media worker, or its FFmpeg has no H.264
+    /// encoder): copies stay on, and none is attempted until they can be (looked at again
+    /// every [`RESCAN_EVERY`]); [`space`](Self::space)'s `previews` says so meanwhile
+    /// (`"error"`, and `"code"`: `no_media_worker`). The first call starts the worker to ask
+    /// it, 15 s at most.
     pub fn make_previews(self: &Arc<Self>, on: bool) -> Result<(), String> {
         self.previews.previews_on.store(on, Ordering::Relaxed);
         if !on {
@@ -52,7 +54,7 @@ impl LibraryServer {
                 );
             }
         }
-        // (The programs looked for now, so the caller hears at once what is missing.)
+        // (Looked at now, so the caller hears at once why none can be made.)
         let ready = self.previews_ready(&copies);
         self.previews.previews_replan.store(true, Ordering::Relaxed);
         copies.wake();
@@ -60,8 +62,8 @@ impl LibraryServer {
     }
 
     /// Whether this library makes its preview copies here
-    /// ([`make_previews`](Self::make_previews)): `None` not; `Some(Err(why))` on but waiting
-    /// for a program, named.
+    /// ([`make_previews`](Self::make_previews)): `None` not; `Some(Err(why))` on, but
+    /// none can be made.
     pub fn preview_maker(&self) -> Option<Result<(), String>> {
         self.previews.previews_on.load(Ordering::Relaxed).then(|| {
             match &*self.previews.previews_waiting.lock_ok() {
@@ -120,37 +122,26 @@ impl LibraryServer {
         }
     }
 
-    /// Whether FFmpeg's programs are to be looked for on this machine; else what is said when
-    /// they aren't there (a test's, on any machine).
-    #[cfg(test)]
-    fn programs_looked_for(&self) -> Result<(), String> {
-        if self.work.no_programs.load(Ordering::Relaxed) {
-            return Err(idn_common::ffmpeg::Program::Ffmpeg.missing().into());
-        }
-        Ok(())
-    }
-
-    #[cfg(not(test))]
-    fn programs_looked_for(&self) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// Whether copies can be made here now: the programs they need there (none for a
-    /// stand-in), the `ffprobe` prober given when the host gave none. Why not kept for
-    /// [`space`](Self::space).
+    /// Whether copies can be made here now (a stand-in needs nothing), the worker's
+    /// prober given when the host gave none. Why not kept for [`space`](Self::space).
     pub(super) fn previews_ready(&self, copies: &Copies) -> Result<(), String> {
-        let own = self.known.prober.lock_ok().is_some();
         let r = if copies.stand_in() {
             Ok(())
         } else {
-            self.programs_looked_for()
-                .and_then(|()| make::can_make(!own))
+            make::can_make()
         };
-        if r.is_ok() && !own {
-            self.set_prober(Arc::new(make::probe));
-        }
+        self.prober_given(&r);
         *self.previews.previews_waiting.lock_ok() = r.as_ref().err().cloned();
         r
+    }
+
+    /// [`make::probe`] as this library's prober, when the host gave none and what is made
+    /// here can be (`ready`).
+    fn prober_given(&self, ready: &Result<(), String>) {
+        let own = self.known.prober.lock_ok().is_some();
+        if ready.is_ok() && !own {
+            self.set_prober(Arc::new(make::probe));
+        }
     }
 
     /// The videos handed to `copies`, by the prober's facts (with the states of copies
@@ -177,8 +168,8 @@ impl LibraryServer {
 
     /// The preview copies' settings as [`space`](Self::space) tells them: `{"on",
     /// "height", "kbps"}`, and while this library makes them itself `"made_here": true`
-    /// and, while a program is missing, `"error"` naming it with its `"code"`
-    /// ([`idn_common::ffmpeg::NOT_FOUND`]).
+    /// and, while none can be made, `"error"`: why, with its `"code"` for want of a media
+    /// worker (`no_media_worker`).
     pub(super) fn previews_json(&self, ix: &Index) -> Value {
         let mut p = ix.previews().to_json();
         if let Some(r) = self.preview_maker() {
@@ -187,7 +178,7 @@ impl LibraryServer {
                 p["error"] = json!(e);
             }
         }
-        idn_common::ffmpeg::with_code(p)
+        idn_common::code::with_code(p)
     }
 
     /// [`kinds::PROXY`] for a library that makes its copies here or serves links:
@@ -219,16 +210,16 @@ impl LibraryServer {
     /// cover here (`on`), as IDN Data does for the IDN Node's library: for a library a
     /// program serves itself, with no IDN Data. The same rules, size and place
     /// ([`crate::thumb_file`]): one at a time with the library's background work, each item
-    /// once its facts are read (again when its file changes), with FFmpeg's `ffmpeg` from
-    /// IDN's programs folder, else the system's; a video's facts from the prober
-    /// ([`set_prober`](Self::set_prober)), else from FFmpeg's `ffprobe` (then also the
+    /// once its facts are read (again when its file changes), by the media worker, as
+    /// [`make_previews`](Self::make_previews)' copies; a video's facts from the prober
+    /// ([`set_prober`](Self::set_prober)), else from the worker too (then also the
     /// prober). The catalog's items say `thumb`, and `idn.library.thumb` is answered here
     /// from then on in this run. An item IDN Data has looked at is left to it. Off: none
     /// made from now (those made stay until their item goes or changes).
     ///
-    /// An error names the program missing: thumbnails stay on, and none is attempted until
-    /// it is there (looked for again every [`RESCAN_EVERY`]); [`space`](Self::space)'s
-    /// `thumbnails` says so meanwhile (`"error"`).
+    /// An error says why none can be made here (no media worker): thumbnails stay on, and
+    /// none is attempted until they can be (looked at again every [`RESCAN_EVERY`]);
+    /// [`space`](Self::space)'s `thumbnails` says so meanwhile (`"error"`, `"code"`).
     pub fn make_thumbnails(&self, on: bool) -> Result<(), String> {
         self.thumbs.thumbs_on.store(on, Ordering::Relaxed);
         if !on {
@@ -238,13 +229,13 @@ impl LibraryServer {
         self.thumbs.thumbs_served.store(true, Ordering::Relaxed);
         self.thumbs.thumbs_recheck.store(true, Ordering::Relaxed);
         self.work.changed();
-        // (The programs looked for now, so the caller hears at once what is missing.)
+        // (Looked at now, so the caller hears at once why none can be made.)
         self.thumbs_ready()
     }
 
     /// Whether this library makes its thumbnails here
-    /// ([`make_thumbnails`](Self::make_thumbnails)): `None` not; `Some(Err(why))` on but
-    /// waiting for a program, named.
+    /// ([`make_thumbnails`](Self::make_thumbnails)): `None` not; `Some(Err(why))` on, but
+    /// none can be made.
     pub fn thumbnail_maker(&self) -> Option<Result<(), String>> {
         self.thumbs.thumbs_on.load(Ordering::Relaxed).then(|| {
             match &*self.thumbs.thumbs_waiting.lock_ok() {
@@ -261,20 +252,15 @@ impl LibraryServer {
         Some(crate::thumb_file(&self.dir, &id)).filter(|p| p.is_file())
     }
 
-    /// Whether thumbnails can be made here now: the programs they need there (none for a
-    /// stand-in), the `ffprobe` prober given when the host gave none. Why not kept for
-    /// [`space`](Self::space).
+    /// Whether thumbnails can be made here now (a stand-in needs nothing), the
+    /// worker's prober given when the host gave none. Why not kept for [`space`](Self::space).
     pub(super) fn thumbs_ready(&self) -> Result<(), String> {
-        let own = self.known.prober.lock_ok().is_some();
         let r = if self.thumbs.thumb_maker.lock_ok().is_some() {
             Ok(())
         } else {
-            self.programs_looked_for()
-                .and_then(|()| make::can_thumb(!own))
+            make::can_thumb()
         };
-        if r.is_ok() && !own {
-            self.set_prober(Arc::new(make::probe));
-        }
+        self.prober_given(&r);
         *self.thumbs.thumbs_waiting.lock_ok() = r.as_ref().err().cloned();
         r
     }
@@ -340,8 +326,8 @@ impl LibraryServer {
     }
 
     /// [`kinds::THUMB`] for a library that makes its thumbnails here: the JPEG of an item
-    /// whose file is here. While a program is missing, an item waiting for its thumbnail is
-    /// answered with that program named.
+    /// whose file is here. While none can be made, an item waiting for its thumbnail is
+    /// answered with why.
     pub(super) fn thumb_answer(&self, id: &str) -> Result<Vec<u8>, String> {
         // (An archived item's thumbnail too: it stays in the library.)
         if self.path_of(id).is_none() && !self.is_archived(id) {
@@ -426,13 +412,18 @@ impl LibraryServer {
         Some(v)
     }
 
-    /// A link to the file at `path` named `name` while this library serves links
+    /// A link to the file at `path` of item `id`, named `name`, while this library serves links
     /// ([`serve_links`](Self::serve_links)): `{"url", "expires"}`, `"size"` too when
     /// `size`.
-    pub(super) fn link_to(&self, name: &str, path: PathBuf, size: bool) -> Option<Value> {
+    pub(super) fn link_to(&self, id: &str, name: &str, path: PathBuf, size: bool) -> Option<Value> {
         let links = self.play.links.lock_ok().clone()?;
         let bytes = size.then(|| std::fs::metadata(&path).map_or(0, |m| m.len()));
-        let mut v = links.make(name, path);
+        let to = crate::links::Target::Item {
+            file: path,
+            id: self.real_id(id),
+            reads: self.archive.reads.clone(),
+        };
+        let mut v = links.make_target(name, to);
         if let Some(b) = bytes {
             v["size"] = json!(b);
         }
@@ -519,8 +510,8 @@ impl CopyStore for HostFacts {
     }
 }
 
-/// The preview copies made here ([`LibraryServer::make_previews`]): while on, the programs
-/// looked for and the videos planned every [`RESCAN_EVERY`] (at once when the settings
+/// The preview copies made here ([`LibraryServer::make_previews`]): while on, the videos
+/// planned every [`RESCAN_EVERY`] (at once when the settings
 /// change), then made one at a time; until the library closes.
 pub(super) fn previews_loop(lib: Weak<LibraryServer>, copies: Arc<Copies>) {
     copies.sweep_parts();

@@ -19,7 +19,10 @@
 //! device. Once noted, a folder without the file is refused as not mounted while it is
 //! empty or on another device.
 
-use super::{Entry, PassedOver, Place, PutAs, Space, Trouble, beside, stopped, told, top_kept};
+use super::{
+    Entry, Found, PassedOver, Place, PutAs, Sent, Space, Trouble, beside, check_back, stopped,
+    told, top_kept,
+};
 use crate::path::local;
 use crate::walk::device_of;
 use crate::{Remote, walk};
@@ -752,6 +755,16 @@ impl Place for FolderPlace {
         }
     }
 
+    /// (Read back: it keeps no hash.)
+    fn check_kept(
+        &self,
+        path: &str,
+        sent: &Sent<'_>,
+        read: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<Found> {
+        check_back(self, path, sent, read)
+    }
+
     fn keeps_times(&self) -> bool {
         true
     }
@@ -1012,6 +1025,31 @@ mod tests {
         let root = base.join("dest");
         fs::create_dir_all(&root).unwrap();
         FolderPlace::under(&remote(&root, None, false), "voice").unwrap()
+    }
+
+    /// A file is what was put there by its bytes read back; one changed, cut short or gone
+    /// isn't, and a stop ends the reading.
+    #[test]
+    fn a_file_is_read_back_and_compared() {
+        let base = TempDir::new("place-folder-check");
+        let s = bucket(&base);
+        let from = base.join("from");
+        fs::write(&from, b"abc").unwrap();
+        let sha256 = idn_open_protocol::hash::sha256_hex(b"abc");
+        let sent = Sent {
+            from: &from,
+            size: 3,
+            sha256: &sha256,
+        };
+        let check = |go_on: bool| s.check_kept("a/b", &sent, &mut |_| go_on);
+        assert_eq!(check(true).unwrap(), Found::NotThere);
+        put(&s, "a/b", &from).unwrap();
+        assert_eq!(check(true).unwrap(), Found::Same("sha256".into()));
+        assert_eq!(check(false).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        for other in [&b"abd"[..], b"ab"] {
+            s.put_bytes("a/b", other).unwrap();
+            assert_eq!(check(true).unwrap(), Found::Differs);
+        }
     }
 
     fn put(p: &FolderPlace, path: &str, from: &Path) -> io::Result<()> {

@@ -931,7 +931,7 @@ fn site_id(site: &LinkSite) -> Option<String> {
         .ok()?
         .ca_der_spki()
         .ok()?;
-    Some(idn_open_protocol::trust::pki::fingerprint(&spki))
+    Some(idn_open_protocol::trust::pki::key_fingerprint(&spki))
 }
 
 fn sanitize(name: &str) -> String {

@@ -382,13 +382,17 @@ mirrors `%CommonProgramFiles%` (`C:\Program Files\Common Files`):
 ## 10. FFmpeg 8
 
 `idn-codec.exe`, `idn-switcher.exe` and `idn-session.exe` (the helper, for remote
-support's screen capture) link FFmpeg 8.1, and IDN Data's downloads use it too:
+support's screen capture) link FFmpeg 8.1:
 BtbN's LGPL shared build (no GPL parts), pinned. Copy every file of the unpacked FFmpeg's `bin\` (the DLLs,
 `avcodec-62.dll` among them, and `ffmpeg.exe`, `ffprobe.exe`) into the program folder's `bin\`, and its
 `LICENSE.txt` as `bin\FFmpeg-LICENSE.txt`. **Without the DLLs those three programs don't
 start at all** (Windows refuses a program whose DLLs are missing): no helper means no
 sound bridges, captures or notices in the user's session and no remote support. The
-Node, the Site Manager, `idn` and the rest run without them. In short: ship FFmpeg.
+Node, the Site Manager, `idn` and the rest run without them. `idn-codec.exe` is the media
+worker too (docs/HOSTING.md, section 6): without it the desk exports WAV only, and a library
+has no file details, thumbnails or preview copies. `ffmpeg.exe` and `ffprobe.exe` are needed
+for IDN Data's video downloads alone (yt-dlp joins a video and its sound with them): leave
+them out where nothing is downloaded. In short: ship FFmpeg.
 
 Take exactly this file and check it:
 

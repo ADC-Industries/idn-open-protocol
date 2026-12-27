@@ -371,6 +371,8 @@ impl LibraryServer {
     /// Any, one that only reads too, is refused with [`LIBRARY_TOKEN`] to one whose token isn't
     /// good; only a play link is given all the same, its token naming nobody.
     pub fn request(&self, from: &Peer, kind: &str, payload: &[u8]) -> Option<Reply> {
+        // (The machine is there: what it holds goes on.)
+        self.archive.holds.heard(&from.fingerprint);
         let v: Value = serde_json::from_slice(payload).unwrap_or(Value::Null);
         let taken = if kinds::changes(kind, &v) {
             self.caller(from, &v)
@@ -420,6 +422,10 @@ impl LibraryServer {
                 // (`archived`, `coming`, `protected`, `pinned`: only items so, or not so.)
                 if let Some(a) = v["archived"].as_bool() {
                     c.items.retain(|i| i.archived == a);
+                }
+                // (`cloud`: only items whose bytes are there: `local`, `both` or `cloud`.)
+                if let Some(s) = v["cloud"].as_str() {
+                    c.items.retain(|i| i.cloud.state == s);
                 }
                 if let Some(k) = v["coming"].as_bool() {
                     c.items.retain(|i| i.coming.is_some() == k);
@@ -528,7 +534,7 @@ impl LibraryServer {
                     v["how"].as_str().unwrap_or(""),
                     &ids(&v),
                 )
-                .map(|n| json!({"count": n})),
+                .map(|m| json!({"count": m.count, "unknown": m.unknown})),
             kinds::SPACE => Ok(self.space()),
             // Adding or removing an indexed folder, or the trash's days: the site's
             // administrators only (a folder indexed is served to the whole site), by the
@@ -606,10 +612,11 @@ impl LibraryServer {
             // gives them. (Otherwise the IDN Node's.)
             kinds::LINK if self.play.links.lock_ok().is_some() => {
                 let id = v["id"].as_str().map_or_else(text, str::to_owned);
+                self.note_item_read(&id);
                 match (self.rel_path(&id), self.path_of(&id)) {
                     (Some(rel), Some(path)) => {
                         self.note_played(from, &v, &id, "link");
-                        self.link_to(&rel, path, false)
+                        self.link_to(&id, &rel, path, false)
                             .ok_or_else(|| "no links served".to_owned())
                     }
                     // An archived item: played from the bucket, through the library.
@@ -633,13 +640,13 @@ impl LibraryServer {
                 match self.archived_track(id, file) {
                     Ok(src) => {
                         self.note_used(id);
-                        self.archive.note_read(&self.real_id(id));
+                        self.note_item_read(id);
                         self.archived_link_to(file, src)
                             .ok_or_else(|| "no links served".to_owned())
                     }
                     Err(_) => self.recording_file(id, file).and_then(|path| {
                         self.note_used(id);
-                        self.link_to(file, path, true)
+                        self.link_to(id, file, path, true)
                             .ok_or_else(|| "no links served".to_owned())
                     }),
                 }
@@ -690,6 +697,7 @@ impl LibraryServer {
             self.note_used(item);
             return Some(path);
         }
+        self.note_item_read(id);
         let path = self.path_of(id)?;
         self.note_used(id);
         Some(path)

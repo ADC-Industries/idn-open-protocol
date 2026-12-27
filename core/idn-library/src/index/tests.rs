@@ -1713,3 +1713,220 @@ fn marks_have_limits_and_a_refused_one_leaves_no_holder() {
     assert_eq!(ix.mark("h1", "remove", one), Ok(0));
     assert_eq!(ix.mark("one more", "add", one), Ok(1));
 }
+
+/// Item `id`, whose SHA-256 is known, given a copy under `key` of its file as it is now.
+fn give_copy(ix: &mut Index, id: &str, key: &str) {
+    let e = ix.items.get(id).unwrap().clone();
+    let recording = e.kind == crate::recording::KIND;
+    let files = if recording {
+        let dir = ix.full(&e.path).unwrap();
+        crate::archive::sound_files(&dir)
+            .into_iter()
+            .map(|(file, size)| {
+                let m = std::fs::metadata(dir.join(&file)).unwrap();
+                ArchivedFile {
+                    file,
+                    size,
+                    mtime: mtime_of(&m),
+                    sha256: "ab".repeat(32),
+                }
+            })
+            .collect()
+    } else {
+        vec![ArchivedFile {
+            file: String::new(),
+            size: e.size,
+            mtime: e.mtime,
+            sha256: e.sha256.clone().unwrap(),
+        }]
+    };
+    let disk = ix.disk_of_item(&e.path, recording);
+    ix.put(Entry {
+        copy: Some(Archived {
+            at: 1,
+            key: key.to_owned(),
+            files,
+            verified: "sha256".into(),
+            disk,
+            ..Default::default()
+        }),
+        ..e
+    });
+}
+
+/// A library with the files `at` in it, each read, and the id of each.
+fn with_files(name: &str, at: &[&str]) -> (idn_common::testing::TempDir, Index, Vec<String>) {
+    let d = dir(name);
+    for p in at {
+        let f = d.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, format!("the bytes of {p}")).unwrap();
+    }
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    let ids: Vec<String> = at
+        .iter()
+        .map(|p| ix.by_path(p).unwrap().id.clone())
+        .collect();
+    for id in &ids {
+        let e = ix.items.get(id).unwrap().clone();
+        let sha = sha256_of(&ix.full(&e.path).unwrap(), 0).unwrap();
+        ix.set_sha(id, (e.size, e.mtime), sha);
+    }
+    (d, ix, ids)
+}
+
+/// An item in both places is kept so in the index, one written before there were any is only
+/// here or only in the bucket as it was, and the counts follow every change.
+#[test]
+fn a_copy_is_kept_and_counted() {
+    let (d, mut ix, ids) = with_files("copy-kept", &["a.mp4", "Sunday/b.mp4"]);
+    let (a, b) = (&ids[0], &ids[1]);
+    let size = |ix: &Index, id: &str| ix.get(id).unwrap().size;
+    assert_eq!((ix.totals.local.items, ix.totals.both.items), (2, 0));
+    give_copy(&mut ix, a, "k/a.mp4");
+    assert_eq!(ix.get(a).unwrap().cloud_state(), BOTH);
+    assert_eq!((ix.totals.local.items, ix.totals.both.items), (1, 1));
+    assert_eq!(ix.totals.checked, size(&ix, a));
+    ix.save().unwrap();
+    let again = Index::load(&d).unwrap();
+    assert_eq!(again.get(a), ix.get(a));
+    assert_eq!(again.totals, ix.totals);
+
+    // Only in the bucket, then here again.
+    let mut e = ix.take(b).unwrap();
+    assert_eq!(ix.totals.local.items, 0);
+    e.archived = Some(Archived {
+        at: 1,
+        key: "k/b.mp4".into(),
+        ..Default::default()
+    });
+    ix.put(e);
+    assert_eq!(ix.totals.cloud.bytes, size(&ix, b));
+    ix.back_from_archive(b, 5);
+    assert_eq!((ix.totals.local.items, ix.totals.cloud.items), (1, 0));
+
+    // A record written before there were copies; one naming a file outside.
+    let id = "0123456789abcdef";
+    let old = json!({"id": id, "path": "x.mp4", "archived": {"at": 5, "key": "k/x.mp4"}});
+    let old = Entry::from_json(&old).unwrap();
+    assert_eq!(old.cloud_state(), CLOUD);
+    assert_eq!(old.cloud_verified(), Some(BY_SIZE));
+    let bad = json!({"id": id, "path": "x.mp4", "copy": {"key": "k/x.mp4",
+        "files": [{"file": "../x", "size": 1, "sha256": "ab".repeat(32)}]}});
+    assert_eq!(Entry::from_json(&bad).unwrap().cloud_state(), LOCAL);
+}
+
+/// An item in both places whose file gets other bytes, by a look at the folder or a new
+/// SHA-256, is only here again in the same step, its object noted to be deleted; one taken from
+/// a copy of a library keeps the object.
+#[test]
+fn a_changed_file_lets_go_of_its_copy() {
+    let (d, mut ix, ids) = with_files("copy-changed", &["a.mp4", "b.mp4", "c.mp4"]);
+    ix.archive_place = Some(("nas".into(), "lib".into()));
+    for (id, key) in ids.iter().zip(["k/a", "k/b", "k/c"]) {
+        give_copy(&mut ix, id, key);
+    }
+    std::fs::write(d.join("a.mp4"), b"other bytes, more of them").unwrap();
+    assert!(ix.rescan());
+    assert_eq!(ix.get(&ids[0]).unwrap().cloud_state(), LOCAL);
+    let noted = |ix: &Index| -> Vec<(String, Option<ObjectPlace>)> {
+        let all = ix.unneeded.values();
+        all.map(|u| (u.key.clone(), u.place.clone())).collect()
+    };
+    let place = Some(("nas".to_owned(), "lib".to_owned()));
+    assert_eq!(noted(&ix), [("k/a".to_owned(), place.clone())]);
+
+    let mut e = ix.get(&ids[1]).unwrap().clone();
+    e.sha256 = Some("cd".repeat(32));
+    ix.put(e);
+    assert_eq!(ix.get(&ids[1]).unwrap().cloud_state(), LOCAL);
+    assert_eq!(noted(&ix).len(), 2);
+
+    let mut e = ix.get(&ids[2]).unwrap().clone();
+    e.copy.as_mut().unwrap().from_copy = true;
+    ix.put(e);
+    std::fs::write(d.join("c.mp4"), b"changed as well").unwrap();
+    assert!(ix.rescan());
+    assert_eq!(ix.get(&ids[2]).unwrap().cloud_state(), LOCAL);
+    assert_eq!(noted(&ix).len(), 2, "another library's object is left");
+}
+
+/// The file of an item in both places gone from its folder: the item is only in the bucket
+/// then, with its id. Not while its folder is on another disk than its file was, or that isn't
+/// known: it stays as it was, and so does its object. Moved, it is the same item in both places.
+#[test]
+fn a_missing_file_is_told_from_a_missing_disk() {
+    let files = ["Sunday/a.mp4", "Big/b.mp4", "Old/c.mp4", "Sunday/dd.mp4"];
+    let (d, mut ix, ids) = with_files("copy-gone", &files);
+    for (n, id) in ids.iter().enumerate() {
+        give_copy(&mut ix, id, &format!("k/{n}"));
+    }
+    let disk = |ix: &mut Index, id: &str, disk: Option<OnDisk>| {
+        let e = ix.items.get_mut(id).unwrap();
+        e.copy.as_mut().unwrap().disk = disk;
+    };
+    // (A disk that was mounted at `Big`: only its empty folder is there now.)
+    let big = OnDisk {
+        folder: "Big".into(),
+        device: 77,
+    };
+    disk(&mut ix, &ids[1], Some(big));
+    disk(&mut ix, &ids[2], None);
+    for f in &files[..3] {
+        std::fs::remove_file(d.join(f)).unwrap();
+    }
+    std::fs::rename(d.join("Sunday/dd.mp4"), d.join("dd.mp4")).unwrap();
+    ix.rescan();
+    let state = |ix: &Index, n: usize| ix.get(&ids[n]).unwrap().cloud_state();
+    assert_eq!(state(&ix, 0), CLOUD);
+    assert_eq!(state(&ix, 1), BOTH, "its disk is away");
+    assert_eq!(state(&ix, 2), BOTH, "which disk it was on isn't known");
+    assert_eq!(state(&ix, 3), BOTH, "moved");
+    assert_eq!(ix.get(&ids[3]).unwrap().path, "dd.mp4");
+    assert_eq!(ix.files_gone, 1);
+    assert!(ix.unneeded.is_empty() && ix.gone.is_empty());
+    let a = ix.get(&ids[0]).unwrap().archived.clone().unwrap();
+    assert_eq!((a.key.as_str(), a.files.len()), ("k/0", 0));
+    // Looked at again: nothing more.
+    ix.rescan();
+    assert_eq!((state(&ix, 0), state(&ix, 1)), (CLOUD, BOTH));
+    assert_eq!(ix.files_gone, 1);
+    // The disk back with the file: which it is, is kept with the item again.
+    std::fs::write(d.join("Big/b.mp4"), b"the bytes of Big/b.mp4").unwrap();
+    let e = ix.get(&ids[1]).unwrap().clone();
+    let f = std::fs::File::options()
+        .write(true)
+        .open(d.join("Big/b.mp4"))
+        .unwrap();
+    f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(e.mtime))
+        .unwrap();
+    ix.rescan();
+    assert_eq!(state(&ix, 1), BOTH);
+    let now = ix.get(&ids[1]).unwrap().copy.as_ref().unwrap().disk.clone();
+    assert_eq!(now, Some(OnDisk::default()));
+}
+
+/// A recording in both places counts by its sound files: a new marker leaves it so, another
+/// track's bytes don't, and its tracks gone leave it only in the bucket.
+#[test]
+fn a_recordings_copy_is_of_its_sound() {
+    let d = dir("copy-recording");
+    crate::recording::fake(&d, "Sunday", 4800);
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    let id = ix.items().next().unwrap().id.clone();
+    give_copy(&mut ix, &id, "k/rec");
+    let folder = ix.full(&ix.get(&id).unwrap().path).unwrap();
+    std::fs::write(folder.join("notes.txt"), b"a small file of its own").unwrap();
+    ix.rescan();
+    assert_eq!(ix.get(&id).unwrap().cloud_state(), BOTH);
+    let tracks = crate::archive::sound_files(&folder);
+    for (f, _) in &tracks {
+        std::fs::remove_file(folder.join(f)).unwrap();
+    }
+    ix.rescan();
+    let e = ix.get(&id).unwrap();
+    assert_eq!(e.cloud_state(), CLOUD);
+    assert_eq!(e.archived.as_ref().unwrap().files.len(), tracks.len());
+}

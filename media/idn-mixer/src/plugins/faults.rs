@@ -118,10 +118,11 @@ struct Failure {
     asked: bool,
 }
 
-/// The chains that failed, by number.
+/// The chains that failed, by number; or the plugins left out of chains that play, by chain
+/// and place.
 #[derive(Debug)]
-pub(super) struct Failures {
-    list: BTreeMap<u32, Failure>,
+pub(super) struct Failures<K = u32> {
+    list: BTreeMap<K, Failure>,
     first: Duration,
     most: Duration,
     /// When a load last took the host down, whichever chain's: no chain that did it is
@@ -130,10 +131,10 @@ pub(super) struct Failures {
     quiet: Duration,
 }
 
-impl Failures {
+impl<K: Ord + Copy> Failures<K> {
     /// Tried again after `first`, then twice as long each time up to `most`; `quiet`: the
     /// time crashes of the host are counted over.
-    pub fn new(first: Duration, most: Duration, quiet: Duration) -> Failures {
+    pub fn new(first: Duration, most: Duration, quiet: Duration) -> Failures<K> {
         Failures {
             list: BTreeMap::new(),
             first,
@@ -144,19 +145,12 @@ impl Failures {
     }
 
     #[cfg(test)]
-    pub fn has(&self, id: u32) -> bool {
+    pub fn has(&self, id: K) -> bool {
         self.list.contains_key(&id)
     }
 
     /// Chain `id`, asked for as `sig`, failed: what to show for it.
-    pub fn failed(
-        &mut self,
-        id: u32,
-        sig: u64,
-        kind: Kind,
-        mut fault: Fault,
-        now: Instant,
-    ) -> Fault {
+    pub fn failed(&mut self, id: K, sig: u64, kind: Kind, mut fault: Fault, now: Instant) -> Fault {
         let before = self.list.remove(&id).filter(|f| f.sig == sig);
         let mut take_downs = 0;
         if kind == Kind::TookDown {
@@ -189,18 +183,18 @@ impl Failures {
     }
 
     /// Chain `id` was built: what it failed of before is over.
-    pub fn built(&mut self, id: u32) {
+    pub fn built(&mut self, id: K) {
         self.list.remove(&id);
     }
 
     /// Only the chains `wanted` stay.
-    pub fn keep(&mut self, wanted: impl Fn(u32) -> bool) {
+    pub fn keep(&mut self, wanted: impl Fn(K) -> bool) {
         self.list.retain(|&id, _| wanted(id));
     }
 
     /// Whether chain `id`, now asked for as `sig`, is to be built: it didn't fail like
     /// this, or it is its turn. `new_host`: nothing plays in the host yet.
-    pub fn may_try(&self, id: u32, sig: u64, new_host: bool, now: Instant) -> bool {
+    pub fn may_try(&self, id: K, sig: u64, new_host: bool, now: Instant) -> bool {
         let Some(f) = self.list.get(&id).filter(|f| f.sig == sig) else {
             return true;
         };
@@ -219,9 +213,21 @@ impl Failures {
     }
 
     /// What chain `id` failed of, if it is still asked for as it was then (`sig`).
-    pub fn why(&self, id: u32, sig: impl FnOnce() -> u64) -> Option<&Fault> {
+    pub fn why(&self, id: K, sig: impl FnOnce() -> u64) -> Option<&Fault> {
         let f = self.list.get(&id)?;
         (f.sig == sig()).then_some(&f.fault)
+    }
+
+    /// What `id` failed of.
+    pub fn fault(&self, id: K) -> Option<&Fault> {
+        self.list.get(&id).map(|f| &f.fault)
+    }
+
+    /// Every one that was refused is to be tried at the next build, whenever its turn is.
+    pub fn ask_refused(&mut self) {
+        for f in self.list.values_mut().filter(|f| f.kind == Kind::Refused) {
+            f.asked = true;
+        }
     }
 
     /// Marks the chains whose time has come, to be tried at the next build; whether there
@@ -379,6 +385,22 @@ mod tests {
         assert!(!f.due(now + S(3600), |_| true));
         assert!(!f.may_try(3, 7, false, now) && f.may_try(3, 7, true, now));
         assert!(!f.may_try(5, 9, true, now + S(3600)));
+    }
+
+    /// Asked for all at once, those refused are tried whatever their turn; one that took the
+    /// host down keeps its rule. The same list keeps plugins by chain and place.
+    #[test]
+    fn those_refused_can_be_asked_for_at_once() {
+        let mut f: Failures<(u32, usize)> = Failures::new(RETRY_FIRST, RETRY_MOST, S(60));
+        let now = Instant::now();
+        f.failed((3, 0), 7, Kind::Refused, fault(), now);
+        f.failed((3, 1), 7, Kind::TookDown, fault(), now);
+        assert!(!f.may_try((3, 0), 7, false, now));
+        f.ask_refused();
+        assert!(f.may_try((3, 0), 7, false, now));
+        assert!(!f.may_try((3, 1), 7, false, now));
+        assert_eq!(f.fault((3, 0)), Some(&fault()));
+        assert!(f.fault((3, 2)).is_none());
     }
 
     /// The state's entry: the plugin's place, name and key where it is known.

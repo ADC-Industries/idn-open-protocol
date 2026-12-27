@@ -575,3 +575,51 @@ fn a_router_set_reports_each_routers_state() {
     set.apply(&[]);
     assert!(set.states().is_empty());
 }
+
+/// What a receiver is sent by a router (§1.8): `ndi_routing` in a control message, a small
+/// picture after it, and each later route in a metadata message, with no picture.
+#[test]
+fn a_router_sends_a_receiver_on_in_the_spec_s_messages() {
+    use idn_open_protocol::frame::{Frame, Limits, kind, read_frame};
+    use idn_open_protocol::media::VideoHeader;
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let router = Router::new(&publisher, "Feed").unwrap();
+    router.route(Some("127.0.0.1:1000"));
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", router.port())).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut next = || -> Frame {
+        read_frame(&mut s, &Limits::default())
+            .unwrap()
+            .expect("the router stays connected")
+    };
+    // The next route, whatever else (its version) comes before it.
+    let route = |next: &mut dyn FnMut() -> Frame| loop {
+        let f = next();
+        assert_ne!(f.kind, kind::VIDEO, "a picture before the route");
+        let e = f
+            .text_payload()
+            .ok()
+            .and_then(idn_open_protocol::xml::parse)
+            .filter(|e| e.name == "ndi_routing");
+        if let Some(e) = e {
+            break (f.kind, e);
+        }
+    };
+    let (k, e) = route(&mut next);
+    assert_eq!(k, kind::CONTROL);
+    assert_eq!(e.attr("ip"), Some("127.0.0.1:1000"));
+    assert_eq!(e.attr("version"), Some("embedded_v4"));
+    assert!(e.attr("name").is_some());
+    let picture = next();
+    assert_eq!(picture.kind, kind::VIDEO);
+    let h = VideoHeader::parse(&picture.ext).unwrap();
+    assert_eq!((h.width, h.height, h.fourcc), (16, 8, *b"SHQ2"));
+    router.route(Some("127.0.0.1:2000"));
+    let (k, e) = route(&mut next);
+    assert_eq!(k, kind::METADATA);
+    assert_eq!(e.attr("ip"), Some("127.0.0.1:2000"));
+}

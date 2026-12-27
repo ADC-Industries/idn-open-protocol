@@ -74,7 +74,9 @@ impl Mixes {
                         o.use_gpu(Some(hand));
                         self.gpu.insert(*id);
                     }
-                    drawer.keep_mix = self.keep_on_gpu;
+                    // (Only for an output that has the GPU: after a failure it has none, and
+                    // what takes its pictures there would get none.)
+                    drawer.keep_mix = self.keep_on_gpu && self.gpu.contains(id);
                 }
                 let composed = if m.follow {
                     match compose_following(m, inputs, scene_defs, drawer, &views, at) {

@@ -152,24 +152,35 @@ pub(in crate::engine) fn touch_moved(
     place: Place,
 ) {
     let m = &sh.moves;
+    let (tx, mut ended) = {
+        let w = m.writer.lock_ok();
+        let tx = w
+            .as_ref()
+            .filter(|w| w.dir.as_path() == dir && !m.live.load(Ordering::Acquire))
+            .map(|w| w.tx.clone());
+        (tx, take_unwritten(sh))
+    };
     // (A touch ended and not written yet lies on the timeline too.)
-    for t in m.unwritten.lock_ok().iter_mut().filter(|t| t.dir == dir) {
+    for t in ended.iter_mut().filter(|t| t.dir == dir) {
+        t.settle();
         t.moves = mv::moved(std::mem::take(&mut t.moves), &place);
         t.until = place(&[], t.until);
     }
-    let tx = m
-        .writer
-        .lock_ok()
-        .as_ref()
-        .filter(|w| w.dir.as_path() == dir && !m.live.load(Ordering::Acquire))
-        .map(|w| w.tx.clone());
+    let before = ended.len();
+    put_back(sh, ended);
     let Some(tx) = tx else {
         return first();
     };
     let (done, told) = sync_channel(1);
     match tx.send(Msg::Moved { first, place, done }) {
         Ok(()) => {
-            let _ = told.recv();
+            // (Ended meanwhile: its writer moved its moves, not where the hand let go.)
+            if let Ok(place) = told.recv() {
+                let mut all = m.unwritten.lock_ok();
+                for t in all.iter_mut().skip(before).filter(|t| t.dir == dir) {
+                    t.until = place(&[], t.until);
+                }
+            }
         }
         // (Its writer gone meanwhile: no touch to move.)
         Err(SendError(Msg::Moved { first, .. })) => first(),
@@ -232,6 +243,8 @@ pub(super) struct Touch {
     pub(super) dir: PathBuf,
     /// The mix version they were made in (`None`: the recorded moves).
     pub(super) version: Option<String>,
+    /// Its writer, until it has given what it kept ([`Touch::settle`]).
+    pub(super) writer: Option<JoinHandle<Vec<Move>>>,
     pub(super) moves: Vec<Move>,
     /// Where the hand let go.
     pub(super) until: u64,
@@ -240,6 +253,13 @@ pub(super) struct Touch {
 }
 
 impl Touch {
+    /// Its moves taken from its writer, waited for: it may be saving what it has.
+    fn settle(&mut self) {
+        if let Some(t) = self.writer.take() {
+            self.moves = t.join().unwrap_or_default();
+        }
+    }
+
     fn write(&self, sh: &Shared) -> Result<(), String> {
         match &self.version {
             Some(n) => change_version(sh, &self.dir, n, |v| {
@@ -258,16 +278,39 @@ impl Touch {
     }
 }
 
+/// The touches ended taken out, their recordings noted ([`Moves::writing`]) until they are
+/// [`put_back`]. The caller holds [`touch_turn`].
+fn take_unwritten(sh: &Shared) -> Vec<Touch> {
+    let mut all = sh.moves.unwritten.lock_ok();
+    *sh.moves.writing.lock_ok() = all.iter().map(|t| t.dir.clone()).collect();
+    std::mem::take(&mut *all)
+}
+
+/// `left` of those taken out put back, before those that ended meanwhile.
+fn put_back(sh: &Shared, mut left: Vec<Touch>) {
+    let mut all = sh.moves.unwritten.lock_ok();
+    left.append(&mut all);
+    *all = left;
+    sh.moves.writing.lock_ok().clear();
+}
+
 /// The touches ended written, in the order they were made (a recording's later ones wait
 /// for its earlier ones). One that can't be is kept, a problem while it is, and tried
 /// again; the first one's reason answered. (They were thrown away with the error: with no
 /// mix version open, all of the touch.) The caller holds [`touch_turn`].
 pub(super) fn write_touches(sh: &Shared) -> Result<(), String> {
     // (Taken out: the disk is asked with their lock let go.)
-    let touches = std::mem::take(&mut *sh.moves.unwritten.lock_ok());
+    let touches = take_unwritten(sh);
+    if touches.is_empty() {
+        return Ok(());
+    }
     let mut left: Vec<Touch> = Vec::new();
     let mut first = Ok(());
     for mut t in touches {
+        t.settle();
+        if t.moves.is_empty() {
+            continue;
+        }
         let waits = left.iter().find(|l| l.dir == t.dir);
         let done = match waits.and_then(|l| l.why.clone()) {
             Some(why) => Err(why),
@@ -295,22 +338,39 @@ pub(super) fn write_touches(sh: &Shared) -> Result<(), String> {
             }
         }
     }
-    if !left.is_empty() {
-        let mut g = sh.moves.unwritten.lock_ok();
-        left.append(&mut g);
-        *g = left;
-        drop(g);
-        sh.version.bump();
+    while left.len() > UNWRITTEN_MAX {
+        let t = left.remove(0);
+        let e = "too many touches wait to be written: the oldest is given up";
+        failed(&sh.events, &t.recording, e);
     }
+    put_back(sh, left);
+    sh.version.bump();
     first
 }
 
-/// The touches that couldn't be written, tried again.
-pub(in crate::engine) fn save_touches(sh: &Shared) {
-    if !sh.moves.unwritten.lock_ok().is_empty() {
-        let _turn = touch_turn(sh);
-        let _ = write_touches(sh);
+/// The touches ended written, those that couldn't be tried again.
+pub(super) fn save_touches(sh: &Shared) {
+    let _turn = touch_turn(sh);
+    let _ = write_touches(sh);
+}
+
+/// The touches ended on the recording in `dir` written before this returns (one that
+/// can't be is kept): asked by whatever reads or changes its moves, goes by them, or takes
+/// it away, as a touch's end doesn't wait for the disk.
+pub(in crate::engine) fn touches_written(sh: &Shared, dir: &Path) {
+    let owed = {
+        let all = sh.moves.unwritten.lock_ok();
+        all.iter().any(|t| t.dir == dir) || sh.moves.writing.lock_ok().iter().any(|d| d == dir)
+    };
+    if owed {
+        save_touches(sh);
     }
+}
+
+/// Whether a touch that ended isn't on the disk yet.
+pub(super) fn saving(sh: &Shared) -> bool {
+    let all = sh.moves.unwritten.lock_ok();
+    !all.is_empty() || !sh.moves.writing.lock_ok().is_empty()
 }
 
 /// The recordings whose moves made by hand couldn't be written yet, and why.
@@ -396,6 +456,7 @@ impl Console {
         if !file_name_ok(name) {
             return Err("name: 1 to 40 letters, digits, - or _".into());
         }
+        touches_written(&self.shared, &dir);
         if self.version_open_on(&dir, name) {
             return Err("the mix version is open: open another first (mix_open)".into());
         }
@@ -449,6 +510,7 @@ impl Console {
         if !file_name_ok(name) {
             return Err("name: 1 to 40 letters, digits, - or _".into());
         }
+        touches_written(sh, &dir);
         // (Under the lock a touch's writes take: none half way through the move.)
         let turns = EDITS.of(&dir);
         let turn = turns.lock_ok();

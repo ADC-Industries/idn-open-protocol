@@ -13,10 +13,11 @@
 
 use super::*;
 use crate::encode::FfEncoder;
-use crate::mux::{AacEncoder, Muxer, StreamSpec};
+use crate::mux::{AacEncoder, About, Muxer, StreamSpec};
 use idn_open_protocol::codec::{Codec, EncoderConfig, VideoEncoder};
 use idn_open_protocol::scale::fit_within;
 use idn_open_protocol::shq::{Fourcc, Plane};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -147,12 +148,13 @@ pub fn convert(
     let mut part = output.as_os_str().to_owned();
     part.push(".part");
     let part = std::path::PathBuf::from(part);
+    let make = Make::Asked(cfg, ffmpeg);
     let r = if cfg.low_priority {
         at_low_priority(&mut progress, |told| {
-            Job::run(input, &part, cfg, ffmpeg, told, cancel)
+            Job::run(input, &part, &make, told, cancel)
         })
     } else {
-        Job::run(input, &part, cfg, ffmpeg, &mut progress, cancel)
+        Job::run(input, &part, &make, &mut progress, cancel)
     };
     match r {
         Ok(r) => put_in_place(&part, output).map(|()| r),
@@ -161,6 +163,72 @@ pub fn convert(
             Err(e)
         }
     }
+}
+
+/// What a [`Job`] makes of its file.
+enum Make<'a> {
+    /// What [`convert`] was asked for, with this machine's encoders.
+    Asked(&'a ConvertConfig, &'a crate::Ffmpeg),
+    /// A preview copy ([`preview_copy`]).
+    Preview(&'a PreviewCopy),
+}
+
+/// A preview copy to make ([`preview_copy`]).
+pub(super) struct PreviewCopy {
+    /// Its most lines (never scaled up).
+    pub height: u32,
+    /// Its picture's and its sound's kbit/s.
+    pub kbps: u32,
+    pub sound_kbps: u32,
+    /// Ends it, whatever it waits for or writes, once set.
+    pub stop: Arc<AtomicBool>,
+}
+
+/// The preview copy `make` of the video `input` written into `to`, on this thread: an MP4
+/// with its index at the front, H.264 (Main) made on the CPU with a keyframe every second,
+/// its first sound track as stereo AAC at its own rate, and its tags and chapters. The video
+/// only: a cover isn't one.
+/// Files are all that is opened for `input`. What is left in `to` when it fails is the
+/// caller's to remove.
+pub(super) fn preview_copy(
+    input: &Path,
+    to: &Path,
+    make: &PreviewCopy,
+) -> io::Result<ConvertResult> {
+    let stop = make.stop.clone();
+    Job::run(input, to, &Make::Preview(make), &mut |_| {}, &stop)
+}
+
+/// Whether a tag of a video is its copy's too: not those about the file it was in.
+fn kept_tag((key, _): &(String, String)) -> bool {
+    const FILES_OWN: [&str; 6] = [
+        "creation_time",
+        "encoder",
+        "company_name",
+        "product_name",
+        "product_version",
+        "major_brand",
+    ];
+    !FILES_OWN.contains(&key.as_str())
+}
+
+/// The size of a preview copy of at most `most` lines of a video shown `w` × `h`: even
+/// lines, never more than it has, and the nearest even width.
+fn preview_size((w, h): (usize, usize), most: usize) -> (usize, usize) {
+    let lines = (most.min(h) & !1).max(2);
+    ((2 * ((lines * w + h) / (2 * h.max(1)))).max(2), lines)
+}
+
+/// The AAC rate nearest to `rate`.
+fn aac_rate(rate: u32) -> u32 {
+    const RATES: [u32; 12] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000,
+    ];
+    RATES
+        .into_iter()
+        .min_by_key(|r| r.abs_diff(rate))
+        .unwrap_or(48_000)
 }
 
 /// The video side of a conversion.
@@ -202,6 +270,8 @@ struct AudioOut {
     reader: AudioReader,
     aac: AacEncoder,
     rate: u32,
+    /// What its samples are multiplied by.
+    gain: f32,
     /// Samples read so far, and the whole (`None`: not known; read to the end).
     pos: u64,
     total: Option<u64>,
@@ -248,22 +318,38 @@ impl Job<'_> {
     fn run(
         input: &Path,
         part: &Path,
-        cfg: &ConvertConfig,
-        ffmpeg: &crate::Ffmpeg,
+        make: &Make,
         progress: &mut dyn FnMut(&ConvertProgress),
         cancel: &AtomicBool,
     ) -> io::Result<ConvertResult> {
         let started = Instant::now();
         let path = input.to_string_lossy().into_owned();
-        let mut demux = Demuxer::open(&path)?;
+        let open = || match make {
+            Make::Asked(..) => Demuxer::open(&path),
+            Make::Preview(p) => Demuxer::open_local(&path, p.stop.clone()),
+        };
+        let mut demux = open()?;
         let total = demux
             .duration_us
             .filter(|&us| us > 0)
             .map(|us| Duration::from_micros(us as u64));
         // (Its place in the list: the list leaves out streams other than sound and video.)
-        let vs = demux.streams.iter().position(|s| s.video);
-        let has_audio = demux.streams.iter().any(|s| !s.video && s.channels > 0);
-        if vs.is_none() && !has_audio {
+        let preview = matches!(make, Make::Preview(_));
+        let vs = demux
+            .streams
+            .iter()
+            .position(|s| s.video && !(preview && s.attached_picture));
+        let sound = demux.streams.iter().find(|s| !s.video && s.channels > 0);
+        let sound_rate = sound.map(|s| s.sample_rate);
+        // (A preview's mono sound shared by its two sides, as loud as it was.)
+        let gain = match sound {
+            Some(s) if preview && s.channels == 1 => std::f32::consts::FRAC_1_SQRT_2,
+            _ => 1.0,
+        };
+        if vs.is_none() && preview {
+            return Err(io::Error::other("no video in the file"));
+        }
+        if vs.is_none() && sound_rate.is_none() {
             return Err(io::Error::other("neither video nor sound in the file"));
         }
         let mut notes = Vec::new();
@@ -272,6 +358,10 @@ impl Job<'_> {
         let mut dec = None;
         let mut params = Vec::new();
         let mut encoder = String::new();
+        let codec = match make {
+            Make::Asked(cfg, _) => cfg.codec,
+            Make::Preview(_) => Codec::H264,
+        };
         if let Some(i) = vs {
             let s = &demux.streams[i];
             let src = Picture::of(s, PixelFormat::I420, None);
@@ -291,29 +381,50 @@ impl Job<'_> {
             } else {
                 (w, h)
             };
-            let size = fit_within((dw, dh), cfg.max_size, 2);
+            let size = match make {
+                Make::Asked(cfg, _) => fit_within((dw, dh), cfg.max_size, 2),
+                Make::Preview(p) => preview_size((dw, dh), p.height as usize),
+            };
             let rate = pick_rate(
-                cfg.frame_rate,
+                match make {
+                    Make::Asked(cfg, _) => cfg.frame_rate,
+                    Make::Preview(_) => None,
+                },
                 rate_of(s.frame_rate),
                 rate_of(s.base_frame_rate),
             );
             let (field, file_interlaced) = field_order_of(s.field_order);
             let fps = f64::from(rate.0) / f64::from(rate.1);
-            let ec = EncoderConfig {
-                codec: cfg.codec,
+            let mut ec = EncoderConfig {
+                codec,
                 width: size.0,
                 height: size.1,
                 frame_rate: rate,
-                bitrate: cfg.video_kbps.map_or_else(
-                    || default_bitrate(cfg.codec, size, fps),
-                    |k| u64::from(k) * 1000,
-                ),
-                keyframe_interval: (fps * 2.0).round().max(1.0) as u32,
+                bitrate: 0,
+                keyframe_interval: 0,
             };
-            let (enc, label) = open_video(ffmpeg, &ec, cfg.gpu)?;
-            encoder = label.into();
+            let enc = match make {
+                Make::Asked(cfg, ffmpeg) => {
+                    ec.bitrate = cfg.video_kbps.map_or_else(
+                        || default_bitrate(cfg.codec, size, fps),
+                        |k| u64::from(k) * 1000,
+                    );
+                    ec.keyframe_interval = (fps * 2.0).round().max(1.0) as u32;
+                    let (enc, label) = open_video(ffmpeg, &ec, cfg.gpu)?;
+                    encoder = label.into();
+                    enc
+                }
+                Make::Preview(p) => {
+                    ec.bitrate = u64::from(p.kbps) * 1000;
+                    ec.keyframe_interval = fps.round().max(1.0) as u32;
+                    crate::encode::open_file_encoder(&ec, preview_encode(s, ec.bitrate))?
+                }
+            };
             params.push((enc.parameters()?, (rate.1 as i32, rate.0 as i32)));
-            dec = Some(FileDecoder::open(s, None)?);
+            dec = Some(match make {
+                Make::Asked(..) => FileDecoder::open(s, None)?,
+                Make::Preview(_) => FileDecoder::open_bounded(s, 2, MOST_PIXELS)?,
+            });
             video = Some(VideoOut {
                 index: s.index,
                 stream: 0,
@@ -321,7 +432,10 @@ impl Job<'_> {
                 rate,
                 src,
                 size,
-                deinterlace: cfg.deinterlace,
+                deinterlace: match make {
+                    Make::Asked(cfg, _) => cfg.deinterlace,
+                    Make::Preview(_) => Deinterlace::Auto,
+                },
                 file_interlaced,
                 file_tff: !matches!(field, Some("bb" | "bt")),
                 enc,
@@ -341,17 +455,20 @@ impl Job<'_> {
         }
         // The sound.
         let mut audio = None;
-        if has_audio {
-            let rate = cfg.audio_rate.clamp(8_000, 96_000);
-            let reader = AudioReader::open(
-                input,
+        if let Some(own) = sound_rate {
+            let (rate, kbps) = match make {
+                Make::Asked(cfg, _) => (cfg.audio_rate.clamp(8_000, 96_000), cfg.audio_kbps),
+                Make::Preview(p) => (aac_rate(own), p.sound_kbps),
+            };
+            let reader = AudioReader::of(
+                open()?,
                 AudioReaderConfig {
                     sample_rate: rate,
                     channels: 2,
                     ..Default::default()
                 },
             )?;
-            let aac = AacEncoder::open(rate, cfg.audio_kbps.clamp(32, 512), true)?;
+            let aac = AacEncoder::open(rate, kbps.clamp(32, 512), true)?;
             params.push((aac.parameters()?, (1, rate as i32)));
             let total = reader.length();
             audio = Some(AudioOut {
@@ -359,6 +476,7 @@ impl Job<'_> {
                 reader,
                 aac,
                 rate,
+                gain,
                 pos: 0,
                 total,
                 ended: false,
@@ -369,14 +487,30 @@ impl Job<'_> {
             .map(|(p, tb)| StreamSpec {
                 params: p,
                 time_base: *tb,
+                frame_rate: None,
             })
             .collect();
-        let mux = Muxer::open(
+        // (A preview copy says what its video says of itself.)
+        let (tags, chapters, stop) = match make {
+            Make::Asked(..) => (Vec::new(), Vec::new(), None),
+            Make::Preview(p) => (
+                demux.tags().into_iter().filter(kept_tag).collect(),
+                demux.chapters(),
+                Some(p.stop.clone()),
+            ),
+        };
+        let mux = Muxer::open_described(
             "mp4",
             &part.to_string_lossy(),
             &specs,
             &[("movflags", "+faststart")],
             WRITE_WAIT,
+            &About {
+                tags: &tags,
+                on_stream: false,
+                chapters: &chapters,
+                stop,
+            },
         )?;
         let mut job = Job {
             mux,
@@ -388,22 +522,10 @@ impl Job<'_> {
             progress,
             cancel,
         };
-        if let (Some(v), Some(dec)) = (job.video.as_mut().map(|v| v.index), dec.as_mut()) {
-            job.run_video(&mut demux, dec, v)?;
-        }
-        job.pump_audio(None)?;
-        if let Some(a) = job.audio.as_mut() {
-            for (data, pts) in a.aac.finish()? {
-                job.mux.write(
-                    a.stream,
-                    &data,
-                    pts,
-                    1024,
-                    (1, a.rate as i32),
-                    true,
-                    WRITE_WAIT,
-                )?;
-            }
+        if let Err(e) = job.fill(&mut demux, dec.as_mut()) {
+            // (No index made for a file that is thrown away.)
+            job.mux.give_up();
+            return Err(e);
         }
         let duration = job.done();
         job.tell(true);
@@ -415,7 +537,7 @@ impl Job<'_> {
         }
         let r = ConvertResult {
             encoder,
-            codec: cfg.codec,
+            codec,
             width: v.map_or(0, |v| v.size.0),
             height: v.map_or(0, |v| v.size.1),
             frame_rate: v.map_or((0, 1), |v| v.rate),
@@ -432,6 +554,28 @@ impl Job<'_> {
         // finished is a failed conversion, not a broken MP4 put in place.
         job.mux.finish(FINISH_WAIT)?;
         Ok(r)
+    }
+
+    /// Everything of the file `demux` read, encoded and written, but the trailer.
+    fn fill(&mut self, demux: &mut Demuxer, dec: Option<&mut FileDecoder>) -> io::Result<()> {
+        if let (Some(v), Some(dec)) = (self.video.as_ref().map(|v| v.index), dec) {
+            self.run_video(demux, dec, v)?;
+        }
+        self.pump_audio(None)?;
+        if let Some(a) = self.audio.as_mut() {
+            for (data, pts) in a.aac.finish()? {
+                self.mux.write(
+                    a.stream,
+                    &data,
+                    pts,
+                    1024,
+                    (1, a.rate as i32),
+                    true,
+                    WRITE_WAIT,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// The video stream decoded, placed on the output's frames and encoded, the sound
@@ -601,8 +745,8 @@ impl Job<'_> {
             l.clear();
             r.clear();
             for k in 0..got {
-                l.push(buf[2 * k]);
-                r.push(buf[2 * k + 1]);
+                l.push(buf[2 * k] * a.gain);
+                r.push(buf[2 * k + 1] * a.gain);
             }
             for (data, pts) in a.aac.push(&[&l[..], &r[..]])? {
                 self.mux.write(
@@ -703,7 +847,8 @@ impl VideoOut {
             Deinterlace::Off => false,
             Deinterlace::Auto => frame_interlaced || self.file_interlaced,
         };
-        let full_range = f.full_range();
+        // (RGB, which may say it is full range, comes out limited: narrowed twice before.)
+        let full_range = f.full_range() && !f.is_rgb();
         // Quarter turns counter-clockwise (the display matrix's; any other angle as it is).
         let rotation = self.src.rotation % 360;
         let quarters = if rotation.is_multiple_of(90) {
@@ -725,18 +870,7 @@ impl VideoOut {
                 Duration::ZERO,
                 0,
             )?;
-            let (w, h) = (vf.width, vf.height);
-            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-            let mut p: Vec<Plane> = vf
-                .planes
-                .into_iter()
-                .zip([(w, h), (cw, ch), (cw, ch)])
-                .map(|(d, (pw, ph))| Plane {
-                    width: pw,
-                    height: ph,
-                    data: d.data,
-                })
-                .collect();
+            let mut p = i420_planes(vf);
             if deint {
                 let now: Vec<Vec<u8>> = p.iter().map(|x| x.data.clone()).collect();
                 for (k, pl) in p.iter_mut().enumerate() {
@@ -776,23 +910,28 @@ impl VideoOut {
                 Duration::ZERO,
                 0,
             )?;
-            let (w, h) = (vf.width, vf.height);
-            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-            vf.planes
-                .into_iter()
-                .zip([(w, h), (cw, ch), (cw, ch)])
-                .map(|(d, (pw, ph))| Plane {
-                    width: pw,
-                    height: ph,
-                    data: d.data,
-                })
-                .collect()
+            i420_planes(vf)
         };
         if full_range {
             crate::player::to_limited(&mut planes);
         }
         Ok(planes)
     }
+}
+
+/// An I420 picture's planes, each with its size.
+fn i420_planes(f: VideoFrame) -> Vec<Plane> {
+    let (w, h) = (f.width, f.height);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    f.planes
+        .into_iter()
+        .zip([(w, h), (cw, ch), (cw, ch)])
+        .map(|(d, (width, height))| Plane {
+            width,
+            height,
+            data: d.data,
+        })
+        .collect()
 }
 
 /// `AV_FRAME_FLAG_INTERLACED` and `AV_FRAME_FLAG_TOP_FIELD_FIRST` (FFmpeg's frame flags).
@@ -818,6 +957,31 @@ fn open_video(
     };
     let (e, b, _) = crate::encode::open_video_encoder(ff, ec, side, need)?;
     Ok((e, b.label()))
+}
+
+/// How a preview copy of the stream `s` is encoded, at `bitrate`: a quarter more at the
+/// most, over two seconds' buffer, on two threads; its colour and its samples' shape said
+/// as the file says them (RGB is made BT.709).
+fn preview_encode(s: &StreamInfo, bitrate: u64) -> ffi::FileEncode {
+    let rgb = ffi::is_rgb(ffi::pix_fmt(s.pix_fmt));
+    let (x, y) = s.sample_aspect;
+    ffi::FileEncode {
+        max_rate: bitrate + bitrate / 4,
+        buffer: 2 * bitrate,
+        threads: 2,
+        space: if rgb {
+            ff::AVColorSpace::AVCOL_SPC_BT709
+        } else {
+            s.color_space
+        },
+        primaries: s.color_primaries,
+        trc: s.color_trc,
+        sample_aspect: if s.rotation % 180 == 90 {
+            (y, x)
+        } else {
+            (x, y)
+        },
+    }
 }
 
 /// The output's frame rate: the one asked for, else the source's average as the nearest
@@ -852,14 +1016,10 @@ fn pick_rate(want: Option<(u32, u32)>, avg: f64, base: f64) -> (u32, u32) {
         Some((e, nd)) if e <= 0.02 => nd,
         _ => {
             let k = (r.clamp(1.0, 120.0) * 1000.0).round() as u32;
-            let g = gcd(k, 1000);
+            let g = gcd(u64::from(k), 1000) as u32;
             (k / g, 1000 / g)
         }
     }
-}
-
-fn gcd(a: u32, b: u32) -> u32 {
-    if b == 0 { a.max(1) } else { gcd(b, a % b) }
 }
 
 /// Bits a second for a picture of `size` at `fps`: about 0.12 bit a pixel for H.264
@@ -1054,6 +1214,20 @@ mod tests {
         assert_eq!(fit_within((10, 10), Some((50, 50)), 2), (10, 10));
         assert_eq!(fit_within((1, 1), None, 2), (2, 2));
         assert_eq!(fit_within((721, 481), Some((0, 0)), 2), (720, 480));
+    }
+
+    /// A preview copy's size: even, never larger than the video, its shape kept.
+    #[test]
+    fn a_preview_copys_size() {
+        assert_eq!(preview_size((1920, 1080), 540), (960, 540));
+        assert_eq!(preview_size((1280, 720), 360), (640, 360));
+        assert_eq!(preview_size((640, 361), 540), (638, 360));
+        assert_eq!(preview_size((1080, 1920), 540), (304, 540));
+        assert_eq!(preview_size((720, 576), 540), (676, 540));
+        assert_eq!(preview_size((5000, 2), 540), (5000, 2));
+        assert_eq!(preview_size((2, 5000), 540), (2, 540));
+        assert_eq!((aac_rate(48_000), aac_rate(44_100)), (48_000, 44_100));
+        assert_eq!((aac_rate(192_000), aac_rate(4_000)), (96_000, 8_000));
     }
 
     #[test]

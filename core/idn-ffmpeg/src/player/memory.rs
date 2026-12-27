@@ -2,11 +2,25 @@
 
 use super::*;
 
+/// One rewrite at a time in this process (the switcher's players measure at once), and
+/// the file replaced whole by a rename: a rewrite in place lost lines, and a reader
+/// could find it empty.
+pub(super) static REWRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// [`remember`] on a thread of its own. The file is synced to the disk, which takes
+/// seconds on a busy one: the player's own thread, which measured, read no file and took
+/// no pause or seek for as long.
+pub(super) fn remember_later(key: String, software: bool) {
+    let saved = std::thread::Builder::new()
+        .name("idn-dec-memory".into())
+        .spawn(move || remember(&key, software));
+    if let Err(e) = saved {
+        // (Measured again the next time: nothing is lost but that.)
+        idn_open_protocol::log::log(&format!("player: its decoder isn't remembered: {e}"));
+    }
+}
+
 pub(super) fn remember(key: &str, software: bool) {
-    // One rewrite at a time in this process (the switcher's players measure at once), and
-    // the file replaced whole by a rename: a rewrite in place lost lines, and a reader
-    // could find it empty.
-    static REWRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = REWRITING.lock_ok();
     let Some(p) = memory_path() else { return };
     let lines = std::fs::read_to_string(&p)

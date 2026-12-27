@@ -436,6 +436,10 @@ impl FxUnit {
     }
 }
 
+/// A sample no louder than this (-120 dBFS) is silence: to an FX bus's effect, and to the
+/// strips' plugins (`desk::sleep`).
+pub(crate) const SILENT: f32 = 1e-6;
+
 /// What an FX bus's effect needs kept between blocks: its unit (made again when its kind
 /// changes) and how long its output has been silent (it stops being run then).
 #[derive(Clone, Default)]
@@ -486,9 +490,9 @@ impl FxState {
             self.quiet = 0;
         }
         let Some(u) = self.unit.as_mut() else { return };
-        let loud = left.iter().chain(right.iter()).any(|v| v.abs() > 1e-6);
+        let loud = left.iter().chain(right.iter()).any(|v| v.abs() > SILENT);
         u.run(e, rate, left, right);
-        let out = left.iter().chain(right.iter()).any(|v| v.abs() > 1e-6);
+        let out = left.iter().chain(right.iter()).any(|v| v.abs() > SILENT);
         self.quiet = if loud || out {
             0
         } else {

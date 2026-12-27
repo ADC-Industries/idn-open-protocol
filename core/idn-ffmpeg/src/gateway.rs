@@ -37,6 +37,8 @@ mod dest;
 mod group;
 mod part;
 mod queue;
+mod start;
+pub use start::{FileStart, StartClock, TimecodeBase};
 
 /// Where a gateway sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +98,23 @@ impl Destination {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// What a file says of its start, by FFmpeg's names. `creation_time`: whole seconds in an
+    /// MP4 (its header holds no more), so its `date` has the rest; to the µs in Matroska.
+    /// `timecode`: a timecode track in an MP4, a tag in Matroska.
+    fn tags(&self, start: &FileStart) -> Vec<(&'static str, String)> {
+        let Destination::File(_, container) = self else {
+            return Vec::new();
+        };
+        let mut tags = vec![("creation_time", start.utc(6))];
+        if *container == Container::Mp4 {
+            tags.push(("date", start.utc(3)));
+        }
+        if !start.timecode.is_empty() {
+            tags.push(("timecode", start.timecode.clone()));
+        }
+        tags
     }
 
     fn is_file(&self) -> bool {
@@ -278,6 +297,9 @@ pub struct DestinationStatus {
     pub lag_ms: u32,
     /// The local address it sends from, if one was chosen.
     pub via: Option<IpAddr>,
+    /// A recording: when its (first) file starts, once its first picture came. Each later part
+    /// says its own in its file.
+    pub start: Option<FileStart>,
 }
 
 /// Feeds any number of destinations from one or more shared encodes.
@@ -300,6 +322,8 @@ pub struct Gateway {
     /// The rate the sound came at last (0: none yet): streams and recordings share an
     /// encode at 48 kHz, and a group opens its AAC encoder at it.
     rate: Arc<AtomicU32>,
+    /// What its recordings' timecodes count from.
+    starts: Arc<StartClock>,
 }
 
 #[cfg(feature = "gpu")]
@@ -308,6 +332,12 @@ type GpuLookup = Box<dyn Fn() -> Option<idn_open_protocol::gpu::GpuHandIn> + Sen
 impl Gateway {
     /// A gateway encoding with `ff`'s GPU (it has no destinations yet).
     pub fn new(ff: Arc<Ffmpeg>) -> Self {
+        Self::with_start_clock(ff, Arc::default())
+    }
+
+    /// As [`new`](Self::new), its recordings' timecodes counted from `starts`: given to several
+    /// gateways, their files line up.
+    pub fn with_start_clock(ff: Arc<Ffmpeg>, starts: Arc<StartClock>) -> Self {
         let groups: Arc<Mutex<Vec<Arc<Group>>>> = Arc::default();
         let stopped: Arc<Mutex<Vec<Arc<Dest>>>> = Arc::default();
         let on_signal = {
@@ -328,6 +358,7 @@ impl Gateway {
             gpu: Arc::default(),
             hdr: Arc::default(),
             rate: Arc::default(),
+            starts,
         }
     }
 
@@ -402,7 +433,7 @@ impl Gateway {
         // they were once split always, two video encodes for one setting).
         // (Apart too while the rate isn't known.)
         let apart = self.sound_rate() != Some(48_000);
-        let d = Dest::new(dest, adaptive, opts.via, target, &settings);
+        let d = Dest::new(dest, adaptive, opts.via, target, &settings, &self.starts);
         let id = d.id;
         let mut groups = self.groups.lock_ok();
         groups.retain(|g| !g.stop.load(Ordering::Relaxed));
@@ -504,6 +535,7 @@ impl Gateway {
             None,
             g.bitrate.load(Ordering::Relaxed),
             &g.settings,
+            &self.starts,
         );
         let id = d.id;
         {
@@ -755,6 +787,8 @@ struct Pkt {
     data: Vec<u8>,
     pts: i64,
     key: bool,
+    /// A picture's own stamp (100 ns since 1970, UTC); sound: 0.
+    stamp: i64,
 }
 
 /// What the muxers need, made when the encoders open; `version` changes with them.
@@ -764,6 +798,8 @@ struct Streams {
     /// The second and later sound tracks' parameters.
     extra_audio: Vec<Params>,
     audio_rate: u32,
+    /// The pictures' rate.
+    frame_rate: (u32, u32),
     version: u64,
 }
 
@@ -905,6 +941,8 @@ struct Dest {
     no_encoder: AtomicBool,
     /// The local address to send from.
     via: Option<IpAddr>,
+    /// A recording: what its files' timecodes count from.
+    counting: Option<Arc<start::Counting>>,
     /// Packets were dropped for slowness since the writer last looked (adaptive rate).
     slow: AtomicBool,
     /// The send meter: since when, the bytes written then, and when it last wrote.

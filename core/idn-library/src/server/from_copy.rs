@@ -28,7 +28,7 @@ fn side_file(path: &str) -> Option<SideFile<'_>> {
             .map(SideFile::Picture)
     };
     match dir {
-        // (`ID.LANG.json`.)
+        // (`ID.LANG.json`, and `ID.track-K.LANG.json`.)
         crate::transcripts::ITEMS_DIR => {
             let (id, lang) = name.strip_suffix(".json")?.split_once('.')?;
             (index::is_id(id) && !lang.is_empty() && !lang.contains('/'))

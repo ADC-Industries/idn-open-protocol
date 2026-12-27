@@ -5,7 +5,8 @@
 use crate::gate::{self, Gate};
 use crate::ytdlp::{self, YtDlp};
 use idn_common::cmd::{RunWithin as _, kill_all};
-use idn_common::ffmpeg::{Missing, Program, with_code};
+use idn_common::code::with_code;
+use idn_common::ffmpeg::{Missing, Program};
 use idn_common::sync::LockOk as _;
 use idn_common::text::{UrlMask, url_masked};
 use serde_json::{Value, json};
@@ -81,7 +82,7 @@ impl Limits {
         Limits {
             most: gb("IDN_DATA_DOWNLOAD_MAX_GB", 64),
             keep_free: gb("IDN_DATA_DOWNLOAD_KEEP_FREE_GB", 2),
-            free: |at| idn_open_protocol::diag::free_space(at).map(|(free, _)| free),
+            free: idn_open_protocol::diag::free_room,
         }
     }
 
@@ -733,6 +734,15 @@ fn last_error(stderr: &str) -> String {
     } else {
         e
     }
+}
+
+/// FFmpeg's programs missing here, each of `ffmpeg` and `ffprobe` that is: yt-dlp joins and
+/// converts with them. (Nothing else here starts them.)
+pub fn ffmpeg_missing() -> Vec<Missing> {
+    [Program::Ffmpeg, Program::Ffprobe]
+        .into_iter()
+        .filter_map(|p| p.find().err())
+        .collect()
 }
 
 /// yt-dlp's `error`, with FFmpeg's program said to be missing first when it is (`missing`)

@@ -600,8 +600,7 @@ impl Creds {
         let (s, peer) = wrap_with_peer(net, conn)?;
         let fp = peer
             .as_deref()
-            .and_then(ed25519_public_key)
-            .map(|k| crate::trust::pki::fingerprint(&crate::trust::pki::spki(&k)));
+            .and_then(crate::trust::pki::key_fingerprint_in);
         if let (Creds::Device(_, e), Some(cert)) = (self, peer) {
             e.track_session(&cert, &raw, false)?; // under TLS: nothing plain may be written
         }

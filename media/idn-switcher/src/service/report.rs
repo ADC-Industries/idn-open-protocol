@@ -50,6 +50,7 @@ impl Service {
         s["streams"] = self.streams.state();
         s["recordings_place"] = json!(self.streams.recordings_place());
         s["recordings_dir"] = json!(self.streams.recordings_dir().to_string_lossy());
+        s["recordings"] = json!(*self.streams.settings.lock_ok());
         // This program's CPU use since the last look, % of one core (a client UI's footer).
         s["cpu_percent"] = json!(self.cpu_percent());
         // Its GPU use since the last look, % of the busiest engine (null: not known here).

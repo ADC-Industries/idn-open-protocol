@@ -458,7 +458,7 @@ impl Worker {
         if via == "link" && self.linking.retiring.is_some() {
             self.retire_old_session(); // the link carries the media now
         }
-        self.stat(|s| *s.via.entry(format!("{what} via {via}")).or_default() += 1);
+        self.queue.via.add(what, via);
         let received = Instant::now();
         match f.kind {
             kind::CONTROL | kind::METADATA => {
@@ -520,6 +520,9 @@ impl Worker {
             Incoming::Quic(QEvent::Closed(a, r)) => self
                 .quic_closed(a, &r)
                 .map_or(Arrived::Nothing, Arrived::Lost),
+            Incoming::Gone(c, heard) => self
+                .source_gone(c, heard)
+                .map_or(Arrived::Nothing, Arrived::Lost),
             // Dealt with where they arrive ([`Self::next_message`]).
             Incoming::Resolved(_)
             | Incoming::Upgrade(..)
@@ -566,6 +569,18 @@ impl Worker {
             }
         }
         None
+    }
+
+    /// Nothing listens on the source's port any more, asked for control connection `c` as
+    /// its link had heard `heard`. Returns `Some(reason)` when that is still the session and
+    /// the link still silent: the session ends, not left to the idle timeout.
+    fn source_gone(&mut self, c: u32, heard: u64) -> Option<String> {
+        let now = self.session.link.as_ref().map(|l| l.heard());
+        if c != self.active || now != Some(heard) {
+            return None;
+        }
+        self.end_session();
+        Some("the source's program is gone (nothing listens on its port)".into())
     }
 
     /// A sender's QUIC media connection.

@@ -6,7 +6,8 @@ impl Console {
     /// Changes a strip's inserts (`{"channel": N}`, `{"bus": …}`, `{"group": N}`,
     /// `{"matrix": N}` or `{"fx": N}`, with `op`):
     /// `add` (`key`, optional `name`, `at`), `remove`, `move` (`index`, `to`), `bypass`
-    /// (`index`, `on`). A plugin that can't be loaded isn't added.
+    /// (`index`, `on`), `sleep` (`index`, `when_silent`: true, false or null). A plugin that
+    /// can't be loaded isn't added.
     pub fn insert(&self, v: &Value) -> Result<(), String> {
         let index = || {
             v["index"]
@@ -26,22 +27,22 @@ impl Console {
             }
             (_, name, _) => name.unwrap_or("").to_owned(),
         };
-        // The strip's load error before the change: one it had already (another plugin's,
+        // The strip's load errors before the change: one it had already (another plugin's,
         // or the strip stuck) isn't the added plugin's (a plugin that
         // loaded was taken out for it, with the other's error).
         let mut now = self.settings();
-        let had = plugins::strip(&mut now, v).ok().and_then(|(_, chain)| {
-            self.shared
-                .plugins
-                .load_errors()
-                .into_iter()
-                .find(|e| e["strip"] == plugins::strip_name(chain))
-        });
+        let had: Vec<Value> = match plugins::strip(&mut now, v) {
+            Ok((_, chain)) => {
+                let mut all = self.shared.plugins.load_errors();
+                all.retain(|e| e["strip"] == plugins::strip_name(chain));
+                all
+            }
+            Err(_) => Vec::new(),
+        };
         // (Its words may differ since: the same plugin's is the same trouble.)
         let had_already = |e: &Value| {
-            had.as_ref().is_some_and(|h| {
-                h["error"] == e["error"] || h["key"].is_string() && h["key"] == e["key"]
-            })
+            had.iter()
+                .any(|h| h["error"] == e["error"] || h["key"].is_string() && h["key"] == e["key"])
         };
         let mut added = None;
         self.edit(false, |s| {
@@ -86,7 +87,21 @@ impl Console {
                     list.get_mut(i).ok_or("no such plugin")?.bypass =
                         v["on"].as_bool().ok_or("on: true or false")?;
                 }
-                other => return Err(format!("op: add, remove, move or bypass, not {other:?}")),
+                // Whether it may stop being run while the strip is silent (null: by the
+                // tail it reports).
+                "sleep" => {
+                    let i = index()?;
+                    let when = match &v["when_silent"] {
+                        Value::Null => None,
+                        w => Some(w.as_bool().ok_or("when_silent: true, false or null")?),
+                    };
+                    list.get_mut(i).ok_or("no such plugin")?.sleep_when_silent = when;
+                }
+                other => {
+                    return Err(format!(
+                        "op: add, remove, move, bypass or sleep, not {other:?}"
+                    ));
+                }
             }
             Ok(())
         })?;
@@ -128,17 +143,16 @@ impl Console {
         if self.shared.render.running() {
             return Err(super::render::BUSY.into());
         }
-        if self
-            .shared
-            .plugins
-            .set(chain, index, param, value)?
-            .is_some()
-        {
+        let moved = self.shared.plugins.set(chain, index, param, value)?;
+        // (A chain asleep runs again: the plugin takes the value as it processes, and its
+        // state is read a second on.)
+        super::workers::tell_sleepers(&self.shared);
+        if moved.is_some() {
             // Its latency changed: the other strips line up again. (The chains asked for
             // before the desk is locked: they wait while plugins are built, seconds, and
             // the clock waited with them.)
             let chains = self.shared.plugins.chains();
-            self.shared.desk.lock_ok().set_chains(chains);
+            super::workers::set_chains(&self.shared, chains);
         }
         Ok(())
     }

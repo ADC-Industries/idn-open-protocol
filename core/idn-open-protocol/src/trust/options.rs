@@ -6,9 +6,11 @@
 //! sets so that the application can set its user's own values afterwards.
 
 use crate::xml::Element;
-use std::collections::BTreeMap;
+use idn_common::sync::LockOk as _;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// Where the site authority keeps its options document (§E.20): a file of its own
 /// ([`OptionsFile`], `options.xml` in its folder: what [`Authority::open`] uses), or an
@@ -83,8 +85,9 @@ pub struct SiteOptions {
     inputs: BTreeMap<String, Opts>,
 }
 
-/// The known keys, their scopes and value forms (§E.20.3). Unknown keys are kept and
-/// passed on; a known key's value is checked when set.
+/// The known keys and their value forms (§E.20.3), the one list of them
+/// ([`known_keys`]). Unknown keys are kept and passed on; a known key's value is checked
+/// when set.
 const KEYS: &[(&str, &str)] = &[
     ("link.enabled", "bool"),
     ("secure.require", "bool"),
@@ -119,7 +122,40 @@ const KEYS: &[(&str, &str)] = &[
     ("join.mode", "approval|code_or_approval|code_and_approval"),
     // A machine's release track: beta releases go only to beta.
     ("update.track", "stable|beta"),
+    // Remote support and remote control with nobody asked at the machine.
+    (crate::remote::UNATTENDED_OPTION, "bool"),
+    // A remote site's link end ([`SiteOptions::remote_ends`]).
+    ("sitelink.mode", "off|remote"),
 ];
+
+/// Every key this version knows, with the form its value has. (The Site Manager's own
+/// marks for access tokens, `tokens.not_before.…` and `tokens.revoked.…`, end in an id and
+/// are not listed.)
+pub fn known_keys() -> &'static [(&'static str, &'static str)] {
+    KEYS
+}
+
+/// Whether anything of this version reads `key`.
+fn is_known(key: &str) -> bool {
+    KEYS.iter().any(|(k, _)| *k == key)
+        || [
+            super::token::NOT_BEFORE_PREFIX,
+            super::token::REVOKED_PREFIX,
+        ]
+        .iter()
+        .any(|p| key.starts_with(p))
+}
+
+/// Unknown keys said in the log, at most.
+const UNKNOWN_KEYS_SAID: usize = 32;
+
+/// Whether `key` is unknown here and not said before, noted in `said`.
+fn first_unknown(said: &mut BTreeSet<String>, key: &str) -> bool {
+    !is_known(key)
+        && said.len() < UNKNOWN_KEYS_SAID
+        && key.len() <= 64
+        && said.insert(key.to_owned())
+}
 
 /// Checks a value against a known key's form; unknown keys pass (a newer device may
 /// know them).
@@ -379,6 +415,20 @@ impl SiteOptions {
         v
     }
 
+    /// Says in the log, once for each while the program runs, the keys nothing here reads:
+    /// one written wrong, or a newer version's. They are kept and passed on all the same.
+    /// (A key written wrong was taken without a word, and did nothing.)
+    pub fn warn_unknown(&self) {
+        static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        for (_, key, _) in self.entries() {
+            if first_unknown(&mut SAID.lock_ok(), &key) {
+                crate::log::log(&format!(
+                    "site options: the key {key:?} isn't known here: it does nothing on this machine"
+                ));
+            }
+        }
+    }
+
     /// The devices set as a remote site's link end (`sitelink.mode` = `remote` for that
     /// device): they relay their campus's trust connections (idn-node.md §N.14.2).
     pub fn remote_ends(&self) -> Vec<&str> {
@@ -577,6 +627,38 @@ mod tests {
         let mut s = SiteOptions::default();
         assert!(s.set(&OptionScope::Site, "quality", "101", "").is_err());
         assert_eq!(s.version, 0, "a refused set changes nothing");
+    }
+
+    /// Each key is listed once; remote control without asking and the link's end are among
+    /// them, their values checked.
+    #[test]
+    fn the_known_keys_are_one_list() {
+        let keys: BTreeSet<&str> = known_keys().iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys.len(), known_keys().len());
+        assert!(keys.contains(crate::trust::JOIN_MODE_KEY));
+        assert!(validate("remote.unattended", "true").is_ok());
+        assert!(validate("remote.unattended", "yes").is_err());
+        assert!(validate("sitelink.mode", "remote").is_ok());
+        assert!(validate("sitelink.mode", "gateway").is_err());
+    }
+
+    /// A key nothing reads is said once; known ones and the tokens' marks never.
+    #[test]
+    fn an_unknown_key_is_said_once() {
+        let mut said = BTreeSet::new();
+        assert!(first_unknown(&mut said, "future.thing"));
+        assert!(!first_unknown(&mut said, "future.thing"));
+        for (k, _) in known_keys() {
+            assert!(!first_unknown(&mut said, k), "{k}");
+        }
+        let user = crate::trust::token::not_before_key("alice");
+        assert!(!first_unknown(&mut said, &user));
+        let token = crate::trust::token::revoked_key("00112233aabbccdd");
+        assert!(!first_unknown(&mut said, &token));
+        for i in 0..100 {
+            first_unknown(&mut said, &format!("other.n{i}"));
+        }
+        assert_eq!(said.len(), UNKNOWN_KEYS_SAID);
     }
 
     #[test]

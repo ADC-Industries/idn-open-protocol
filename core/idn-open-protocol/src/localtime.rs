@@ -94,6 +94,23 @@ pub fn now() -> LocalTime {
     }
 }
 
+/// How far the machine's local time is ahead of UTC now, seconds (behind: below zero).
+pub fn utc_offset_s() -> i64 {
+    offset_from(&now(), idn_common::epoch::secs() as i64)
+}
+
+/// How far `local` is ahead of the same moment in UTC (`utc_s`, seconds since 1970), to the
+/// minute: the two clocks are read one after the other.
+fn offset_from(local: &LocalTime, utc_s: i64) -> i64 {
+    let days = idn_common::epoch::days_from_civil(
+        i64::from(local.year),
+        i64::from(local.month),
+        i64::from(local.day),
+    );
+    let apart = days * 86_400 + i64::from(local.of_day()) - utc_s;
+    (apart + 30).div_euclid(60) * 60
+}
+
 impl LocalTime {
     /// As a file or folder name: `2026-10-29 14.05`.
     pub fn stamp(&self) -> String {
@@ -114,12 +131,15 @@ impl LocalTime {
         format!("{} {h:02}:{m:02}:{s:02}", self.date())
     }
 
+    /// The day in a file's name: `20261029`.
+    pub fn day_stamp(&self) -> String {
+        format!("{:04}{:02}{:02}", self.year, self.month, self.day)
+    }
+
     /// In a file's name, to the second, in the order of time: `20261029-140509`.
     pub fn file_stamp(&self) -> String {
-        format!(
-            "{:04}{:02}{:02}-{:02}{:02}{:02}",
-            self.year, self.month, self.day, self.hour, self.minute, self.second
-        )
+        let (h, m, s) = (self.hour, self.minute, self.second);
+        format!("{}-{h:02}{m:02}{s:02}", self.day_stamp())
     }
 }
 
@@ -131,6 +151,27 @@ mod tests {
         assert!(t.year >= 2024 && (1..=12).contains(&t.month) && (1..=31).contains(&t.day));
         assert!(t.hour < 24 && t.minute < 60 && t.weekday < 7);
         assert_eq!(t.stamp().len(), 16);
+    }
+
+    /// The distance from UTC, across midnight and with the two clocks read a second apart.
+    #[test]
+    fn local_time_against_utc() {
+        let t = |day, hour, minute, second| super::LocalTime {
+            year: 2030,
+            month: 1,
+            day,
+            hour,
+            minute,
+            second,
+            weekday: 0,
+        };
+        // 2030-01-02T00:00:00Z.
+        let utc = 1_893_542_400;
+        assert_eq!(super::offset_from(&t(2, 0, 0, 0), utc), 0);
+        assert_eq!(super::offset_from(&t(1, 19, 0, 0), utc), -5 * 3600);
+        assert_eq!(super::offset_from(&t(2, 5, 45, 1), utc), 5 * 3600 + 2700);
+        assert_eq!(super::offset_from(&t(1, 18, 59, 59), utc), -5 * 3600);
+        assert!(super::utc_offset_s().abs() <= 15 * 3600);
     }
 
     #[test]
@@ -147,6 +188,7 @@ mod tests {
         assert_eq!(t.stamp(), "2026-01-09 04.05");
         assert_eq!(t.date(), "2026-01-09");
         assert_eq!(t.text(), "2026-01-09 04:05:06");
+        assert_eq!(t.day_stamp(), "20260109");
         assert_eq!(t.file_stamp(), "20260109-040506");
     }
 }

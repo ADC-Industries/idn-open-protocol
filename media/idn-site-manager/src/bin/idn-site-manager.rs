@@ -288,14 +288,25 @@ fn closed_probe(sm: &SiteManager) {
 }
 
 /// Waits up to `most` for the Site Managers' databases to close (a blocking task that
-/// held one finishing); said when they didn't.
+/// held one finishing); said when they didn't, and what was still open.
 fn wait_closed(most: std::time::Duration) {
     use idn_common::sync::LockOk as _;
     let probes = std::mem::take(&mut *CLOSED.lock_ok());
     let until = std::time::Instant::now() + most;
     while !probes.iter().all(|c| c.is_closed()) {
         if std::time::Instant::now() >= until {
-            say("stopped with the database still open: it is checked at the next start");
+            let still: Vec<String> = probes
+                .iter()
+                .map(|c| c.still_open())
+                .filter(|s| !s.is_none())
+                .map(|s| s.to_string())
+                .collect();
+            if !still.is_empty() {
+                say(&format!(
+                    "stopped with something still open, checked at the next start: {}",
+                    still.join(" | ")
+                ));
+            }
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));

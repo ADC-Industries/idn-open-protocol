@@ -1649,15 +1649,24 @@ fn the_switches_are_changed_while_voice_runs() {
     assert_eq!(set(Some(true), None), (true, false));
     assert_eq!(set(Some(false), None), (false, false));
     assert_eq!(set(None, Some(true)), (false, true));
-    let changes = audited
-        .lock_ok()
-        .iter()
-        .filter(|(who, what)| who == "ann" && what == "voice.settings")
-        .count();
-    assert_eq!(changes, 3, "a call that changes nothing isn't one");
+    // (Voice hands its audit records on from a thread of its own, in their order: the
+    // next change's record comes after all of these.)
+    let changes = || {
+        audited
+            .lock_ok()
+            .iter()
+            .filter(|(who, what)| who == "ann" && what == "voice.settings")
+            .count()
+    };
     // App data's by itself, whatever the other two are.
     let now = super::set_features(r.voice(), None, None, Some(false), "ann").unwrap();
     assert_eq!((now.voice, now.messaging, now.data), (false, true, false));
+    idn_common::testing::wait_for(
+        "the changes audited",
+        std::time::Duration::from_secs(10),
+        || changes() >= 4,
+    );
+    assert_eq!(changes(), 4, "a call that changes nothing isn't one");
     let e = super::send_data(r.voice(), &["person:ann".into()], "t", "p").unwrap_err();
     assert_eq!(e.code, crate::Code::TurnedOff);
     let now = super::set_features(r.voice(), Some(false), Some(false), Some(true), "ann").unwrap();

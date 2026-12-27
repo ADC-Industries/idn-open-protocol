@@ -97,7 +97,7 @@ pub const KEEP_FREE: u64 = idn_open_protocol::diag::KEEP_FREE;
 /// known.
 pub fn free_for(target: &Path) -> Option<u64> {
     let at = target.ancestors().find(|p| p.exists())?;
-    idn_open_protocol::diag::free_space(at).map(|(free, _)| free)
+    idn_open_protocol::diag::free_room(at)
 }
 
 /// Whether `need` bytes more fit on the disk of `target`, `keep` left free: why not.

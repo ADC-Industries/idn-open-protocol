@@ -312,7 +312,7 @@ impl Config {
                 c.urls.push(url);
             }
         }
-        c.link_cert_sha256 = fingerprint(&v["link_cert_sha256"], "link_cert_sha256")?;
+        c.link_cert_sha256 = cert_fingerprint(&v["link_cert_sha256"], "link_cert_sha256")?;
         c.link_server_name = name(&v["link_server_name"], "link_server_name")?;
         match &v["link"] {
             l @ Value::Object(_) => {
@@ -331,7 +331,7 @@ impl Config {
                     }
                 }
                 if c.link_cert_sha256.is_none() {
-                    c.link_cert_sha256 = fingerprint(&l["cert_sha256"], "link.cert_sha256")?;
+                    c.link_cert_sha256 = cert_fingerprint(&l["cert_sha256"], "link.cert_sha256")?;
                 }
                 if c.link_server_name.is_none() {
                     c.link_server_name = name(&l["server_name"], "link.server_name")?;
@@ -339,7 +339,7 @@ impl Config {
             }
             l => c.link = strings(l, "link")?,
         }
-        c.cert_sha256 = fingerprint(&v["cert_sha256"], "cert_sha256")?;
+        c.cert_sha256 = cert_fingerprint(&v["cert_sha256"], "cert_sha256")?;
         if let Some(token) = v["resume"].as_str().filter(|t| !t.is_empty()) {
             c.resume = Some(ResumeState {
                 token: token.to_owned(),
@@ -529,7 +529,7 @@ fn strings(v: &Value, key: &str) -> Result<Vec<String>, String> {
     }
 }
 
-fn fingerprint(v: &Value, key: &str) -> Result<Option<[u8; 32]>, String> {
+fn cert_fingerprint(v: &Value, key: &str) -> Result<Option<[u8; 32]>, String> {
     match v {
         Value::Null => Ok(None),
         Value::String(s) if s.is_empty() => Ok(None),

@@ -90,12 +90,10 @@ impl Aes67Receiver {
                 let mut far_behind = 0u32;
                 // The stream's clock as last announced ([`Aes67Receiver::set_clock`]).
                 let on_site_clock = || {
-                    let gm = idn_open_protocol::node::clock::ptp_grandmaster()?;
                     th_clock
                         .lock_ok()
                         .as_ref()
-                        .filter(|(g, _)| g.eq_ignore_ascii_case(&gm))?;
-                    Some(())
+                        .is_some_and(|(g, _)| idn_open_protocol::node::clock::is_ptp_grandmaster(g))
                 };
                 while !s.load(Ordering::Relaxed) {
                     // (Datagrams can come without a break.)
@@ -215,13 +213,8 @@ impl Aes67Receiver {
                         while block.len() - at >= block_frames * ch {
                             let whole = &block[at..at + block_frames * ch];
                             let first = block_ts.unwrap();
-                            let t = media_time(
-                                &d,
-                                first,
-                                &mut media_ext,
-                                &mut own,
-                                on_site_clock().is_some(),
-                            );
+                            let t =
+                                media_time(&d, first, &mut media_ext, &mut own, on_site_clock());
                             let mut chans = vec![Vec::with_capacity(block_frames); ch];
                             for (i, x) in whole.iter().enumerate() {
                                 chans[i % ch].push(*x);

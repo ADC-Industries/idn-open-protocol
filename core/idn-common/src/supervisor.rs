@@ -26,7 +26,7 @@ mod spawn;
 pub use keeper::{ChildSpec, Event, Keeper, Kept};
 #[cfg(windows)]
 pub use spawn::{CREATE_NO_WINDOW, in_job};
-pub use spawn::{only_given_idn_env, scrub_secrets, spawn_owned, spawn_owned_as_is};
+pub use spawn::{only_given_idn_env, scrub_secrets, spawn_owned};
 
 use crate::backoff::Backoff;
 use crate::sync::LockOk as _;

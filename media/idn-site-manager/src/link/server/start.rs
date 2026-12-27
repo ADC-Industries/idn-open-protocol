@@ -149,9 +149,9 @@ impl SiteManager {
         // From here on a failed step ends what the start began (its tasks hold it, and
         // with it the store, the broker, DDNS and the tunnel); let go once started.
         let mut started = StartGuard(Some(sm.clone()));
-        sm.watch_database(broker_db);
+        sm.watch_database("broker", broker_db);
         if let Some(p) = site_db {
-            sm.watch_database(p);
+            sm.watch_database("site store", p);
         }
         sm.wire_up_at_start();
         if let Some(addr) = cfg.listen.mqtt {

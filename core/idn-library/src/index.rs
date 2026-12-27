@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 mod aside;
+mod cloud;
 mod expected;
 mod forms;
 pub(crate) mod reach;
@@ -45,12 +46,16 @@ mod scan;
 mod store;
 mod trash;
 
+#[cfg(test)]
+pub(crate) use cloud::BOTH;
+pub use cloud::OnDisk;
+pub(crate) use cloud::{BY_SIZE, CLOUD, LOCAL, is_as_kept, object_key, objects_of};
 pub use expected::ExpectedBack;
 pub(crate) use expected::in_recording;
 pub use forms::Stamped;
 use forms::*;
 pub(crate) use scan::look_until;
-pub(crate) use scan::{Checked, END_BYTES, EndsOf, Righted};
+pub(crate) use scan::{Checked, END_BYTES, EndsOf, Righted, SoundBack};
 pub use scan::{Look, look, sha256_of, sha256_of_until, sha256_paced};
 pub use trash::PROTECTED;
 pub(crate) use trash::is_object_of;
@@ -119,6 +124,11 @@ pub struct Entry {
     /// Its bytes are kept in the library's bucket, not in its folder ([`crate::archive`]):
     /// when, and the object's key.
     pub archived: Option<Archived>,
+    /// Its bytes are in the library's bucket too, the same as its file's here: where, when they
+    /// were sent, and the file as it was sent ([`Archived::files`], an item's own under the
+    /// path ""). Never with `archived`, and never of other bytes than the item's: gone in the
+    /// step that gives it others ([`Index::put`]).
+    pub copy: Option<Archived>,
     /// Never archived by the rule ([`crate::archive`]).
     pub pinned: bool,
     /// Kept from deletes, replaces, merges and rules until unprotected: by whom, when.
@@ -150,6 +160,12 @@ pub struct Archived {
     /// A recording's files whose bytes are in the bucket (its sound files), each as it was
     /// in its folder; none for any other item.
     pub files: Vec<ArchivedFile>,
+    /// Copies in the bucket of what a recording can't be put together again without, and of
+    /// what people made in it ([`crate::recording::kept_file`]: its manifest, markers, mix
+    /// versions and edit lists), each as it was when its sound was sent. The files themselves
+    /// stay in its folder; these are put back when that folder is gone. None for any other
+    /// item.
+    pub small: Vec<ArchivedFile>,
     /// A recording's facts as the catalog listed them when it was archived (its tracks
     /// can't be read while they are away); `null` for any other item.
     pub facts: Value,
@@ -159,6 +175,13 @@ pub struct Archived {
     /// index is written in, so an item restored from a copy, copied and restored again
     /// is still one.
     pub from_copy: bool,
+    /// How the objects were checked after they were sent: `sha256`, or the name of another
+    /// checksum the store has of what it holds (`md5`, `sha1`), or `size`; "" not recorded
+    /// (taken for `size`).
+    pub verified: String,
+    /// Of a copy ([`Entry::copy`]): the disk the item's file is on, as last seen there. `None`:
+    /// not known (its file missing says nothing then).
+    pub disk: Option<OnDisk>,
 }
 
 /// A file of an archived recording ([`Archived::files`]).
@@ -491,6 +514,16 @@ pub const MAX_TAG: usize = 40;
 pub const MAX_MARKS: usize = 10_000;
 /// At most this many holders of marks.
 pub const MAX_HOLDERS: usize = 256;
+/// What came of changing a holder's marks (`LibraryServer::marks`, `Library::marks`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// The marks the holder has now.
+    pub count: usize,
+    /// The ids asked for that the library has no item of (not in its trash either), as they
+    /// were given: nothing was marked for them.
+    pub unknown: Vec<String>,
+}
+
 /// A holder's name: at most this many bytes (as `LibraryServer::marks` has taken since
 /// library v2).
 pub const MAX_HOLDER_NAME: usize = 64;
@@ -578,6 +611,21 @@ pub struct Index {
     pub(crate) set_events_from: u64,
     /// Set once the library closes: a walk or a copy of files under way ends.
     pub(crate) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Nothing is sent to the archive's bucket until they are let go on
+    /// ([`crate::server::LibraryServer::archive_hold_uploads`]).
+    pub(crate) uploads_held: bool,
+    /// Where the archive puts its objects, once one was set (not kept in the file).
+    pub(crate) archive_place: Option<ObjectPlace>,
+    /// How many items are where, and each as counted ([`Index::recount`]; not kept in the
+    /// file).
+    pub(crate) totals: cloud::Totals,
+    pub(crate) counted: HashMap<String, cloud::Counted>,
+    /// How many items were found with their files here gone and a copy in the bucket since the
+    /// library opened ([`crate::archive`] says it once).
+    pub(crate) files_gone: u64,
+    /// A restore puts files into the folder now: one that isn't there may still come, so no
+    /// item in both places is taken for gone until it ends ([`Index::restore_over`]).
+    pub(crate) restoring: bool,
 }
 
 /// An indexed folder's name ([`Index::add_root`]): 1–32 letters, digits, `-`, `_`.
@@ -714,6 +762,38 @@ pub fn readable_index(dir: &Path) -> io::Result<String> {
 /// of its cloud backup ([`Index::backup_switcher_recordings`] off).
 pub fn switcher_recordings_left_out(text: &str) -> bool {
     serde_json::from_str::<Value>(text).is_ok_and(|v| v["backup_switcher_recordings"] == false)
+}
+
+/// The files that aren't in the library's folder on purpose, as their bytes are kept in the
+/// library's bucket alone ([`crate::archive`]), of the library whose [`readable_index`] is
+/// `text`: each one's path in the folder, its size and its time as it was there. A recording's
+/// are its sound files (the others stay). None of an indexed folder (`@NAME/…`).
+pub fn files_in_bucket(text: &str) -> Vec<(String, u64, u64)> {
+    let v: Value = serde_json::from_str(text).unwrap_or_default();
+    let mut out = Vec::new();
+    for e in v["items"].as_array().into_iter().flatten() {
+        let Some(path) = e["path"].as_str().filter(|p| !p.starts_with('@')) else {
+            continue;
+        };
+        if !e["archived"].is_object() {
+            continue;
+        }
+        let stat = |f: &Value| {
+            let n = |k: &str| f[k].as_u64().unwrap_or(0);
+            (n("size"), n("mtime"))
+        };
+        if e["kind"] == crate::recording::KIND {
+            let files = e["archived"]["files"].as_array().into_iter().flatten();
+            out.extend(files.filter_map(|f| {
+                let (size, mtime) = stat(f);
+                Some((format!("{path}/{}", f["file"].as_str()?), size, mtime))
+            }));
+        } else {
+            let (size, mtime) = stat(e);
+            out.push((path.to_owned(), size, mtime));
+        }
+    }
+    out
 }
 
 /// What an indexed folder read-only to the library is refused with.

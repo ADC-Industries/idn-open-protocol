@@ -52,14 +52,7 @@ pub(super) fn watch(sh: &Shared) {
     let mut rx: Option<Receiver<x32::Change>> = None;
     let mut tried: Option<Instant> = None;
     while !sh.stop.load(Ordering::Relaxed) {
-        let want = sh
-            .desk
-            .lock_ok()
-            .settings_arc()
-            .x32
-            .address
-            .trim()
-            .to_owned();
+        let want = sh.said.settings().x32.address.trim().to_owned();
         if want != have {
             have = want;
             rx = None;

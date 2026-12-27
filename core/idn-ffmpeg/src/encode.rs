@@ -291,6 +291,7 @@ pub(crate) fn open_encoder_for_files_on_gpu(
             global_header: true,
             planar: false,
             ten_bit: None,
+            file: None,
             d3d12: Some(&hw.dev),
         });
         let enc = match opened {
@@ -370,6 +371,7 @@ pub(super) fn open_ff_encoder_bits(
         // OpenH264, Kvazaar and SVT-AV1 take planar 4:2:0 only.
         planar: backend.planar(),
         ten_bit,
+        file: None,
         #[cfg(all(windows, feature = "gpu"))]
         d3d12: None,
     })?;
@@ -380,6 +382,53 @@ pub(super) fn open_ff_encoder_bits(
         ten_bit.is_some(),
         backend.planar(),
     )
+}
+
+/// The H.264 encoders [`open_file_encoder`] takes, the first there is: libx264, else
+/// libopenh264 (FFmpeg's LGPL builds, as shipped with IDN, have only that).
+const FILE_H264: [Backend; 2] = [Backend::X264, Backend::OpenH264];
+
+/// The CPU's H.264 encoder for a file made at leisure ([`open_file_encoder`]), if this
+/// FFmpeg has one.
+fn file_h264() -> Option<Backend> {
+    FILE_H264
+        .into_iter()
+        .find(|b| ffi::has_encoder(b.encoder_name(Codec::H264)))
+}
+
+/// Whether this FFmpeg has an H.264 encoder [`open_file_encoder`] can take.
+pub(crate) fn has_file_encoder() -> bool {
+    file_h264().is_some()
+}
+
+/// An H.264 encoder for a file made at leisure: on the CPU (the GPU is left to live work),
+/// Main profile, as `file` says.
+pub(crate) fn open_file_encoder(
+    cfg: &EncoderConfig,
+    file: ffi::FileEncode,
+) -> io::Result<FfEncoder> {
+    let backend = file_h264().ok_or_else(|| io::Error::other("no H.264 encoder in this FFmpeg"))?;
+    let options: &[(&str, &str)] = match backend {
+        Backend::X264 => &[("preset", "veryfast"), ("profile", "main")],
+        _ => &[("profile", "main")],
+    };
+    let enc = ffi::Encoder::open(&ffi::EncoderParams {
+        name: backend.encoder_name(Codec::H264),
+        width: cfg.width,
+        height: cfg.height,
+        fps: cfg.frame_rate,
+        bitrate: cfg.bitrate,
+        gop: cfg.keyframe_interval,
+        device: None,
+        options,
+        global_header: true,
+        planar: backend.planar(),
+        ten_bit: None,
+        file: Some(file),
+        #[cfg(all(windows, feature = "gpu"))]
+        d3d12: None,
+    })?;
+    FfEncoder::new(enc, cfg, None, false, backend.planar())
 }
 
 impl EncoderFactory for Ffmpeg {

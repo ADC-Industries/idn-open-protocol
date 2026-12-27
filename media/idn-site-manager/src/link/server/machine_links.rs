@@ -893,6 +893,63 @@ mod tests {
         sm.shutdown().await;
     }
 
+    /// Each item of a batch has its own answer, in the batch's order: one refused or here
+    /// already takes nothing from those after it, and an audit message is written once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_item_of_a_mixed_batch_has_its_own_answer() {
+        let d = idn_common::testing::TempDir::new("idn-sm-mixed-batch");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let fp = "ab".repeat(32);
+        let one = Item::new(wire::OP_MESSAGE, "note", b"one".to_vec());
+        let refused = Item::new(wire::OP_MESSAGE, "Not A Type", b"no".to_vec());
+        let point = Item::new(
+            wire::OP_MESSAGE,
+            "audit.point",
+            br#"{"user":"op","point":"plc/setpoint"}"#.to_vec(),
+        );
+        let last = Item::new(wire::OP_MESSAGE, "note", b"last".to_vec());
+        let batch = vec![
+            one.clone(),
+            refused,
+            one.clone(),
+            point.clone(),
+            last.clone(),
+        ];
+        assert_eq!(
+            sm.handle_batch(&fp, batch).await,
+            [
+                wire::ST_OK,
+                wire::ST_REFUSED,
+                wire::ST_DUPLICATE,
+                wire::ST_OK,
+                wire::ST_OK
+            ]
+        );
+        let stored: Vec<Item> = sm
+            .inbox(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, _, it)| it)
+            .collect();
+        assert_eq!(stored, [one, point, last]);
+        let me = sm.clone();
+        let lines = tokio::task::spawn_blocking(move || me.audit_log(0, 1000))
+            .await
+            .unwrap()
+            .unwrap();
+        let points = lines
+            .iter()
+            .filter(|(_, l)| l["action"] == "machine.point")
+            .count();
+        assert_eq!(points, 1, "{lines:?}");
+        sm.shutdown().await;
+    }
+
     /// A punch (or a direct link) goes only to the address the machine's link comes from,
     /// compared canonically; refused, both addresses are named, and a link over a local
     /// network says so (lab: a machine on the Site Manager's LAN, STUN seeing the site's

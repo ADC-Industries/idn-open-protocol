@@ -483,7 +483,7 @@ impl Parts {
         // Node its certificate at the first start, and never counts it as another machine.
         let spki = node_host::device_spki_hex(&place)?;
         let key = idn_common::hex::unhex(&spki).ok_or_else(|| other("the Node's key: not hex"))?;
-        let fingerprint = idn_open_protocol::trust::pki::fingerprint(&key);
+        let fingerprint = idn_open_protocol::trust::pki::key_fingerprint(&key);
 
         let (opts, dir, lines) = (o.clone(), site_dir.clone(), say.clone());
         let site = within("the Site Manager's start", o.start_within, move || {

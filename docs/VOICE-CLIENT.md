@@ -1264,7 +1264,7 @@ new one.
 | `max_channels` | 100 | 1–2000 | channels the site has at most, and an assignment names at most (those there stay when it is set lower) |
 | `resume_s` | 120 | 0–3600 | a dropped handset's session waits (0: not at all) |
 | `store_forward` | true | | keep sound for a handset whose link is down |
-| `store_forward_s` | 30 | 0–300 | ... this long (a channel's own wins) |
+| `store_forward_s` | 30 | 0–300 | ... this long (a channel's own wins), and 5 s more for the handset's reconnect after an outage that long |
 | `ws_queue_s` | 10 | 1–60 | sound kept for a slow WebSocket link (a handset's: the longer of this and `store_forward_s`, and kept after sending) |
 | `frame_budget_mb` | 64 | 8–4096 | sound queued for all sessions together; one session holds an eighth at most, a guest's a 64th (64 kB at least); past any of them its own oldest go. A quarter more is kept for sessions that hold little, so those that don't read take nobody else's sound |
 | `code_hours` | 24 | 1–720 | an enrolment code's life |

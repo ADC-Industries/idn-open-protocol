@@ -769,6 +769,72 @@ fn an_input_brought_back_while_it_is_tried_stays() {
     svc.close(Duration::from_secs(1));
 }
 
+/// A file input at an address this side listens at is there at once, waiting for its sender,
+/// which is no problem; removed, the wait ends and the port is free; put back by an undo it
+/// waits again, and its sender has it made in its place. (`add_input` answered only when a
+/// sender had come, and nothing ended the wait.)
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn an_input_waits_for_its_sender_in_its_place() {
+    use idn_common::testing::wait_until;
+    use std::io::Write as _;
+    let dir = idn_common::testing::TempDir::new("switcher-waits-for-sender");
+    let svc = small_service(&dir);
+    let port = idn_common::testing::test_port();
+    let url = format!("tcp://127.0.0.1:{port}?listen=1");
+    let add = json!({"file": url, "label": "Clip"});
+    let within = Duration::from_secs(10);
+    // The port is taken: refused, and nothing is left of it.
+    let taken = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    svc.command("add_input", &add)
+        .expect_err("the port is taken");
+    assert!(svc.unrestored.lock_ok().is_empty());
+    drop(taken);
+    let start = Instant::now();
+    let id = svc.command("add_input", &add).unwrap()["id"].clone();
+    assert!(start.elapsed() < within, "{:?}", start.elapsed());
+    let source = || {
+        let st = svc.state();
+        let mut inputs = st["inputs"].as_array().unwrap().iter();
+        inputs
+            .find(|i| i["label"] == "Clip")
+            .map(|i| i["source"].clone())
+    };
+    assert_eq!(source(), Some(json!({"waiting": WAITS_FOR_SENDER})));
+    assert!(svc.unrestored_problems().is_empty());
+    // Listened at: nobody else has the port. Removed: free again.
+    let bind = || std::net::TcpListener::bind(("127.0.0.1", port));
+    assert!(bind().is_err());
+    svc.command("remove_input", &json!({"id": id})).unwrap();
+    assert!(wait_until(within, || bind().is_ok()), "still listened at");
+    assert_eq!(source(), None);
+    // Back by an undo: it waits again, and its sender comes.
+    svc.command("undo", &json!({})).unwrap();
+    assert_eq!(source(), Some(json!({"waiting": WAITS_FOR_SENDER})));
+    let size = 96_000u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(36 + size).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    // (16 bytes of format: PCM, mono, 48 kHz, 96 000 bytes a second, 2 a sample, 16 bits.)
+    for v in [16u32, 1 | 1 << 16, 48_000, 96_000, 2 | 16 << 16] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&size.to_le_bytes());
+    wav.resize(wav.len() + size as usize, 0);
+    let mut sender = None;
+    wait_until(within, || {
+        sender = std::net::TcpStream::connect(("127.0.0.1", port)).ok();
+        sender.is_some()
+    });
+    // (Closed after it: the clip's end.)
+    sender.expect("not listened at").write_all(&wav).unwrap();
+    assert!(wait_until(within, || svc.unrestored.lock_ok().is_empty()));
+    let made = source().expect("gone");
+    assert!(made["waiting"].is_null(), "{made}");
+    svc.close(Duration::from_secs(1));
+}
+
 /// What was opened while an input was waited for is what it is made from: its address isn't
 /// opened again as it is added (its server is gone by then).
 #[cfg(feature = "ffmpeg")]
@@ -1471,6 +1537,7 @@ fn a_recording() -> idn_ffmpeg::gateway::DestinationStatus {
         sent_kbps: 6000,
         lag_ms: 0,
         via: None,
+        start: None,
     }
 }
 
@@ -1569,16 +1636,33 @@ fn recordings_go_in_the_place_set() {
     assert_eq!(shown(&svc), ("library".to_owned(), in_library.clone()));
     assert!(library.join("Recordings").is_dir());
     let set = |place: &str| svc.command("recordings", &json!({"recordings_place": place}));
-    let answer = json!({"recordings_place": "folder", "recordings_dir": own});
+    let answer = json!({"recordings_place": "folder", "recordings_dir": own,
+        "recordings": svc.state()["recordings"]});
     assert_eq!(set("folder"), Ok(answer));
     assert_eq!(shown(&svc), ("folder".to_owned(), own.clone()));
     let e = "recordings_place: \"library\" or \"folder\"";
     assert_eq!(set("cloud").unwrap_err(), e);
-    assert_eq!(svc.command("recordings", &json!({})).unwrap_err(), e);
+    let e = svc.command("recordings", &json!({})).unwrap_err();
+    assert!(e.starts_with("recordings: give recordings_place"), "{e}");
+    // The timecode's base, kept like the place, and set without it.
+    let timecode = |svc: &Service| svc.state()["recordings"]["timecode"].clone();
+    assert_eq!(timecode(&svc), "time_of_day");
+    svc.command("recordings", &json!({"timecode": "utc"}))
+        .unwrap();
+    svc.command("recordings", &json!({"iso_back_after_s": 45}))
+        .unwrap();
+    let e = svc.command("recordings", &json!({"iso_back_after_s": 0}));
+    assert_eq!(e.unwrap_err(), "iso_back_after_s: 1 to 3600 seconds");
+    let both = json!({"recordings_place": "library", "timecode": "drop"});
+    assert!(svc.command("recordings", &both).is_err());
+    assert_eq!(shown(&svc).0, "folder", "nothing set by a refused command");
     svc.close(Duration::from_secs(1));
     drop(svc);
     let svc = small_service(&dir);
     assert_eq!(shown(&svc).0, "folder");
+    let kept = json!({"timecode": "utc", "iso_gives_way": true,
+        "iso_gives_way_after_s": 2.0, "iso_back_after_s": 45.0});
+    assert_eq!(svc.state()["recordings"], kept);
     svc.command("recordings", &json!({"recordings_place": "library"}))
         .unwrap();
     // A library that can't be written in: the own folder, and the state says so.

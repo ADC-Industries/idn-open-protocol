@@ -257,7 +257,7 @@ impl VoiceConfig {
             feed_url: None,
             node: None,
             cert_sha256: switches::value("IDN_VOICE_CERT_SHA256")
-                .and_then(|v| model::fingerprint_text(&v)),
+                .and_then(|v| model::cert_fingerprint_text(&v)),
             urls: urls_setting(switches::value("IDN_VOICE_URLS").as_deref()),
             origins: switches::value("IDN_VOICE_ORIGINS")
                 .unwrap_or_default()

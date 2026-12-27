@@ -100,6 +100,7 @@ impl NodeCore {
             settings_unread: Mutex::new(settings_unread),
             settings_lost: Mutex::default(),
             changing: Mutex::new(()),
+            saving_settings: Mutex::new(()),
             making_slot: Mutex::new(()),
             records: sites::RecordCache::default(),
             device_key,
@@ -116,10 +117,12 @@ impl NodeCore {
             started: Instant::now(),
             sites: Mutex::new(Vec::new()),
             floors: Mutex::default(),
+            sync_groups: Mutex::default(),
             levels_told: Mutex::default(),
             key_tickets: Mutex::default(),
             service_changes: Default::default(),
             routes: Mutex::new(RouteTable::load(&site_files.join("routes.xml"))),
+            saving_routes: Mutex::new(()),
             clock: Mutex::new((None, (0, 0), None)),
             clock_auto: Mutex::new((false, std::time::Instant::now())),
             clock_joined: Mutex::default(),
@@ -258,9 +261,9 @@ impl NodeCore {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        // (A change being saved ends first, and none is saved after: `commit` looks under
-        // the same lock. One went on in a folder another Node ran in by then.)
-        drop(self.settings.lock_ok());
+        // (A change being saved ends first, and none is saved after: `put_settings` looks
+        // under the same lock. One went on in a folder another Node ran in by then.)
+        drop(self.saving_settings.lock_ok());
         self.media.stop();
         self.pairs.stop();
         self.clock.lock_ok().0 = None;
@@ -375,7 +378,7 @@ impl NodeCore {
         *self.settings_unread.lock_ok() = None;
         self.settle_lost_settings(damaged);
         self.take_server_without_slot_held();
-        *self.routes.lock_ok() = RouteTable::load(&self.site_file("routes.xml"));
+        self.load_routes();
         self.rebuild_member();
         self.apply_library();
         self.restart_clock();
@@ -659,6 +662,8 @@ impl NodeCore {
 
     /// The panel port for this run only (a command-line override).
     pub fn set_panel_port(&self, port: u16) {
+        // (Not between a change's save and its being put in force, which would undo it.)
+        let _saving = self.saving_settings.lock_ok();
         let mut s = self.settings.lock_ok();
         let now = (s.panel_port, s.lan_port);
         s.saved_ports.get_or_insert(now);
@@ -667,6 +672,8 @@ impl NodeCore {
 
     /// The LAN panel port for this run only (a command-line override).
     pub fn set_lan_port(&self, port: u16) {
+        // (As [`Self::set_panel_port`].)
+        let _saving = self.saving_settings.lock_ok();
         let mut s = self.settings.lock_ok();
         let now = (s.panel_port, s.lan_port);
         s.saved_ports.get_or_insert(now);

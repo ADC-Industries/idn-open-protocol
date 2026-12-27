@@ -94,6 +94,9 @@ pub struct SwitcherState {
     /// own (with `folder`, or without a library on this machine).
     #[serde(default)]
     pub recordings_dir: String,
+    /// How recordings are made (the `recordings` command).
+    #[serde(default)]
+    pub recordings: RecordingSettings,
     /// The program's CPU use since the last look, % of one core.
     pub cpu_percent: f64,
     /// Its GPU use since the last look, % of the busiest engine; null where the system
@@ -216,6 +219,14 @@ pub struct InputDelay {
     /// Its own sound this much later than its picture, ms (−500 to 2000; below zero its
     /// picture waits instead).
     pub sound_ms: i32,
+    /// How late its source, a desk, says its own processing has the sound, ms: taken off
+    /// what the sound is held back.
+    #[serde(default)]
+    pub desk_late_ms: f64,
+    /// What of that the delays were too short to take in, ms: the program's sound is
+    /// stamped that much earlier.
+    #[serde(default)]
+    pub desk_short_ms: f64,
     /// The pictures it holds back now, and their memory in MiB (here and on the GPU, as
     /// allocated).
     pub held: u32,
@@ -477,6 +488,36 @@ pub struct Feed {
     pub linked: bool,
 }
 
+/// How recordings are made.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct RecordingSettings {
+    /// What their timecode says: `time_of_day` (this machine's local time) or `utc`.
+    pub timecode: String,
+    /// The inputs' own recordings take fewer pictures while the program's outputs, streams
+    /// and recordings can't keep up.
+    pub iso_gives_way: bool,
+    /// How long that has to last for a step (every second picture, then none), seconds.
+    pub iso_gives_way_after_s: f64,
+    /// How long all has to be well for a step back, seconds.
+    pub iso_back_after_s: f64,
+}
+
+/// A recording's timecode in local time, and in UTC.
+pub const TIME_OF_DAY: &str = "time_of_day";
+pub const UTC: &str = "utc";
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        RecordingSettings {
+            timecode: TIME_OF_DAY.to_owned(),
+            iso_gives_way: true,
+            iso_gives_way_after_s: 2.0,
+            iso_back_after_s: 20.0,
+        }
+    }
+}
+
 /// A stream or a recording.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Stream {
@@ -501,7 +542,13 @@ pub struct Stream {
     pub bytes: u64,
     pub reconnects: u64,
     pub dropped: u64,
+    /// Pictures it went without: its encoder couldn't keep up, or (an input's own recording)
+    /// it gave way to the program.
     pub skipped_pictures: u64,
+    /// An input's own recording while it gives way to the program: `half` (every second
+    /// picture) or `paused` (its sound alone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduced: Option<String>,
     /// A recording: times its file was ended and a new one begun because the disk couldn't
     /// keep up; what came between the two files is missing.
     pub disk_cuts: u64,
@@ -539,6 +586,12 @@ pub struct Stream {
     /// The mix it streams or records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mix: Option<u32>,
+    /// A recording, once its first picture came: when that was, UTC (RFC 3339, to the ms), and
+    /// as the file's timecode (non-drop, `hh:mm:ss:ff`). The first file's, where it is split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timecode: Option<String>,
     /// The sent rate, recent: `{at, kbps}`.
     #[serde(default)]
     pub sent_history: Vec<Value>,

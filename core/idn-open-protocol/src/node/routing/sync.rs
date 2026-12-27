@@ -117,6 +117,76 @@ pub fn group_floors(members: &[SyncMember]) -> Vec<Option<u32>> {
         .collect()
 }
 
+/// The most displays' sync groups read from a machine's report.
+const PICTURE_GROUPS_MOST: usize = 64;
+
+/// The longest delay asked for a displays' sync group, ms.
+const PICTURE_FLOOR_MOST_MS: f64 = 10_000.0;
+
+/// A displays' sync group (idn-extensions.md §E.14) on one machine that reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureFloor {
+    /// The machine's fingerprint.
+    pub fingerprint: String,
+    /// The group's name.
+    pub group: String,
+    /// The site's floor it holds now (`floor_ms`), ms.
+    pub have: Option<u32>,
+    /// The floor it should hold, ms (`None`: none).
+    pub want: Option<u32>,
+}
+
+/// The displays' sync groups in machines' reports (`sync_group`), by group, then machine: a
+/// group with needs from two or more machines plays at the largest of them on every machine
+/// that reports it. One with a need from a single machine gets no floor: that machine's
+/// programs agree through its own Node. A machine given twice (its old connection not ended
+/// yet) counts once, by its later report.
+pub fn picture_group_floors<'a>(
+    reports: impl IntoIterator<Item = (&'a str, &'a Element)>,
+) -> Vec<PictureFloor> {
+    let machines: BTreeMap<&str, &Element> = reports.into_iter().collect();
+    // Group → machine → (its need, the floor it holds).
+    type Machines<'a> = BTreeMap<&'a str, (Option<f64>, Option<u32>)>;
+    let mut groups: BTreeMap<&str, Machines<'_>> = BTreeMap::new();
+    for (fp, report) in machines {
+        for g in report
+            .children_named("sync_group")
+            .take(PICTURE_GROUPS_MOST)
+        {
+            let Some(name) = g.attr("name").filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let need = g
+                .attr("need_ms")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let have = g
+                .attr("floor_ms")
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&v| v > 0);
+            if need.is_some() || have.is_some() {
+                groups.entry(name).or_default().insert(fp, (need, have));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (group, machines) in groups {
+        let needs: Vec<f64> = machines.values().filter_map(|(need, _)| *need).collect();
+        let largest = needs.iter().copied().fold(0.0, f64::max);
+        let want = (needs.len() > 1 && largest > 0.0)
+            .then(|| largest.min(PICTURE_FLOOR_MOST_MS).ceil() as u32);
+        for (fp, (_, have)) in machines {
+            out.push(PictureFloor {
+                fingerprint: fp.to_owned(),
+                group: group.to_owned(),
+                have,
+                want,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod sync_tests {
     use super::*;

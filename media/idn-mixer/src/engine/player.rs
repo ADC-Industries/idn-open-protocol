@@ -96,15 +96,12 @@ impl Console {
             return Err(BUSY_SOUNDCHECK.into());
         }
         let events = sh.events.clone();
-        // (Read with the desk let go again: written into the config below, the guard
-        // lived until every file was open and the clock made no block meanwhile.)
-        let block = sh.desk.lock_ok().block();
         let p = Player::open(
             PlayerConfig {
                 root: self.tracks_dir(),
                 tracks: tracks.to_vec(),
                 rate: self.player_rate(),
-                block,
+                block: sh.said.block(),
                 cache: Cache {
                     dir: self.state_or_program_dir().join("player-cache"),
                     max: cache_max(),
@@ -130,7 +127,7 @@ impl Console {
 
     /// The player patch now.
     fn player_patch_now(&self) -> std::collections::BTreeMap<String, usize> {
-        self.shared.desk.lock_ok().settings().player_patch.clone()
+        self.shared.said.settings().player_patch.clone()
     }
 
     /// Runs `f` on the loaded player, the state moved on after.
@@ -297,37 +294,39 @@ impl ClockFeed {
         }
     }
 
-    /// The channels for the ears only, by channel (from 0), as of the last block.
+    /// The desk's channels as they are now, for the blocks from here on. Called where the
+    /// clock holds the desk anyway, as each block ends (and once before its first): the
+    /// player's part took the desk a time more each block for it. `inputs`: the desk's.
+    pub(super) fn look(&mut self, d: &Desk, inputs: usize) {
+        let s = d.settings();
+        let n = s.channels.len().min(MAX_CHANNELS);
+        self.inputs.clear();
+        self.quiet.clear();
+        let input_of = |i: usize| {
+            let c = &s.channels[i];
+            let k = if d.uses_b(i) {
+                c.input_b
+            } else {
+                c.source.unwrap_or(i + 1)
+            };
+            k.checked_sub(1).filter(|&k| k < inputs)
+        };
+        for i in 0..n {
+            let c = &s.channels[i];
+            self.quiet.push(s.channels[s.lead_of(i)].iem_only);
+            let pair = (c.link && i % 2 == 0 && i + 1 < n).then(|| input_of(i + 1));
+            self.inputs.push((input_of(i), pair.flatten()));
+        }
+    }
+
+    /// The channels for the ears only, by channel (from 0), as last looked at.
     pub(super) fn quiet(&self) -> &[bool] {
         &self.quiet
     }
 
-    /// This block: the desk's channels read, then the player's block put on `planar` (the
-    /// desk inputs).
-    pub(super) fn run(&mut self, sh: &Shared, planar: &mut [Vec<f32>]) {
-        let inputs = planar.len();
-        {
-            let d = sh.desk.lock_ok();
-            let s = d.settings();
-            let n = s.channels.len().min(MAX_CHANNELS);
-            self.inputs.clear();
-            self.quiet.clear();
-            let input_of = |i: usize| {
-                let c = &s.channels[i];
-                let k = if d.uses_b(i) {
-                    c.input_b
-                } else {
-                    c.source.unwrap_or(i + 1)
-                };
-                k.checked_sub(1).filter(|&k| k < inputs)
-            };
-            for i in 0..n {
-                let c = &s.channels[i];
-                self.quiet.push(s.channels[s.lead_of(i)].iem_only);
-                let pair = (c.link && i % 2 == 0 && i + 1 < n).then(|| input_of(i + 1));
-                self.inputs.push((input_of(i), pair.flatten()));
-            }
-        }
+    /// This block: the player's put on `planar` (the desk inputs), on the channels as last
+    /// looked at. Takes the player's lock.
+    pub(super) fn run(&self, sh: &Shared, planar: &mut [Vec<f32>]) {
         let g = sh.player.lock_ok();
         let Some(p) = g.as_ref() else {
             return;

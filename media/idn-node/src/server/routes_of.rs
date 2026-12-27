@@ -18,11 +18,22 @@ impl NodeCore {
         self.put_routes(changes, &[])
     }
 
+    /// The routes of the site active now, read from its file and put in force.
+    pub(super) fn load_routes(&self) {
+        let _one_at_a_time = self.saving_routes.lock_ok();
+        let t = RouteTable::load(&self.site_file("routes.xml"));
+        *self.routes.lock_ok() = t;
+    }
+
     /// The routes kept, tried again now and then after they couldn't be read; the programs
     /// offering the receivers are told what they are.
     pub(super) fn take_up_routes(&self) {
-        let path = self.site_file("routes.xml");
         let taken = {
+            // (While a change is saved: at the next round, the site loop doesn't wait.)
+            let Some(_one_at_a_time) = self.saving_routes.try_lock_ok() else {
+                return;
+            };
+            let path = self.site_file("routes.xml");
             let mut held = self.routes.lock_ok();
             held.look_again(&path).then(|| held.receivers())
         };
@@ -35,18 +46,24 @@ impl NodeCore {
     /// on a copy of the table, saved once, then in force and told to the programs offering
     /// the receivers. A save that fails leaves all of them out (a save that failed left
     /// changes in force while the answer said they failed: a bug round; and a
-    /// message's latencies were put in one by one).
+    /// message's latencies were put in one by one). Who reads the routes meanwhile has the
+    /// table before the change, and doesn't wait for the disk.
     pub(super) fn put_routes(
         &self,
         changes: &[RouteChange],
         latencies: &[(String, Option<u32>)],
     ) -> io::Result<()> {
-        let path = self.site_file("routes.xml");
         let (changed, latencies_changed) = {
-            let mut held = self.routes.lock_ok();
-            // (Refused while the routes kept can't be read: they would be saved over.)
-            let taken = held.read_again(&path)?;
-            let mut t = held.clone();
+            // (Until the changed table is in force: the next change starts from it, and is
+            // saved after it.)
+            let _one_at_a_time = self.saving_routes.lock_ok();
+            let path = self.site_file("routes.xml");
+            let (taken, mut t) = {
+                let mut held = self.routes.lock_ok();
+                // (Refused while the routes kept can't be read: they would be saved over.)
+                let taken = held.read_again(&path)?;
+                (taken, held.clone())
+            };
             let mut changed: Vec<String> = changes
                 .iter()
                 .filter(|c| t.apply(c))
@@ -57,13 +74,12 @@ impl NodeCore {
                 .filter(|(receiver, ms)| t.set_latency(receiver, *ms))
                 .collect();
             changed.extend(latencies_changed.iter().map(|(r, _)| r.clone()));
+            let all = if taken { t.receivers() } else { Vec::new() };
             if !changed.is_empty() {
                 t.save(&path)?;
-                *held = t;
+                *self.routes.lock_ok() = t;
             }
-            if taken {
-                changed.extend(held.receivers());
-            }
+            changed.extend(all);
             changed.sort();
             changed.dedup();
             (changed, latencies_changed)

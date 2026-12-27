@@ -232,7 +232,10 @@ fn plugins_recorder_x32_cards_and_load() {
     );
     let e = w.round(&l, at(1));
     assert_eq!(names(&e), ["plugin_failed", "plugin_failed"]);
-    assert_eq!(e[0].3["strip"], "host");
+    assert_eq!(
+        (&e[0].3["strip"], &e[0].3["scope"]),
+        (&json!("host"), &json!("strip"))
+    );
     l.plugin_errors.clear();
     assert_eq!(w.round(&l, at(2))[0].1, "ok");
     // The recorder.
@@ -240,6 +243,7 @@ fn plugins_recorder_x32_cards_and_load() {
         folder: "Sunday".into(),
         path: "/rec/Sunday".into(),
         error: None,
+        code: None,
         ended: false,
         free: Some((50_000_000_000, 100_000_000_000)),
     });
@@ -249,9 +253,11 @@ fn plugins_recorder_x32_cards_and_load() {
     assert_eq!((e[0].0, e[0].1), ("disk_low", "warning"));
     l.record.as_mut().unwrap().free = Some((500_000_000, 100_000_000_000));
     l.record.as_mut().unwrap().error = Some("No space left on device".into());
+    l.record.as_mut().unwrap().code = Some("disk_full");
     l.record.as_mut().unwrap().ended = true;
     let e = w.round(&l, at(5));
     assert_eq!(names(&e), ["recorder_failed", "disk_low"]);
+    assert_eq!(e[0].3["code"], "disk_full");
     assert_eq!(e[1].1, "error");
     assert_eq!(w.problems().len(), 2);
     l.record = None;
@@ -262,8 +268,8 @@ fn plugins_recorder_x32_cards_and_load() {
     let e = w.round(&l, at(6));
     assert_eq!((e[0].0, e[0].1), ("recorder_failed", "error"));
     assert_eq!(
-        (&e[0].3["path"], &e[0].3["folder"]),
-        (&json!("/rec"), &json!(""))
+        (&e[0].3["path"], &e[0].3["folder"], &e[0].3["code"]),
+        (&json!("/rec"), &json!(""), &json!("disk_gone"))
     );
     assert!(w.round(&l, at(6)).is_empty());
     assert_eq!(w.problems().len(), 1);
@@ -512,6 +518,63 @@ fn a_brief_return_within_the_settle_time_tells_nothing() {
     assert_eq!(e[0].3["times"].as_u64(), Some(3));
 }
 
+/// A low disk's problem follows the disk while its level stays, with no event; it is told
+/// before anything records, by the folder the next recording goes in, and goes on through a
+/// recording there. Another folder's disk has a level of its own.
+#[test]
+fn a_low_disk_is_told_before_a_recording_and_kept_up_to_date() {
+    const GB: u64 = 1_000_000_000;
+    let (mut w, now) = (Watcher::default(), Instant::now());
+    let next = |dir: &str, gb: u64| Look {
+        next_disk: Some((dir.into(), Some((gb * GB, 100 * GB)))),
+        ..Default::default()
+    };
+    assert!(w.round(&next("/rec", 50), now).is_empty());
+    let e = w.round(&next("/rec", 4), now);
+    assert_eq!((e[0].0, e[0].1), ("disk_low", "warning"));
+    assert_eq!(
+        (&e[0].3["folder"], &e[0].3["path"]),
+        (&json!(""), &json!("/rec"))
+    );
+    assert!(w.round(&next("/rec", 3), now).is_empty());
+    let p = w.problems();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0]["free_bytes"], 3 * GB);
+    assert_eq!(
+        p[0]["text"],
+        "the recordings' disk is almost full (3 GB left)"
+    );
+    // A recording there: the same disk, no event again.
+    let l = Look {
+        record: Some(RecordLook {
+            folder: "Sunday".into(),
+            path: "/rec/Sunday".into(),
+            free: Some((2 * GB, 100 * GB)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(w.round(&l, now).is_empty());
+    let p = w.problems();
+    assert_eq!(
+        (&p[0]["folder"], &p[0]["free_gb"]),
+        (&json!("Sunday"), &json!(2.0))
+    );
+    // Not told by the disk for a moment, or one that says nothing: as it was.
+    let mut unknown = next("/rec", 0);
+    unknown.next_disk = Some(("/rec".into(), None));
+    assert!(w.round(&unknown, now).is_empty());
+    unknown.next_disk = Some(("/rec".into(), Some((0, 0))));
+    assert!(w.round(&unknown, now).is_empty());
+    assert_eq!(w.problems().len(), 1);
+    // Between the limits it stays; in another folder it is another disk's.
+    assert!(w.round(&next("/rec", 8), now).is_empty());
+    assert_eq!(w.problems().len(), 1);
+    let e = w.round(&next("/other", 8), now);
+    assert_eq!((e[0].1, &e[0].3["over"]), ("ok", &json!(true)));
+    assert!(w.problems().is_empty());
+}
+
 /// An error the recording goes on after isn't said to have stopped it; the same error is
 /// said again as what stopped it once it has.
 #[test]
@@ -534,5 +597,94 @@ fn a_recording_that_goes_on_isnt_said_stopped() {
     let e = w.round(&l, now);
     assert_eq!((e[0].0, e[0].1), ("recorder_failed", "error"));
     assert!(e[0].2.contains("stopped"), "{}", e[0].2);
+    assert_eq!(w.problems().len(), 1);
+}
+
+fn playing(recording: &str, underruns: u64) -> Look {
+    Look {
+        soundcheck: Some(SoundcheckLook {
+            recording: recording.into(),
+            underruns,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A soundcheck's blocks not read in time: a problem from the first, its numbers following
+/// the count with no event, kept until 30 s after the last one; `new` counts from its start.
+#[test]
+fn a_soundcheck_read_too_late_is_a_problem_until_it_is_calm() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut w = Watcher::default();
+    assert!(w.round(&playing("Sunday", 0), at(0)).is_empty());
+    let e = w.round(&playing("Sunday", 1), at(1));
+    assert_eq!(names(&e), ["soundcheck_late"]);
+    assert_eq!(e[0].1, "warning");
+    assert_eq!(
+        e[0].3,
+        json!({"recording": "Sunday", "underruns": 1, "new": 1})
+    );
+    assert!(e[0].2.ends_with("1 block was silent"), "{}", e[0].2);
+    // More of them: the same problem, its numbers now.
+    assert!(w.round(&playing("Sunday", 12), at(20)).is_empty());
+    let p = w.problems();
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        (&p[0]["problem"], &p[0]["underruns"], &p[0]["new"]),
+        (&json!("soundcheck_late"), &json!(12), &json!(12))
+    );
+    // Kept for 30 s after the last one, not after the first.
+    assert!(w.round(&playing("Sunday", 12), at(49)).is_empty());
+    assert_eq!(w.problems().len(), 1);
+    let e = w.round(&playing("Sunday", 12), at(50));
+    assert_eq!((e[0].0, e[0].1), ("soundcheck_late", "ok"));
+    assert_eq!(
+        e[0].3,
+        json!({"recording": "Sunday", "underruns": 12, "new": 12, "over": true})
+    );
+    assert!(w.problems().is_empty());
+    assert!(w.round(&playing("Sunday", 12), at(51)).is_empty());
+    // Again: `new` from here on, `underruns` the whole soundcheck's.
+    let e = w.round(&playing("Sunday", 15), at(60));
+    assert_eq!(
+        e[0].3,
+        json!({"recording": "Sunday", "underruns": 15, "new": 3})
+    );
+    assert!(e[0].2.ends_with("3 blocks were silent"), "{}", e[0].2);
+}
+
+/// The soundcheck stopped, or loaded again: the problem is over at once; the next one's
+/// count is its own.
+#[test]
+fn a_soundcheck_stopped_ends_its_late_problem() {
+    let now = Instant::now();
+    let mut w = Watcher::default();
+    // (Late before the first look at it: told.)
+    assert_eq!(
+        names(&w.round(&playing("Sunday", 5), now)),
+        ["soundcheck_late"]
+    );
+    let e = w.round(&Look::default(), now);
+    assert_eq!((e[0].0, e[0].1), ("soundcheck_late", "ok"));
+    assert_eq!(
+        (&e[0].3["underruns"], &e[0].3["over"]),
+        (&json!(5), &json!(true))
+    );
+    assert!(w.problems().is_empty());
+    assert!(w.round(&Look::default(), now).is_empty());
+    // Late, then loaded again between two looks: over; not late yet.
+    assert_eq!(w.round(&playing("Sunday", 5), now).len(), 1);
+    let e = w.round(&playing("Sunday", 0), now);
+    assert_eq!((e.len(), e[0].1), (1, "ok"));
+    assert!(w.problems().is_empty());
+    // Another recording, late at once: the first's over, then its own.
+    assert_eq!(w.round(&playing("Sunday", 2), now).len(), 1);
+    let e = w.round(&playing("Monday", 4), now);
+    assert_eq!((e[0].1, e[1].1), ("ok", "warning"));
+    assert_eq!(
+        (&e[1].3["recording"], &e[1].3["new"]),
+        (&json!("Monday"), &json!(4))
+    );
     assert_eq!(w.problems().len(), 1);
 }

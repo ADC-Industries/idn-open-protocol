@@ -579,6 +579,7 @@ pub(super) fn adapt_target(
         measured,
         settled_from,
         published,
+        others_ms,
         group_ms,
         timed,
         rate,
@@ -655,6 +656,22 @@ pub(super) fn adapt_target(
     // for the arrivals: the next late one may be a little later than any seen.
     let card = shared.card.worst_ms(mono, ADAPT_WINDOW_S);
     let hold = |late: f64, card: f64| ((late + card) * 1.2 + 0.5 + dev_ms).max(floor);
+    // Grown for lateness seen in `rise_after` seconds of the window (2: not for one
+    // late second alone, which the buffer there is takes or an underrun answers); with
+    // 1, `want`, from the last seconds.
+    let rise_of = |jitter: &crate::audio::jitter::Jitter, want: f64| match cfg.rise_after {
+        0 | 1 => want,
+        n => jitter
+            .nth_ms(now, ADAPT_WINDOW_S, ADAPT_RISE_S, n as usize)
+            .map_or(0.0, |late| hold(late, 0.0)),
+    };
+    // A level not measured as a lane's later ones are (`ms`: a first settling, what was
+    // seen so far) beside what the group's other lanes hold by their measured paths:
+    // above that only as far as the rule for a rise (`rise`) takes it.
+    let beside = |others: Option<f64>, ms: f64, rise: f64| match others {
+        Some(o) if ms > o => rise.max(o).min(ms),
+        _ => ms,
+    };
     let grow = underruns != *underruns_seen
         && !paused
         && (steady || !rush)
@@ -729,8 +746,14 @@ pub(super) fn adapt_target(
             *kept_at = Some(now);
             grown
         };
+        // (Back to the start guess only where the lane is alone: beside lanes that have
+        // measured their paths it is raised as any lane that runs dry, a step or what
+        // was short. Taken back there, one new lane that ran dry once in its first half
+        // minute raised every lane of its group to its guess: 48 ms of silence on all
+        // of them at a tunnel's 64.)
+        let alone = others_ms.is_none();
         *auto_ms = match settled_from.take() {
-            Some((guess, at)) if now.duration_since(at) < Duration::from_secs(30) => {
+            Some((guess, at)) if alone && now.duration_since(at) < Duration::from_secs(30) => {
                 // (A cut the settle asked for, not made yet, called off: it would
                 // take the restored level away again.)
                 if relevel.is_some_and(|(off, _)| off > 0.0) {
@@ -743,20 +766,15 @@ pub(super) fn adapt_target(
         };
         *auto_at = Some(now);
         *underrun_at = Some(now);
-        *measured = true;
+        // (Not from a step before the arrivals have been measured at all: nothing was
+        // learnt of the path, and the guess with that step on it is still a guess, not
+        // the group's need.)
+        *measured |= need.is_some();
     } else if let Some(need) = jitter.need_ms(now, ADAPT_RISE_S) {
         // (A rise is taken from the last seconds' arrivals; a fall only from the whole
         // window.)
         let want = hold(need, 0.0);
-        // Grown for lateness seen in `rise_after` seconds of the window (2: not for
-        // one late second alone, which the buffer there is takes or an underrun
-        // answers); at the first with 1, from the last seconds as before.
-        let rise = match cfg.rise_after {
-            0 | 1 => want,
-            n => jitter
-                .nth_ms(now, ADAPT_WINDOW_S, ADAPT_RISE_S, n as usize)
-                .map_or(0.0, |late| hold(late, 0.0)),
-        };
+        let rise = rise_of(&*jitter, want);
         if rise > *auto_ms {
             *auto_ms = rise.min(500.0);
             *auto_at = Some(now);
@@ -775,7 +793,12 @@ pub(super) fn adapt_target(
             // nor with `keep_start_level`.
             *settled_from = Some((*auto_ms, now));
             // (Late callbacks keep it from falling so far, and never raise it.)
-            *auto_ms = want.max(hold(need, card).min(*auto_ms));
+            let settle = want.max(hold(need, card).min(*auto_ms));
+            // Beside lanes that have measured their paths, no higher than they hold but
+            // by the rule for a rise: this settling takes the latest block of its three
+            // seconds alone, and the callbacks' lateness up to the guess, and what it
+            // settles at the whole group plays at.
+            *auto_ms = beside(*others_ms, settle, rise);
             *auto_at = Some(now);
             *measured = true;
             if relevel.is_none() {
@@ -825,13 +848,20 @@ pub(super) fn adapt_target(
     // start guess, not measured yet, is this lane's alone: a laptop's Wi-Fi
     // start of 40 ms raised every lane of the group and the site's with it.)
     // Until then it says what it has measured so far, at most its guess.
+    // (And beside lanes that have measured theirs, more than they hold only by the rule
+    // for a rise: one late block in a new lane's first seconds raised them all for as
+    // long as it was looked back at, silence put in and cut out again.)
     let publish = if *measured {
         *auto_ms
     } else {
-        jitter
+        let so_far = jitter
             .need_ms(now, ADAPT_RISE_S)
             .map_or(floor, |n| hold(n, card))
-            .min(*auto_ms)
+            .min(*auto_ms);
+        match *others_ms {
+            Some(o) if so_far > o => beside(Some(o), so_far, rise_of(&*jitter, so_far)),
+            _ => so_far,
+        }
     };
     // (At most every 20 ms unless it changed: with 32 sources a mixer's group was
     // locked 16,000 times a second, a tenth of the pushing's cost.)
@@ -841,7 +871,8 @@ pub(super) fn adapt_target(
             .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(20))
     {
         *published = (Some(now), publish);
-        *group_ms = shared.sync.publish(shared.sync_id, publish, now);
+        let said = shared.sync.publish(shared.sync_id, publish, *measured, now);
+        (*group_ms, *others_ms) = (said.group_ms, said.others_ms);
     }
     *group_ms = group_ms.max(*auto_ms);
     let mut st = stats.lock_ok();
@@ -1317,9 +1348,7 @@ fn start_by_level(shared: &Shared, inner: &mut Inner, ring: &mut Ring, lv: Level
     let short = (prime * per_ms) as usize * rw;
     if ring.len() < short {
         let n = (short - ring.len()) / rw * rw;
-        for _ in 0..n {
-            ring.push_front(0.0);
-        }
+        pad_front(ring, n);
         ring.moved += 1;
     }
     mark_ready(shared, inner, now, lv.hold);

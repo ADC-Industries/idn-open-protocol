@@ -504,6 +504,134 @@ fn the_group_delay_rises_at_once_and_falls_slowly() {
     }
 }
 
+/// A receiver's writer, and floors for one group.
+fn floor_kit() -> (Arc<Mutex<TcpStream>>, impl Fn(&str, Option<f64>)) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let w = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let floor = |group: &str, ms: Option<f64>| {
+        set_site_floors(&ms.map(|ms| (group.to_owned(), ms)).into_iter().collect());
+    };
+    (Arc::new(Mutex::new(w)), floor)
+}
+
+fn group_delay(group: &str) -> Option<f64> {
+    REGISTRY.lock_ok().as_ref()?.groups.get(group)?.delay_ms
+}
+
+/// As if the group's last change were 30 s ago.
+fn long_unchanged(group: &str) {
+    let mut reg = REGISTRY.lock_ok();
+    let g = reg.as_mut().unwrap().groups.get_mut(group).unwrap();
+    g.changed = Some(Instant::now() - DECREASE_AFTER);
+}
+
+/// The larger of the floor and the needs is the delay; the floor is followed down at once,
+/// and never shows among the needs.
+#[test]
+fn a_floor_holds_the_group_up() {
+    let _one = FLOOR_TESTS.lock_ok();
+    let (w, floor) = floor_kit();
+    let id = member_id();
+    let group = format!("floor-{id}");
+    let need = || needs_now().into_iter().find(|(g, _)| *g == group);
+    report(id, true, &group, Some(60.0), 60.0, 20.0, w);
+    assert_eq!(need(), Some((group.clone(), 60.0)), "before the first tick");
+    floor(&group, Some(40.0));
+    tick();
+    assert_eq!(group_delay(&group), Some(60.0), "a smaller floor");
+    floor(&group, Some(100.0));
+    tick();
+    assert_eq!(group_delay(&group), Some(100.0), "a larger one, at once");
+    assert_eq!(need(), Some((group.clone(), 60.0)));
+    floor(&group, Some(80.0));
+    tick();
+    assert_eq!(group_delay(&group), Some(80.0), "down with it at once");
+    floor(&group, Some(f64::NAN));
+    tick();
+    assert_eq!(group_delay(&group), Some(60.0), "not a number: none");
+    leave(id);
+    assert_eq!(need(), None);
+    floor(&group, None);
+}
+
+/// What the Node is told comes down slowly, as the delay of one program does: the floor
+/// made of it takes every program of the group down by the same steps.
+#[test]
+fn the_need_told_comes_down_slowly() {
+    let _one = FLOOR_TESTS.lock_ok();
+    let (w, floor) = floor_kit();
+    let id = member_id();
+    let group = format!("slow-{id}");
+    let need = || needs_now().into_iter().find(|(g, _)| *g == group);
+    report(id, true, &group, Some(100.0), 60.0, 20.0, w.clone());
+    tick();
+    // (The Node's answer: this program's own need.)
+    floor(&group, Some(100.0));
+    report(id, true, &group, Some(60.0), 60.0, 20.0, w);
+    tick();
+    assert_eq!(need(), Some((group.clone(), 100.0)), "not down at once");
+    long_unchanged(&group);
+    tick();
+    assert_eq!(need(), Some((group.clone(), 80.0)), "a frame at a time");
+    assert_eq!(group_delay(&group), Some(100.0), "until the floor follows");
+    floor(&group, Some(80.0));
+    tick();
+    assert_eq!(group_delay(&group), Some(80.0));
+    leave(id);
+    floor(&group, None);
+}
+
+/// A group whose receivers have said no need yet is told its floor.
+#[test]
+fn a_group_with_only_a_floor_uses_it() {
+    let _one = FLOOR_TESTS.lock_ok();
+    let (w, floor) = floor_kit();
+    let id = member_id();
+    let group = format!("only-{id}");
+    report(id, true, &group, None, 60.0, 20.0, w);
+    tick();
+    assert_eq!(group_delay(&group), None);
+    floor(&group, Some(90.0));
+    tick();
+    assert_eq!(group_delay(&group), Some(90.0));
+    assert!(needs_now().iter().all(|(g, _)| *g != group));
+    leave(id);
+    floor(&group, None);
+}
+
+/// The receiver that set the delay leaves: what the Node is told falls at once, and the
+/// delay with the floor, once the Node took the receiver out of it.
+#[test]
+fn a_setter_that_leaves_does_not_stay_in_the_floor() {
+    let _one = FLOOR_TESTS.lock_ok();
+    let (w, floor) = floor_kit();
+    let (a, b) = (member_id(), member_id());
+    let group = format!("left-{a}");
+    let need = || needs_now().into_iter().find(|(g, _)| *g == group);
+    report(a, true, &group, Some(40.0), 40.0, 20.0, w.clone());
+    report(b, true, &group, Some(300.0), 40.0, 20.0, w);
+    tick();
+    floor(&group, Some(300.0));
+    tick();
+    assert_eq!(group_delay(&group), Some(300.0));
+    leave(b);
+    tick();
+    assert_eq!(need(), Some((group.clone(), 40.0)), "told at once");
+    assert_eq!(group_delay(&group), Some(300.0), "the floor still has it");
+    floor(&group, Some(100.0));
+    tick();
+    assert_eq!(
+        group_delay(&group),
+        Some(100.0),
+        "another program's need left"
+    );
+    floor(&group, Some(40.0));
+    tick();
+    assert_eq!(group_delay(&group), Some(40.0));
+    leave(a);
+    floor(&group, None);
+}
+
 /// One receiver's huge need counts as 2 s at most, and when it leaves the group's
 /// delay falls back at once (not 10 s, then hours to recover).
 #[test]

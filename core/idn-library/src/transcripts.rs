@@ -1,13 +1,14 @@
 //! Transcripts of the library's sound, made on request only (docs/MEDIA-API.md,
-//! "Transcripts"): a sound item's, a desk recording's mix, or one of its tracks, each
-//! written out with its parts' times. Nothing is ever transcribed by itself: no rule, no
+//! "Transcripts"): a sound item's or a video's (its first sound track's, or another's), a desk
+//! recording's mix, or one of its tracks, each written out with its parts' times. Nothing is ever transcribed by itself: no rule, no
 //! scan, no import makes one; a program asks ([`kinds::TRANSCRIBE`]), the library queues
 //! the job and hands it to the transcriber its host program gave it ([`Transcriber`]:
 //! whisper in a low-priority worker process, an `idn_captions::Transcriber` in IDN's
 //! hosts), and keeps the result beside its subject, so the next ask is answered at once.
 //!
 //! - **Where they are kept**: a sound item's in the library's [`crate::META_DIR`]
-//!   (`.library/transcripts/ID.LANG.json`), a recording's in its own folder
+//!   (`.library/transcripts/ID.LANG.json`, a sound track's after its first
+//!   `ID.track-K.LANG.json`), a recording's in its own folder
 //!   (`Transcripts/mix.LANG.json`, `Transcripts/track-K.LANG.json`, `K` the track's place
 //!   in its manifest as the player numbers it), so they move, go into the trash and come
 //!   back with it. One a subject and language; asked `again`, it is made anew and
@@ -29,8 +30,9 @@
 //!   whole-length mixdown in `Exports/`, else its tracks summed) and its tracks, read
 //!   a stretch at a time ([`crate::play`]; an archived one's from the bucket by ranged
 //!   reads); a sound item's from its WAV or Ogg Opus file (an archived one's from the
-//!   bucket). Other formats and video are refused, saying why; so is a recording still
-//!   being made or fetched.
+//!   bucket). Any other sound file and a video, the sound track asked for, are decoded by the media
+//!   worker ([`crate::proxy::make::MediaTools`]), their times from the file's start; without
+//!   one they are refused, saying so. A recording still being made or fetched is refused.
 //!
 //! Without a transcriber nothing is made (the calls that make one say transcripts are not
 //! available on this machine); those kept can still be read, searched and removed.
@@ -52,6 +54,7 @@ use crate::index::Entry;
 use crate::kinds;
 use crate::server::{Caller, LibraryServer, refuse_unknown_fields};
 use idn_common::code::LIBRARY_VIEWER;
+use idn_common::media_worker::NO_SOUND;
 use idn_common::sync::LockOk as _;
 use idn_voice_audio::transcribe::TextMatch;
 use jobs::{Asked, Job, job_json};
@@ -153,8 +156,11 @@ fn model_form(m: &str) -> bool {
 /// What of a subject is written out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Part {
-    /// A sound item.
+    /// A sound item, or a video's sound: its first sound track.
     Item,
+    /// Another sound track of a file with several: its place among them, from 1 (0 is
+    /// [`Item`](Part::Item)).
+    Stream(usize),
     /// A recording's mix.
     Mix,
     /// A recording's track, by its place in the manifest.
@@ -162,12 +168,17 @@ pub(crate) enum Part {
 }
 
 impl Part {
-    /// As a request's `track` gives it (none for an item).
+    /// Whether it is of an item that is one file, not of a recording.
+    pub(crate) fn of_file(self) -> bool {
+        matches!(self, Part::Item | Part::Stream(_))
+    }
+
+    /// As a request's `track` gives it (none for an item's first sound track).
     pub(crate) fn track_json(self) -> Option<Value> {
         match self {
             Part::Item => None,
             Part::Mix => Some(json!("mix")),
-            Part::Track(k) => Some(json!(k)),
+            Part::Stream(k) | Part::Track(k) => Some(json!(k)),
         }
     }
 
@@ -209,13 +220,10 @@ impl Subject {
         match self.part {
             Part::Item => format!("library:{}", self.id),
             Part::Mix => format!("library:{}/mix", self.id),
-            Part::Track(k) => format!("library:{}/track {k}", self.id),
+            Part::Stream(k) | Part::Track(k) => format!("library:{}/track {k}", self.id),
         }
     }
 }
-
-/// The refusal of a video.
-const VIDEO: &str = "a video: transcripts are made of sound items and recordings";
 
 /// What a request for one subject's transcript comes to.
 enum Made {
@@ -349,7 +357,8 @@ impl LibraryServer {
     }
 
     /// The subject request `v` names (`{"id", "track"?}`: `track` `"mix"` or a track's
-    /// number for a recording, none its mix; none for any other item), and its entry.
+    /// number for a recording, none its mix; the number of one of its sound tracks for any
+    /// other item, none its first), and its entry.
     fn transcript_subject(&self, v: &Value) -> Result<(Subject, Entry), String> {
         let id = v["id"].as_str().ok_or("id: an item's id")?;
         let e = self
@@ -362,7 +371,11 @@ impl LibraryServer {
         let part = match &v["track"] {
             Value::Null if recording => Part::Mix,
             Value::Null => Part::Item,
-            _ if !recording => return Err("track: only a recording has tracks".into()),
+            t if !recording => match Part::of(t) {
+                Some(Part::Track(0)) => Part::Item,
+                Some(Part::Track(k)) => Part::Stream(k),
+                _ => return Err("track: a sound track's number, from 0".into()),
+            },
             t => Part::of(t).ok_or("track: a track's number, or \"mix\"")?,
         };
         Ok((
@@ -377,24 +390,41 @@ impl LibraryServer {
     /// Whether subject `s` (its entry `e`) can be transcribed now: its sound's length when
     /// known (ms) and what its sound is ([`Of`]); why not, else.
     fn transcribable(&self, s: &Subject, e: &Entry) -> Result<(Option<u64>, Option<Of>), String> {
-        let known = self
-            .item(&s.id)
+        let item = self.item(&s.id);
+        let known = item
+            .as_ref()
             .and_then(|i| i.duration)
             .filter(|d| d.is_finite() && *d > 0.0)
             .map(|d| (d * 1000.0).round() as u64);
         match s.part {
-            Part::Item => {
-                if e.kind == "video" {
-                    return Err(VIDEO.into());
-                }
-                if e.kind != "sound" {
+            Part::Item | Part::Stream(_) => {
+                if e.kind != "sound" && e.kind != "video" {
                     return Err(format!(
-                        "a {} item: transcripts are made of sound items and recordings",
+                        "a {} item: transcripts are made of sound items, videos and recordings",
                         e.kind
                     ));
                 }
-                let format = sound::format_of(&e.path)?;
+                let tracks = self.sound_tracks_known(e);
+                if tracks == Some(0) {
+                    return Err(NO_SOUND.into());
+                }
+                let another = match s.part {
+                    Part::Stream(k) => Some(k),
+                    _ => None,
+                };
+                if let (Some(k), Some(n)) = (another, tracks)
+                    && k >= n
+                {
+                    return Err(sound::no_track(k, n));
+                }
                 let length = if e.archived.is_some() {
+                    // (The media worker reads files here only.)
+                    if sound::format_of(&e.path) == sound::Format::Worker {
+                        return Err(crate::archive::archived_refusal());
+                    }
+                    if let Some(k) = another {
+                        return Err(sound::no_track(k, 1));
+                    }
                     // (Read from the bucket when its turn comes: refused now without one.)
                     self.archived_source(&s.id)?;
                     None
@@ -402,7 +432,14 @@ impl LibraryServer {
                     let path = self
                         .path_of(&s.id)
                         .ok_or("its file isn't in the library's folder now")?;
-                    sound::check_file(&path, format)?
+                    let way = sound::way_of(&e.path, &path, || self.transcripts.tools())?;
+                    // (Read by the library itself: a file of one sound track.)
+                    if let Some(k) = another
+                        && way.0 != sound::Format::Worker
+                    {
+                        return Err(sound::no_track(k, 1));
+                    }
+                    way.1
                 };
                 Ok((known.or(length), Some(Of::Bytes(Stamp::of(e)))))
             }
@@ -425,6 +462,29 @@ impl LibraryServer {
         }
     }
 
+    /// How many sound tracks the file of item `e` has, by what was found of these very
+    /// bytes (the listing's facts may still be the file's before them); none: not known.
+    fn sound_tracks_known(&self, e: &Entry) -> Option<usize> {
+        let count = |f: &Value| {
+            f["audio_tracks"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+        };
+        let meta = self.meta();
+        meta.get(&e.id)
+            .filter(|m| {
+                m["size"].as_u64() == Some(e.size) && m["modified"].as_u64() == Some(e.mtime)
+            })
+            .and_then(count)
+            .or_else(|| {
+                let facts = self.known.facts.lock_ok();
+                let (size, mtime, f) = facts.get(&e.id)?;
+                ((*size, *mtime) == (e.size, e.mtime))
+                    .then(|| count(f))
+                    .flatten()
+            })
+    }
+
     /// The transcript of `s` kept in `language` (`auto`: the first kept), if there is one
     /// still of its sound as it is.
     fn kept_transcript(&self, s: &Subject, e: &Entry, language: &str) -> Option<Transcript> {
@@ -444,7 +504,7 @@ impl LibraryServer {
     /// changed since they were read.
     fn current_languages(&self, s: &Subject, e: &Entry) -> Vec<String> {
         let now = match s.part {
-            Part::Item => Some(Of::Bytes(Stamp::of(e))),
+            Part::Item | Part::Stream(_) => Some(Of::Bytes(Stamp::of(e))),
             p => {
                 self.learn_recording(&s.id);
                 self.sound_keys(&s.id, None).ok().map(|k| sound_of(&k, p))
@@ -484,7 +544,7 @@ impl LibraryServer {
     /// folder, or the recording's folder.
     fn transcript_place(&self, s: &Subject) -> Option<kept::Place> {
         match s.part {
-            Part::Item => Some(kept::Place::Item),
+            Part::Item | Part::Stream(_) => Some(kept::Place::Item),
             _ => {
                 let ix = self.index.lock_ok();
                 let e = ix.get(&s.id)?;
@@ -655,7 +715,8 @@ impl LibraryServer {
     }
 
     /// [`kinds::TRANSCRIPT_REMOVE`]: the subject's transcripts in `language` (none: all
-    /// of them; `"track": "all"` for every part of a recording) removed, and its jobs
+    /// of them; `"track": "all"` for every part of a recording, every sound track of any
+    /// other item) removed, and its jobs
     /// covering it cancelled: those asked in that language and those asked as `auto`
     /// (none: all its jobs). `auto` names no language kept: it cancels the jobs asked as
     /// `auto` only.
@@ -663,15 +724,9 @@ impl LibraryServer {
         let language = language_asked(v)?;
         let jobs = &self.transcripts.jobs;
         let (subjects, cancelled): (Vec<Subject>, usize) = if v["track"] == "all" {
-            let (s, e) = self.transcript_subject(&json!({"id": v["id"]}))?;
-            if e.kind != crate::recording::KIND {
-                return Err("track: only a recording has tracks".into());
-            }
-            // (Every job of the recording, whether any of its parts has one kept or not.)
-            let cancelled = jobs.cancel(
-                |a| a.subject.id == s.id && a.subject.part != Part::Item,
-                language.as_deref(),
-            );
+            let s = self.transcript_subject(&json!({"id": v["id"]}))?.0;
+            // (Every job of it, whether any of its parts has one kept or not.)
+            let cancelled = jobs.cancel(|a| a.subject.id == s.id, language.as_deref());
             self.learn_recording(&s.id);
             let parts = self.transcripts.parts_of(&s.id);
             let subjects = parts
@@ -712,7 +767,7 @@ impl LibraryServer {
     /// Subject `s`'s transcripts in `language` (none: all) removed from the disk and the
     /// languages kept: those removed. The item told `changed` when any were.
     pub(crate) fn remove_kept(&self, s: &Subject, language: Option<&str>) -> Vec<String> {
-        if s.part != Part::Item {
+        if !s.part.of_file() {
             self.learn_recording(&s.id);
         }
         let langs: Vec<String> = self
@@ -793,8 +848,8 @@ impl LibraryServer {
     /// `whole_word`: as whole words), in `language` when given, of item or recording `id`
     /// when given, of `"in": "items"` or `"recordings"` only when given: for each
     /// subject and language, its place and the segments that have it (a phrase running
-    /// from one segment into the next: both). In the library's order (by path, then the
-    /// mix, the tracks, the languages); `limit` hits from hit `from`, `next` the place of
+    /// from one segment into the next: both). In the library's order (by path, then an
+    /// item's sound tracks or a recording's mix and tracks, then the languages); `limit` hits from hit `from`, `next` the place of
     /// the next page (`null`: none).
     fn transcript_search(&self, v: &Value) -> Result<Value, String> {
         let text = v["text"].as_str().unwrap_or("");
@@ -857,7 +912,7 @@ impl LibraryServer {
                 if only.as_ref().is_some_and(|o| *o != s.id) {
                     continue;
                 }
-                let is_item = s.part == Part::Item;
+                let is_item = s.part.of_file();
                 if (is_item && !items) || (!is_item && !recordings) {
                     continue;
                 }
@@ -880,12 +935,12 @@ impl LibraryServer {
         // A recording's parts: what their sound is now (the exports looked at once).
         let mixdowns = todo
             .iter()
-            .any(|t| t.2.part != Part::Item)
+            .any(|t| !t.2.part.of_file())
             .then(|| self.mixdowns());
         let mut keys: std::collections::BTreeMap<String, Option<crate::play::SoundKeys>> =
             std::collections::BTreeMap::new();
         for t in &mut todo {
-            if t.2.part == Part::Item {
+            if t.2.part.of_file() {
                 continue;
             }
             self.go_on()?;
@@ -942,7 +997,7 @@ impl LibraryServer {
     }
 
     /// The transcripts' languages added to the catalog's `items`: an item's own (those of
-    /// its sound as it is), a recording's mix's, and in a recording's facts its mix's
+    /// its first sound track as it is; every track's in its `sound_tracks`), a recording's mix's, and in a recording's facts its mix's
     /// (`"transcripts"`) and each track's (`tracks[K].transcripts`).
     pub(crate) fn annotate_transcripts(&self, items: &mut [crate::Item]) {
         // The recordings' transcripts looked for (one look at each one's folder), and
@@ -989,7 +1044,23 @@ impl LibraryServer {
                     modified: it.modified,
                     sha256: it.sha256.clone(),
                 };
-                it.transcripts = kept.item(&it.id, Some(&now));
+                let mut parts = kept.item(&it.id, &now);
+                it.transcripts = parts.remove(&Part::Item).unwrap_or_default();
+                // (Not told how many it has: listed as far as one has a transcript.)
+                let last = parts.keys().next_back().and_then(|p| match p {
+                    Part::Stream(k) => Some(*k),
+                    _ => None,
+                });
+                if let Some(k) = last.filter(|k| *k >= it.sound_tracks.len()) {
+                    it.sound_tracks
+                        .resize_with(k + 1, crate::SoundTrack::default);
+                }
+                for (k, t) in it.sound_tracks.iter_mut().enumerate() {
+                    t.transcripts = match k {
+                        0 => it.transcripts.clone(),
+                        k => parts.remove(&Part::Stream(k)).unwrap_or_default(),
+                    };
+                }
             }
         }
     }
@@ -1108,7 +1179,7 @@ impl LibraryServer {
                 return Err("the item's bytes changed meanwhile: ask again".into());
             }
             match s.part {
-                Part::Item => kept::Place::Item,
+                Part::Item | Part::Stream(_) => kept::Place::Item,
                 _ => kept::Place::Recording(
                     ix.full(&e.path)
                         .ok_or("the recording's folder isn't there now")?,

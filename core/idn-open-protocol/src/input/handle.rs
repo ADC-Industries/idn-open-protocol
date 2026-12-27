@@ -41,6 +41,7 @@ impl Input {
             sound_cap: cfg.sound_queue,
             keep: cfg.keep_media,
             stats: Default::default(),
+            via: Default::default(),
             hx_broken: AtomicBool::new(false),
             mc_rejected: Arc::default(),
             media_lost: Arc::default(),

@@ -25,8 +25,9 @@ source and output types, its settings UI, and its structs turned into the kit's 
 | `SettingsRead` | A trait over the host's saved settings: `string`, `bool`, `int` by key (`opt`: non-empty, trimmed). |
 | `keys::*`, `Value` | The settings' keys (NUL-ended, for C hosts) and default values. |
 | `SourceSettings`, `OutputSettings`, `RoutedSettings`, `NetSettings` | Each with `read(&impl SettingsRead)` and `defaults() -> Vec<(&CStr, Value)>`. |
-| `SourceSide` | One source: `needs_restart(&cfg)`, `start(cfg, Box<dyn SourceSink>) -> TallyHandle`, `stop()`, `tally()`, `size()`. Receives on a thread of its own; stops when dropped. `start` stops the one before it first and waits for it, as `stop` does. |
-| `SourceSink` | The host's side of a source: `video(&VideoFrame)` (planes or tone-mapped RGBA, IDN timestamp in ns), `audio(&AudioFrame)`; optionally `gpu()` and `video_gpu(..)` for a host that draws from GPU textures. |
+| `SourceSide` | One source: `needs_restart(&cfg)`, `start(cfg, Box<dyn SourceSink>) -> TallyHandle`, `stop()`, `tally()`, `size()`. Receives on two threads of its own, one for the sound and one for the pictures; stops when dropped. `start` stops the one before it first and waits for it, as `stop` does. |
+| `SourceSink` | The host's side of a source: `video(&VideoFrame)` (planes or tone-mapped RGBA, IDN timestamp in ns), `sound()` (its `SoundSink`, asked once at the start); optionally `gpu()` and `video_gpu(..)` for a host that draws from GPU textures. |
+| `SoundSink` | The host's side of a source's sound: `audio(&AudioFrame)`, called on another thread than `SourceSink`'s, at the same time, so a picture's work never holds up the sound. |
 | `Tally`, `TallyHandle` | Program and preview; `set` from the host's scene events, sent to the sender by the source's thread. |
 | `OutputSide` | One output: `start(&OutputSettings, OutputFormat, later) -> Result<Started, String>` (`Sending`, or `Waiting` for the IDN Node), `waiting()`, `video(&VideoFrame)` (I422 planes on the host's clock), `audio(ts_ns, Vec<Vec<f32>>)`, `stop()`, `abort()`, `sent()`, `dropped()`. |
 | `RoutedSide` | A routable receiver on the IDN Node: `update(&RoutedSettings, AudioSink)` hands 10 ms blocks to the host; `stop()`. |
@@ -38,7 +39,7 @@ source and output types, its settings UI, and its structs turned into the kit's 
 ## Using it from a host plugin
 
 ```rust
-use idn_plugin_kit::{self as kit, AudioFrame, SourceSettings, SourceSide, SourceSink, VideoFrame};
+use idn_plugin_kit::{self as kit, AudioFrame, SoundSink, SourceSettings, SourceSide, SourceSink, VideoFrame};
 
 struct MySink { /* the host's source handle */ }
 
@@ -46,6 +47,14 @@ impl SourceSink for MySink {
     fn video(&mut self, f: &VideoFrame<'_>) {
         // f.format (planes, colour space, range), f.planes(), f.timestamp_ns -> host's frame
     }
+    fn sound(&self) -> Box<dyn SoundSink> {
+        Box::new(MySound { /* the host's source handle */ })
+    }
+}
+
+struct MySound { /* the host's source handle */ }
+
+impl SoundSink for MySound {
     fn audio(&mut self, a: &AudioFrame<'_>) {
         // a.channels (planar f32), a.frames(), a.sample_rate, a.timestamp_ns -> host's audio
     }

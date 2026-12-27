@@ -125,9 +125,10 @@ aar() {
   printf '%s\n' "-keep class ${pkg//\//.}.** { *; }" > "$w/aar/proguard.txt"
   # (The licences at its top, not in classes.jar: an app with both libraries would have two
   # files of one name to pack.)
-  cp "$IMPL/LICENSE-MIT" "$IMPL/LICENSE-APACHE" "$IMPL/NOTICE" "$w/aar/"
+  cp "$IMPL/LICENSE-MIT" "$IMPL/LICENSE-APACHE" "$IMPL/NOTICE" \
+    "$IMPL/core/idn-voice-audio/NOTICE-libopus.txt" "$w/aar/"
   (cd "$w/aar" && zip -q -r -X "$aar" AndroidManifest.xml classes.jar R.txt proguard.txt \
-    LICENSE-MIT LICENSE-APACHE NOTICE jni)
+    LICENSE-MIT LICENSE-APACHE NOTICE NOTICE-libopus.txt jni)
 
   # ---- The test app.
   local d="$dir/demo"

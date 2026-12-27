@@ -181,25 +181,14 @@ impl NodeCore {
                 s.site_lock = now.site_lock;
                 s.panel_site_only = now.panel_site_only;
                 s.psk = s.psk.or(now.psk);
-                let mut held = self.settings.lock_ok();
-                match s.save(&self.dir.join(SETTINGS_FILE)) {
-                    Ok(()) => {
-                        *held = s;
-                        Ok(())
+                self.put_settings(&s).inspect_err(|_| {
+                    if let Some(slot) = &made {
+                        self.drop_slot(slot);
                     }
-                    Err(e) => {
-                        drop(held);
-                        if let Some(slot) = made {
-                            self.drop_slot(&slot);
-                        }
-                        Err(e)
-                    }
-                }
+                })
             });
         match r {
-            Ok(()) => {
-                *self.routes.lock_ok() = RouteTable::load(&self.site_file("routes.xml"));
-            }
+            Ok(()) => self.load_routes(),
             Err(e) => self.log(&format!("sites: the server {server} set by hand: {e}")),
         }
     }

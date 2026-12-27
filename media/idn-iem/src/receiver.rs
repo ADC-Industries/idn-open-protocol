@@ -654,7 +654,10 @@ impl Receiver {
             // frame is concealed as one that is late, the buffer a frame longer for it.
             // (The sound card's thread waited until that thread ran again.)
             match core.jitter.try_lock_ok() {
-                Some(mut j) => j.pop(),
+                Some(mut j) => {
+                    j.give_back(&mut e.played);
+                    j.pop()
+                }
                 None if e.silent => jitter::Pop::Silence,
                 None => {
                     core.held.fetch_add(1, Ordering::Relaxed);

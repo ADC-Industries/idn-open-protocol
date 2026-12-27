@@ -272,7 +272,7 @@ the other codes don't name, most often a browser with no WebCodecs Opus encoder
 (`capabilities.talk` is false there); `e.cause` is the browser's error.
 
 `stopTalk()` ends it; what was recorded and not yet sent still goes first. If the link
-drops while the button is held, the microphone keeps recording (up to `holdMicS`, 30 s),
+drops while the button is held, the microphone keeps recording (up to `holdMicS`, 30 s, and 5 s more for the reconnect itself),
 and on the new session the talk starts again and the held sound goes at up to 4× real
 time. What was sent just before the drop and not confirmed goes again first (a `ping` goes
 every second while you talk; its `pong` confirms), so nothing said between the cut and its

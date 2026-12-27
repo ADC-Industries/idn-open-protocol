@@ -216,6 +216,7 @@ impl Switcher {
                     shown_ts: std::sync::atomic::AtomicI64::new(0),
                     sound_delay_ms: std::sync::atomic::AtomicI32::new(0),
                     audio_offset_ms: std::sync::atomic::AtomicU32::new(0),
+                    desk_late_us: std::sync::atomic::AtomicU32::new(0),
                     track_lanes: Mutex::new(Vec::new()),
                     monitor_lane: Mutex::new(None),
                     preview_lane: Mutex::new(None),
@@ -223,8 +224,7 @@ impl Switcher {
                 },
                 rec: SlotIso {
                     iso: Mutex::new(Vec::new()),
-                    iso_audio: Mutex::new(Vec::new()),
-                    iso_rate: std::sync::atomic::AtomicU32::new(0),
+                    sound: Mutex::default(),
                 },
             })
         };
@@ -518,8 +518,10 @@ impl Switcher {
     /// Taps an input for ISO recording: every program frame, `f` gets that input's newest
     /// picture at full size (kept full while tapped), stamped with the program frame's
     /// timecode and timestamp — so a recording of it lines up with the program's — and its
-    /// own sound since the frame before. `f` runs on a worker thread of its own (the frame
-    /// clock only hands the picture over); if it falls behind, frames are skipped. Hand the
+    /// own sound since the frame before, held back with its pictures by the input's delays
+    /// ([`input_delays`](Self::input_delays)). `f` runs on a worker thread of its own (the frame
+    /// clock only hands the picture over); if it falls behind, frames are skipped, and
+    /// [`InputTap::set_level`] makes it take fewer. Hand the
     /// frames to `idn-ffmpeg`'s gateway (`Gateway::send`) to record them. Drop the
     /// [`InputTap`] to stop.
     pub fn tap_input(
@@ -538,11 +540,14 @@ impl Switcher {
         // for 2 s at most (a source no bigger than its tile).
         let small = slot.link.told.lock_ok().and_then(|t| t.2);
         let since = Instant::now();
+        let state = Arc::new(TapState::default());
+        let level = state.clone();
         let worker = std::thread::Builder::new()
             .name("idn-switcher-iso".into())
             .spawn(move || {
                 use idn_open_protocol::shq::Fourcc;
                 let mut waiting = small;
+                let mut n = 0u64;
                 for (pic, audio, rate, tc, ts) in rx {
                     if let Some((w, h)) = waiting {
                         if pic.width as u32 <= w
@@ -552,6 +557,16 @@ impl Switcher {
                             continue;
                         }
                         waiting = None;
+                    }
+                    // Its picture left out (its sound isn't) while it takes fewer.
+                    n += 1;
+                    if !level.takes(n, since) {
+                        if !audio.is_empty() {
+                            f(&idn_open_protocol::api::TappedFrame::sound(
+                                audio, rate, fps, tc, ts,
+                            ));
+                        }
+                        continue;
                     }
                     // Coefficients (for the GPU) as samples; else the planes as they are.
                     // (4:2:2, as the layouts below say: a picture kept 4:2:0, §S.2a, made so.)
@@ -580,14 +595,15 @@ impl Switcher {
             let mut iso = slot.rec.iso.lock_ok();
             if iso.is_empty() {
                 // What the recording before left: not this one's sound.
-                slot.rec.iso_audio.lock_ok().clear();
+                slot.rec.sound.lock_ok().clear();
             }
-            iso.push((tap, tx, Vec::new()));
+            iso.push((tap, tx, Vec::new(), state.clone()));
         }
         Ok(InputTap {
             shared: Arc::downgrade(&self.shared),
             input: id,
             id: tap,
+            state,
             worker: Some(worker),
         })
     }

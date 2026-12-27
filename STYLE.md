@@ -126,10 +126,11 @@ Use these; don't write another. Below the library, in `idn_common`:
   call); never `/proc/stat` or `/proc/meminfo` read again.
 - **Helper programs**: `supervisor::spawn_owned(&mut cmd)` for every child (IDN's secrets
   kept out of its environment unless set on it, no console window, ending with this
-  process), `spawn_owned_as_is` for one `cmd::gently` gave a low priority;
-  `cmd::RunWithin` (`output_within`, `status_within`) for a tool run to its end within a
-  limit (the secrets kept from it too; it doesn't end with this process), `cmd::run_until`
-  for one that works for long and can be stopped; `supervisor::scrub_secrets(&mut cmd)`
+  process); `cmd::RunWithin` (`output_within`, `status_within`) for a tool run to its end
+  within a limit (the secrets kept from it too; it doesn't end with this process);
+  `media_worker` (`facts`, `thumbnail`, `copy`, `SoundWriter`) for whatever FFmpeg reads of
+  or makes into a file for a library or an export, never FFmpeg in the host's process;
+  `supervisor::scrub_secrets(&mut cmd)`
   before the start of one that can't be (it may outlive this process, or is started some
   other way); `supervisor::Keeper::start(ChildSpec::new(p).args(…)…)` for one kept running
   (the shared exit-status rules, back-off and quick-failure time, output lines logged with
@@ -179,7 +180,12 @@ In `idn_open_protocol`:
   `ring::default_provider()`); `secure::ed25519_tls13_signatures!(algs)` for a verifier's
   three signature methods. The phone-side libraries (idn-iem's receiver,
   idn-voice-client), which depend on nothing else of IDN's, pin with the `idn-pin`
-  crate's `Pin`, `sha256` and `parse_fingerprint`; never another copy of the verifier.
+  crate's `Pin`; never another copy of the verifier. One way each: `secure::tls13_client` /
+  `tls13_server` for a configuration, `trust::pki::certificate_spki` for a certificate's key,
+  `idn_pin::pem_certificates`, `signature_algorithm` and `ChainOnly` (the name not checked).
+- **Fingerprints**, two kinds, never mixed: of a key (a machine, a device, a site CA:
+  `idn_pin::KeyFingerprint`, as text `trust::pki::key_fingerprint(spki)`), and of a whole
+  certificate (what a client pins, `cert_sha256`: `idn_pin::CertFingerprint`).
 - **Web** (`web`): `bearer(&headers)` (never `strip_prefix("Bearer ")`), `cookie(&headers,
   name)` (every Cookie header), `set_cookie(name, value)…` for every `Set-Cookie`,
   `split_host` (IPv6 brackets) and `is_loopback_name` (never a list of names),

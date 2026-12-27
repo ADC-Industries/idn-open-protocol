@@ -58,9 +58,6 @@ pub(crate) struct Work {
     pub(super) save_error: Mutex<Option<String>>,
     /// Why the library's folder can't be looked at again now, said in the log once.
     pub(super) folder_error: Mutex<Option<String>>,
-    /// As if FFmpeg's programs were not on this machine.
-    #[cfg(test)]
-    pub(super) no_programs: AtomicBool,
 }
 
 impl Work {
@@ -79,8 +76,6 @@ impl Work {
             saved_at: Mutex::new(Instant::now()),
             save_error: Mutex::new(None),
             folder_error: Mutex::new(None),
-            #[cfg(test)]
-            no_programs: AtomicBool::new(false),
         }
     }
 
@@ -244,7 +239,7 @@ pub(super) struct PreviewCopies {
     /// Preview copies made here
     /// ([`make_previews`](super::LibraryServer::make_previews)): the videos to look at
     /// (from the first time it is turned on), whether it is on, the plan to be made again
-    /// (the settings changed), why it waits (a program missing), and its thread.
+    /// (the settings changed), why none can be made, and its thread.
     pub(super) copies: OnceLock<Arc<Copies>>,
     pub(super) previews_on: AtomicBool,
     pub(super) previews_replan: AtomicBool,
@@ -256,9 +251,9 @@ pub(super) struct PreviewCopies {
 pub(super) struct Thumbs {
     /// Thumbnails made here
     /// ([`make_thumbnails`](super::LibraryServer::make_thumbnails)): whether it is on,
-    /// whether it has been in this run (`idn.library.thumb` answered here), the programs
-    /// to be looked for again now, why it waits (a program missing), and a stand-in for
-    /// ffmpeg (tests).
+    /// whether it has been in this run (`idn.library.thumb` answered here), whether it is
+    /// to be looked at again now that they can be made, why none can be, and a stand-in for
+    /// what makes them (tests).
     pub(super) thumbs_on: AtomicBool,
     pub(super) thumbs_served: AtomicBool,
     pub(super) thumbs_recheck: AtomicBool,

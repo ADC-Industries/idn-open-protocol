@@ -1,48 +1,91 @@
 //! The sound a transcript is made of, read a stretch at a time: a recording's mix or one
 //! of its tracks as the browser's player reads them ([`crate::play`]), a sound item from
-//! its WAV or Ogg Opus file (an archived one's from the bucket).
+//! its WAV or Ogg Opus file (an archived one's from the bucket), and any other sound file
+//! or a video's sound tracks decoded by the media worker ([`crate::proxy::make::MediaTools`]).
 
 use super::{OpenPcm, Part, Pcm, Subject};
 use crate::play::source::{Bytes, OUT_RATE, Source, part};
 use crate::play::{Pick, Session};
+use crate::proxy::make::MediaTools;
 use crate::server::LibraryServer;
+use idn_common::media_worker::Samples;
 use idn_common::sync::LockOk as _;
 use idn_voice_audio::{Decoder, ogg, packet_samples};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-/// What a sound item's file is, by its ending.
+/// How an item's file is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Format {
     Wav,
     OggOpus,
+    /// By the media worker: every other kind of file, and those two where they hold what
+    /// the library doesn't decode itself.
+    Worker,
 }
+
+/// The rate the media worker gives a file's sound at: whisper's own.
+const WORKER_RATE: u32 = 16_000;
 
 /// Seconds of sound read at once.
 const CHUNK_S: u64 = 10;
-/// What the library reads sound from, as refusals say it.
-const READS: &str = "transcripts are made of WAV and Ogg Opus sound files (convert it first)";
+/// What the library reads sound from itself, as refusals say it.
+const READS: &str = "the library itself reads WAV and Ogg Opus sound files, the media worker \
+                     the others";
 
-/// The format of the sound item at library path `path`, by its ending; why not, for one
-/// the library doesn't read.
-pub(crate) fn format_of(path: &str) -> Result<Format, String> {
+/// The ending of library path `path`, in small letters.
+fn ending(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let ext = name
-        .rsplit_once('.')
+    name.rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "wav" => Ok(Format::Wav),
-        "opus" | "ogg" => Ok(Format::OggOpus),
-        "" => Err(format!("a sound file of no known format: {READS}")),
-        e => Err(format!("a {} file (.{e}): {READS}", e.to_ascii_uppercase())),
+        .unwrap_or_default()
+}
+
+/// How the item at library path `path` is read, by its ending.
+pub(crate) fn format_of(path: &str) -> Format {
+    match ending(path).as_str() {
+        "wav" => Format::Wav,
+        "opus" | "ogg" => Format::OggOpus,
+        _ => Format::Worker,
     }
 }
 
-/// Whether the file at `path` is one `format` reads, from its first bytes: its length
-/// (ms) when its header says it; why not, else.
-pub(crate) fn check_file(path: &Path, format: Format) -> Result<Option<u64>, String> {
+/// How the file at `file` of library path `path` is read, looked at now, and its length
+/// (ms) when its header says it: by the library where it can, else with `tools`, asked for
+/// only then (that may start the worker); without any, why not.
+pub(crate) fn way_of(
+    path: &str,
+    file: &Path,
+    tools: impl FnOnce() -> Result<MediaTools, String>,
+) -> Result<(Format, Option<u64>), String> {
+    let why = match format_of(path) {
+        Format::Worker => needs_worker(path),
+        own => match check_file(file, own) {
+            Ok(length) => return Ok((own, length)),
+            Err(why) => why,
+        },
+    };
+    match tools() {
+        Ok(_) => Ok((Format::Worker, None)),
+        Err(none) => Err(format!("{why}: {none}")),
+    }
+}
+
+/// The refusal of sound track `k` of a file that has `n`.
+pub(crate) fn no_track(k: usize, n: usize) -> String {
+    format!("track: no sound track {k} in the file (it has {n}, numbered from 0)")
+}
+
+/// What is said of the item at library path `path`, which the library doesn't decode.
+fn needs_worker(path: &str) -> String {
+    let ext = ending(path);
+    format!("a {} file (.{ext}): {READS}", ext.to_ascii_uppercase())
+}
+
+/// Whether the file at `path` is one the library reads as `format`, from its first bytes:
+/// its length (ms) when its header says it; why not, else.
+fn check_file(path: &Path, format: Format) -> Result<Option<u64>, String> {
     match format {
         Format::Wav => {
             let p = part(Bytes::File(path.to_owned()))
@@ -63,6 +106,7 @@ pub(crate) fn check_file(path: &Path, format: Format) -> Result<Option<u64>, Str
             }
             Ok(None)
         }
+        Format::Worker => Ok(None),
     }
 }
 
@@ -80,7 +124,17 @@ pub(crate) fn opener(lib: Weak<LibraryServer>, s: Subject) -> OpenPcm {
 /// Subject `s`'s sound, opened now.
 fn open(lib: &LibraryServer, s: &Subject) -> Result<Box<dyn Pcm>, String> {
     match s.part {
-        Part::Item => {
+        Part::Item | Part::Stream(_) => {
+            // (As the media worker counts them: the file's sound streams, from 0.)
+            let stream = match s.part {
+                Part::Stream(k) => k,
+                _ => 0,
+            };
+            // (A file the library reads itself has one.)
+            let only_first = |sound: Box<dyn Pcm>| match stream {
+                0 => Ok(sound),
+                k => Err(no_track(k, 1)),
+            };
             let (path, archived) = {
                 let ix = lib.index.lock_ok();
                 let e = ix
@@ -89,21 +143,27 @@ fn open(lib: &LibraryServer, s: &Subject) -> Result<Box<dyn Pcm>, String> {
                     .ok_or("the item was removed meanwhile")?;
                 (e.path.clone(), e.archived.is_some())
             };
-            let format = format_of(&path)?;
-            let bytes = if archived {
-                Bytes::Archived(lib.archived_source(&s.id)?)
-            } else {
-                // (Read now: not archived meanwhile.)
-                lib.archive.note_read(&s.id);
-                Bytes::File(
-                    lib.path_of(&s.id)
-                        .ok_or("its file isn't in the library's folder now")?,
-                )
+            let format = format_of(&path);
+            if archived {
+                let bytes = Bytes::Archived(lib.archived_source(&s.id)?);
+                return own(format, bytes, &path).and_then(only_first);
+            }
+            // (Read now: not archived meanwhile.)
+            lib.archive.note_read(&s.id);
+            let file = lib
+                .path_of(&s.id)
+                .ok_or("its file isn't in the library's folder now")?;
+            // (What the library can't read of a WAV or an Ogg file, the worker may.)
+            let why = match own(format, Bytes::File(file.clone()), &path) {
+                Ok(sound) => return only_first(sound),
+                Err(why) => why,
             };
-            Ok(match format {
-                Format::Wav => Box::new(Chunked::new(WavRead::new(bytes)?)),
-                Format::OggOpus => Box::new(Chunked::new(OpusRead::new(bytes)?)),
-            })
+            let tools = match lib.transcripts.tools() {
+                Ok(t) => t,
+                Err(none) => return Err(format!("{why}: {none}")),
+            };
+            let samples = (tools.listen)(&file, stream, WORKER_RATE).map_err(|e| e.to_string())?;
+            Ok(Box::new(FromWorker(samples)))
         }
         Part::Mix | Part::Track(_) => {
             let (session, _) = lib.play_session(&s.id)?;
@@ -116,6 +176,29 @@ fn open(lib: &LibraryServer, s: &Subject) -> Result<Box<dyn Pcm>, String> {
             }
             Ok(Box::new(Chunked::new(SessionRead::new(session, pick))))
         }
+    }
+}
+
+/// The file `bytes` of library path `path`, read by the library itself as `format`.
+fn own(format: Format, bytes: Bytes, path: &str) -> Result<Box<dyn Pcm>, String> {
+    Ok(match format {
+        Format::Wav => Box::new(Chunked::new(WavRead::new(bytes)?)),
+        Format::OggOpus => Box::new(Chunked::new(OpusRead::new(bytes)?)),
+        Format::Worker => return Err(needs_worker(path)),
+    })
+}
+
+/// A file's sound as the media worker gives it: from the file's start, so that a video's
+/// sound that starts later than its picture has its times in the video.
+struct FromWorker(Samples);
+
+impl Pcm for FromWorker {
+    fn rate(&self) -> u32 {
+        WORKER_RATE
+    }
+
+    fn fill(&mut self, out: &mut [f32]) -> io::Result<usize> {
+        (self.0)(out)
     }
 }
 

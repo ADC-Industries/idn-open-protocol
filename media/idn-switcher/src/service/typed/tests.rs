@@ -212,7 +212,11 @@ fn samples() -> Vec<(&'static str, Value)> {
             json!({"url": "rtmp://live/app/key", "backup": "rtmp://b/app/key", "adaptive": true, "floor_mbps": 2.5, "name": "YouTube"}),
         ),
         ("iso_add", json!({"input": 1, "split_s": 600})),
-        ("recordings", json!({"recordings_place": "folder"})),
+        (
+            "recordings",
+            json!({"recordings_place": "folder", "timecode": "utc", "iso_gives_way": true,
+                "iso_gives_way_after_s": 1.5, "iso_back_after_s": 30.0}),
+        ),
         (
             "address_whole",
             json!({"input": "Names", "at": "/source/title/data/from"}),

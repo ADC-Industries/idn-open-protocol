@@ -14,6 +14,7 @@ use clack_extensions::gui::{
 use clack_extensions::latency::PluginLatency;
 use clack_extensions::params::{ParamInfoBuffer, PluginParams};
 use clack_extensions::state::PluginState;
+use clack_extensions::tail::{PluginTail, TailLength};
 use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
 use clack_host::events::event_types::ParamValueEvent;
 use clack_host::prelude::*;
@@ -173,6 +174,8 @@ pub struct Clap {
     edits: Queue,
     requests: Arc<Requests>,
     gui: bool,
+    /// Its tail as read at its last start (`None`: it has no word on tails).
+    tail: Option<u32>,
 }
 
 /// The audio side, on the chain's audio thread.
@@ -231,7 +234,7 @@ pub fn open(
         rate,
         block,
     };
-    let (audio, stopped) = start(&mut instance, setup, &to_audio, &edits, &requests)?;
+    let (audio, stopped, tail) = start(&mut instance, setup, &to_audio, &edits, &requests)?;
     Ok(Box::new(Clap {
         instance,
         audio: Some(audio),
@@ -243,6 +246,7 @@ pub fn open(
         edits,
         requests,
         gui: false,
+        tail,
     }))
 }
 
@@ -264,7 +268,7 @@ fn start(
     to_audio: &ToAudio,
     edits: &Queue,
     requests: &Requests,
-) -> Result<(ClapProcessor, Back), String> {
+) -> Result<(ClapProcessor, Back, Option<u32>), String> {
     let Setup {
         channels,
         rate,
@@ -302,9 +306,19 @@ fn start(
             },
         )
         .map_err(|e| format!("activate: {e:?}"))?;
-    let processor = stopped
+    let mut processor = stopped
         .start_processing()
         .map_err(|_| "start processing failed".to_owned())?;
+    // Its tail is asked on the audio side: here, before the chain's thread has it. (One
+    // that says 0 has thought of it, and means none.)
+    let tail = {
+        let h = processor.plugin_handle();
+        h.get_extension::<PluginTail>()
+            .map(|t| match t.get(&h) {
+                TailLength::Finite(samples) => samples.min(u32::MAX - 1),
+                TailLength::Infinite => u32::MAX,
+            })
+    };
     let (back, stopped) = channel();
     let audio = ClapProcessor {
         processor: Some(processor),
@@ -322,7 +336,7 @@ fn start(
         steady: 0,
     };
     requests.restart.store(false, Ordering::Relaxed);
-    Ok((audio, stopped))
+    Ok((audio, stopped, tail))
 }
 
 impl Drop for ClapProcessor {
@@ -355,6 +369,10 @@ impl Plugin for Clap {
     fn latency(&mut self) -> u32 {
         let h = self.instance.plugin_handle();
         h.get_extension::<PluginLatency>().map_or(0, |l| l.get(&h))
+    }
+
+    fn tail(&mut self) -> Option<u32> {
+        self.tail
     }
 
     fn params(&mut self) -> Vec<Param> {
@@ -443,7 +461,7 @@ impl Plugin for Clap {
             self.instance.deactivate(p);
             self.stopped = None;
         }
-        let (audio, stopped) = start(
+        let (audio, stopped, tail) = start(
             &mut self.instance,
             self.setup,
             &self.to_audio,
@@ -451,6 +469,7 @@ impl Plugin for Clap {
             &self.requests,
         )?;
         self.stopped = Some(stopped);
+        self.tail = tail;
         Ok(Box::new(audio))
     }
 

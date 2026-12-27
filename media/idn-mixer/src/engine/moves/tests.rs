@@ -443,6 +443,7 @@ fn moves_are_played_on_while_they_are_read_again() {
     // (A read of the moves asks for the edit list open: held here, it doesn't end.)
     let open = crate::engine::edit::held(&c.shared);
     c.moves_record(false).unwrap();
+    touches_written(&c.shared, &dir);
     assert_eq!(fader_moves(&dir, 1).len(), 1);
     c.soundcheck_transport(Transport::Pause).unwrap();
     // (The playback has seen by then that they changed.)
@@ -458,6 +459,56 @@ fn moves_are_played_on_while_they_are_read_again() {
     c.soundcheck_transport(Transport::Locate(2.5)).unwrap();
     wait_for("both played", LONG, || {
         (fader(0), fader(1)) == (-60.0, -10.0)
+    });
+}
+
+/// A touch's end is answered with the disk not taking its moves yet, and another touch
+/// starts and ends meanwhile; the state says they aren't written. Both are, in their order,
+/// once it takes them, and who reads the moves waits for them.
+#[test]
+fn a_touchs_end_does_not_wait_for_the_disk() {
+    let root = TempDir::new("mixer-moves-slow-disk");
+    let dir = recording(root.path(), "Service", 48_000);
+    let c = testkit::offline(root.path(), &dir, None);
+    c.soundcheck_transport(Transport::Play).unwrap();
+    wait_for("the soundcheck playing", LONG, || {
+        c.state()["soundcheck"]["playing"] == true
+    });
+    // (A disk that is slow: whoever writes the recording's moves waits here.)
+    let turns = EDITS.of(&dir);
+    std::thread::scope(|s| {
+        // (Let go of by itself, should an end below wait for it.)
+        let (go, gone) = sync_channel::<()>(1);
+        let (slow, is_slow) = sync_channel::<()>(1);
+        let turns = &turns;
+        s.spawn(move || {
+            let _held = turns.lock_ok();
+            let _ = slow.send(());
+            let _ = gone.recv_timeout(LONG);
+        });
+        is_slow.recv().unwrap();
+        for db in [-10.0, -20.0] {
+            c.moves_record(true).unwrap();
+            c.set_fader(1, db).unwrap();
+            c.moves_record(false).unwrap();
+            let m = c.moves_state();
+            assert_eq!((&m["record"], &m["saving"]), (&json!(false), &json!(true)));
+        }
+        assert!(!dir.join(mv::FILE).exists());
+        let _ = go.send(());
+    });
+    let read = c
+        .moves("Service", None, None, &Select::default(), None)
+        .unwrap();
+    let faders: Vec<f64> = read["moves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["set"]["channels"]["0"]["fader"].as_f64())
+        .collect();
+    assert_eq!(faders.last(), Some(&-20.0), "{read}");
+    wait_for("nothing left to write", LONG, || {
+        c.moves_state()["saving"] == false
     });
 }
 
@@ -587,7 +638,6 @@ fn a_recording_started_during_a_touch_has_its_moves() {
     let dir = c.shared.recorder.lock_ok().as_ref().unwrap().dir.clone();
     assert_eq!(c.moves_state()["recording"], t.as_str());
     assert!(c.moves_record(true).unwrap_err().contains("recording"));
-    assert!(c.moves_writer_end(false).is_none());
     c.moves_record(false).unwrap();
     assert_eq!(c.moves_state()["recording"], t.as_str());
     c.set_fader(1, -10.0).unwrap();
@@ -623,7 +673,7 @@ fn a_touch_waits_for_a_recordings_start_and_is_refused_by_it() {
     c.moves_record(false).unwrap();
     // The recorder there, its moves' writer not: as in a recording's start.
     c.record_start(Some(vec![1]), Some("Take")).unwrap();
-    assert!(c.moves_writer_end(true).is_some());
+    assert!(c.moves_writer_end());
     assert!(c.moves_record(true).unwrap_err().contains("recording"));
     assert!(!capturing());
     c.record_stop().unwrap();
@@ -698,6 +748,7 @@ fn mix_versions_are_stored_locally_or_with_the_recording() {
     c.set_fader(1, -20.0).unwrap();
     std::thread::sleep(Duration::from_millis(100));
     c.moves_record(false).unwrap();
+    touches_written(&c.shared, &dir);
     assert_eq!(version_faders(&dir, "podcast"), [-10.0, -20.0]);
     assert!(!local.join(file).exists());
     // Asked for where it isn't: refused.

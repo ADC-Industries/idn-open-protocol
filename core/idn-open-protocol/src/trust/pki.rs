@@ -5,6 +5,7 @@
 
 use idn_common::err::other as err;
 use idn_common::sync::RwLockOk as _;
+pub use idn_pin::{CertFingerprint, KeyFingerprint};
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -35,9 +36,17 @@ pub fn public_from_spki(spki: &[u8]) -> Option<[u8; 32]> {
     spki.strip_prefix(&SPKI_PREFIX[..])?.try_into().ok()
 }
 
-/// Fingerprint (§E.10.1): SHA-256 of the DER SubjectPublicKeyInfo, 64 lower-case hex digits.
-pub fn fingerprint(spki: &[u8]) -> String {
-    crate::hash::sha256_hex(spki)
+/// The fingerprint of a key (§E.10.1): SHA-256 of the DER SubjectPublicKeyInfo, 64 lower-case
+/// hex digits. A device's, a machine's and a site CA's fingerprint are this kind, never the
+/// SHA-256 of a whole certificate ([`CertFingerprint`], what clients pin of a server's).
+pub fn key_fingerprint(spki: &[u8]) -> String {
+    KeyFingerprint::of_spki(spki).to_string()
+}
+
+/// The [`key_fingerprint`] of the Ed25519 key in the certificate `der`; `None` for any other
+/// key, or bytes that aren't a certificate alone.
+pub fn key_fingerprint_in(der: &[u8]) -> Option<String> {
+    crate::secure::ed25519_public_key(der).map(|k| key_fingerprint(&spki(&k)))
 }
 
 /// Signs with a key held by another process: the IDN Node (spec/extensions/idn-node.md
@@ -67,7 +76,11 @@ pub struct KeyFile {
 
 impl std::fmt::Debug for KeyFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "KeyFile({})", &fingerprint(&spki(&self.public))[..16]) // never the secret
+        write!(
+            f,
+            "KeyFile({})",
+            &key_fingerprint(&spki(&self.public))[..16]
+        ) // never the secret
     }
 }
 
@@ -169,7 +182,7 @@ impl KeyFile {
 
     /// The fingerprint.
     pub fn fingerprint(&self) -> String {
-        fingerprint(&self.spki())
+        key_fingerprint(&self.spki())
     }
 
     /// For issuing or self-signing certificates: only a key held here can.
@@ -272,6 +285,30 @@ pub struct CertInfo {
     pub kind: String,
 }
 
+/// What a certificate the site CA issues is for: all that differs between the two kinds.
+enum Purpose<'a> {
+    /// A device's for `secure/2` (§E.10.5): of this kind, valid from now until 9999, for
+    /// both ends of a connection.
+    Device { kind: &'a str },
+    /// A machine's for its HTTPS ports (§E.10.11): under these names and addresses, valid
+    /// from an hour ago (clocks differ) for [`LAN_CERT_LIFE`], for servers only.
+    Https {
+        names: &'a [String],
+        ips: &'a [std::net::IpAddr],
+    },
+}
+
+/// The SubjectPublicKeyInfo (DER) of the certificate `der`: the one place a certificate's key
+/// is read. With `whole`, bytes after the certificate make it no certificate; without, they
+/// are passed over.
+pub fn certificate_spki(der: &[u8], whole: bool) -> io::Result<Vec<u8>> {
+    let (rest, c) = x509_parser::parse_x509_certificate(der).map_err(err)?;
+    if whole && !rest.is_empty() {
+        return Err(err("bytes after the certificate"));
+    }
+    Ok(c.public_key().raw.to_vec())
+}
+
 /// The site certificate authority, inside the Discovery Server (§E.10.1).
 pub struct Ca {
     key: KeyFile,
@@ -335,34 +372,7 @@ impl Ca {
         name: &str,
         kind: &str,
     ) -> io::Result<(Vec<u8>, CertInfo)> {
-        let public = public_from_spki(device_spki).ok_or_else(|| err("not an Ed25519 key"))?;
-        let fp = fingerprint(device_spki);
-        let mut serial = crate::random::secure_random::<16>();
-        serial[0] &= 0x7f; // positive INTEGER
-        serial[0] |= 0x01; // and no leading zero byte to strip
-        let sans = vec![format!("urn:idn:fp:{fp}"), format!("urn:idn:kind:{kind}")];
-        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).map_err(err)?;
-        p.subject_alt_names = sans
-            .into_iter()
-            .map(|u| {
-                rcgen::string::Ia5String::try_from(u)
-                    .map(rcgen::SanType::URI)
-                    .map_err(err)
-            })
-            .collect::<io::Result<_>>()?;
-        p.distinguished_name = rcgen::DistinguishedName::new();
-        p.distinguished_name.push(rcgen::DnType::CommonName, name);
-        p.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
-        p.not_before = time::OffsetDateTime::now_utc();
-        p.not_after = rcgen::date_time_ymd(9999, 12, 31) + time::Duration::seconds(86_399);
-        p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-        p.extended_key_usages = vec![
-            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
-            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
-        ];
-        p.use_authority_key_identifier_extension = true;
-        let cert = p.signed_by(&RawKey(public), &self.issuer()?).map_err(err)?;
-        let der = cert.der().to_vec();
+        let (der, serial, fp) = self.signed(device_spki, name, Purpose::Device { kind })?;
         let info = CertInfo {
             serial: serial.to_vec(),
             fingerprint: fp,
@@ -384,34 +394,60 @@ impl Ca {
         names: &[String],
         ips: &[std::net::IpAddr],
     ) -> io::Result<Vec<u8>> {
+        self.signed(device_spki, name, Purpose::Https { names, ips })
+            .map(|(der, _, _)| der)
+    }
+
+    /// The one way a certificate is issued: for the Ed25519 key `device_spki`, CN = `name`,
+    /// a random 128-bit serial, and what `purpose` says of its names, dates and uses. Gives
+    /// the certificate (DER), its serial and the key's fingerprint.
+    fn signed(
+        &self,
+        device_spki: &[u8],
+        name: &str,
+        purpose: Purpose<'_>,
+    ) -> io::Result<(Vec<u8>, [u8; 16], String)> {
         let public = public_from_spki(device_spki).ok_or_else(|| err("not an Ed25519 key"))?;
-        let fp = fingerprint(device_spki);
+        let fp = key_fingerprint(device_spki);
         let mut serial = crate::random::secure_random::<16>();
-        serial[0] &= 0x7f;
-        serial[0] |= 0x01;
+        serial[0] &= 0x7f; // positive INTEGER
+        serial[0] |= 0x01; // and no leading zero byte to strip
+        let text = |s: String| rcgen::string::Ia5String::try_from(s).map_err(err);
+        let now = time::OffsetDateTime::now_utc();
         let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).map_err(err)?;
-        let mut sans = Vec::new();
-        for n in names {
-            sans.push(rcgen::SanType::DnsName(
-                rcgen::string::Ia5String::try_from(n.as_str()).map_err(err)?,
-            ));
+        match purpose {
+            Purpose::Device { kind } => {
+                p.subject_alt_names = vec![
+                    rcgen::SanType::URI(text(format!("urn:idn:fp:{fp}"))?),
+                    rcgen::SanType::URI(text(format!("urn:idn:kind:{kind}"))?),
+                ];
+                p.not_before = now;
+                p.not_after = rcgen::date_time_ymd(9999, 12, 31) + time::Duration::seconds(86_399);
+                p.extended_key_usages = vec![
+                    rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+                    rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+                ];
+            }
+            Purpose::Https { names, ips } => {
+                let mut sans = Vec::new();
+                for n in names {
+                    sans.push(rcgen::SanType::DnsName(text(n.clone())?));
+                }
+                sans.extend(ips.iter().map(|ip| rcgen::SanType::IpAddress(*ip)));
+                sans.push(rcgen::SanType::URI(text(format!("{LAN_URN}{fp}"))?));
+                p.subject_alt_names = sans;
+                p.not_before = now - time::Duration::hours(1);
+                p.not_after = now + time::Duration::seconds(LAN_CERT_LIFE.as_secs() as i64);
+                p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            }
         }
-        sans.extend(ips.iter().map(|ip| rcgen::SanType::IpAddress(*ip)));
-        sans.push(rcgen::SanType::URI(
-            rcgen::string::Ia5String::try_from(format!("{LAN_URN}{fp}")).map_err(err)?,
-        ));
-        p.subject_alt_names = sans;
         p.distinguished_name = rcgen::DistinguishedName::new();
         p.distinguished_name.push(rcgen::DnType::CommonName, name);
         p.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
-        let now = time::OffsetDateTime::now_utc();
-        p.not_before = now - time::Duration::hours(1);
-        p.not_after = now + time::Duration::seconds(LAN_CERT_LIFE.as_secs() as i64);
         p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-        p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         p.use_authority_key_identifier_extension = true;
         let cert = p.signed_by(&RawKey(public), &self.issuer()?).map_err(err)?;
-        Ok(cert.der().to_vec())
+        Ok((cert.der().to_vec(), serial, fp))
     }
 
     /// A CRL (§E.10.6) with this number, listing these serials.
@@ -486,6 +522,9 @@ pub struct Anchor {
     pub ca_fp: String,
     /// The newest verified CRL.
     pub crl: RwLock<Crl>,
+    /// How many certificates' signatures this one has checked.
+    #[cfg(test)]
+    pub(crate) signatures: std::sync::atomic::AtomicUsize,
 }
 
 fn strip_zeros(b: &[u8]) -> &[u8] {
@@ -499,20 +538,21 @@ fn strip_zeros(b: &[u8]) -> &[u8] {
 impl Anchor {
     /// Trusts this CA certificate. Fails if it isn't an Ed25519 CA.
     pub fn new(ca_der: Vec<u8>) -> io::Result<Self> {
-        let (_, c) = x509_parser::parse_x509_certificate(&ca_der).map_err(err)?;
-        let ca_fp = fingerprint(c.public_key().raw);
-        public_from_spki(c.public_key().raw).ok_or_else(|| err("site CA is not Ed25519"))?;
+        let spki = certificate_spki(&ca_der, false)?;
+        let ca_fp = key_fingerprint(&spki);
+        public_from_spki(&spki).ok_or_else(|| err("site CA is not Ed25519"))?;
         Ok(Anchor {
             ca_der,
             ca_fp,
             crl: RwLock::new(Crl::default()),
+            #[cfg(test)]
+            signatures: Default::default(),
         })
     }
 
     /// The CA's SubjectPublicKeyInfo (DER).
     pub fn ca_der_spki(&self) -> io::Result<Vec<u8>> {
-        let (_, c) = x509_parser::parse_x509_certificate(&self.ca_der).map_err(err)?;
-        Ok(c.public_key().raw.to_vec())
+        certificate_spki(&self.ca_der, false)
     }
 
     /// The first 16 hex digits of the CA fingerprint: `x_idn_ca` (§E.10.7).
@@ -562,7 +602,7 @@ impl Anchor {
         let machine = machine.trim().to_ascii_lowercase();
         self.verify_lan_by(cert_der, |c| {
             let urn = format!("{LAN_URN}{machine}");
-            fingerprint(c.public_key().raw) == machine
+            key_fingerprint(c.public_key().raw) == machine
                 && c.subject_alternative_name()
                     .ok()
                     .flatten()
@@ -575,53 +615,68 @@ impl Anchor {
         })
     }
 
+    /// The one check of a certificate against this CA: signed by it, then whatever `more`
+    /// asks of what the certificate says.
+    fn issued<T>(
+        &self,
+        cert_der: &[u8],
+        more: impl FnOnce(&x509_parser::certificate::X509Certificate<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let (_, ca) = x509_parser::parse_x509_certificate(&self.ca_der).map_err(err)?;
+        let (_, c) = x509_parser::parse_x509_certificate(cert_der).map_err(err)?;
+        #[cfg(test)]
+        self.signatures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        c.verify_signature(Some(ca.public_key()))
+            .map_err(|e| err(format!("not issued by the site CA: {e}")))?;
+        more(&c)
+    }
+
     fn verify_lan_by(
         &self,
         cert_der: &[u8],
         mine: impl FnOnce(&x509_parser::certificate::X509Certificate<'_>) -> bool,
     ) -> io::Result<LanCert> {
-        let (_, ca) = x509_parser::parse_x509_certificate(&self.ca_der).map_err(err)?;
-        let (_, c) = x509_parser::parse_x509_certificate(cert_der).map_err(err)?;
-        c.verify_signature(Some(ca.public_key()))
-            .map_err(|e| err(format!("not issued by the site CA: {e}")))?;
-        if !mine(&c) {
-            return Err(err("not for this machine's key"));
-        }
-        if !c
-            .extended_key_usage()
-            .ok()
-            .flatten()
-            .is_some_and(|e| e.value.server_auth)
-        {
-            return Err(err("not for server authentication"));
-        }
-        let mut out = LanCert {
-            der: cert_der.to_vec(),
-            names: Vec::new(),
-            ips: Vec::new(),
-            not_after: c.validity().not_after.timestamp(),
-        };
-        if let Ok(Some(san)) = c.subject_alternative_name() {
-            for n in &san.value.general_names {
-                match n {
-                    x509_parser::extensions::GeneralName::DNSName(d) => {
-                        out.names.push((*d).to_owned())
-                    }
-                    x509_parser::extensions::GeneralName::IPAddress(b) => {
-                        if let Ok(v4) = <[u8; 4]>::try_from(*b) {
-                            out.ips.push(std::net::IpAddr::from(v4));
-                        } else if let Ok(v6) = <[u8; 16]>::try_from(*b) {
-                            out.ips.push(std::net::IpAddr::from(v6));
+        self.issued(cert_der, |c| {
+            if !mine(c) {
+                return Err(err("not for this machine's key"));
+            }
+            if !c
+                .extended_key_usage()
+                .ok()
+                .flatten()
+                .is_some_and(|e| e.value.server_auth)
+            {
+                return Err(err("not for server authentication"));
+            }
+            let mut out = LanCert {
+                der: cert_der.to_vec(),
+                names: Vec::new(),
+                ips: Vec::new(),
+                not_after: c.validity().not_after.timestamp(),
+            };
+            if let Ok(Some(san)) = c.subject_alternative_name() {
+                for n in &san.value.general_names {
+                    match n {
+                        x509_parser::extensions::GeneralName::DNSName(d) => {
+                            out.names.push((*d).to_owned())
                         }
+                        x509_parser::extensions::GeneralName::IPAddress(b) => {
+                            if let Ok(v4) = <[u8; 4]>::try_from(*b) {
+                                out.ips.push(std::net::IpAddr::from(v4));
+                            } else if let Ok(v6) = <[u8; 16]>::try_from(*b) {
+                                out.ips.push(std::net::IpAddr::from(v6));
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-        }
-        if !out.valid_for(std::time::Duration::ZERO) {
-            return Err(err("expired"));
-        }
-        Ok(out)
+            if !out.valid_for(std::time::Duration::ZERO) {
+                return Err(err("expired"));
+            }
+            Ok(out)
+        })
     }
 
     /// Checks a peer's certificate: signed by this CA, consistent fingerprint, not revoked.
@@ -632,41 +687,92 @@ impl Anchor {
     /// As [`Anchor::verify`]; without `check_crl`, revoked certificates pass (the
     /// authority uses this to tell a revoked device so, §E.10.6).
     pub fn verify_with(&self, cert_der: &[u8], check_crl: bool) -> io::Result<CertInfo> {
-        let (_, ca) = x509_parser::parse_x509_certificate(&self.ca_der).map_err(err)?;
-        let (_, c) = x509_parser::parse_x509_certificate(cert_der).map_err(err)?;
-        c.verify_signature(Some(ca.public_key()))
-            .map_err(|e| err(format!("not issued by the site CA: {e}")))?;
-        let own_fp = fingerprint(c.public_key().raw);
-        let mut info = CertInfo {
-            serial: strip_zeros(c.raw_serial()).to_vec(),
-            fingerprint: String::new(),
-            name: c
-                .subject()
-                .iter_common_name()
-                .next()
-                .and_then(|n| n.as_str().ok())
-                .unwrap_or("")
-                .to_owned(),
-            kind: String::new(),
-        };
-        if let Ok(Some(san)) = c.subject_alternative_name() {
-            for n in &san.value.general_names {
-                if let x509_parser::extensions::GeneralName::URI(u) = n {
-                    if let Some(fp) = u.strip_prefix("urn:idn:fp:") {
-                        info.fingerprint = fp.to_owned();
-                    } else if let Some(k) = u.strip_prefix("urn:idn:kind:") {
-                        info.kind = k.to_owned();
+        self.issued(cert_der, |c| {
+            let own_fp = key_fingerprint(c.public_key().raw);
+            let mut info = CertInfo {
+                serial: strip_zeros(c.raw_serial()).to_vec(),
+                fingerprint: String::new(),
+                name: c
+                    .subject()
+                    .iter_common_name()
+                    .next()
+                    .and_then(|n| n.as_str().ok())
+                    .unwrap_or("")
+                    .to_owned(),
+                kind: String::new(),
+            };
+            if let Ok(Some(san)) = c.subject_alternative_name() {
+                for n in &san.value.general_names {
+                    if let x509_parser::extensions::GeneralName::URI(u) = n {
+                        if let Some(fp) = u.strip_prefix("urn:idn:fp:") {
+                            info.fingerprint = fp.to_owned();
+                        } else if let Some(k) = u.strip_prefix("urn:idn:kind:") {
+                            info.kind = k.to_owned();
+                        }
                     }
                 }
             }
+            if info.fingerprint != own_fp {
+                return Err(err("certificate fingerprint does not match its key"));
+            }
+            if check_crl && self.revokes(&info) {
+                return Err(err(format!("certificate of {} is revoked", info.name)));
+            }
+            Ok(info)
+        })
+    }
+}
+
+impl Anchor {
+    /// Whether the newest CRL held lists the certificate `info` was read from.
+    fn revokes(&self, info: &CertInfo) -> bool {
+        self.crl.read_ok().serials.contains(&info.serial)
+    }
+}
+
+/// A peer's certificate that passed [`Anchor::verify`], kept with that result: asked again
+/// ([`still_good`](Self::still_good)) it answers as `verify` would, without checking the
+/// signature anew while the site CA is the same. (Each connection's was checked anew every
+/// second.) The certificate can't be changed in here: another one is another `Checked`.
+#[derive(Debug)]
+pub(crate) struct Checked {
+    cert: Vec<u8>,
+    info: CertInfo,
+    /// What checked it: held, so that no later one can be taken for it.
+    by: Arc<Anchor>,
+}
+
+impl Checked {
+    /// Checks `cert` ([`Anchor::verify`]) and keeps what it says.
+    pub(crate) fn new(anchor: &Arc<Anchor>, cert: Vec<u8>) -> io::Result<Checked> {
+        let info = anchor.verify(&cert)?;
+        Ok(Checked {
+            cert,
+            info,
+            by: anchor.clone(),
+        })
+    }
+
+    /// What the certificate says.
+    pub(crate) fn info(&self) -> &CertInfo {
+        &self.info
+    }
+
+    /// Whether `anchor`, what this device trusts now, takes the certificate: by the newest
+    /// CRL each time, and checked whole when it isn't the anchor that checked it last
+    /// (another site, or this one joined again).
+    pub(crate) fn still_good(&mut self, anchor: &Arc<Anchor>) -> bool {
+        if Arc::ptr_eq(&self.by, anchor) {
+            return !anchor.revokes(&self.info);
         }
-        if info.fingerprint != own_fp {
-            return Err(err("certificate fingerprint does not match its key"));
+        match anchor.verify(&self.cert) {
+            Ok(info) => {
+                self.info = info;
+                self.by = anchor.clone();
+                true
+            }
+            Err(_) => false,
         }
-        if check_crl && self.crl.read_ok().serials.contains(&info.serial) {
-            return Err(err(format!("certificate of {} is revoked", info.name)));
-        }
-        Ok(info)
     }
 }
 
@@ -748,17 +854,13 @@ impl DeviceCreds {
         let provider = crate::secure::crypto_provider();
         let mut v = DeviceVerifier::new(self.anchor.clone(), &provider);
         v.server_kind = kind;
-        let mut c = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(err)?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(v))
-            .with_client_cert_resolver(
-                self.key
-                    .certified(vec![CertificateDer::from(self.cert_der.clone())], &provider)?,
-            );
-        c.alpn_protocols = vec![alpn.to_vec()];
-        Ok(c)
+        crate::secure::tls13_client(
+            &provider,
+            Arc::new(v),
+            self.key
+                .certified(vec![CertificateDer::from(self.cert_der.clone())], &provider)?,
+            alpn,
+        )
     }
 
     /// TLS 1.3 server configuration, requiring a device certificate from the client.
@@ -776,16 +878,13 @@ impl DeviceCreds {
         let provider = crate::secure::crypto_provider();
         let mut v = DeviceVerifier::new(self.anchor.clone(), &provider);
         v.check_crl = check_crl;
-        let mut c = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(err)?
-            .with_client_cert_verifier(Arc::new(v))
-            .with_cert_resolver(
-                self.key
-                    .certified(vec![CertificateDer::from(self.cert_der.clone())], &provider)?,
-            );
-        c.alpn_protocols = vec![alpn.to_vec()];
-        Ok(c)
+        crate::secure::tls13_server(
+            &provider,
+            Arc::new(v),
+            self.key
+                .certified(vec![CertificateDer::from(self.cert_der.clone())], &provider)?,
+            alpn,
+        )
     }
 }
 
@@ -939,6 +1038,27 @@ mod tests {
         assert!(p.lines().all(|l| l.len() <= 64));
     }
 
+    /// The two fingerprints of one certificate differ, and a check by the machine's takes
+    /// only its key's.
+    #[test]
+    fn a_machine_is_known_by_its_keys_fingerprint_only() {
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let anchor = Anchor::new(ca.cert_der()).unwrap();
+        let dev = KeyFile::generate().unwrap();
+        let der = ca
+            .issue_lan(&dev.spki(), "BOOTH", &["booth".into()], &[])
+            .unwrap();
+        let of_key = KeyFingerprint::of_spki(&dev.spki());
+        let of_cert = CertFingerprint::of(&der);
+        assert_ne!(of_key.as_bytes(), of_cert.as_bytes());
+        assert_eq!(of_key.to_string(), dev.fingerprint());
+        assert_eq!(key_fingerprint(&dev.spki()), dev.fingerprint());
+        assert_eq!(key_fingerprint_in(&der), Some(dev.fingerprint()));
+        assert!(anchor.verify_lan_of(&der, &of_key.to_string()).is_ok());
+        let of_cert = KeyFingerprint::from_bytes(*of_cert.as_bytes()).to_string();
+        assert!(anchor.verify_lan_of(&der, &of_cert).is_err());
+    }
+
     #[test]
     fn issue_verify_and_revoke() {
         let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
@@ -988,6 +1108,99 @@ mod tests {
         assert!(older.is_none(), "an older number ignored");
         assert_eq!(anchor.crl.read_ok().number, 5);
         assert!(anchor.verify(&der).is_err(), "still revoked");
+    }
+
+    /// A peer's certificate is checked once; a revocation, another certificate and another
+    /// CA count at the very next look.
+    #[test]
+    fn a_checked_certificate_is_checked_anew_only_when_something_changed() {
+        let count = |a: &Anchor| a.signatures.load(std::sync::atomic::Ordering::Relaxed);
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let other = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let anchor = |ca: &Ca| Arc::new(Anchor::new(ca.cert_der()).unwrap());
+        let site = anchor(&ca);
+        let dev = KeyFile::generate().unwrap();
+        let (der, info) = ca.issue(&dev.spki(), "BOOTH", "app").unwrap();
+        let mut c = Checked::new(&site, der.clone()).unwrap();
+        assert_eq!(c.info(), &info);
+        assert_eq!(count(&site), 1);
+        for _ in 0..5 {
+            assert!(c.still_good(&site));
+        }
+        assert_eq!(count(&site), 1, "unchanged: not checked again");
+        // A list that doesn't name it changes nothing, one that does ends it at once.
+        site.accept_crl(&ca.crl(1, &[vec![0x55; 16]]).unwrap())
+            .unwrap();
+        assert!(c.still_good(&site));
+        site.accept_crl(&ca.crl(2, std::slice::from_ref(&info.serial)).unwrap())
+            .unwrap();
+        assert!(!c.still_good(&site));
+        assert!(Checked::new(&site, der.clone()).is_err());
+        // Taken off the list again, as `verify` has it.
+        site.accept_crl(&ca.crl(3, &[]).unwrap()).unwrap();
+        assert!(c.still_good(&site) && site.verify(&der).is_ok());
+        // Another certificate in its place: checked itself.
+        let before = count(&site);
+        let (foreign, _) = other.issue(&dev.spki(), "BOOTH", "app").unwrap();
+        assert!(Checked::new(&site, foreign).is_err());
+        let (renewed, _) = ca.issue(&dev.spki(), "BOOTH", "app").unwrap();
+        assert!(Checked::new(&site, renewed).is_ok());
+        assert_eq!(count(&site), before + 2);
+        // Another site's CA: refused at once, and still by its own.
+        let elsewhere = anchor(&other);
+        assert!(!c.still_good(&elsewhere));
+        assert_eq!(count(&elsewhere), 1);
+        assert!(c.still_good(&site));
+        // The same CA held anew (joined again): checked once by it, its own list counts.
+        let again = anchor(&ca);
+        assert!(c.still_good(&again) && c.still_good(&again));
+        assert_eq!(count(&again), 1);
+        again
+            .accept_crl(&ca.crl(4, std::slice::from_ref(&info.serial)).unwrap())
+            .unwrap();
+        assert!(!c.still_good(&again));
+    }
+
+    /// An HTTPS certificate held from its one check is refused from the moment it ends, by
+    /// the clock alone. A device certificate's dates aren't looked at (it is issued until
+    /// 9999): held from its check or checked anew, the answer is the same.
+    #[test]
+    fn a_held_certificate_ends_by_the_clock() {
+        let count = |a: &Anchor| a.signatures.load(std::sync::atomic::Ordering::Relaxed);
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let anchor = Arc::new(Anchor::new(ca.cert_der()).unwrap());
+        let dev = KeyFile::generate().unwrap();
+        let fp = dev.fingerprint();
+        let made = |sans: Vec<String>, ends_in: time::Duration| {
+            let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.subject_alt_names = sans
+                .into_iter()
+                .map(|u| rcgen::SanType::URI(rcgen::string::Ia5String::try_from(u).unwrap()))
+                .collect();
+            let now = time::OffsetDateTime::now_utc();
+            p.not_before = now - time::Duration::days(8);
+            p.not_after = now + ends_in;
+            p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            p.signed_by(&RawKey(dev.public), &ca.issuer().unwrap())
+                .unwrap()
+                .der()
+                .to_vec()
+        };
+        let der = made(vec![format!("{LAN_URN}{fp}")], time::Duration::seconds(3));
+        let held = anchor.verify_lan(&der, &dev.public).unwrap();
+        assert!(held.valid_for(std::time::Duration::ZERO));
+        assert_eq!(count(&anchor), 1);
+        idn_common::testing::wait_for(
+            "the certificate's end",
+            std::time::Duration::from_secs(10),
+            || !held.valid_for(std::time::Duration::ZERO),
+        );
+        assert_eq!(count(&anchor), 1, "by the clock alone");
+        assert!(anchor.verify_lan(&der, &dev.public).is_err());
+        let device = vec![format!("urn:idn:fp:{fp}"), "urn:idn:kind:app".to_owned()];
+        let past = made(device, -time::Duration::hours(1));
+        let mut c = Checked::new(&anchor, past.clone()).unwrap();
+        assert_eq!(c.still_good(&anchor), anchor.verify(&past).is_ok());
     }
 
     #[test]

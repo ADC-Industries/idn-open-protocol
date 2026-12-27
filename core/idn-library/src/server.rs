@@ -116,8 +116,10 @@ pub(crate) const UPLOAD_STALLED: Duration = Duration::from_secs(60);
 pub const USED_EVERY: Duration = Duration::from_secs(3600);
 
 /// What a host knows of a media file ([`LibraryServer::set_prober`]): `{"duration",
-/// "width", "height", "codec", "alpha", "audio_tracks"}` (any left out unknown); `None`
-/// when it can't read it. `idn_ffmpeg::media::library_facts` is one.
+/// "width", "height", "codec", "alpha", "audio_tracks", "sound_tracks"}` (any left out
+/// unknown; `sound_tracks`: each one's `{"language", "title"}`, in the file's order); `None`
+/// when it can't read it. [`make::probe`] is one, through the media worker
+/// ([`idn_common::media_worker`]).
 pub type Prober = Arc<dyn Fn(&Path) -> Option<Value> + Send + Sync>;
 
 /// IDN Data's facts as last read, and their file's stamp then (`None`: no file).
@@ -126,6 +128,16 @@ type KeptMeta = (Option<Stamp>, Arc<BTreeMap<String, Value>>);
 /// The edit lists held: (recording's id, list's name) → the machine it is open on (its
 /// fingerprint, its name) and when it last said so.
 type Holds = BTreeMap<(String, String), (String, String, Instant)>;
+
+/// The recordings with a list among `holds` still held, and the name of a machine it is open
+/// on.
+fn held_open(holds: &Holds) -> BTreeMap<String, String> {
+    holds
+        .iter()
+        .filter(|(_, (_, _, at))| at.elapsed() < crate::recording::HOLD_FOR)
+        .map(|((id, _), (_, by, _))| (id.clone(), by.clone()))
+        .collect()
+}
 
 /// The library's machine side; dropping it stops its background work.
 pub struct LibraryServer {
@@ -342,6 +354,7 @@ impl Drop for LibraryServer {
                 ("preview copies", &self.previews.previews_worker),
                 ("play links", &self.play.links_worker),
                 ("archive", &self.archive.worker),
+                ("archive's restores", &self.archive.restorer),
                 ("reading of files", &self.work.hasher),
             ],
             OPEN_WAIT,
@@ -729,7 +742,12 @@ impl LibraryServer {
         let why = ix.save().err().map(|e| e.to_string());
         self.work.shares_due.store(true, Ordering::Relaxed);
         let wrote = why.is_none();
-        if !wrote {
+        if wrote {
+            // (Written to its own folder again: it is back, known before the next look.)
+            if self.away() && ix.folder_is_same() {
+                *self.work.folder_error.lock_ok() = None;
+            }
+        } else {
             self.work.index_dirty.store(true, Ordering::Relaxed);
             // (Its disk gone since the last look: known from here on.)
             if !ix.folder_is_same() {
@@ -939,7 +957,9 @@ impl LibraryServer {
         };
         if let Some(place) = self.archive.place() {
             now.place_unneeded(&place);
+            now.archive_place = Some(place);
         }
+        now.restoring = ix.restoring;
         idn_open_protocol::log::log(&format!(
             "library: {}: another index is in the library's folder now (a disk mounted there \
              since the start?): taken in, {} items, in place of the one held, {} items",
@@ -1030,37 +1050,36 @@ impl LibraryServer {
         let Some(mut look) = index::look_until(&dir, &roots, &out, &self.work.stop) else {
             return false;
         };
-        let (ends, at_archived) = {
+        let (ends, at_archived, sound) = {
             let ix = self.index.lock_ok();
-            (ix.ends_to_read(&look), ix.at_archived_places(&look))
+            (
+                ix.ends_to_read(&look),
+                ix.at_archived_places(&look),
+                ix.sound_there(),
+            )
         };
         look.read_ends(ends, &roots);
         let back = self.read_at_archived(at_archived, &mut look);
+        let sound = self.read_sound(sound);
         let mut ix = self.index.lock_ok();
         // (Another disk there since the folder was looked at, or none: what was found says
         // nothing of these items.)
         if !ix.folder_is_same() {
             return false;
         }
-        // (An archived item's own file put back by hand: the item is here again.)
-        let back: Vec<_> = back
-            .iter()
-            .filter_map(|x| {
-                let a = ix.back_by_hand(x)?;
-                Some((x.id.clone(), a))
-            })
-            .collect();
-        let mut changed = !back.is_empty();
+        let was = ix.files_gone;
+        // (An archived item's own file put back by hand: the item is here again, its object
+        // kept as its copy.)
+        let mut changed = false;
+        for x in &back {
+            changed |= ix.back_by_hand(x);
+        }
+        for x in &sound {
+            changed |= ix.sound_back(x);
+        }
         changed |= ix.apply(look, true);
         changed |= self.coming_taken(&mut ix);
-        // (Their objects noted in the same write: the index no longer says where they are.)
-        let place = self.archive.place();
-        for (id, a) in back {
-            if ix.may_delete_object(&a, &id) {
-                ix.note_unneeded(a.key, place.clone());
-                self.archive.jobs.lock_ok().tidy_at = None;
-            }
-        }
+        self.say_files_gone(&ix, was);
         if (changed || write) && self.saved_whether(&ix) && write {
             ix.forget_aside_note();
         }
@@ -1277,13 +1296,7 @@ impl LibraryServer {
     /// The recordings with an edit list held open by a machine now (their ids, and that
     /// machine's name): for the archive, which leaves them.
     pub(crate) fn edit_holds(&self) -> BTreeMap<String, String> {
-        self.inbound
-            .holds
-            .lock_ok()
-            .iter()
-            .filter(|(_, (_, _, at))| at.elapsed() < crate::recording::HOLD_FOR)
-            .map(|((id, _), (_, by, _))| (id.clone(), by.clone()))
-            .collect()
+        held_open(&self.inbound.holds.lock_ok())
     }
 
     /// Recording `id`'s folder.
@@ -1298,8 +1311,8 @@ impl LibraryServer {
             .ok_or_else(|| "the recording's folder isn't there now".into())
     }
 
-    /// Item `id` used now (fetched, or a link made to play it): kept as its last use
-    /// ([`Entry::used`], in `duplicates` and the catalog), written only once the one kept
+    /// Item `id` used now (fetched, a link made to play it, or its file held): kept as its last
+    /// use ([`Entry::used`], in `duplicates` and the catalog), written only once the one kept
     /// is [`USED_EVERY`] old. Not a change to the item: its `rev` stays, nothing on the
     /// feed. (Also while the library's disk is away: kept in memory, and written once it is
     /// back.)

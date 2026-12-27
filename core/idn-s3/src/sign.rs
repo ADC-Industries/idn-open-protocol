@@ -1,12 +1,17 @@
 //! Request signing (AWS Signature Version 4, as every S3-compatible store takes it): the
-//! payload's SHA-256 in `x-amz-content-sha256`, no other checksum (some stores refuse the
-//! newer ones).
+//! payload's SHA-256 in `x-amz-content-sha256`, no other checksum unless one is asked
+//! for (some stores refuse the newer ones).
 
 use idn_common::hex::hex;
 use ring::{digest, hmac};
 
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex(digest::digest(&digest::SHA256, data).as_ref())
+}
+
+/// The SHA-256 of `data` in base64, as a checksum header has it.
+pub(crate) fn sha256_base64(data: &[u8]) -> String {
+    idn_common::text::base64(digest::digest(&digest::SHA256, data))
 }
 
 /// The SHA-256, in hex, of the next `size` bytes `r` gives (fewer when it ends before),

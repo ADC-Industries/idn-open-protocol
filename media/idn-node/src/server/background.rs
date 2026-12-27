@@ -1,6 +1,6 @@
 //! The Node's own threads: the Site Manager side (§N.11) and the once-a-second watch.
 
-use super::alerts::Way;
+use super::alerts::{OverLink, Way};
 use super::*;
 
 /// A report's text without what changes at every read with nothing having happened: the
@@ -84,20 +84,18 @@ impl NodeCore {
 pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
     let (mut last, mut sent_at, mut was_connected) = (String::new(), Instant::now(), false);
     let mut next_search = Instant::now();
-    // Crash reports sent since the start (by name), when the folder was last looked at,
-    // and whether a `.sent` that couldn't be written was said.
-    let mut crashes_sent: BTreeMap<String, Instant> = BTreeMap::new();
-    let mut crashes_looked: Option<Instant> = None;
-    let mut sent_mark_said = false;
+    // The crash reports on their way to the Site Manager.
+    let mut crashes = super::crash_reports::Outgoing::default();
     // The alerts on their way to the Site Manager.
     let mut alerts = super::alerts::Outgoing::default();
-    let mut alerts_link = super::alerts::OverLink::default();
+    let mut alerts_link = OverLink::of("alerts");
     // Remembered sites (§N.43): the active one's record kept up to date every 2 s, and the
     // auto-switch's next look at the network and since when the active site is out of reach.
     // (Not a time before now: on a machine just started there is none, and the loop's
     // thread ended there.)
     let mut settled: Option<Instant> = None;
     let mut next_switch_look = Instant::now();
+    let mut next_follow_look = Instant::now();
     let mut unreachable: Option<Instant> = None;
     // The membership the report went to: a new one (a site switched to, §N.43) is sent
     // the report at once, as a new connection is (it waited up to 30 s, the site showing
@@ -128,6 +126,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
             if core.settings_known().is_ok() {
                 core.settle_site();
                 core.auto_switch_turn(&mut next_switch_look, &mut unreachable);
+                core.follow_turn(&mut next_follow_look, unreachable);
             }
         }
         // A site found on the network and asked: kept once it approves, else forgotten.
@@ -236,8 +235,9 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
             // link alone kept them all for ever.)
             let s = core.settings();
             let way = Way::now(connected, || core.link_connected(&s));
-            if alerts.goes(way, connected && !was_connected, Instant::now()) {
-                alerts_link = Default::default();
+            let new_way = alerts.goes(way, connected && !was_connected, Instant::now());
+            if new_way {
+                alerts_link = OverLink::of("alerts");
             }
             match way {
                 Way::None => {}
@@ -260,47 +260,18 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                     }
                 }
             }
-            // Crash reports, at the first chance (§N.16): the folder looked at on a new
-            // connection, when one was kept, and every minute.
-            let look = connected
-                && (!was_connected
-                    || core.crash_kept()
-                    || crashes_looked.is_none_or(|t| t.elapsed() >= CRASHES_LOOK_EVERY));
-            if look {
-                let batch = core.crashes_to_send(!was_connected, &crashes_sent);
-                // (A full batch: the rest at the next pass.)
-                crashes_looked = (batch.len() < CRASHES_AT_ONCE).then(Instant::now);
-                for p in batch {
-                    let name = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    let text = idn_open_protocol::diag::tail(&p, 256 << 10)
-                        .map(|t| t.0)
-                        .unwrap_or_default();
-                    // crash-<program>-<date>-<time>-<pid>.txt: a program's name has hyphens.
-                    let app = name
-                        .trim_start_matches("crash-")
-                        .trim_end_matches(".txt")
-                        .rsplitn(4, '-')
-                        .nth(3)
-                        .unwrap_or("")
-                        .to_owned();
-                    e.send_to_authority(
-                        &Element::new("idn_node_crash")
-                            .with_attr("name", &name)
-                            .with_attr("app", &app)
-                            .with_text(&text),
-                    );
-                    crashes_sent.insert(name, Instant::now());
-                    if let Err(err) = std::fs::write(p.with_extension("sent"), b"")
-                        && !std::mem::replace(&mut sent_mark_said, true)
-                    {
-                        core.log(&format!(
-                            "crash reports: can't mark {} as sent ({err}); kept as sent in memory",
-                            p.display()
-                        ));
+            // Crash reports, at the first chance (§N.16), the same two ways. (A machine
+            // reached over the link alone kept them all for ever.)
+            match way {
+                Way::None => {}
+                Way::Trust => crashes.send(&core, way, new_way, |m, _| e.send_to_authority(m)),
+                Way::Link => {
+                    if let (Some(_), Some(slot)) = (e.site_options(), &s.site) {
+                        crashes.send(&core, way, new_way, |m, tries| {
+                            let kind = idn_link::crash::KIND;
+                            let answer = core.ask_site(slot, kind, m.to_xml().into_bytes());
+                            tries.answered(answer, Instant::now(), |t| core.log(t))
+                        });
                     }
                 }
             }
@@ -353,12 +324,6 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
         }
     }
 }
-
-/// How often the crash reports' folder is looked at for reports not sent yet (a report
-/// kept here is looked for at once).
-const CRASHES_LOOK_EVERY: Duration = Duration::from_secs(60);
-/// Crash reports sent at most at one pass.
-pub(super) const CRASHES_AT_ONCE: usize = 20;
 
 /// The answer to a change to the network's devices this Node can't take now.
 fn busy(id: &str) -> Element {
@@ -413,6 +378,7 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
         core.clock_ports_tick(&mut ports_looked);
         core.clock_interface_tick();
         core.clock_leader_tick();
+        core.sync_groups_tick();
         let id = core.identity();
         let state = format!(
             "{} {}",
@@ -531,7 +497,8 @@ impl NodeCore {
     }
 
     /// Everything programs are told as it changes, as it is now: the identity, the clock,
-    /// then the site's options and directory (an empty directory in no site).
+    /// then the site's options and directory (an empty directory in no site), and the sync
+    /// groups' floors.
     pub(super) fn told_now(&self) -> Vec<String> {
         let id = self.identity();
         let mut out = vec![id.to_xml(), self.clock_element().to_xml()];
@@ -539,6 +506,7 @@ impl NodeCore {
             None => out.push(Element::new("idn_directory_result").to_xml()),
             now => out.extend(SiteTold::default().news(now)),
         }
+        out.push(self.sync_floors_element().to_xml());
         out
     }
 }

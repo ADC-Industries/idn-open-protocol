@@ -66,10 +66,7 @@ impl Enrollment {
             return Ok(JoinOutcome::NoAuthority);
         };
         let anchor = Anchor::new(ca_der.clone())?;
-        let ca_spki = {
-            let (_, c) = x509_parser::parse_x509_certificate(&ca_der).map_err(err)?;
-            c.public_key().raw.to_vec()
-        };
+        let ca_spki = anchor.ca_der_spki()?;
         let spki = self.key.spki();
         let mut join = Element::new("idn_join")
             .with_attr("name", &self.cfg.name)
@@ -314,19 +311,29 @@ impl Enrollment {
         }
     }
 
-    /// The TLS trust connection of an enrolled device: CRLs and revocation (§E.10.6).
-    pub(super) fn session(&self, server: SocketAddr, creds: Arc<DeviceCreds>) -> io::Result<()> {
+    /// Opens an enrolled device's TLS session with its authority (§E.10.2): the hello, the
+    /// site's own CA there (another site's is refused), then TLS with this device's
+    /// certificate `creds`, the server's of the authority's kind. `stream`: a dedicated
+    /// stream's (§SM.10.7), else the trust connection. Gives the plaintext's socket.
+    pub(super) fn open_session(
+        &self,
+        server: SocketAddr,
+        creds: &Arc<DeviceCreds>,
+        stream: bool,
+    ) -> io::Result<TcpStream> {
         let Some((mut s, ca_der)) = self.hello(server)? else {
             return Err(err("authority not answering"));
         };
-        if crate::trust::pki::fingerprint(&Anchor::new(ca_der)?.ca_der_spki()?)
-            != creds.anchor.ca_fp
-        {
+        if Anchor::new(ca_der)?.ca_fp != creds.anchor.ca_fp {
             return Err(err(
                 "this Discovery Server hosts a different site authority",
             ));
         }
-        proto::send(&mut s, "<idn_starttls/>")?;
+        let ask = match stream {
+            true => r#"<idn_starttls stream="true"/>"#,
+            false => "<idn_starttls/>",
+        };
+        proto::send(&mut s, ask)?;
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
         match proto::recv_into(&mut s, &mut Vec::new(), proto::MAX_PLAIN)? {
             Some(m) if m.name == "idn_starttls_ok" => {}
@@ -338,7 +345,12 @@ impl Enrollment {
             "idn-site".try_into().map_err(err)?,
         )
         .map_err(err)?;
-        let tls = crate::secure::wrap(s, rustls::Connection::Client(conn))?;
+        crate::secure::wrap(s, rustls::Connection::Client(conn))
+    }
+
+    /// The TLS trust connection of an enrolled device: CRLs and revocation (§E.10.6).
+    pub(super) fn session(&self, server: SocketAddr, creds: Arc<DeviceCreds>) -> io::Result<()> {
+        let tls = self.open_session(server, &creds, false)?;
         // The channel directory (§E.12.2): announce and subscribe again on every
         // connection.
         *self.trust_writer.lock_ok() = tls.try_clone().ok();

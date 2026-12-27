@@ -36,11 +36,10 @@
 use idn_common::err::{invalid_data, invalid_input};
 use postgres::config::SslMode;
 use postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
+use rustls::RootCertStore;
 use rustls::client::WebPkiServerVerifier;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::pki_types::{CertificateDer, ServerName};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -439,26 +438,9 @@ fn roots(ca: Option<&Path>) -> io::Result<RootCertStore> {
     Ok(store)
 }
 
-/// Every `-----BEGIN CERTIFICATE-----` block of `pem`, as DER. Anything else in the file
-/// (comments, other blocks) is passed over; a certificate block that isn't base64 is an
-/// error, never one certificate quietly missing from the roots.
+/// The certificates of a PEM file, as DER ([`idn_pin::pem_certificates`]).
 fn pem_certificates(pem: &str) -> Result<Vec<Vec<u8>>, String> {
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
-    let mut out = Vec::new();
-    let mut rest = pem;
-    while let Some(b) = rest.find(BEGIN) {
-        let body = &rest[b + BEGIN.len()..];
-        let Some(e) = body.find(END) else {
-            return Err(format!("certificate {}: no END line", out.len() + 1));
-        };
-        let base64: String = body[..e].split_whitespace().collect();
-        let der = idn_common::text::unbase64(&base64)
-            .ok_or_else(|| format!("certificate {}: not base64", out.len() + 1))?;
-        out.push(der);
-        rest = &body[e + END.len()..];
-    }
-    Ok(out)
+    idn_pin::pem_certificates(pem, |b| idn_common::text::unbase64(b))
 }
 
 /// The TLS of a store's connections: made once, used by every connection of it.
@@ -488,7 +470,7 @@ impl Tls {
                 .map_err(|e| io::Error::other(e.to_string()))?;
                 builder
                     .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(ChainOnly(inner)))
+                    .with_custom_certificate_verifier(Arc::new(idn_pin::ChainOnly(inner)))
                     .with_no_client_auth()
             }
             // `prefer` and `require` encrypt without checking, as libpq's do.
@@ -632,7 +614,7 @@ where
 /// certificate it can't read: no binding at all, so a server asking for one is told it
 /// has none, rather than given a hash made with a guessed algorithm.
 fn end_point(der: &[u8]) -> Option<Vec<u8>> {
-    let alg = match signature_oid(der)? {
+    let alg = match idn_pin::signature_algorithm(der)? {
         // sha256WithRSAEncryption, ecdsa-with-SHA256, and (RFC 5929 §4.1) the ones made
         // with MD5 or SHA-1: md5WithRSAEncryption, sha1WithRSAEncryption, ecdsa-with-SHA1.
         [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
@@ -649,84 +631,6 @@ fn end_point(der: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     };
     Some(ring::digest::digest(alg, der).as_ref().to_vec())
-}
-
-/// A certificate's `signatureAlgorithm` OID (the second element of the outer SEQUENCE).
-fn signature_oid(der: &[u8]) -> Option<&[u8]> {
-    /// One DER element: its tag, its contents, and what follows it.
-    fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-        let (&tag, b) = b.split_first()?;
-        let (&first, b) = b.split_first()?;
-        let (len, b) = if first < 0x80 {
-            (first as usize, b)
-        } else {
-            let n = (first & 0x7f) as usize;
-            if n == 0 || n > 4 || b.len() < n {
-                return None;
-            }
-            let mut len = 0usize;
-            for &c in &b[..n] {
-                len = (len << 8) | c as usize;
-            }
-            (len, &b[n..])
-        };
-        if b.len() < len {
-            return None;
-        }
-        Some((tag, &b[..len], &b[len..]))
-    }
-    let (_, cert, _) = tlv(der)?;
-    let (_, _, after_tbs) = tlv(cert)?;
-    let (_, alg, _) = tlv(after_tbs)?;
-    let (tag, oid, _) = tlv(alg)?;
-    (tag == 0x06).then_some(oid)
-}
-
-/// `verify-ca`: the chain checked against the roots, the name not.
-#[derive(Debug)]
-struct ChainOnly(Arc<WebPkiServerVerifier>);
-
-impl ServerCertVerifier for ChainOnly {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        name: &ServerName<'_>,
-        ocsp: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        match self
-            .0
-            .verify_server_cert(end_entity, intermediates, name, ocsp, now)
-        {
-            Err(rustls::Error::InvalidCertificate(
-                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
-            )) => Ok(ServerCertVerified::assertion()),
-            other => other,
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.supported_verify_schemes()
-    }
 }
 
 #[cfg(test)]

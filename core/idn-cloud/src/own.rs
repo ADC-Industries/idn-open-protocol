@@ -40,7 +40,7 @@
 //!   deleted: the others are sent, nothing is moved away, and the run fails naming it.
 //! - A folder that lost all, or more than a share, of the files its copy has is taken for
 //!   a disk that isn't there, not for a cleaned-out folder: the run fails, and the copy
-//!   stays as it was ([`held_back`]).
+//!   stays as it was ([`held_back`]). Files a library keeps in its bucket alone aren't lost.
 
 pub(crate) mod case;
 pub(crate) mod copies;
@@ -518,6 +518,7 @@ pub(crate) fn sync(
             content_type: "application/octet-stream",
             // (What a restore from a store tells a file here from its copy by.)
             sum: true,
+            ..Default::default()
         };
         let to = join(&current, to);
         let keep = had.then(|| join(&removed, &f.path));
@@ -760,6 +761,13 @@ fn folder_of(path: &str) -> &str {
 /// what the job leaves out. A file that is here under another name with the same size and
 /// time (`time_of` its path and its time in the copy; `None` not known) is moved, not
 /// lost: a folder put in another order is copied as ever.
+///
+/// Nor is a file lost that is gone on purpose, its bytes in the library's bucket alone
+/// ([`Filter::in_bucket`]; also one moved before it went there). (A rule that archived more
+/// than half of a library had its next copy refused.) The share is then of the files that
+/// should be here; where these are fewer than [`HOLD_BACK_MIN_FILES`], of all the copy has. A
+/// folder with no files left at all is held back unless every file its copy has is gone so:
+/// the library's index, read from that very folder just before, says it, so the disk is there.
 fn held_back(
     source: &Path,
     local: &[Entry],
@@ -770,18 +778,60 @@ fn held_back(
 ) -> io::Result<()> {
     let own = |p: &str| !p.starts_with('.') || !p.contains('/');
     let here: HashSet<&str> = local.iter().map(|f| f.path.as_str()).collect();
+    let in_bucket = filter.in_bucket();
+    let on_purpose: HashSet<&str> = in_bucket.iter().map(|f| f.path.as_str()).collect();
     let (mut held, mut lost) = (0usize, Vec::new());
+    // Those gone on purpose.
+    let mut meant = 0usize;
     for (path, (size, modified)) in there {
         if own(path) && !filter.excludes(path) {
             held += 1;
-            if !here.contains(path.as_str()) {
+            if here.contains(path.as_str()) {
+                continue;
+            }
+            if on_purpose.contains(path.as_str()) {
+                meant += 1;
+            } else {
                 lost.push((path, *size, *modified));
             }
         }
     }
-    if held == 0 {
+    // Takes from `lost` those that are among `files` under a name the copy doesn't have, by
+    // size and time.
+    let found = |lost: &mut Vec<(&String, u64, u64)>, files: &[Entry]| {
+        let mut new: HashMap<(u64, u64), usize> = HashMap::new();
+        for f in files.iter().filter(|f| !there.contains_key(&f.path)) {
+            *new.entry((f.size, f.modified)).or_default() += 1;
+        }
+        lost.retain(|(path, size, modified)| {
+            let Some(t) = time_of(path, *modified) else {
+                return true;
+            };
+            // (A destination may round a time.)
+            for t in [t, t.saturating_add(1), t.saturating_sub(1)] {
+                if let Some(n) = new.get_mut(&(*size, t)).filter(|n| **n > 0) {
+                    *n -= 1;
+                    return false;
+                }
+            }
+            true
+        });
+    };
+    if !in_bucket.is_empty() {
+        let before = lost.len();
+        found(&mut lost, in_bucket);
+        meant += before - lost.len();
+    }
+    // The files of the copy that should be here.
+    let rest = held - meant;
+    if rest == 0 {
         return Ok(());
     }
+    let apart = if meant == 0 {
+        String::new()
+    } else {
+        format!(" ({meant} more are in the library's bucket alone and not counted as gone)")
+    };
     if !local.iter().any(|f| own(&f.path)) {
         let also = if held < HOLD_BACK_MIN_FILES {
             ""
@@ -789,37 +839,26 @@ fn held_back(
             " and set hold_back_percent to 0 for one run"
         };
         return Err(io::Error::other(format!(
-            "{} has no files while its copy has {held}: nothing was moved away (is its disk \
-             there? If it is meant to be empty, put a file in it{also})",
+            "{} has no files while its copy has {rest}{apart}: nothing was moved away (is its \
+             disk there? If it is meant to be empty, put a file in it{also})",
             source.display(),
         )));
     }
     if percent == 0 || held < HOLD_BACK_MIN_FILES || lost.is_empty() {
         return Ok(());
     }
-    // The files here the copy has under no such name, by size and time.
-    let mut new: HashMap<(u64, u64), usize> = HashMap::new();
-    for f in local.iter().filter(|f| !there.contains_key(&f.path)) {
-        *new.entry((f.size, f.modified)).or_default() += 1;
-    }
-    lost.retain(|(path, size, modified)| {
-        let Some(t) = time_of(path, *modified) else {
-            return true;
-        };
-        // (A destination may round a time.)
-        for t in [t, t.saturating_add(1), t.saturating_sub(1)] {
-            if let Some(n) = new.get_mut(&(*size, t)).filter(|n| **n > 0) {
-                *n -= 1;
-                return false;
-            }
-        }
-        true
-    });
+    found(&mut lost, local);
     let gone = lost.len();
-    if gone == held || gone as u64 * 100 > held as u64 * u64::from(percent) {
+    // (Of a few files left here all may be replaced between two runs, as in a small copy.)
+    let of = if rest < HOLD_BACK_MIN_FILES {
+        held
+    } else {
+        rest
+    };
+    if gone == of || gone as u64 * 100 > of as u64 * u64::from(percent) {
         return Err(io::Error::other(format!(
-            "{gone} of the {held} files its copy has are gone from {}: nothing was copied and \
-             nothing moved away (is its disk there? If they were deleted on purpose, raise \
+            "{gone} of the {of} files its copy has are gone from {}{apart}: nothing was copied \
+             and nothing moved away (is its disk there? If they were deleted on purpose, raise \
              hold_back_percent, {percent} now, or set it to 0 for one run)",
             source.display(),
         )));

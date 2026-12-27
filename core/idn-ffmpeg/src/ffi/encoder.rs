@@ -36,10 +36,29 @@ pub struct EncoderParams<'a> {
     /// 10 bits for an HDR picture (R.24): P010 pictures (planar: YUV420P10), HEVC's Main
     /// 10 profile, BT.2020 tagged with this transfer (PQ or HLG).
     pub ten_bit: Option<idn_open_protocol::color::Transfer>,
+    /// For a file made at leisure, not a live stream.
+    pub file: Option<FileEncode>,
     /// A Direct3D 12 device (`HwDecode::d3d12_on`) whose textures the encoder takes:
     /// the application's own, its pictures copied in there.
     #[cfg(all(windows, feature = "gpu"))]
     pub d3d12: Option<&'a BufferRef>,
+}
+
+/// How a file is encoded that nobody watches as it is made: its rate may move within a
+/// buffer, and pictures may wait in the encoder.
+#[derive(Clone, Copy)]
+pub struct FileEncode {
+    /// The most bits a second, and the buffer in bits they are counted over.
+    pub max_rate: u64,
+    pub buffer: u64,
+    /// The encoder's threads.
+    pub threads: u8,
+    /// What its pictures are (limited range), as the source states it.
+    pub space: ff::AVColorSpace,
+    pub primaries: ff::AVColorPrimaries,
+    pub trc: ff::AVColorTransferCharacteristic,
+    /// How much wider than high a sample is shown (0 over anything: not stated).
+    pub sample_aspect: (i32, i32),
 }
 
 /// An open encoder.
@@ -82,6 +101,14 @@ pub(super) fn set_opt(obj: *mut std::ffi::c_void, k: &str, v: &str) -> io::Resul
         return Err(err(r, &format!("option {k}={v}")));
     }
     Ok(())
+}
+
+/// Whether this FFmpeg has the encoder `name`.
+pub fn has_encoder(name: &str) -> bool {
+    CString::new(name).is_ok_and(|n| {
+        // SAFETY: a lookup in FFmpeg's codec table by a NUL-terminated name.
+        !unsafe { ff::avcodec_find_encoder_by_name(n.as_ptr()) }.is_null()
+    })
 }
 
 impl Encoder {
@@ -145,6 +172,17 @@ impl Encoder {
             c.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
             c.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
             c.color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            if let Some(f) = p.file {
+                c.rc_max_rate = f.max_rate as i64;
+                c.rc_buffer_size = f.buffer.min(c_int::MAX as u64) as c_int;
+                c.flags &= !(ff::AV_CODEC_FLAG_LOW_DELAY as c_int);
+                c.thread_count = c_int::from(f.threads);
+                (c.colorspace, c.color_primaries, c.color_trc) = (f.space, f.primaries, f.trc);
+                let (num, den) = f.sample_aspect;
+                if num > 0 && den > 0 {
+                    c.sample_aspect_ratio = ff::AVRational { num, den };
+                }
+            }
             // An HDR picture (R.24): BT.2100.
             if let Some(t) = p.ten_bit {
                 c.colorspace = ff::AVColorSpace::AVCOL_SPC_BT2020_NCL;

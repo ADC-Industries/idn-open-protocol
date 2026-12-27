@@ -232,8 +232,14 @@ impl LibraryServer {
     /// The restore ended: what didn't come is listed no more (told as `removed`; a
     /// recording here in part `changed`). The counts stay until the next begins. (Also while
     /// the library's disk is away: only what is listed changes, nothing of the library.)
+    ///
+    /// An item in both places whose file isn't here now is only in the bucket: its state is by
+    /// what the restore put back.
     pub fn coming_end(&self) {
         let mut ix = self.index.lock_ok();
+        let was = ix.files_gone;
+        let settled = ix.restore_over();
+        self.say_files_gone(&ix, was);
         let left = {
             let mut c = self.coming.lock_ok();
             let counts = c.counts;
@@ -241,7 +247,7 @@ impl LibraryServer {
             c.counts = counts;
             left.items
         };
-        if left.is_empty() {
+        if left.is_empty() && !settled {
             return;
         }
         for id in left.keys() {
@@ -255,9 +261,11 @@ impl LibraryServer {
         self.saved(&ix);
     }
 
-    /// Nothing counted of an earlier restore.
+    /// A restore into the library begins: nothing counted of an earlier one, and no item's
+    /// missing file taken for gone until it ends ([`coming_end`](Self::coming_end)).
     pub fn coming_clear(&self) {
         self.coming_end();
+        self.index.lock_ok().restoring = true;
         *self.coming.lock_ok() = ComingItems::default();
     }
 

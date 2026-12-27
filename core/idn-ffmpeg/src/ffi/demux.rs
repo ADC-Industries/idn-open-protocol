@@ -49,7 +49,14 @@ pub struct StreamInfo {
     pub field_order: ff::AVFieldOrder,
     /// Bits a second, as the file states (0: it doesn't).
     pub bit_rate: i64,
+    /// Video: a picture attached to the file (a sound file's cover), not a video.
+    pub attached_picture: bool,
+    /// Video: how much wider than high a sample is shown (0 over anything: not stated).
+    pub sample_aspect: (i32, i32),
 }
+
+/// `AV_DISPOSITION_ATTACHED_PIC` (FFmpeg's stream dispositions).
+const ATTACHED_PICTURE: c_int = 1 << 10;
 
 /// The display rotation of a stream's parameters (its display matrix), counter-clockwise
 /// degrees rounded to a quarter turn: what FFmpeg's own players apply.
@@ -65,12 +72,22 @@ pub(super) fn rotation_of(cp: &ff::AVCodecParameters) -> u16 {
         if sd.is_null() || (*sd).size < 36 || (*sd).data.is_null() {
             return 0;
         }
-        let deg = ff::av_display_rotation_get((*sd).data as *const i32);
-        if !deg.is_finite() {
-            return 0;
-        }
-        (((deg / 90.0).round() as i64).rem_euclid(4) * 90) as u16
+        quarter_turns((*sd).data)
     }
+}
+
+/// The turn a display matrix (`matrix`: its 9 × 4 bytes) asks for, counter-clockwise
+/// degrees rounded to a quarter turn.
+///
+/// # Safety
+/// `matrix` points at a live display matrix of FFmpeg's.
+pub(super) unsafe fn quarter_turns(matrix: *const u8) -> u16 {
+    // SAFETY: this function's contract.
+    let deg = unsafe { ff::av_display_rotation_get(matrix as *const i32) };
+    if !deg.is_finite() {
+        return 0;
+    }
+    (((deg / 90.0).round() as i64).rem_euclid(4) * 90) as u16
 }
 
 /// An open file (or URL) to read.
@@ -87,6 +104,8 @@ pub struct Demuxer {
     pub bit_rate: i64,
     /// A file's path, to read it again from the start ([`Demuxer::rewind`]).
     path: Option<String>,
+    /// Opened by [`Demuxer::open_local`], and again so.
+    local: bool,
     /// Nothing read or sought since it was opened: it is at its start.
     fresh: bool,
     /// Its stop flag and read deadline: they interrupt whatever FFmpeg waits on (kept
@@ -97,7 +116,7 @@ pub struct Demuxer {
 }
 
 /// Whether this side listens at the address `path` (`?listen=1`): it waits for its caller.
-fn listens(path: &str) -> bool {
+pub(crate) fn listens(path: &str) -> bool {
     path.split_once('?')
         .is_some_and(|(_, q)| q.split('&').any(|o| o.starts_with("listen")))
 }
@@ -198,6 +217,30 @@ unsafe extern "C" fn demux_interrupt(opaque: *mut std::ffi::c_void) -> c_int {
 // flag is an atomic.
 unsafe impl Send for Demuxer {}
 
+/// Every entry of a dictionary of FFmpeg's.
+///
+/// # Safety
+/// `d` is null or a live dictionary.
+unsafe fn tags_of(d: *const ff::AVDictionary) -> Vec<(String, String)> {
+    /// `AV_DICT_IGNORE_SUFFIX`: with an empty key, every entry one after the other.
+    const EVERY: c_int = 2;
+    let mut all = Vec::new();
+    let mut at: *const ff::AVDictionaryEntry = ptr::null();
+    loop {
+        // SAFETY: the caller's dictionary (null has no entries), a NUL-terminated key, and
+        // the entry it gave last; an entry's key and value are NUL-terminated strings.
+        unsafe {
+            at = ff::av_dict_get(d, c"".as_ptr(), at, EVERY);
+            if at.is_null() {
+                return all;
+            }
+            let text =
+                |p: *const std::ffi::c_char| CStr::from_ptr(p).to_string_lossy().into_owned();
+            all.push((text((*at).key), text((*at).value)));
+        }
+    }
+}
+
 impl Drop for Demuxer {
     fn drop(&mut self) {
         // SAFETY: the context opened in `open_with`, closed once.
@@ -258,6 +301,20 @@ impl Demuxer {
         Ok(d)
     }
 
+    /// A file on this machine that anyone may have made: nothing but files is opened for
+    /// it, whatever it names inside (a playlist its addresses), and opening and reading it
+    /// end once `stop` is set (its [stop flag](Demuxer::stop_flag)).
+    pub fn open_local(
+        path: &str,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<Self> {
+        let only_files = [("protocol_whitelist", "file")];
+        let mut d = Demuxer::open_with(path, ptr::null(), &only_files, Some(stop), None, None)?;
+        d.path = Some(path.to_owned());
+        d.local = true;
+        Ok(d)
+    }
+
     /// What ends its waits on the network once set, for the thread that stops the one
     /// reading (a file on this machine has no such waits: a flag nothing looks at).
     pub fn stop_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
@@ -285,7 +342,11 @@ impl Demuxer {
         match self.path.clone() {
             Some(p) => {
                 let read_timeout = self.read_timeout;
-                *self = Demuxer::open_within(&p, address_wait(), self.stop_flag())?;
+                *self = if self.local {
+                    Demuxer::open_local(&p, self.stop_flag())?
+                } else {
+                    Demuxer::open_within(&p, address_wait(), self.stop_flag())?
+                };
                 self.read_timeout = read_timeout;
                 Ok(())
             }
@@ -402,6 +463,7 @@ impl Demuxer {
             start_us: 0,
             bit_rate: 0,
             path: None,
+            local: false,
             fresh: true,
             interrupt,
             read_timeout: None,
@@ -485,10 +547,73 @@ impl Demuxer {
                     base_frame_rate: (st.r_frame_rate.num, st.r_frame_rate.den),
                     field_order: cp.field_order,
                     bit_rate: cp.bit_rate.max(0),
+                    attached_picture: st.disposition & ATTACHED_PICTURE != 0,
+                    sample_aspect: (cp.sample_aspect_ratio.num, cp.sample_aspect_ratio.den),
                 });
             }
         }
         Ok(d)
+    }
+
+    /// Only stream `index` is read from here on, the others' packets left in the file where
+    /// its format allows it. (Until it is opened again: [`Demuxer::rewind`] once read.)
+    pub fn read_only(&mut self, index: usize) {
+        // SAFETY: our open context's own streams, a plain field of each set.
+        unsafe {
+            for i in 0..(*self.ic).nb_streams as usize {
+                if i != index {
+                    (**(*self.ic).streams.add(i)).discard = ff::AVDiscard::AVDISCARD_ALL;
+                }
+            }
+        }
+    }
+
+    /// The file's own tags (`title`, `artist`, …), as it names them.
+    pub fn tags(&self) -> Vec<(String, String)> {
+        // SAFETY: our open context; its dictionary (or null) lives as long.
+        unsafe { tags_of((*self.ic).metadata) }
+    }
+
+    /// Stream `index`'s own tags (`language`, `title`, …), as the file names them.
+    pub fn stream_tags(&self, index: usize) -> Vec<(String, String)> {
+        // SAFETY: our open context's own streams, looked at below their number; a stream's
+        // dictionary (or null) lives as long as the context.
+        unsafe {
+            if index >= (*self.ic).nb_streams as usize {
+                return Vec::new();
+            }
+            tags_of((**(*self.ic).streams.add(index)).metadata)
+        }
+    }
+
+    /// The file's chapters; one that doesn't say where it starts is left out.
+    pub fn chapters(&self) -> Vec<crate::mux::Chapter> {
+        // SAFETY: our open context: `chapters` is a list of `nb_chapters` live chapters (null
+        // when there are none).
+        unsafe {
+            let n = if (*self.ic).chapters.is_null() {
+                0
+            } else {
+                (*self.ic).nb_chapters as usize
+            };
+            (0..n)
+                .filter_map(|i| {
+                    let c = &**(*self.ic).chapters.add(i);
+                    let ms = |t: i64| {
+                        let (num, den) = (c.time_base.num, c.time_base.den.max(1));
+                        i64::try_from(i128::from(t) * 1000 * i128::from(num) / i128::from(den)).ok()
+                    };
+                    let start_ms = ms(c.start).filter(|_| c.start != ff::AV_NOPTS_VALUE)?;
+                    let end_ms = ms(c.end).filter(|_| c.end != ff::AV_NOPTS_VALUE);
+                    let title = tags_of(c.metadata).into_iter().find(|(k, _)| k == "title");
+                    Some(crate::mux::Chapter {
+                        start_ms,
+                        end_ms: end_ms.unwrap_or(start_ms).max(start_ms),
+                        name: title.map(|(_, v)| v).unwrap_or_default(),
+                    })
+                })
+                .collect()
+        }
     }
 
     /// A network stream's reads give up when nothing came for `t` (`None`: they wait as

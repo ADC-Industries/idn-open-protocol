@@ -11,7 +11,7 @@ use crate::ptp::{Mapping, Ns};
 use idn_common::sync::LockOk as _;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// A lane's buffer and drift correction.
@@ -145,7 +145,8 @@ pub struct LaneStats {
     /// stopped or restarted, a file at its end).
     pub pauses: u64,
     /// Times the consumer came for a block while the pushing side held the buffer and the
-    /// copy kept for that was used up: silence for that block (or its end), never a wait.
+    /// copy kept for that was used up, also after the moment it looks again for: silence
+    /// for that block (or its end), never a wait behind that side.
     /// The sound goes on after it, that much later.
     pub held_silent: u64,
     /// Sound dropped because the buffer grew too far past its target (a clock step or a
@@ -381,6 +382,9 @@ pub struct Mixer {
 /// Any other lane's are all of the device's, in order.
 struct Ring {
     data: VecDeque<f32>,
+    /// Frames it has room for whatever its columns: growing copies all it holds, with the
+    /// ring locked.
+    room: usize,
     cols: Vec<usize>,
     /// Frames the pushing side cut from the front, silence it put in front (frames), and
     /// its other changes of where frames are (a quiet stretch cut or padded, a start's),
@@ -405,9 +409,11 @@ impl std::ops::DerefMut for Ring {
 }
 
 impl Ring {
+    /// Room for `capacity` samples, and for a tenth as many frames of any width.
     fn new(capacity: usize) -> Ring {
         Ring {
             data: VecDeque::with_capacity(capacity),
+            room: capacity / 10,
             cols: Vec::new(),
             cut: 0,
             padded: 0,
@@ -434,7 +440,10 @@ impl Ring {
         // silent frames, so the lane's level doesn't drop when its first route comes.)
         let w = self.cols.len();
         let frames = self.data.len() / w.max(1);
-        let mut data = VecDeque::with_capacity(frames * (w + new.len()));
+        // (Its room kept: made only as large as what waits, it was lost at a lane's first
+        // block and grown again step by step, the callback kept out meanwhile.)
+        let room = frames.max(self.room) * (w + new.len());
+        let mut data = VecDeque::with_capacity(room.max(self.data.capacity()));
         for f in 0..frames {
             data.extend(self.data.range(f * w..(f + 1) * w).copied());
             data.extend(std::iter::repeat_n(0.0, new.len()));
@@ -448,8 +457,9 @@ impl Ring {
 /// callback, so never waited for). The ring's lock is also the pushing side's, held
 /// through its level keeping; a callback finding it held plays this copy instead of
 /// waiting (a pushing thread preempted with the lock held kept a sound card waiting),
-/// and what it played comes off the ring's front the next time. With the copy used up it
-/// is silent until the ring is free, and goes on where it was.
+/// and what it played comes off the ring's front the next time. With the copy short of a
+/// block it looks again for a moment, no longer ([`Patience`]); then it plays what the
+/// copy has, is silent until the ring is free, and goes on where it was.
 #[derive(Default)]
 struct Spare {
     /// Frames as the ring held them (its columns, `cols`), copied after the last block
@@ -498,6 +508,44 @@ impl Spare {
             self.broke_off = true;
         }
         have
+    }
+}
+
+/// How long one callback looks again, over all its lanes, for rings the pushing side
+/// holds while a lane's copy is short of the block: a tenth of the block's length, 0.2 ms
+/// at most. The pushing side holds a ring for some tens of microseconds per block, and a
+/// lane that holds under two device blocks has less than one left to copy after each
+/// callback: with no second look, every such meeting was a millisecond or two of
+/// silence in a lane with sound in its ring (a dip every half minute on a lane at a
+/// tunnel's smallest latency, more of them while routes changed). A pushing thread put
+/// aside with the ring held costs a callback this much and no more.
+struct Patience {
+    left_ns: i64,
+}
+
+impl Patience {
+    fn of_block(frames: usize, dev_rate: u32) -> Patience {
+        let block_ns = frames as i64 * 1_000_000_000 / i64::from(dev_rate.max(1));
+        Patience {
+            left_ns: (block_ns / 10).min(200_000),
+        }
+    }
+
+    /// `ring` once the pushing side lets it go, if that is within what is left to wait.
+    fn wait_for<'a>(&mut self, ring: &'a Mutex<Ring>) -> Option<MutexGuard<'a, Ring>> {
+        if self.left_ns <= 0 {
+            return None;
+        }
+        let from = crate::ptp::mono_ns();
+        loop {
+            std::hint::spin_loop();
+            let got = ring.try_lock_ok();
+            let waited = (crate::ptp::mono_ns() - from).max(0);
+            if got.is_some() || waited >= self.left_ns {
+                self.left_ns -= waited.min(self.left_ns);
+                return got;
+            }
+        }
     }
 }
 
@@ -703,6 +751,10 @@ struct Inner {
     settled_from: Option<(f64, Instant)>,
     /// When this lane last published to its sync group, and what.
     published: (Option<Instant>, f64),
+    /// What the group's other lanes need by their measured paths, as last heard
+    /// ([`sync_group::Said::others_ms`]): what this lane's start guess, a first late
+    /// moment or an early underrun doesn't raise them above.
+    others_ms: Option<f64>,
     /// The target the mixer's adapting lanes hold together (at least `auto_ms`).
     group_ms: f64,
     /// The target as played, a small step down moved in gradually.
@@ -910,7 +962,8 @@ impl Lane {
     fn new(device: &Arc<Mixer>, cfg: &LaneConfig, name: String) -> Lane {
         let shared = Arc::new(Shared {
             // A quarter of a second to start with (it grows if it must): a second of 64
-            // channels was 12 MB per lane, committed memory on Windows.
+            // channels was 12 MB per lane, committed memory on Windows. (Of any width,
+            // 50 ms.)
             ring: Mutex::new(Ring::new(device.dev_rate as usize / 4 * 2)),
             // Room for two blocks of up to 512 frames of every channel (a routed lane has
             // fewer: more) made here, not on the callback.
@@ -1014,6 +1067,7 @@ impl Lane {
                 measured: false,
                 settled_from: None,
                 published: (None, 0.0),
+                others_ms: None,
                 group_ms: cfg.latency_ms as f64,
                 ramp: Ramp::default(),
                 cost_window: CostWindow::default(),
@@ -1499,8 +1553,9 @@ impl Mixer {
         // after each that played, so one read more than the lanes, not two each. (A lane
         // not playing only looks at a flag; that look is counted to the next that plays.)
         let mut t = crate::ptp::mono_ns();
+        let mut patience = Patience::of_block(frames, self.dev_rate);
         for lane in cb.1.iter() {
-            if lane.take_into(&mut out) {
+            if lane.take_into(&mut out, &mut patience) {
                 let t1 = crate::ptp::mono_ns();
                 lane.cost.pulled((t1 - t).max(0) as u64, frames as u64);
                 t = t1;
@@ -1546,13 +1601,15 @@ impl Mixer {
 
 impl Shared {
     /// Adds this lane's next block to `mix`: nothing when it isn't ready, and when it
-    /// runs dry, what is left faded out. Never waits for the pushing side: with the ring
-    /// held there, the blocks copied last time play (see [`Spare`]); without one (the first
-    /// block, the copy used up or short of a block that grew) the lane is silent for this
-    /// block and counts it, its sound kept for the next. (It waited then: a card's callback
-    /// stood still for as long as a pushing thread put aside held the ring.) Gives whether
-    /// it played (false when it isn't ready, or for an empty block): what its cost counts.
-    fn take_into(&self, mix: &mut Mix<'_>) -> bool {
+    /// runs dry, what is left faded out. Never held up by the pushing side: with the ring
+    /// held there, the blocks copied last time play (see [`Spare`]); without a whole one
+    /// (the first block, the copy used up or short of the block) it looks again for as
+    /// long as the callback's `patience` lasts, and is then silent for this block or its
+    /// end and counts it, its sound kept for the next. (It waited without end then: a
+    /// card's callback stood still for as long as a pushing thread put aside held the
+    /// ring.) Gives whether it played (false when it isn't ready, or for an empty block):
+    /// what its cost counts.
+    fn take_into(&self, mix: &mut Mix<'_>, patience: &mut Patience) -> bool {
         // (Before `ready` is read: a lane started from here on plays in the next callback.)
         self.looked_mono
             .store(self.cb_mono.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1566,7 +1623,15 @@ impl Shared {
         }
         // (The consumer's alone.)
         let mut spare = self.spare.lock_ok();
-        let Some(mut ring) = self.ring.try_lock_ok() else {
+        let ring = self.ring.try_lock_ok().or_else(|| {
+            let short = spare.frames.saturating_sub(spare.owed) < want;
+            if short {
+                patience.wait_for(&self.ring)
+            } else {
+                None
+            }
+        });
+        let Some(mut ring) = ring else {
             let played = spare.play(mix, want, dev_ch, self.dev_rate);
             if played < want {
                 self.held_silent.fetch_add(1, Ordering::Relaxed);
@@ -1683,7 +1748,8 @@ impl Shared {
         self.cb_mono.store(crate::ptp::mono_ns(), Ordering::Relaxed);
         data.fill(0.0);
         let t = crate::ptp::mono_ns();
-        if self.take_into(&mut Mix::Interleaved(data)) {
+        let mut patience = Patience::of_block(frames, self.dev_rate);
+        if self.take_into(&mut Mix::Interleaved(data), &mut patience) {
             self.cost
                 .pulled((crate::ptp::mono_ns() - t).max(0) as u64, frames as u64);
         }

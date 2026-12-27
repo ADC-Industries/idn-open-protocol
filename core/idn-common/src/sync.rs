@@ -8,6 +8,9 @@ use std::sync::{
     Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
 
+pub mod boost;
+pub use boost::{BoostGuard, BoostMutex};
+
 /// `lock`, `read` and `write` that go on past a poisoned lock.
 pub trait LockOk<T: ?Sized> {
     /// The guard, as `lock().unwrap()` gave it, also after a panic elsewhere.

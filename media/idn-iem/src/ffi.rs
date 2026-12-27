@@ -989,4 +989,83 @@ mod tests {
             assert_eq!(of_header, &rust[name], "{name}: idn_iem.h vs ffi.rs");
         }
     }
+
+    /// No handle (null) is an answer, never a crash: every exported function is called
+    /// with one, and one added without a line here fails.
+    #[test]
+    fn every_export_takes_a_null_handle() {
+        use super::*;
+        use std::ptr::{null, null_mut};
+        let mut called: Vec<&str> = Vec::new();
+        // Those that answer with a code: a bad argument.
+        macro_rules! refused {
+            ($($f:ident($($a:expr),*);)*) => {$(
+                called.push(stringify!($f));
+                // SAFETY: null for each pointer, which the function takes as none given.
+                assert_eq!(unsafe { $f($($a),*) }, IDN_IEM_BAD_ARGUMENT, "{}", stringify!($f));
+            )*};
+        }
+        // Those that answer with text or a handle: none.
+        macro_rules! nothing {
+            ($($f:ident($($a:expr),*);)*) => {$(
+                called.push(stringify!($f));
+                // SAFETY: as above.
+                assert!(unsafe { $f($($a),*) }.is_null(), "{}", stringify!($f));
+            )*};
+        }
+        refused! {
+            idn_iem_render(null(), null_mut(), 0);
+            idn_iem_set_level(null(), 1, 0.0);
+            idn_iem_set_pan(null(), 1, 0.0);
+            idn_iem_set_mute(null(), 1, 1);
+            idn_iem_set_solo(null(), 1, 1);
+            idn_iem_set_in_mix(null(), 1, 1);
+            idn_iem_set_master(null(), 0.0);
+            idn_iem_set_meters(null(), 1);
+            idn_iem_set_event_callback(null(), None, null_mut());
+            idn_iem_set_output_latency_ms(null(), 1.0);
+            idn_iem_set_token(null(), null());
+            idn_iem_set_mix(null(), null());
+            idn_iem_set_transport(null(), 0);
+            idn_iem_play_start(null(), null());
+            idn_iem_play_stop(null());
+        }
+        nothing! {
+            idn_iem_connect(null(), null(), 0, null_mut(), null_mut(), 0);
+            idn_iem_mix_json(null());
+            idn_iem_channels_json(null());
+            idn_iem_status_json(null());
+            idn_iem_meters_json(null());
+            idn_iem_mixes_json(null());
+            idn_iem_next_event(null(), 0);
+        }
+        #[cfg(feature = "talkback")]
+        {
+            refused! {
+                idn_iem_talkback_start(null());
+                idn_iem_talkback_feed(null(), null(), 0, 48_000, 1);
+                idn_iem_talkback_stop(null());
+            }
+            nothing! {
+                idn_iem_talkback_connect(null(), None, null_mut(), null_mut(), null_mut(), 0);
+                idn_iem_talkback_status_json(null());
+            }
+            // SAFETY: as above.
+            unsafe { idn_iem_talkback_free(null_mut()) };
+            called.push("idn_iem_talkback_free");
+        }
+        // SAFETY: as above.
+        unsafe {
+            idn_iem_free(null_mut());
+            idn_iem_string_free(null_mut());
+        }
+        assert!(!idn_iem_version().is_null());
+        called.extend(["idn_iem_free", "idn_iem_string_free", "idn_iem_version"]);
+        called.sort_unstable();
+        let (_, mut exported) = rust_items(include_str!("ffi.rs"), "idn_iem_");
+        if !cfg!(feature = "talkback") {
+            exported.retain(|n| !n.contains("talkback"));
+        }
+        assert_eq!(called, exported, "called with null vs exported");
+    }
 }

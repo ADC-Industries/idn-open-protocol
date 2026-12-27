@@ -588,4 +588,76 @@ mod tests {
         let mut inbox = Inbox::default();
         assert!(inbox.push(&[1, 0xff, 0xff, 0xff]).is_err()); // 16 MB claimed
     }
+
+    /// A client-hello that offers `protocols` (§4.3.1).
+    fn hello_with(protocols: &[&[u8]], tps: &[u8]) -> Vec<u8> {
+        let list: Vec<u8> = protocols
+            .iter()
+            .flat_map(|p| [&[p.len() as u8][..], *p].concat())
+            .collect();
+        let mut alpn = (list.len() as u16).to_be_bytes().to_vec();
+        alpn.extend_from_slice(&list);
+        let mut exts = Vec::new();
+        stub::ext(&mut exts, EXT_ALPN, &alpn);
+        stub::ext(&mut exts, EXT_TRANSPORT_PARAMS, tps);
+        let mut body = vec![0x03, 0x02];
+        body.extend_from_slice(&[0; 32]);
+        body.extend_from_slice(&[0, 0, 0, 1, 0]);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        stub::msg(MSG_CLIENT_HELLO, &body, false)
+    }
+
+    /// A client that doesn't offer `NDI_SDK_v5` is refused with TLS's alert 120; one that
+    /// offers it among others is served.
+    #[test]
+    fn a_client_of_another_protocol_is_refused_with_0x178() {
+        let params = TransportParameters::read(Side::Server, &mut &[][..]).unwrap();
+        let tps = encode_params(&params);
+        let server = || {
+            <ServerConfig as crypto::ServerConfig>::start_session(
+                Arc::new(ServerConfig),
+                QUIC_V1,
+                &params,
+            )
+        };
+        let others: [&[&[u8]]; 3] = [&[b"NDI_SDK_v4"], &[b"h3", b"NDI_SDK_v55"], &[]];
+        for offered in others {
+            let e = server()
+                .read_handshake(&hello_with(offered, &tps))
+                .unwrap_err();
+            assert_eq!(u64::from(e.code), 0x178, "{offered:?}: {e}");
+        }
+        let taken = server().read_handshake(&hello_with(&[b"h3", b"NDI_SDK_v5"], &tps));
+        assert!(taken.is_ok_and(|ready| ready));
+    }
+
+    /// A server that selects a protocol not offered ends the connection with 0x100.
+    #[test]
+    fn a_server_of_another_protocol_is_refused_with_0x100() {
+        let params = TransportParameters::read(Side::Server, &mut &[][..]).unwrap();
+        let good = [
+            stub::server_initial(&[7; 32]),
+            stub::server_handshake(&[8; 32], &encode_params(&params)),
+        ]
+        .concat();
+        let mut other = good.clone();
+        let at = other
+            .windows(ALPN.len())
+            .position(|w| w == ALPN)
+            .expect("the protocol's name");
+        other[at + ALPN.len() - 1] = b'4';
+        let client = || {
+            <ClientConfig as crypto::ClientConfig>::start_session(
+                Arc::new(ClientConfig),
+                QUIC_V1,
+                "127.0.0.1",
+                &params,
+            )
+            .unwrap()
+        };
+        let e = client().read_handshake(&other).unwrap_err();
+        assert_eq!(u64::from(e.code), 0x100, "{e}");
+        assert!(client().read_handshake(&good).is_ok_and(|ready| ready));
+    }
 }

@@ -129,9 +129,7 @@ pub(super) fn negotiated(conn: &quinn::Connection, local: &Local) -> io::Result<
 }
 
 pub(super) fn fingerprint_of(cert: &[u8]) -> String {
-    crate::secure::ed25519_public_key(cert)
-        .map(|k| crate::trust::pki::fingerprint(&crate::trust::pki::spki(&k)))
-        .unwrap_or_default()
+    crate::trust::pki::key_fingerprint_in(cert).unwrap_or_default()
 }
 
 /// The mode, as the server names it in its certificate request (the

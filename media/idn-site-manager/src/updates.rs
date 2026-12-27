@@ -312,7 +312,16 @@ impl Updates {
             .write(|w| w.create_table(JOB))
             .and_then(|()| store.read(|r| r.get(JOB, "job")));
         let job = match kept {
-            Ok(v) => v.and_then(|b| serde_json::from_slice::<Job>(&b).ok()),
+            Ok(v) => v.and_then(|b| {
+                serde_json::from_slice::<Job>(&b)
+                    .map_err(|e| {
+                        log_as(
+                            log_name.as_deref(),
+                            &format!("site manager: the rollout under way isn't readable: {e}"),
+                        );
+                    })
+                    .ok()
+            }),
             Err(e) => {
                 log_as(
                     log_name.as_deref(),

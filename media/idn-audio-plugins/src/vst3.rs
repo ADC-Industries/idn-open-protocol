@@ -350,7 +350,9 @@ impl IAudioProcessorTrait for Processor {
         }
         for c in 0..n {
             for k in 0..n {
-                if (k != c && out_at(k) == out_at(c)) || (k != c && !in_at(c).is_null() && in_at(c) == out_at(k)) {
+                if (k != c && out_at(k) == out_at(c))
+                    || (k != c && !in_at(c).is_null() && in_at(c) == out_at(k))
+                {
                     return kResultOk;
                 }
             }
@@ -384,8 +386,11 @@ impl IAudioProcessorTrait for Processor {
         kResultOk
     }
 
+    /// For ever (`kInfiniteTail`): a return plays what the network brings while its track is
+    /// silent, and a send is a source others receive. (With no tail, a host that stops
+    /// plugins on silent tracks stopped both.)
     unsafe fn getTailSamples(&self) -> u32 {
-        0
+        u32::MAX
     }
 }
 
@@ -681,4 +686,23 @@ extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
     ComWrapper::new(Factory)
         .to_com_ptr::<IPluginFactory>()
         .map_or(ptr::null_mut(), |p| p.into_raw())
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    /// Hosts find the plugins of a saved project by these ids: they never change. (Not
+    /// looked at on Windows, where the first eight bytes are in COM's order.)
+    #[test]
+    fn the_plugins_keep_their_ids() {
+        for (id, bytes) in [
+            (SEND_PROCESSOR, b"IDNSendProc1ADCI"),
+            (SEND_CONTROLLER, b"IDNSendCtrl1ADCI"),
+            (RETURN_PROCESSOR, b"IDNRetProc1ADCI!"),
+            (RETURN_CONTROLLER, b"IDNRetCtrl1ADCI!"),
+        ] {
+            assert_eq!(id, bytes.map(|b| b as c_char));
+        }
+    }
 }

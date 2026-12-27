@@ -151,7 +151,9 @@ impl Behind {
 
 /// What the desk's settings say its clock follows, handed to the pacer (looked at every
 /// 500 blocks). `clock_device`: the IDN audio transmitter the pacer was handed to follow
-/// (the desk's `clock_device` while its `clock` is "device"). Takes the desk's lock.
+/// (the desk's `clock_device` while its `clock` is "device"). Takes the desk's lock, and
+/// looks at the settings under it: a copy of them kept here could be the last one, freed
+/// on this thread.
 fn follow_settings(
     sh: &Shared,
     pacer: &mut idn_open_protocol::audio::pace::Pacer,
@@ -227,13 +229,14 @@ fn soundcheck_block(sh: &Shared, planar: &mut [Vec<f32>], live: &mut Vec<bool>) 
 /// The desk run for one block, `planar` in and the buses into `out`, and the IEM flow's
 /// part handed to its thread (`iem_kept`: its buffer kept when that thread was too far
 /// behind to take a block), stamped `stamp` as the outputs are; the block after is due at
-/// `next_due`. Takes the desk's lock,
-/// twice: let go while it waits for the plugin host.
+/// `next_due`. `player`: told, before the desk is let go, which channels its next block
+/// goes on. Takes the desk's lock, twice: let go while it waits for the plugin host.
 fn desk_block(
     sh: &Shared,
     planar: &[Vec<f32>],
     out: &mut [Vec<f32>],
     iem_kept: &mut Option<Vec<Vec<f32>>>,
+    player: &mut player::ClockFeed,
     stamp: i64,
     next_due: Instant,
 ) {
@@ -248,7 +251,9 @@ fn desk_block(
         f
     });
     d.next_due(Some(next_due));
+    // (The desk's meters are said as it ends: `Said`, tried, never waited for.)
     d.process_fetched(planar, out, fetched);
+    player.look(&d, planar.len());
     // The IEM flow (§M.26): the marked channels before their faders, to its thread
     // (with a buffer it handed back, made ready there for the flow's channels: nothing
     // allocated here once running).
@@ -398,26 +403,39 @@ impl Outputs {
 
 /// The 2 ms clock: take a block from the inputs, run the desk, send the buses.
 ///
-/// A block's steps, in order, and the locks each takes (each let go before the next; a
-/// control thread must hold none of them for long):
+/// A block's steps, in order, and the locks each takes, let go before the next step. Those
+/// it waits for in `Shared` are [`BoostMutex`]es: on Linux a holder runs at this thread's
+/// priority while it waits (elsewhere they are ordinary locks), so that the wait is what the
+/// holder still has to do, not what else the system gives its processor to. A control thread
+/// must still hold none of them for long.
 ///
-/// 1. What it follows ([`follow_settings`], every 500 blocks): the desk.
-/// 2. The wait for the block's due time; blocks skipped after a stall (the recorder, to
-///    note the samples lost).
-/// 3. The inputs (each lane's own), the network-audio device's rings (none), the track
-///    player's stems (the player, and the desk for where they go).
-/// 4. The recorder (taken to queue the block; never waits for its writer).
-/// 5. The soundcheck ([`soundcheck_block`]): the soundcheck, and `live` with `try_lock`.
-/// 6. The desk ([`desk_block`]): the desk, twice, let go while the plugin host works.
+/// 1. What it follows ([`follow_settings`], every 500 blocks): the desk, waited for.
+/// 2. The block's due time (every 100 ms with the count of the card or the transmitter it
+///    may follow, waited for: a transmitter's is behind an ordinary lock, held for a few
+///    numbers) and the wait for it; blocks skipped after a stall (the recorder, waited for,
+///    to note the samples lost).
+/// 3. The inputs (each lane's own, tried, with a block's worth of sound beside it), the
+///    network-audio device's rings (none), the track player's stems (the player, waited for;
+///    where they go was read in step 6 of the block before).
+/// 4. The recorder, waited for (taken to queue the block; never waits for its writer).
+/// 5. The soundcheck ([`soundcheck_block`]): the soundcheck, waited for, and `live`, tried
+///    (held, the inputs kept live are the block before's).
+/// 6. The desk ([`desk_block`]): the desk, waited for twice, let go while the plugin host
+///    works. Under it, the meters for those that read them ([`Said`]), tried (held, the next
+///    block's are put there), and the IEM flow's spare buffers, waited for (only the flow's
+///    thread takes them too, a buffer at a time).
 /// 7. The outputs ([`Outputs`]): none (a queue to the output thread).
 ///
-/// The status (`clock_source`, `net_audio`) is given with `try_lock` only.
+/// The status (`clock_source`, `net_audio`) is given with `try_lock` only. The player and
+/// the soundcheck each have a lock of their own inside, which their readers' threads sleep
+/// on: an ordinary one, held for moments. What panels read (the settings, the sizes, the
+/// meters) is in [`Said`]: they never hold the desk for it.
 pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
     idn_common::rt::flush_denormals();
     let n = input.channels() as usize;
-    let outputs = sh.desk.lock_ok().io().1;
+    let outputs = sh.said.io().1;
     // Samples a block (32 to 256) and the rate, as the desk was made.
-    let bs = sh.desk.lock_ok().block();
+    let bs = sh.said.block();
     let hz = sh.rate;
     let period = Duration::from_micros(bs as u64 * 1_000_000 / u64::from(hz));
     // When each block is due: its card, else site time, else its own timer (R.26); a
@@ -447,9 +465,10 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
     // `try_lock` each block (held by a control thread, the copy before serves one block
     // more). Room for every input from the start: nothing allocated after.
     let mut live: Vec<bool> = sh.live.lock_ok().clone();
-    live.reserve(sh.desk.lock_ok().io().0.max(n).saturating_sub(live.len()));
+    live.reserve(sh.said.io().0.max(n).saturating_sub(live.len()));
     // The track player's part of each block (§M.32), its lists made here.
     let mut player_feed = player::ClockFeed::new();
+    player_feed.look(&sh.desk.lock_ok(), n);
     // (Read once: a lookup in the environment every block or frame otherwise.)
     let crash_test = idn_common::switches::on("IDN_CLOCK_CRASH_TEST");
     // A network-audio device as the desk's sound card (R.33): its rings, block by block.
@@ -565,15 +584,13 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
                 sh.realtime.store(false, Ordering::Relaxed);
                 say(
                     "mixer: the desk can't keep up with its blocks; its clock back to normal \
-                     priority"
-                        .into(),
+                     priority",
                 );
             } else {
                 stays_realtime = true;
                 say(
                     "mixer: the desk can't keep up with its blocks, and its clock couldn't be \
-                     put back to normal priority: it stays real-time"
-                        .into(),
+                     put back to normal priority: it stays real-time",
                 );
             }
             calm = 0;
@@ -585,8 +602,7 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             calm = 0;
             say(
                 "mixer: a real-time thread worked too long without a pause; the sound \
-                 threads are back to normal priority"
-                    .into(),
+                 threads are back to normal priority",
             );
         }
         // Keeping up again for 30 s: real-time asked again. (It was given up for the life
@@ -598,7 +614,7 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             idn_common::rt::audio_this_thread_then(move |got| {
                 if got {
                     sh.realtime.store(true, Ordering::Relaxed);
-                    say("mixer: the desk keeps up again; its clock is real-time again".into());
+                    say("mixer: the desk keeps up again; its clock is real-time again");
                 }
             });
         }
@@ -634,7 +650,15 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             r.push_except(&planar, player_feed.quiet(), Some(due_mono));
         }
         soundcheck_block(sh, &mut planar, &mut live);
-        desk_block(sh, &planar, &mut out, &mut iem_kept, stamp, due + period);
+        desk_block(
+            sh,
+            &planar,
+            &mut out,
+            &mut iem_kept,
+            &mut player_feed,
+            stamp,
+            due + period,
+        );
         if let (Some(n), Some(t)) = (&mut net, &net_tick) {
             n.write(t, &out, idn_open_protocol::node::clock::site_now());
         }

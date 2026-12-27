@@ -97,6 +97,7 @@ impl LinkClient {
             .as_ref()
             .and_then(|o| o.as_str())
             .and_then(SiteOptions::from_xml)
+            .inspect(SiteOptions::warn_unknown)
             .and_then(|o| site_keys(creds, o));
         let changed = {
             let cur = self.0.site.now.lock_ok();

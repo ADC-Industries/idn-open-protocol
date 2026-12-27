@@ -134,6 +134,18 @@ pub fn install_for_command() -> Vec<i32> {
     install()
 }
 
+/// A file that would grow past the size the program's limits allow (`ulimit -f`) is an
+/// error of the write (`FileTooLarge`), as a full disk's: by default the system ends the
+/// program there (SIGXFSZ). For a program that writes long files, at its start; a program
+/// embedding IDN decides this itself. Its child processes inherit it.
+pub fn file_size_limit_is_an_error() {
+    // SAFETY: a signal's disposition set to "ignored": no handler, no pointers.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
+}
+
 /// As [`install`] (no inherited ignore of this kind here).
 #[cfg(not(unix))]
 pub fn install_for_command() -> Vec<i32> {

@@ -562,6 +562,10 @@ struct Inner {
     /// Held while the lists or the join codes are written ([`Authority::save`]), outside
     /// the state lock.
     saving: Mutex<()>,
+    /// Held through each change of the site's options, their save too; `options` itself
+    /// only to copy them and to put the changed ones in force. Taken before every other
+    /// lock here.
+    saving_options: Mutex<()>,
     /// The program is stopping it ([`Authority::close`]).
     closing: std::sync::atomic::AtomicBool,
     /// When it was opened.

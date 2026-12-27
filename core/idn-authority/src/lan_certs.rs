@@ -3,7 +3,7 @@
 //! gives and the address the authority sees it at.
 
 use super::*;
-use idn_open_protocol::trust::pki::dns_name_ok;
+use idn_open_protocol::trust::pki::{certificate_spki, dns_name_ok};
 
 /// The most names and addresses a request may carry.
 const MAX_NAMES: usize = 8;
@@ -72,8 +72,7 @@ impl Authority {
         if names.is_empty() && ips.is_empty() {
             return Err(bad("no names or addresses"));
         }
-        let (_, c) = x509_parser::parse_x509_certificate(cert).map_err(err)?;
-        let spki = c.public_key().raw.to_vec();
+        let spki = certificate_spki(cert, false)?;
         self.0
             .ca
             .issue_lan(&spki, &display_name(&info.name), &names, &ips)
@@ -99,5 +98,36 @@ mod tests {
         assert!(!ip_ok(&"0.0.0.0".parse().unwrap()));
         assert!(!ip_ok(&"239.1.2.3".parse().unwrap()));
         assert!(!ip_ok(&"255.255.255.255".parse().unwrap()));
+    }
+
+    /// What a machine may ask for: no wildcard, no address nobody can reach, at least one
+    /// and at most eight names and sixteen addresses.
+    #[test]
+    fn a_certificate_is_refused_past_its_limits() {
+        let dir = idn_common::testing::TempDir::new("auth-lan-limits");
+        let a = Authority::open(AuthorityConfig {
+            state_dir: dir.to_path_buf(),
+            passphrase: None,
+        })
+        .unwrap();
+        let dev = KeyFile::generate().unwrap();
+        let (cert, _) = a.enrol_approved(&dev.spki(), "Booth", "app").unwrap();
+        let info = a.0.anchor.verify(&cert).unwrap();
+        let ask = |names: &[String], ips: &[String]| {
+            let of = |tag: &str, v: &String| Element::new(tag).with_attr("v", v);
+            let mut m = Element::new("idn_lan_cert");
+            m.children.extend(names.iter().map(|n| of("name", n)));
+            m.children.extend(ips.iter().map(|ip| of("ip", ip)));
+            a.issue_lan(&cert, &info, &m, None)
+        };
+        let names = |n: usize| (0..n).map(|k| format!("booth-{k}")).collect::<Vec<_>>();
+        let ips = |n: usize| (1..=n).map(|k| format!("10.0.0.{k}")).collect::<Vec<_>>();
+        assert!(ask(&names(MAX_NAMES), &ips(MAX_IPS)).is_ok());
+        assert!(ask(&names(MAX_NAMES + 1), &[]).is_err());
+        assert!(ask(&[], &ips(MAX_IPS + 1)).is_err());
+        assert!(ask(&[], &[]).is_err(), "nothing asked for");
+        assert!(ask(&["*.local".into()], &[]).is_err());
+        assert!(ask(&[], &["0.0.0.0".into()]).is_err());
+        assert!(ask(&[], &["booth".into()]).is_err());
     }
 }

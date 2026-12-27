@@ -1,24 +1,30 @@
 //! What is asked of the archive: the site's requests, a program's calls, and the opens of
 //! archived items.
 
-use super::jobs::Job;
+use super::jobs::{Ask, Job, What};
 use super::{ARCHIVED, BUCKET_UNREACHABLE, RESTORING, archived_refusal, bucket_bytes};
 use crate::index::{self, Entry};
 use crate::listened::{ListenedPage, ListenedPick};
 use crate::server::{Caller, LibraryServer, refuse_unknown_fields};
 use crate::{Item, Library, kinds};
-use idn_common::code::LIBRARY_VIEWER;
+use idn_common::code::{Code, LIBRARY_NO_ITEM, LIBRARY_UNSAVED, LIBRARY_VIEWER, Refusal};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::channel::Peer;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 /// The archive's requests, `None` when `kind` isn't one:
-/// - `archive` / `archive_restore` `{"id"} | {"folder"}` → `{"queued", "skipped"}`;
-/// - `archive_stop` `{}` → `{"stopped", "dropped"}`;
+/// - `archive` / `archive_copy` / `archive_restore` (`"keep"?`) `{"id"} | {"folder"}` →
+///   `{"queued", "skipped"}`;
+/// - `archive_forget_copy` `{"id"} | {"folder"}` → `{"forgotten", "skipped"}`;
+/// - `archive_order` `{"ids"}` → `{"order"}`;
+/// - `archive_cancel` `{"id"} | {"folder"}` and `archive_stop` `{}` → `{"stopped", "dropped"}`;
+/// - `archive_hold_uploads` `{"on"}` → `{"uploads_held"}`;
+/// - `archive_take_over` `{}` → `{"taken"}` (administrators only);
 /// - `archive_status` `{}` → the archive's state;
+/// - `hold` `{"id", "why"?}` → `{"hold", "path"}`, `release` `{"hold"}` → `{"released"}`;
 /// - `pin` / `unpin` / `protect` / `unprotect` `{"id"}` → the item;
 /// - `listened` `{"id"?, "user"?, "from"?, "to"?, "after"?, "limit"?}` → `{"on", "entries", "next"}`
 ///   (administrators only).
@@ -35,18 +41,59 @@ pub(crate) fn request(
     let item = |r: Result<Item, String>| r.map(|i| i.to_json());
     let changes = who.role != "viewer";
     Some(match kind {
-        kinds::ARCHIVE | kinds::ARCHIVE_RESTORE => {
+        kinds::ARCHIVE | kinds::ARCHIVE_COPY | kinds::ARCHIVE_FORGET_COPY => {
             refuse_unknown_fields(kind, v, &["id", "folder"]).and_then(|()| {
                 if !changes {
                     return Err(LIBRARY_VIEWER.into());
                 }
-                if kind == kinds::ARCHIVE {
-                    lib.archive(id(), v["folder"].as_str())
-                } else {
-                    lib.archive_restore(id(), v["folder"].as_str())
+                let folder = v["folder"].as_str();
+                match kind {
+                    kinds::ARCHIVE => lib.archive(id(), folder),
+                    kinds::ARCHIVE_COPY => lib.archive_copy(id(), folder),
+                    _ => lib.archive_forget_copy(id(), folder),
                 }
             })
         }
+        kinds::ARCHIVE_RESTORE => refuse_unknown_fields(kind, v, &["id", "folder", "keep"])
+            .and_then(|()| {
+                if !changes {
+                    return Err(LIBRARY_VIEWER.into());
+                }
+                let keep = match &v["keep"] {
+                    Value::Null => None,
+                    Value::Bool(b) => Some(*b),
+                    _ => return Err("keep: true or false".into()),
+                };
+                lib.archive_restore(id(), v["folder"].as_str(), keep)
+            }),
+        kinds::ARCHIVE_ORDER => refuse_unknown_fields(kind, v, &["ids"]).and_then(|()| {
+            if !changes {
+                return Err(LIBRARY_VIEWER.into());
+            }
+            let ids = v["ids"].as_array().ok_or("ids: a list of ids")?;
+            let ids: Option<Vec<String>> =
+                ids.iter().map(|i| i.as_str().map(str::to_owned)).collect();
+            Ok(lib.archive_order(&ids.ok_or("ids: a list of ids")?))
+        }),
+        kinds::ARCHIVE_CANCEL => refuse_unknown_fields(kind, v, &["id", "folder"]).and_then(|()| {
+            if !changes {
+                return Err(LIBRARY_VIEWER.into());
+            }
+            lib.archive_cancel(id(), v["folder"].as_str())
+        }),
+        kinds::ARCHIVE_HOLD_UPLOADS => refuse_unknown_fields(kind, v, &["on"]).and_then(|()| {
+            if !changes {
+                return Err(LIBRARY_VIEWER.into());
+            }
+            lib.archive_hold_uploads(v["on"].as_bool().ok_or("on: true or false")?)
+        }),
+        kinds::ARCHIVE_TAKE_OVER => refuse_unknown_fields(kind, v, &[]).and_then(|()| {
+            if !who.admin() {
+                return Err("only an administrator takes over the objects of a copy".into());
+            }
+            let taken = lib.archive_take_over(&who.label())?;
+            Ok(json!({ "taken": taken }))
+        }),
         kinds::ARCHIVE_STOP => refuse_unknown_fields(kind, v, &[]).and_then(|()| {
             if !changes {
                 return Err(LIBRARY_VIEWER.into());
@@ -54,6 +101,8 @@ pub(crate) fn request(
             Ok(lib.archive_stop())
         }),
         kinds::ARCHIVE_STATUS => Ok(lib.archive_status()),
+        // (A viewer's too: it plays, and changes nothing.)
+        kinds::HOLD | kinds::RELEASE => lib.hold_request(who, kind, v),
         kinds::PIN | kinds::UNPIN => refuse_unknown_fields(kind, v, &["id"]).and_then(|()| {
             if !changes {
                 return Err(LIBRARY_VIEWER.into());
@@ -100,19 +149,33 @@ pub(crate) fn request(
     })
 }
 
+/// Item `id` left out of the queue for `why`, as the calls answer it.
+fn left(id: &str, why: &Refusal) -> Value {
+    json!({"id": id, "why": why.text, "code": why.code})
+}
+
 impl LibraryServer {
-    /// Item `id`'s file in the library's folder, for what needs the file itself (a desk
-    /// playing it, an edit): refused with [`ARCHIVED`] while its bytes are in the bucket.
+    /// Item `id`'s file in the library's folder (a recording's folder), for what needs the
+    /// file itself (a desk playing it, an edit): refused with [`ARCHIVED`] while its bytes are
+    /// in the bucket. Take a hold while you use the path ([`hold`](Self::hold) gives both):
+    /// without one the file may be archived any time.
     pub fn local_path(&self, id: &str) -> Result<PathBuf, String> {
-        if self
-            .index
-            .lock_ok()
-            .get(id)
-            .is_some_and(|e| e.archived.is_some())
-        {
-            return Err(archived_refusal());
+        let folder = {
+            let ix = self.index.lock_ok();
+            let e = ix.get(id).ok_or("no such item")?;
+            if e.archived.is_some() {
+                return Err(archived_refusal());
+            }
+            (e.kind == crate::recording::KIND)
+                .then(|| ix.full(&e.path))
+                .flatten()
+        };
+        // (Looked at with the index let go, as a file is.)
+        match folder {
+            Some(p) => p.is_dir().then_some(p),
+            None => self.path_of(id),
         }
-        self.path_of(id).ok_or_else(|| "no such item".into())
+        .ok_or_else(|| "no such item".into())
     }
 
     /// What a read that needs archived item `id`'s bytes here is answered (a fetch over
@@ -147,14 +210,23 @@ impl LibraryServer {
             );
         }
         let mut j = self.archive.jobs.lock_ok();
-        j.restore_failed
-            .retain(|_, (at, _)| at.elapsed() < set.retry_max);
-        if let Some((_, why)) = j.restore_failed.get(&real) {
-            return format!("{ARCHIVED}: bringing it back failed: {why}");
+        let lately = j
+            .failed
+            .get(&real)
+            .filter(|f| f.what.restores() && f.at.elapsed() < set.retry_max);
+        if let Some(f) = lately {
+            return format!("{ARCHIVED}: bringing it back failed: {}", f.why);
         }
+        // (Asked for already, its object to be kept or not: as that says.)
+        let down = &j.down;
+        let asked = down
+            .running
+            .iter()
+            .chain(&down.queue)
+            .find(|q| q.id == real);
         let job = Job {
             id: real.clone(),
-            restore: true,
+            what: asked.map_or(What::Restore(None), |q| q.what),
         };
         if let Err(why) = j.put(job.clone(), true, set.queue_max) {
             return format!("{ARCHIVED}: its restore can't be queued now ({why})");
@@ -171,7 +243,7 @@ impl LibraryServer {
             };
             return format!("{BUCKET_UNREACHABLE}: its restore waits for the bucket{why}");
         }
-        let (done, total) = match (j.running.as_ref() == Some(&job), j.progress) {
+        let (done, total) = match (j.down.running.as_ref() == Some(&job), j.down.progress) {
             (true, Some(p)) => p,
             _ => (0, size),
         };
@@ -188,7 +260,7 @@ impl LibraryServer {
         folder: Option<&str>,
     ) -> Result<Vec<String>, String> {
         match (id, folder) {
-            (Some(id), None) => Ok(vec![ix.get(id).ok_or("no such item")?.id.clone()]),
+            (Some(id), None) => Ok(vec![ix.get(id).ok_or(LIBRARY_NO_ITEM)?.id.clone()]),
             (None, Some(f)) => {
                 let f = f.trim_matches('/');
                 Ok(ix
@@ -201,11 +273,11 @@ impl LibraryServer {
         }
     }
 
-    /// Queues `ids` (archives, or `restore`s): those queued, and those left with why.
+    /// Queues `what` for `ids`: those queued, and those left with why.
     pub(super) fn enqueue(
         &self,
-        ids: Vec<(String, Option<String>)>,
-        restore: bool,
+        ids: Vec<(String, Option<Refusal>)>,
+        what: What,
     ) -> Result<Value, String> {
         let max = self
             .archive
@@ -218,59 +290,123 @@ impl LibraryServer {
         let (mut queued, mut skipped) = (Vec::new(), Vec::new());
         for (id, why) in ids {
             if let Some(why) = why {
-                skipped.push(json!({"id": id, "why": why}));
+                skipped.push(left(&id, &why));
                 continue;
             }
             let job = Job {
                 id: id.clone(),
-                restore,
+                what,
             };
             match j.put(job, false, max) {
                 Ok(()) => {
-                    // (Asked for again: an open no longer answers why it failed before.)
-                    j.restore_failed.remove(&id);
+                    // (Asked for again: how it failed before is no longer said.)
+                    j.failed.remove(&id);
                     queued.push(id);
                 }
-                Err(why) => skipped.push(json!({"id": id, "why": why})),
+                Err(why) => skipped.push(left(&id, &why)),
             }
         }
         Ok(json!({"queued": queued, "skipped": skipped}))
     }
 
     /// Queues item `id`, or every item in `folder` ("" the whole library), to be
-    /// archived: `{"queued": [ids], "skipped": [{"id", "why"}]}`. Not an item of an
+    /// archived: `{"queued": [ids], "skipped": [{"id", "why", "code"}]}`. Not an item of an
     /// indexed folder, one archived already, one whose SHA-256 isn't known yet, one whose
-    /// new bytes are coming in, or a recording in use (being made or fetched, an edit list
-    /// of it open, its files read lately: [`super::ArchiveSettings::recording_idle`]). A pinned
-    /// or protected item is archived when asked (only the rule leaves a pinned one).
+    /// new bytes are coming in, one pinned, one in use: held by a program
+    /// ([`hold`](Self::hold)), read through the library lately
+    /// ([`super::ArchiveSettings::drop_idle`]), or a recording being made or fetched, with an
+    /// edit list of it open, or read lately ([`super::ArchiveSettings::recording_idle`]). A
+    /// protected item is archived when asked. One in both places is not sent again: its file is
+    /// compared with what was sent, its object looked at, and the file removed.
     pub fn archive(&self, id: Option<&str>, folder: Option<&str>) -> Result<Value, String> {
+        self.ask_for(id, folder, Ask::Archive, What::Archive)
+    }
+
+    /// Queues item `id`, or every item in `folder`, to have a copy sent to the bucket, its file
+    /// kept: as [`archive`](Self::archive) answers. Also one pinned, or in use by its readers;
+    /// not one whose new bytes are coming in, nor a recording still being made.
+    pub fn archive_copy(&self, id: Option<&str>, folder: Option<&str>) -> Result<Value, String> {
+        self.ask_for(id, folder, Ask::Copy, What::Copy)
+    }
+
+    /// Queues `what` for the items of `id` or `folder` that `ask` allows.
+    fn ask_for(
+        &self,
+        id: Option<&str>,
+        folder: Option<&str>,
+        ask: Ask<'_>,
+        what: What,
+    ) -> Result<Value, String> {
         self.may_change()?;
         let busy = self.busy();
         let ids = {
             let ix = self.index.lock_ok();
             Self::ids_of(&ix, id, folder)?
                 .into_iter()
+                // (A folder's items that are so already are not listed as skipped.)
+                .filter(|i| {
+                    let so = ix.get(i).is_some_and(|e| {
+                        e.archived.is_some() || (what == What::Copy && e.copy.is_some())
+                    });
+                    id.is_some() || !so
+                })
                 .map(|i| {
                     // (Each one's file looked at: a whole library's take a while.)
                     self.go_on()?;
                     let why = ix
                         .get(&i)
-                        .and_then(|e| self.archive_refusal(&ix, e, &busy, None));
+                        .and_then(|e| self.archive_refusal(&ix, e, &busy, ask));
                     Ok::<_, String>((i, why))
                 })
                 .collect::<Result<Vec<_>, String>>()?
         };
-        // (A folder's items archived already are not listed as skipped.)
-        let ids = ids
-            .into_iter()
-            .filter(|(_, why)| id.is_some() || why.as_deref() != Some("archived already"))
-            .collect();
-        self.enqueue(ids, false)
+        self.enqueue(ids, what)
+    }
+
+    /// The copies in the bucket of item `id`, or of every item in `folder`, let go of: the
+    /// items in both places are only here again, their objects deleted shortly
+    /// (`{"forgotten": [ids], "skipped": [{"id", "why", "code"}]}`). The object of an item from
+    /// a copy of a library is only known no more.
+    pub fn archive_forget_copy(
+        &self,
+        id: Option<&str>,
+        folder: Option<&str>,
+    ) -> Result<Value, String> {
+        self.may_change()?;
+        let (mut forgotten, mut skipped) = (Vec::new(), Vec::new());
+        {
+            let mut ix = self.index.lock_ok();
+            for i in Self::ids_of(&ix, id, folder)? {
+                if ix.forget_copy(&i).is_some() {
+                    if let Some(e) = ix.items.get_mut(&i) {
+                        e.rev += 1;
+                    }
+                    ix.tell("copy_forgotten", &i, None);
+                    forgotten.push(i);
+                } else if id.is_some() {
+                    let why = Code::Failed.why("it isn't both here and in the bucket");
+                    skipped.push(left(&i, &why));
+                }
+            }
+            if !forgotten.is_empty() {
+                self.saved(&ix);
+            }
+        }
+        // (The objects deleted at the archive's next turn.)
+        self.archive.jobs.lock_ok().tidy_at = None;
+        Ok(json!({"forgotten": forgotten, "skipped": skipped}))
     }
 
     /// Queues archived item `id`, or every archived item in `folder`, to be brought back
-    /// into the library's folder: as [`archive`](Self::archive) answers.
-    pub fn archive_restore(&self, id: Option<&str>, folder: Option<&str>) -> Result<Value, String> {
+    /// into the library's folder: as [`archive`](Self::archive) answers. `keep`: its object kept,
+    /// the item in both places then, or deleted (`None`: as the settings say,
+    /// [`super::ArchiveSettings::keep_copy_on_restore`]).
+    pub fn archive_restore(
+        &self,
+        id: Option<&str>,
+        folder: Option<&str>,
+        keep: Option<bool>,
+    ) -> Result<Value, String> {
         self.may_change()?;
         let ids = {
             let ix = self.index.lock_ok();
@@ -280,29 +416,106 @@ impl LibraryServer {
                     let archived = ix.get(&i).is_some_and(|e| e.archived.is_some());
                     match (archived, id.is_some()) {
                         (true, _) => Some((i, None)),
-                        (false, true) => Some((i, Some("not archived".to_owned()))),
+                        (false, true) => Some((i, Some(Code::Failed.why("not archived")))),
                         (false, false) => None,
                     }
                 })
                 .collect::<Vec<_>>()
         };
-        self.enqueue(ids, true)
+        self.enqueue(ids, What::Restore(keep))
     }
 
-    /// The job under way stopped (what it sent or fetched is let go of; it is tried again
-    /// only when asked again) and the waiting ones dropped: `{"stopped", "dropped"}`.
+    /// The archived items to be brought back in the order `ids` gives, the others after them
+    /// as they were: `{"order": [ids]}`, the next first. The one under way makes way for one
+    /// ahead of it, and goes on at its turn from what it has; one that doesn't wait is passed
+    /// over.
+    pub fn archive_order(&self, ids: &[String]) -> Value {
+        let ids: Vec<String> = ids.iter().map(|i| self.real_id(i)).collect();
+        json!({"order": self.archive.jobs.lock_ok().order(&ids)})
+    }
+
+    /// The jobs of item `id`, or of every item in `folder`, given up: one under way stopped
+    /// (what it sent or fetched is let go of; `archive_failed` with the code `cancelled`), one
+    /// waiting taken out: `{"stopped": [ids], "dropped": [ids]}`. The items stay where they
+    /// are.
+    pub fn archive_cancel(&self, id: Option<&str>, folder: Option<&str>) -> Result<Value, String> {
+        let ids = Self::ids_of(&self.index.lock_ok(), id, folder)?;
+        Ok(self.cancel_jobs(Some(&ids.into_iter().collect())))
+    }
+
+    /// Every job given up, as [`archive_cancel`](Self::archive_cancel).
     pub fn archive_stop(&self) -> Value {
-        let mut j = self.archive.jobs.lock_ok();
-        j.stop_running.store(true, Ordering::Relaxed);
-        let dropped = std::mem::take(&mut j.queue);
-        // (Those that waited for the bucket won't go on: their keys let go of.)
-        for q in &dropped {
-            j.sending.remove(&q.id);
-        }
-        json!({"stopped": j.running.as_ref().map(|r| r.id.clone()), "dropped": dropped.len()})
+        self.cancel_jobs(None)
     }
 
-    /// Item `id` pinned (`on`: never archived by the rule) or not: the item now.
+    /// The jobs of the items `ids` (`None`: every one) given up.
+    fn cancel_jobs(&self, ids: Option<&HashSet<String>>) -> Value {
+        let (stopped, dropped) = {
+            let mut j = self.archive.jobs.lock_ok();
+            let r = j.cancel(ids);
+            // (What was sent of them deleted at the archive's next turn.)
+            j.tidy_at = None;
+            r
+        };
+        for id in &dropped {
+            self.forget_fetched(id);
+        }
+        json!({"stopped": stopped, "dropped": dropped})
+    }
+
+    /// Nothing sent to the bucket from now on (`on`), or uploads let go on: kept with the
+    /// library until it is asked for again. The one under way rests, and goes on later from
+    /// where it was; restores go on, and so do removals of files whose bytes are in the bucket
+    /// already. `{"uploads_held"}`.
+    pub fn archive_hold_uploads(&self, on: bool) -> Result<Value, String> {
+        self.may_change()?;
+        let mut ix = self.index.lock_ok();
+        if ix.uploads_held != on {
+            ix.uploads_held = on;
+            if !self.saved_whether(&ix) {
+                ix.uploads_held = !on;
+                return Err(LIBRARY_UNSAVED.into());
+            }
+        }
+        let mut j = self.archive.jobs.lock_ok();
+        j.uploads_held = on;
+        if on {
+            j.rest_upload();
+        }
+        Ok(json!({ "uploads_held": on }))
+    }
+
+    /// The objects of every item taken from a copy of a library
+    /// ([`index::Archived::from_copy`]) are this library's own from now on: deleted once it
+    /// needs them no more, as those it sent itself. How many items that changed; who did it
+    /// (`by`) is said in the log.
+    ///
+    /// Only for when the library that copy was made of is gone for good (its PC died): one
+    /// still there has its items at the same objects, and would lose them as this one deletes
+    /// its own. There is no undo.
+    pub fn archive_take_over(&self, by: &str) -> Result<usize, String> {
+        self.may_change()?;
+        let mut ix = self.index.lock_ok();
+        let n = ix.take_over();
+        if n > 0 && !self.saved_whether(&ix) {
+            // (Written with the next write that works. Said, for whoever asked to see to it.)
+            self.touched(&ix);
+            return Err(LIBRARY_UNSAVED.into());
+        }
+        drop(ix);
+        let by = if by.is_empty() {
+            "a program on the library's machine"
+        } else {
+            by
+        };
+        idn_open_protocol::log::log(&format!(
+            "library: audit: {by} took over the archived objects of the library this one was \
+             restored from: {n} items' objects are this library's own now, and deleted with them"
+        ));
+        Ok(n)
+    }
+
+    /// Item `id` pinned (`on`: never archived, by the rule or asked) or not: the item now.
     pub fn pin(&self, id: &str, on: bool) -> Result<Item, String> {
         self.flag(id, |e| {
             if e.pinned == on {
@@ -452,7 +665,7 @@ impl LibraryServer {
             if file.is_none() {
                 self.note_played(from, &ask, item, "fetch");
             } else {
-                self.archive.note_read(&self.real_id(item));
+                self.note_item_read(item);
             }
             return Ok(Some(p));
         }
@@ -479,7 +692,8 @@ impl LibraryServer {
 
 impl Library {
     /// Archives item `id` (its bytes moved into the library's bucket; it still plays and
-    /// fetches from there): `{"queued": [ids], "skipped": [{"id", "why"}]}`.
+    /// fetches from there): `{"queued": [ids], "skipped": [{"id", "why", "code"}]}`. One with a
+    /// copy there already is not sent again.
     pub fn archive(&self, id: &str) -> io::Result<Value> {
         self.ask_json(kinds::ARCHIVE, json!({ "id": id }).to_string().as_bytes())
     }
@@ -502,6 +716,50 @@ impl Library {
         )
     }
 
+    /// [`archive_restore`](Self::archive_restore) with the item's copy in the bucket kept
+    /// (`keep`), or deleted; without, the library's settings say.
+    pub fn archive_restore_keeping(&self, id: &str, keep: bool) -> io::Result<Value> {
+        self.ask_json(
+            kinds::ARCHIVE_RESTORE,
+            json!({ "id": id, "keep": keep }).to_string().as_bytes(),
+        )
+    }
+
+    /// Sends a copy of item `id` to the library's bucket, its file kept: as
+    /// [`archive`](Self::archive) answers (a `copied` event once it is there).
+    pub fn archive_copy(&self, id: &str) -> io::Result<Value> {
+        self.ask_json(
+            kinds::ARCHIVE_COPY,
+            json!({ "id": id }).to_string().as_bytes(),
+        )
+    }
+
+    /// Sends a copy of every item in `folder`, as [`archive_copy`](Self::archive_copy).
+    pub fn archive_copy_folder(&self, folder: &str) -> io::Result<Value> {
+        self.ask_json(
+            kinds::ARCHIVE_COPY,
+            json!({ "folder": folder }).to_string().as_bytes(),
+        )
+    }
+
+    /// Deletes the copy in the bucket of item `id`, which is in both places; its file stays:
+    /// `{"forgotten": [ids], "skipped": [{"id", "why", "code"}]}`.
+    pub fn archive_forget_copy(&self, id: &str) -> io::Result<Value> {
+        self.ask_json(
+            kinds::ARCHIVE_FORGET_COPY,
+            json!({ "id": id }).to_string().as_bytes(),
+        )
+    }
+
+    /// Deletes the copies of every item in `folder`, as
+    /// [`archive_forget_copy`](Self::archive_forget_copy).
+    pub fn archive_forget_copy_folder(&self, folder: &str) -> io::Result<Value> {
+        self.ask_json(
+            kinds::ARCHIVE_FORGET_COPY,
+            json!({ "folder": folder }).to_string().as_bytes(),
+        )
+    }
+
     /// Brings every archived item in `folder` back, as [`archive_restore`](Self::archive_restore).
     pub fn archive_restore_folder(&self, folder: &str) -> io::Result<Value> {
         self.ask_json(
@@ -510,19 +768,82 @@ impl Library {
         )
     }
 
-    /// Stops the archive job under way and drops those waiting: `{"stopped", "dropped"}`.
+    /// Brings the archived items asked for back in this order, the others after them:
+    /// `{"order": [ids]}`.
+    pub fn archive_order(&self, ids: &[String]) -> io::Result<Value> {
+        self.ask_json(
+            kinds::ARCHIVE_ORDER,
+            json!({ "ids": ids }).to_string().as_bytes(),
+        )
+    }
+
+    /// Gives up the archive's jobs of item `id`: `{"stopped": [ids], "dropped": [ids]}`.
+    pub fn archive_cancel(&self, id: &str) -> io::Result<Value> {
+        self.ask_json(
+            kinds::ARCHIVE_CANCEL,
+            json!({ "id": id }).to_string().as_bytes(),
+        )
+    }
+
+    /// Gives up the archive's jobs of every item in `folder`, as
+    /// [`archive_cancel`](Self::archive_cancel).
+    pub fn archive_cancel_folder(&self, folder: &str) -> io::Result<Value> {
+        self.ask_json(
+            kinds::ARCHIVE_CANCEL,
+            json!({ "folder": folder }).to_string().as_bytes(),
+        )
+    }
+
+    /// Nothing sent to the library's bucket from now on (`on`), until it is asked for again.
+    pub fn archive_hold_uploads(&self, on: bool) -> io::Result<Value> {
+        self.ask_json(
+            kinds::ARCHIVE_HOLD_UPLOADS,
+            json!({ "on": on }).to_string().as_bytes(),
+        )
+    }
+
+    /// The objects of the items the library took from a copy of another are its own from now
+    /// on: how many items ([`LibraryServer::archive_take_over`]: only when that other library
+    /// is gone for good; there is no undo). Needs an administrator's token.
+    pub fn archive_take_over(&self) -> io::Result<u64> {
+        let v = self.ask_json(kinds::ARCHIVE_TAKE_OVER, b"{}")?;
+        Ok(v["taken"].as_u64().unwrap_or(0))
+    }
+
+    /// Stops the archive's jobs under way and drops those waiting: `{"stopped": [ids],
+    /// "dropped": [ids]}`.
     pub fn archive_stop(&self) -> io::Result<Value> {
         self.ask_json(kinds::ARCHIVE_STOP, b"{}")
     }
 
-    /// The archive's state: `{"location", "folder", "location_state",
-    /// "archived_items", "archived_bytes", "queued", "running", "waiting_s", "last_error", "delete_failed",
-    /// "delete_waiting"}` ([`LibraryServer::archive_status`]).
+    /// The archive's state: `{"location", "folder", "location_state", "archived_items",
+    /// "archived_bytes", "totals", "queued", "running", "up", "down", "uploads_held", "waiting_s",
+    /// "last_error", "delete_failed", "delete_waiting", "problems"}`
+    /// ([`LibraryServer::archive_status`]).
     pub fn archive_status(&self) -> io::Result<Value> {
         self.ask_json(kinds::ARCHIVE_STATUS, b"{}")
     }
 
-    /// Item `id` pinned: never archived by the library's rule. The item now.
+    /// Item `id`'s file held in its place for `why`, while a program on the library's machine
+    /// uses it from its path: `{"hold", "path"}` ([`LibraryServer::hold`]). Released by
+    /// [`release`](Self::release), or once the library hasn't heard from this machine for
+    /// [`super::HOLD_KEPT`].
+    pub fn hold(&self, id: &str, why: &str) -> io::Result<Value> {
+        self.ask_json(
+            kinds::HOLD,
+            json!({ "id": id, "why": why }).to_string().as_bytes(),
+        )
+    }
+
+    /// The hold `hold` released: `{"released"}`.
+    pub fn release(&self, hold: &str) -> io::Result<Value> {
+        self.ask_json(
+            kinds::RELEASE,
+            json!({ "hold": hold }).to_string().as_bytes(),
+        )
+    }
+
+    /// Item `id` pinned: never archived, by the library's rule or asked. The item now.
     pub fn pin(&self, id: &str) -> io::Result<Item> {
         self.item_call(kinds::PIN, id)
     }

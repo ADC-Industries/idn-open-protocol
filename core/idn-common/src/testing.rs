@@ -56,7 +56,7 @@ pub const NEEDS: &[(&str, &str)] = &[
     ("avx2", "a processor with AVX2"),
     (
         "ffmpeg",
-        "the ffmpeg programs, and FFmpeg's encoders the test uses",
+        "the ffmpeg programs or a media worker, and FFmpeg's encoders the test uses",
     ),
     ("gpu", "a GPU (not a software one)"),
     ("gpu-encoder", "a hardware video encoder"),

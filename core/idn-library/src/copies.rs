@@ -13,6 +13,7 @@ use crate::META_DIR;
 use crate::index::{Entry, Index, Trashed};
 use crate::merge::{self, Rev};
 use crate::server::{INCOMING_DIR, LibraryServer};
+use idn_common::fsutil::other_disk;
 use idn_common::sync::LockOk as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,32 +71,6 @@ fn look_at(path: &Path) -> io::Result<Look> {
         out.push((PathBuf::new(), m.len(), m.modified().ok()));
     }
     Ok(out)
-}
-
-/// Whether `from` is on another disk than the folder `to` is, or will be made on: it is copied
-/// there, not renamed. (Not known: `false`, and it is copied as part of the change.)
-#[cfg(unix)]
-pub(crate) fn other_disk(from: &Path, to: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    let there = to.ancestors().find_map(|p| std::fs::metadata(p).ok());
-    match (std::fs::metadata(from), there) {
-        (Ok(a), Some(b)) => a.dev() != b.dev(),
-        _ => false,
-    }
-}
-
-/// (By what their full paths begin with: a drive, or a server's share.)
-#[cfg(not(unix))]
-pub(crate) fn other_disk(from: &Path, to: &Path) -> bool {
-    use std::path::Component;
-    let disk = |p: &Path| {
-        let full = p.ancestors().find_map(|p| p.canonicalize().ok())?;
-        match full.components().next()? {
-            Component::Prefix(d) => Some(d.as_os_str().to_ascii_lowercase()),
-            _ => None,
-        }
-    };
-    from.exists() && disk(from) != disk(to)
 }
 
 impl ToCopy {

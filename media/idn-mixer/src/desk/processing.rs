@@ -38,6 +38,9 @@ impl Desk {
         if testing {
             self.round_trip_send(out);
         }
+        // (At rest too: a block whose copy a reader kept from being made is made up for.)
+        self.said.put_meters(&self.metering.meters);
+        self.said.put_denoise_latency(self.denoise_latency());
     }
 
     fn process_inner(
@@ -46,6 +49,8 @@ impl Desk {
         out: &mut [Vec<f32>],
         fetched: Option<Fetched>,
     ) {
+        // (Before the rest below: an analyzer's time runs on a resting desk too.)
+        self.metering.analyzers.pass(self.block);
         let quiet_in = input.iter().all(|c| c.iter().all(|&v| v == 0.0));
         let settings = Arc::as_ptr(&self.settings) as usize;
         let still = quiet_in
@@ -125,6 +130,10 @@ impl Desk {
         };
         let expect = std::mem::take(&mut self.inserts.expect);
         let late = |id: u32| expect.contains(&id) && result(id).is_none();
+        // (With no clock to keep, as in an export, every plugin runs.)
+        let live = self.inserts.next_due.is_some();
+        self.inserts.sleep.begin(s, hz, live);
+        self.inserts.sleep.heard(&result);
         // The chains' signals this block, sent at the end: into the buffers of blocks
         // before (no allocation per block).
         let mut out_chains = Outgoing {
@@ -168,6 +177,8 @@ impl Desk {
         self.feedback_rings(s);
         // This block to the plugins.
         if let Some(p) = &plugins {
+            // (Every chain asleep: nothing is sent, nor waited for.)
+            let send = send && out_chains.n > 0;
             if send {
                 let within = self
                     .inserts
@@ -179,7 +190,7 @@ impl Desk {
             self.inserts.sent_n = if send { out_chains.n } else { 0 };
             let mut e = expect;
             e.clear();
-            e.extend(self.inserts.chains.keys().copied());
+            e.extend(out_chains.buf[..out_chains.n].iter().map(|c| c.chain));
             self.inserts.expect = e;
         } else {
             self.inserts.sent = false;
@@ -207,7 +218,7 @@ impl Desk {
         input: &[Vec<f32>],
         active: &[bool],
         run: &[bool],
-        any_denoise: bool,
+        nr_late: usize,
     ) {
         let (hz, rate) = (self.hz, self.rate());
         let s = &self.settings;
@@ -256,6 +267,8 @@ impl Desk {
                 } else {
                     self.metering.meters.channel_in[i] = Meter::default();
                 }
+                let want = Want::channel(&s.channels[s.lead_of(i)]);
+                self.chans.strips[i].nr.rest(want);
                 continue;
             }
             if !active[i] {
@@ -271,15 +284,11 @@ impl Desk {
                 let st = &mut self.chans.strips[i];
                 st.fade_in = channel_fade(hz);
                 // Its delay lines start silent when it comes back, and what its suppressor
-                // still holds is waited out, as a strip waking afresh (they played the
+                // still holds isn't heard, as a strip waking afresh (they played the
                 // sound from when it was parked, at full level). Nothing
                 // made or freed.
                 st.delay.restart();
-                st.nr_dry.restart();
-                if st.nr_on && st.denoise.is_some() {
-                    st.nr_gain = 0.0;
-                    st.nr_wait = denoise_wait(hz);
-                }
+                st.nr.park();
                 continue;
             }
             // A linked pair's second channel uses the first's settings.
@@ -346,52 +355,10 @@ impl Desk {
             if from == trim {
                 st.trim_now = Some(trim);
             }
-            // The suppression switched once the channel has faded out.
-            if st.nr_on != c.denoise && st.nr_gain <= 0.0 {
-                st.nr_on = c.denoise;
-                st.nr_wait = if st.nr_on { denoise_wait(hz) } else { 0 };
-            }
-            let line_up = if any_denoise && !st.nr_on {
-                // The suppression's delay at the desk's rate (§N.40: converted to and from
-                // the network's 48 kHz at another).
-                idn_dsp::denoise::latency(hz)
-            } else {
-                0
-            };
-            st.delay.run(
-                x,
-                (c.delay.clamp(0.0, 250.0) * rate / 1000.0) as usize + line_up,
-            );
-            // (Kept once made: dropped here, its memory was freed on the clock
-            // thread.)
-            if st.nr_on {
-                // The dry sound alongside, delayed as the suppression delays it (kept
-                // running, so a change of the amount blends at once; §M.28).
-                let dry = &mut self.chans.nr_scratch[..x.len()];
-                dry.copy_from_slice(x);
-                st.nr_dry.run(dry, idn_dsp::denoise::latency(hz));
-                st.denoise.get_or_insert_with(|| denoiser(i, hz)).run(x);
-                let amount = (c.denoise_amount / 100.0).clamp(0.0, 1.0);
-                if amount < 1.0 {
-                    for (v, &d) in x.iter_mut().zip(dry.iter()) {
-                        *v = d + (*v - d) * amount;
-                    }
-                }
-            }
-            // The switch's fade: 5 ms out, then (after the wait) 5 ms in.
-            if st.nr_on != c.denoise || st.nr_gain < 1.0 || st.nr_wait > 0 {
-                let step = 1.0 / (0.005 * rate);
-                for v in x.iter_mut() {
-                    if st.nr_on != c.denoise {
-                        st.nr_gain = (st.nr_gain - step).max(0.0);
-                    } else if st.nr_wait > 0 {
-                        st.nr_wait -= 1;
-                    } else {
-                        st.nr_gain = (st.nr_gain + step).min(1.0);
-                    }
-                    *v *= st.nr_gain;
-                }
-            }
+            st.delay.run(x, strip_delay(c, hz));
+            // Its noise suppression; without it, the wait for the channels that have it.
+            st.nr
+                .run(x, Want::channel(c), nr_late, &mut self.chans.nr_room);
             self.metering.meters.channel_in[i].take(x, secs);
         }
     }
@@ -518,8 +485,8 @@ impl Desk {
 }
 
 /// The chains' signals this block, for the plugins (sent at the end): into the buffers
-/// of blocks before, no allocation per block. Only chains built in the host, and only
-/// when this block is sent.
+/// of blocks before, no allocation per block. Only chains built in the host and awake
+/// (`sleep`), and only when this block is sent.
 struct Outgoing {
     buf: Vec<ChainAudio>,
     n: usize,
@@ -529,8 +496,11 @@ struct Outgoing {
 }
 
 impl Outgoing {
-    fn add(&mut self, chains: &BTreeMap<u32, u32>, id: u32, chans: &[Vec<f32>]) {
-        if !self.send || !chains.contains_key(&id) {
+    fn add(&mut self, inserts: &mut Exchange, id: u32, chans: &[Vec<f32>]) {
+        let Some(&latency) = inserts.chains.get(&id).filter(|_| self.send) else {
+            return;
+        };
+        if inserts.sleep.sleeps(id, latency, chans) {
             return;
         }
         if self.n == self.buf.len() {

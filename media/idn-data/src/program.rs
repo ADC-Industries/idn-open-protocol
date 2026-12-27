@@ -375,8 +375,8 @@ fn node_media_dir(node: Option<&idn_open_protocol::node::Node>) -> Option<PathBu
     Some(dir)
 }
 
-/// What is wrong now, for the state's `problems`: each FFmpeg program missing (no lengths,
-/// thumbnails or preview copies for the library's new items until it is there).
+/// What is wrong now, for the state's `problems`: each FFmpeg program missing that a
+/// download needs (yt-dlp can't join a video and its sound without it).
 fn ffmpeg_problems(missing: &[idn_common::ffmpeg::Missing]) -> Vec<Value> {
     missing
         .iter()
@@ -389,6 +389,13 @@ fn ffmpeg_problems(missing: &[idn_common::ffmpeg::Missing]) -> Vec<Value> {
             )
         })
         .collect()
+}
+
+/// What is wrong now, for the state's `problems`: no media worker (`why`), so the library's
+/// new items get no lengths, thumbnails or preview copies until there is one.
+fn worker_problem(why: &str) -> Value {
+    let code = idn_common::code::Code::NoMediaWorker.as_str();
+    web::problems::problem(code, "warning", why, json!({}))
 }
 
 /// The Node's media state: the site's machines and the files to and from them.
@@ -497,7 +504,15 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
                 o.extend(d);
             }
             s["site"] = node_media(app.node.as_deref());
-            s["problems"] = json!(ffmpeg_problems(&idn_library::proxy::make::ffmpeg_missing()));
+            // (Without yt-dlp nothing is downloaded: nothing is missing for it.)
+            let missing = if s["yt_dlp"]["path"].is_string() {
+                crate::downloads::ffmpeg_missing()
+            } else {
+                Vec::new()
+            };
+            let mut problems = ffmpeg_problems(&missing);
+            problems.extend(app.library.no_worker().as_deref().map(worker_problem));
+            s["problems"] = json!(problems);
             // The library's catalog is its own request (it can be large): its version.
             s["library_version"] = json!(app.library.version());
             s["version"] = json!(app.version());
@@ -513,7 +528,7 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
         ("GET", "/api/v1/audit") => web::audit::answer(&app.audit, &r),
         ("GET", "/api/v1/thumb") => match app.library.thumb(&param(&r, "id")) {
             Ok(b) => Response::ok("image/jpeg", b),
-            // (With the code of a missing FFmpeg program, when that is why.)
+            // (With its code, when it was looked at without a media worker.)
             Err(e) => Response::json_err("404 Not Found", &e),
         },
         // An item's preview copy (MP4), with byte ranges: a player opens it and seeks.
@@ -760,6 +775,14 @@ mod tests {
         }
     }
 
+    /// So is a missing media worker, by its code.
+    #[test]
+    fn a_missing_media_worker_is_a_problem() {
+        let p = worker_problem("no media worker: this program was given none");
+        assert_eq!(p["problem"], "no_media_worker");
+        assert_eq!(p["text"], "no media worker: this program was given none");
+    }
+
     fn request(method: &str, path: &str, auth: Option<&str>, body: Value) -> Request {
         let mut headers: std::collections::HashMap<String, String> =
             [("x-idn-data".to_owned(), "1".to_owned())].into();
@@ -957,28 +980,20 @@ mod tests {
             handle(&app, q)
         };
         assert!(proxy(None).status.starts_with("404"));
-        // Its thumbnail, looked at without FFmpeg's programs: the answer has their code
-        // while one is missing.
+        // Nor a thumbnail; looked at without a media worker, the answer has that code.
+        let thumb = || {
+            let mut q = request("GET", "/api/v1/thumb", Some(&read), Value::Null);
+            q.query = format!("id={id}");
+            let r = handle(&app, q);
+            assert!(r.status.starts_with("404"), "{}", r.status);
+            serde_json::from_slice::<Value>(&r.body).unwrap()["code"].clone()
+        };
+        assert_eq!(thumb(), "not_found");
         let meta = dir.join("media").join(idn_library::META_DIR);
         std::fs::create_dir_all(&meta).unwrap();
-        std::fs::write(
-            meta.join(idn_library::META_FILE),
-            json!({"items": {id: {"unprobed": "ffmpeg not found"}}}).to_string(),
-        )
-        .unwrap();
-        let mut q = request("GET", "/api/v1/thumb", Some(&read), Value::Null);
-        q.query = format!("id={id}");
-        let r = handle(&app, q);
-        assert!(r.status.starts_with("404"), "{}", r.status);
-        let v: Value = serde_json::from_slice(&r.body).unwrap();
-        let missing = !idn_library::proxy::make::ffmpeg_missing().is_empty();
-        // (Why there is none where FFmpeg is missing; else the answer's own code.)
-        let code = if missing {
-            idn_common::ffmpeg::NOT_FOUND
-        } else {
-            "not_found"
-        };
-        assert_eq!(v["code"].as_str(), Some(code), "{v}");
+        let items = json!({"items": {id: {"unprobed": "no media worker: none given"}}});
+        std::fs::write(meta.join(idn_library::META_FILE), items.to_string()).unwrap();
+        assert_eq!(thumb(), "no_media_worker");
         let at = idn_library::proxy_file(&dir.join("media"), id);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(&at, b"0123456789").unwrap();

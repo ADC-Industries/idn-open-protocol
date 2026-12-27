@@ -10,11 +10,11 @@ use idn_open_protocol::gpu::{GpuHandIn, PlaneAt, PlaneCopy, PlaneJob};
 /// `half`: its chroma kept at 4:2:0 there ([`kept_420`]).
 pub(crate) fn layout_of(pic: &Frame, half: bool) -> ([usize; 4], usize) {
     // (A picture as coefficients, or kept on the GPU, has no planes here: its sizes from
-    // its dimensions.)
+    // its dimensions. So for one here in 4:2:0: it goes up as 4:2:2, `PictureUpload::add`.)
     let (w, h) = (pic.width, pic.height);
     let ch = if half { h.div_ceil(2) } else { h };
-    let coefs = pic.deferred();
-    let len = |v: &[u8], n: usize| if coefs { n } else { v.len() };
+    let sized = pic.deferred() || pic.sampling == Sampling::S420;
+    let len = |v: &[u8], n: usize| if sized { n } else { v.len() };
     let (ly, lc) = (
         round4(len(pic.y(), w * h)),
         round4(len(pic.cb(), Frame::chroma_width(w) * ch)),
@@ -69,12 +69,22 @@ pub(crate) fn write_planes(
     }
 }
 
+/// Whether the two are one device (by the native handles where there are: wgpu's ids start
+/// again in each instance).
+fn same_device(a: &wgpu::Device, b: &wgpu::Device) -> bool {
+    use idn_open_protocol::gpu::device_key;
+    match (device_key(a), device_key(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// How a picture given to [`PictureUpload::add`] gets to its place.
 pub(crate) enum Way {
     /// Made or copied there on the GPU ([`PictureUpload::record`]).
     OnGpu,
     /// Its planes written there by the caller: its own, or these (it is on the GPU and
-    /// can't be copied there: read back).
+    /// can't be copied there: read back; or here in 4:2:0).
     Planes(Option<Arc<Frame>>),
 }
 
@@ -166,10 +176,16 @@ impl PictureUpload {
     ) -> Way {
         if let Some(g) = &p.gpu {
             // Y as it is, Cb and Cr each row (4:2:2) or each row twice (4:2:0; once where
-            // kept so). Rows not whole words can't be copied so: read back instead.
+            // kept so). Rows not whole words can't be copied so: read back instead. Nor can
+            // one on another device (the GPU made again after it failed, a source's picture
+            // since before): its buffer means nothing here, and failed the GPU again.
             let (w, cw) = (p.width, Frame::chroma_width(p.width));
-            if !w.is_multiple_of(4) || !cw.is_multiple_of(4) {
-                let mut s = p.pixels();
+            if !w.is_multiple_of(4)
+                || !cw.is_multiple_of(4)
+                || !same_device(&g.hand.device, &self.hand.device)
+            {
+                let s = if half { Sampling::S420 } else { Sampling::S422 };
+                let mut s = p.pixels_as(s).into_sampling(s);
                 // (Its HDR marker goes with it: else lifted as SDR.)
                 s.hdr16 = p.hdr16.clone();
                 return Way::Planes(Some(Arc::new(s)));
@@ -196,6 +212,13 @@ impl PictureUpload {
             return Way::OnGpu;
         }
         let Some(c) = &p.coefs else {
+            // Here in 4:2:0 (kept so for the CPU compositor, before the GPU was made
+            // again): its place is 4:2:2's.
+            if p.sampling == Sampling::S420 && p.has_samples() {
+                let mut s = p.clone().into_422();
+                s.hdr16 = p.hdr16.clone();
+                return Way::Planes(Some(Arc::new(s)));
+            }
             return Way::Planes(None);
         };
         // Reconstructed into its place on the GPU, cleared first (packed when recorded,

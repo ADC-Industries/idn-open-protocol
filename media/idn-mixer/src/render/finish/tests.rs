@@ -1,5 +1,5 @@
 //! The finishing's tests: generated sound through measuring, the plan, the limiter, the
-//! WAV writer, and (where the machine has it) the `ffmpeg` program.
+//! WAV writer, and the encoders of the media worker there is here.
 
 use super::*;
 use crate::testkit::read_wav;
@@ -38,7 +38,6 @@ fn job(plan: Plan, format: Format) -> Job<'static> {
         format,
         tags: &[],
         chapters: &[],
-        ffmpeg: None,
     }
 }
 
@@ -299,204 +298,130 @@ fn cancelled_leaves_nothing() {
         measure(&r, &stop).unwrap_err().kind(),
         io::ErrorKind::Interrupted
     );
-    // An encoded format without the program: said, not tried.
-    let e = finish(
-        &r,
-        &d.path().join("o.mp3"),
-        &job(Plan::AS_IT_IS, Format::Mp3 { kbps: 128 }),
-        &go(),
-        &|_| {},
-    );
-    let e = e.unwrap_err();
-    assert_eq!(
-        idn_common::ffmpeg::code_of(&e),
-        Some(idn_common::ffmpeg::NOT_FOUND),
-        "{e}"
-    );
+    // An encoded one, stopped in the middle.
+    let format = Format::Flac;
+    if !can_make(format) {
+        return;
+    }
+    let (dst, stop) = (d.path().join("o.flac"), go());
+    let r = raw(d.path(), "b.f32", RATE, &[vec![0.1; 20 * 48_000]]);
+    let e = finish(&r, &dst, &job(Plan::AS_IT_IS, format), &stop, &|p| {
+        stop.store(p > 0.3, Ordering::Relaxed);
+    });
+    assert_eq!(e.unwrap_err(), "cancelled");
+    assert!(!dst.exists() && !part_of(&dst).exists());
 }
 
-/// Tags and chapters as the metadata file has them; times as chapter comments do.
+/// Whether `format` can be made here; said when not.
+fn can_make(format: Format) -> bool {
+    let there = idn_common::media_worker::can_make(format.encoder().unwrap());
+    if let Err(e) = &there {
+        idn_common::testing::skip("ffmpeg", e);
+    }
+    there.is_ok()
+}
+
+/// Tags and chapters as each format's file has them: an MP3's chapters its own, each to the
+/// next one's start; the others' as comments. Those past the end are left out.
 #[test]
-fn metadata_text() {
-    let tags = [("title".to_owned(), "Hope = joy; #1".to_owned())];
-    let ch = [
-        Chapter {
-            at_s: 0.0,
-            name: "Welcome".into(),
-        },
-        Chapter {
-            at_s: 61.5,
-            name: "Song\none".into(),
-        },
-        Chapter {
-            at_s: 500.0,
-            name: "past the end".into(),
-        },
+fn what_a_file_says_of_itself() {
+    let tags = [("title".to_owned(), "Hope = joy;\r\n#1".to_owned())];
+    let chapter = |at_s: f64, name: &str| Chapter {
+        at_s,
+        name: name.into(),
+    };
+    let chapters = [
+        chapter(0.0, "Welcome"),
+        chapter(61.5, "Song\none"),
+        chapter(500.0, "past the end"),
     ];
-    let m = ffmeta(&tags, &ch, 120.0);
-    assert!(
-        m.starts_with(";FFMETADATA1\ntitle=Hope \\= joy\\; \\#1\n"),
-        "{m}"
+    let of = |format| {
+        let j = Job {
+            tags: &tags,
+            chapters: &chapters,
+            ..job(Plan::AS_IT_IS, format)
+        };
+        about(&j, 120.0)
+    };
+    let title = ("title".to_owned(), "Hope = joy;\n#1".to_owned());
+    let mp3 = of(Format::Mp3 { kbps: 128 });
+    assert_eq!(mp3.tags, std::slice::from_ref(&title));
+    let own = |start_ms, end_ms, name: &str| SoundChapter {
+        start_ms,
+        end_ms,
+        name: name.into(),
+    };
+    assert_eq!(
+        mp3.chapters,
+        [own(0, 61_500, "Welcome"), own(61_500, 120_000, "Song\none")]
     );
-    assert!(m.contains("[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=61500\ntitle=Welcome\n"));
-    assert!(
-        m.contains("START=61500\nEND=120000\ntitle=Song\\\none\n"),
-        "{m}"
-    );
-    assert!(!m.contains("past the end"));
+    for format in [Format::Opus { kbps: 96 }, Format::Flac] {
+        let a = of(format);
+        assert!(a.chapters.is_empty());
+        let said = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        assert_eq!(
+            a.tags,
+            [
+                title.clone(),
+                said("CHAPTER001", "00:00:00.000"),
+                said("CHAPTER001NAME", "Welcome"),
+                said("CHAPTER002", "00:01:01.500"),
+                said("CHAPTER002NAME", "Song\none"),
+            ]
+        );
+    }
     assert_eq!(clock(3_661.5), "01:01:01.500");
 }
 
-/// What `ffprobe` says of `file` for `entries`.
-fn probe(ffprobe: &Path, file: &Path, args: &[&str]) -> String {
-    let o = Command::new(ffprobe)
-        .args(["-v", "error", "-of", "json"])
-        .args(args)
-        .arg(file)
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-/// MP3, Opus and FLAC through the `ffmpeg` program (skipped on a machine without it):
-/// each a file of the sound's length, with its tags and its chapters.
+/// A file that can't be made fails with the reason and the file's name, for both ways.
 #[test]
-fn encoded_with_tags_and_chapters() {
-    let (Some(ffmpeg), Some(ffprobe)) = (
-        idn_common::paths::find_program("ffmpeg", true),
-        idn_common::paths::find_program("ffprobe", true),
-    ) else {
-        idn_common::testing::skip("ffmpeg", "no ffmpeg or ffprobe here");
+fn an_encoder_that_cant_write_says_so() {
+    if !can_make(Format::Flac) {
         return;
-    };
-    let d = TempDir::new("finish-encode");
-    let s = sine(440.0, -12.0, 4.0, RATE);
-    let r = raw(d.path(), "a.f32", RATE, &[s.clone(), s]);
-    let tags = [
-        ("title".to_owned(), "Sunday".to_owned()),
-        ("artist".to_owned(), "The band".to_owned()),
-    ];
-    let chapters = [
-        Chapter {
-            at_s: 0.0,
-            name: "Welcome".into(),
-        },
-        // (Past the half second: the Ogg writer's own comment had it a second late.)
-        Chapter {
-            at_s: 2.891,
-            name: "Song one".into(),
-        },
-    ];
-    for format in [
-        Format::Mp3 { kbps: 128 },
-        Format::Opus { kbps: 96 },
-        Format::Flac,
-    ] {
-        let dst = d.path().join(format!("out.{}", format.ext()));
-        let j = Job {
-            plan: Plan::AS_IT_IS,
-            fades: Fades::default(),
-            format,
-            tags: &tags,
-            chapters: &chapters,
-            ffmpeg: Some(&ffmpeg),
-        };
-        finish(&r, &dst, &j, &go(), &|_| {}).unwrap_or_else(|e| panic!("{format:?}: {e}"));
-        // Nothing but the file left.
-        let left: Vec<_> = std::fs::read_dir(d.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains(".part"))
-            .collect();
-        assert!(left.is_empty(), "{left:?}");
-        let v: serde_json::Value = serde_json::from_str(&probe(
-            &ffprobe,
-            &dst,
-            &["-show_format", "-show_streams", "-show_chapters"],
-        ))
-        .unwrap();
-        let secs: f64 = v["format"]["duration"].as_str().unwrap().parse().unwrap();
-        assert!((secs - 4.0).abs() < 0.1, "{format:?}: {secs} s");
-        // (Ogg keeps its tags on the stream; the others on the file.)
-        let all = v.to_string().to_lowercase();
-        assert!(all.contains("\"title\":\"sunday\""), "{format:?}: {all}");
-        assert!(all.contains("the band"), "{format:?}: {all}");
-        assert!(all.contains("song one"), "{format:?}: chapters: {all}");
-        assert_eq!(
-            v["chapters"].as_array().map_or(0, Vec::len),
-            2,
-            "{format:?}: {all}"
-        );
-        let at: f64 = v["chapters"][1]["start_time"]
-            .as_str()
-            .and_then(|t| t.parse().ok())
-            .unwrap_or(-1.0);
-        assert!((at - 2.891).abs() < 0.002, "{format:?}: chapter at {at}");
     }
-    // A path given with no program at it: the same answer as a missing one.
-    let bad = Job {
-        ffmpeg: Some(Path::new("/nowhere/ffmpeg")),
-        ..job(Plan::AS_IT_IS, Format::Flac)
-    };
-    let e = finish(&r, &d.path().join("x.flac"), &bad, &go(), &|_| {}).unwrap_err();
-    assert_eq!(
-        idn_common::ffmpeg::code_of(&e),
-        Some(idn_common::ffmpeg::NOT_FOUND),
-        "{e}"
-    );
+    let d = TempDir::new("finish-nowhere");
+    let r = raw(d.path(), "a.f32", RATE, &[vec![0.1; 60 * 48_000]]);
+    let dst = d.path().join("no folder").join("x.flac");
+    let j = job(Plan::AS_IT_IS, Format::Flac);
+    let e = finish(&r, &dst, &j, &go(), &|_| {}).unwrap_err();
+    assert!(e.contains("x.flac: ffmpeg failed"), "{e}");
+    let mut w = Stream::open(&dst, RATE, 1, r.frames, &j).unwrap();
+    let second = vec![0.1f32; 48_000];
+    let e = (0..60).find_map(|_| w.write(&[&second], second.len(), &go()).err());
+    let e = e.unwrap_or_else(|| w.close(&go()).unwrap_err());
+    assert!(e.contains("x.flac: ffmpeg failed"), "{e}");
 }
 
-/// The encoder is started with what it is given to do, and every secret of IDN's taken out
-/// of its environment.
-#[test]
-fn the_encoder_isnt_given_idns_secrets() {
-    use idn_common::switches::{ALL, Kind};
-    let cmd = encoder(Path::new("ffmpeg"), vec!["-y".into()]);
-    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-y"]);
-    let taken: Vec<_> = cmd
-        .get_envs()
-        .map(|(k, v)| (k.to_str().unwrap(), v.is_none()))
-        .collect();
-    let mut secrets = ALL.iter().filter(|s| s.kind == Kind::Secret);
-    assert!(secrets.all(|s| taken.contains(&(s.name, true))));
-}
-
-/// An encoder that takes no sound is stopped by a cancel, though the export's thread waits
-/// in a write to it (nothing ended it, nor the desk's stop), and leaves no file.
-#[cfg(unix)]
+/// An encoder that takes no sound is given up by a cancel, though the export's thread waits
+/// for it (nothing ended it, nor the desk's stop); one that breaks is a failure.
 #[test]
 fn a_cancel_ends_an_encoder_that_hangs() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = TempDir::new("mixer-encoder-hangs");
-    let program = dir.join("encoder.sh");
-    std::fs::write(&program, "#!/bin/sh\nexec sleep 600\n").unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let job = Job {
-        plan: Plan::AS_IT_IS,
-        fades: Default::default(),
-        format: Format::Flac,
-        tags: &[],
-        chapters: &[],
-        ffmpeg: Some(&program),
-    };
-    let dst = dir.join("main.flac");
-    let (watch, cancel) = (Watch::default(), AtomicBool::new(false));
+    let ended = Arc::new(AtomicBool::new(false));
+    let told = ended.clone();
+    let mut e = Encoder::start(2, move |_input, stop| {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        told.store(true, Ordering::Relaxed);
+        Err(io::ErrorKind::Interrupted.into())
+    })
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let sound = vec![0.1f32; 2 * CHUNK];
     let began = Instant::now();
-    std::thread::scope(|s| {
-        let _end = watch.ending();
-        s.spawn(|| watch.run(&cancel));
-        let mut out = Stream::open(&dst, RATE, 2, u64::from(RATE) * 60, &job, &watch).unwrap();
+    let why = std::thread::scope(|s| {
         s.spawn(|| {
             std::thread::sleep(Duration::from_millis(300));
             cancel.store(true, Ordering::Relaxed);
         });
-        let sound = vec![0.1f32; 4096];
-        // (Its pipe is full after a few of these.)
-        let ended = (0..1000).find_map(|_| out.write(&[&sound, &sound], 4096).err());
-        assert!(ended.is_some_and(|e| e.contains("ffmpeg stopped")));
+        // (Full after a few of these.)
+        (0..1000).find_map(|_| e.write(&sound, &cancel).err())
     });
+    assert_eq!(why.as_deref(), Some("cancelled"));
     assert!(began.elapsed() < Duration::from_secs(60));
-    let left = std::fs::read_dir(dir.path()).unwrap().count();
-    assert_eq!(left, 1, "the program alone");
+    assert!(ended.load(Ordering::Relaxed));
+
+    let mut e = Encoder::start(2, |_input, _stop| panic!("a broken encoder")).unwrap();
+    let why = e.close(Duration::from_secs(60), &go()).unwrap_err();
+    assert!(why.contains("it broke on this sound"), "{why}");
 }

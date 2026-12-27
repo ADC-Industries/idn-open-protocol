@@ -892,6 +892,36 @@ impl Worker {
         self.emit(InputEvent::State(ConnectionState::Connected(a)));
     }
 
+    /// On a link gone silent, asks the source's port in the background whether anything
+    /// still listens there ([`Quiet`]); a refusal comes back as `Incoming::Gone`.
+    ///
+    /// [`Quiet`]: super::session::Quiet
+    fn ask_a_silent_source(&mut self, now: Instant) {
+        let (Some(l), Some(addr)) = (&self.session.link, self.finding.last_addr) else {
+            return;
+        };
+        let quiet = &mut self.session.quiet;
+        if !quiet.due(now, || l.heard()) {
+            return;
+        }
+        let (conn, heard, tx) = (self.active, quiet.heard, self.tx.clone());
+        quiet.asking.store(true, Ordering::Release);
+        let asking = quiet.asking.clone();
+        let asked = std::thread::Builder::new()
+            .name("idn-source-ask".into())
+            .spawn(move || {
+                let refused = TcpStream::connect_timeout(&addr, LINK_ASK_TIMEOUT)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused);
+                asking.store(false, Ordering::Release);
+                if refused {
+                    let _ = tx.send(Incoming::Gone(conn, heard));
+                }
+            });
+        if asked.is_err() {
+            quiet.asking.store(false, Ordering::Release);
+        }
+    }
+
     /// Periodic extension work: fast reconnect attempts (§E.4), health reports and pings
     /// (§E.5).
     pub(super) fn tick(&mut self, retry_at: &mut Option<Instant>) {
@@ -927,6 +957,7 @@ impl Worker {
             self.retire_old_session();
         }
         let now = Instant::now();
+        self.ask_a_silent_source(now);
         if self.report.monitor.is_some()
             && now.duration_since(self.report.monitor_at) >= Duration::from_secs(1)
         {

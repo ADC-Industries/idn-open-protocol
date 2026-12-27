@@ -55,7 +55,9 @@ pub const TRASH: &str = "idn.library.trash";
 /// needs `as`: `"new"` (a new id) or `"unmerge"` (its old id, sets and marks back). (The
 /// same word as `"how"`: for a program on the library's machine, whose `"as"` says who asks.)
 pub const RESTORE: &str = "idn.library.restore";
-/// `{"holder", "how": "set"|"add"|"remove", "ids"}` → `{"count"}`.
+/// `{"holder", "how": "set"|"add"|"remove", "ids"}` → `{"count", "unknown": [ids]}`: the
+/// holder's marks now, and the ids of `ids` no item has (nothing marked for them).
+/// `"how": "list"` → `{"count", "ids"}`.
 pub const MARKS: &str = "idn.library.marks";
 /// `{}` → `{"library_bytes", "free_bytes", "total_bytes", "items", "trash",
 /// "trash_days", "keep_free", "previews", "backup_switcher_recordings"}`, and `"thumbnails": {"made_here": true,
@@ -189,21 +191,53 @@ pub const RECORDING_PEAKS: &str = "idn.library.recording_peaks";
 /// ([`crate::server::LibraryServer::check_start`]).
 pub const CHECK: &str = "idn.library.check";
 // The archive tier, pins, protection and the listened-to log ([`crate::archive`]).
-/// `{"id"}` or `{"folder"}` → `{"queued": [ids], "skipped": [{"id", "why"}]}`: items'
+/// `{"id"}` or `{"folder"}` → `{"queued": [ids], "skipped": [{"id", "why", "code"}]}`: items'
 /// bytes moved into the library's bucket, a recording's sound files (`archived` and
-/// `archive_progress` events; an `archive_failed` event when one can't be).
+/// `archive_progress` events; an `archive_failed` event when one can't be). One in both places
+/// is only checked, not sent again.
 pub const ARCHIVE: &str = "idn.library.archive";
-/// `{"id"}` or `{"folder"}` → as [`ARCHIVE`]: archived items brought back into the
-/// library's folder (`restore_progress`, then `restored`).
+/// `{"id"}` or `{"folder"}` → as [`ARCHIVE`]: a copy of items' bytes sent to the library's
+/// bucket, their files kept (`archive_progress`, then `copied`).
+pub const ARCHIVE_COPY: &str = "idn.library.archive_copy";
+/// `{"id"}` or `{"folder"}` → `{"forgotten": [ids], "skipped": [{"id", "why", "code"}]}`: the
+/// copies in the bucket of items in both places deleted, their files kept (`copy_forgotten`).
+pub const ARCHIVE_FORGET_COPY: &str = "idn.library.archive_forget_copy";
+/// `{"id"}` or `{"folder"}`, `"keep"?` → as [`ARCHIVE`]: archived items brought back into the
+/// library's folder (`restore_progress`, then `restored`), their copies in the bucket kept or
+/// not (`keep`; left out: as the archive's `keep_copy_on_restore`).
 pub const ARCHIVE_RESTORE: &str = "idn.library.archive_restore";
-/// `{}` → `{"stopped", "dropped"}`: the archive job under way stopped, those waiting
-/// dropped.
+/// `{"ids": [ids]}` → `{"order": [ids]}`: the archived items to be brought back in this order,
+/// the others after them; the one under way makes way for one ahead of it and goes on from
+/// what it has. One that doesn't wait is passed over.
+pub const ARCHIVE_ORDER: &str = "idn.library.archive_order";
+/// `{"id"}` or `{"folder"}` → `{"stopped": [ids], "dropped": [ids]}`: the items' jobs under way
+/// stopped (an `archive_failed` event with the code `cancelled`), those waiting taken out. The
+/// items stay where they are.
+pub const ARCHIVE_CANCEL: &str = "idn.library.archive_cancel";
+/// `{"on"}` → `{"uploads_held"}`: nothing is sent to the bucket from now on (`true`), also after
+/// the library is opened anew, until it is asked for again (`false`).
+pub const ARCHIVE_HOLD_UPLOADS: &str = "idn.library.archive_hold_uploads";
+/// `{}` → `{"taken": N}`: the objects of the items taken from a copy of a library are this
+/// library's own from now on, to delete once it needs them no more. An administrator's call,
+/// only for when the library that copy was made of is gone for good: one that is still there
+/// loses the bytes of its items as this one deletes its own. There is no undo.
+pub const ARCHIVE_TAKE_OVER: &str = "idn.library.archive_take_over";
+/// `{}` → `{"stopped": [ids], "dropped": [ids]}`: the archive's jobs under way stopped, those
+/// waiting dropped, as [`ARCHIVE_CANCEL`] for every item.
 pub const ARCHIVE_STOP: &str = "idn.library.archive_stop";
 /// `{}` → `{"location", "folder", "location_state", "archived_items", "archived_bytes",
-/// "queued", "running": {"id", "what", "done", "total"}, "waiting_s", "last_error",
-/// "delete_failed", "delete_waiting"}` (also [`SPACE`]'s `"archive"`).
+/// "totals", "queued", "running": {"id", "what", "done", "total"}, "up": {"queued", "running"},
+/// "down": {"queued", "running"}, "uploads_held", "waiting_s", "last_error",
+/// "delete_failed", "delete_waiting", "problems"}` (also [`SPACE`]'s `"archive"`).
 pub const ARCHIVE_STATUS: &str = "idn.library.archive_status";
-/// `{"id"}` → the item: never archived by the library's rule.
+/// `{"id", "why"?}` → `{"hold", "path"}`: the item's file held in its place while a program uses
+/// it from `path`; said with the item (`held_by`). Refused with the code `cloud`, `busy` or
+/// `no_such_item`. It ends with [`RELEASE`], or once whoever asked is gone
+/// ([`crate::archive::HOLD_KEPT`] for a machine of the site).
+pub const HOLD: &str = "idn.library.hold";
+/// `{"hold"}` → `{"released"}`: a hold of one's own (an administrator: any) let go of.
+pub const RELEASE: &str = "idn.library.release";
+/// `{"id"}` → the item: never archived, by the library's rule or asked.
 pub const PIN: &str = "idn.library.pin";
 /// `{"id"}` → the item: no longer pinned.
 pub const UNPIN: &str = "idn.library.unpin";
@@ -219,16 +253,17 @@ pub const LISTENED: &str = "idn.library.listened";
 // Transcripts, made on request only ([`crate::transcripts`]).
 /// `{"id", "track"?, "language"?, "model"?, "again"?}` → `{"id", "track"?,
 /// "transcript"}` (kept already) or `{"id", "track"?, "job"}` (queued, or under way
-/// already): a sound item's transcript, or a recording's mix's (`track` left out or
-/// `"mix"`) or one track's (`track`: its number). `{"subjects": [{"id", "track"?}…],
+/// already): a sound item's or a video's transcript (`track`: which of its sound tracks, from
+/// 0; left out, the first), or a recording's mix's (`track` left out or `"mix"`) or one
+/// track's (`track`: its number). `{"subjects": [{"id", "track"?}…],
 /// …}` → `{"queued", "kept", "already", "refused", "full", "language", "model"}`.
 pub const TRANSCRIBE: &str = "idn.library.transcribe";
 /// `{"id", "track"?, "language"?}` → `{"id", "track"?, "transcript"}`, or `{"id",
 /// "track"?, "job"}` while one is being made.
 pub const TRANSCRIPT: &str = "idn.library.transcript";
 /// `{"id", "track"?, "language"?}` → `{"id", "track"?, "removed": [{"track"?,
-/// "language"}], "cancelled"}` (`"track": "all"`: every part of a recording, and every
-/// job of it; `"language": "auto"`: the jobs asked as `auto` cancelled, nothing removed).
+/// "language"}], "cancelled"}` (`"track": "all"`: every part of a recording or every
+/// sound track of a file, and every job of it; `"language": "auto"`: the jobs asked as `auto` cancelled, nothing removed).
 pub const TRANSCRIPT_REMOVE: &str = "idn.library.transcript_remove";
 /// `{}` → `{"available", "jobs", "waiting", "settings", "models"}`.
 pub const TRANSCRIPT_JOBS: &str = "idn.library.transcript_jobs";
@@ -263,8 +298,12 @@ const READS: &[&str] = &[
     RECORDING_LINK,
     RECORDING_PLAY,
     RECORDING_PEAKS,
+    ARCHIVE_ORDER,
+    ARCHIVE_CANCEL,
     ARCHIVE_STOP,
     ARCHIVE_STATUS,
+    HOLD,
+    RELEASE,
     LISTENED,
     TRANSCRIPT,
     TRANSCRIPT_JOBS,
@@ -305,7 +344,11 @@ const CHANGING: &[&str] = &[
     RECORDING_HOLD,
     CHECK,
     ARCHIVE,
+    ARCHIVE_COPY,
+    ARCHIVE_FORGET_COPY,
     ARCHIVE_RESTORE,
+    ARCHIVE_HOLD_UPLOADS,
+    ARCHIVE_TAKE_OVER,
     PIN,
     UNPIN,
     PROTECT,

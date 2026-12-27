@@ -1,4 +1,5 @@
 use super::*;
+use crate::proxy::make::MediaTools;
 use idn_common::pcm::Pcm as Samples;
 use idn_common::sync::LockOk as _;
 use std::collections::{BTreeMap, BTreeSet};
@@ -474,7 +475,8 @@ fn jobs_are_cancelled_and_listed() {
 }
 
 /// Refused, saying why: no transcriber (what is kept is still read and searched), a
-/// video, a format the library doesn't decode, an Ogg that isn't Opus, a recording still
+/// video, a format the library doesn't decode and an Ogg that isn't Opus without a media
+/// worker, a recording still
 /// being made, a track it hasn't, a track of an item, a read-only token.
 #[test]
 fn refusals() {
@@ -497,10 +499,13 @@ fn refusals() {
 
     let video = add(&r.base, &r.s, "clip.mp4", b"not really a video");
     let e = ask(&r.s, "transcribe", json!({"id": video})).unwrap_err();
-    assert!(e.contains("a video"), "{e}");
+    let code = |e: &str| idn_common::code::Refusal::from(e.to_owned()).code;
+    assert!(e.contains("a MP4 file"), "{e}");
+    assert_eq!(code(&e), idn_common::code::Code::NoMediaWorker);
     let mp3 = add(&r.base, &r.s, "song.mp3", b"ID3 not really");
     let e = ask(&r.s, "transcribe", json!({"id": mp3})).unwrap_err();
     assert!(e.contains("MP3") && e.contains("WAV and Ogg Opus"), "{e}");
+    assert_eq!(code(&e), idn_common::code::Code::NoMediaWorker);
     let mut vorbis = b"OggS\0\x02".to_vec();
     vorbis.resize(28, 0);
     vorbis.extend_from_slice(b"\x01vorbis");
@@ -513,12 +518,17 @@ fn refusals() {
     assert!(e.contains("WAV"), "{e}");
     let doc = add(&r.base, &r.s, "notes.pdf", b"%PDF-1.4");
     let e = ask(&r.s, "transcribe", json!({"id": doc})).unwrap_err();
-    assert!(e.contains("sound items and recordings"), "{e}");
+    assert!(e.contains("sound items, videos and recordings"), "{e}");
 
     let e = ask(&r.s, "transcribe", json!({"id": r.rec, "track": 7})).unwrap_err();
     assert!(e.contains("no track 7"), "{e}");
     let e = ask(&r.s, "transcribe", json!({"id": r.item, "track": 1})).unwrap_err();
-    assert!(e.contains("only a recording has tracks"), "{e}");
+    assert!(e.contains("no sound track 1 in the file (it has 1,"), "{e}");
+    assert_eq!(code(&e), idn_common::code::Code::BadRequest);
+    for track in [json!("mix"), json!(-1), json!("")] {
+        let e = ask(&r.s, "transcribe", json!({"id": r.item, "track": track})).unwrap_err();
+        assert!(e.contains("a sound track's number"), "{e}");
+    }
     let e = ask(
         &r.s,
         "transcribe",
@@ -549,6 +559,283 @@ fn refusals() {
         )
         .is_ok()
     );
+}
+
+/// Tools whose files have two sound tracks, a second and a half and half a second; one named
+/// `silent` has none.
+const STAND_INS: MediaTools = MediaTools {
+    facts: |_, _, _| Err(io::Error::other("not media")),
+    thumbnail: |_, _, _, _| Err(io::Error::other("not media")),
+    can_copy: || Ok(()),
+    copy: |_, _, _, _, _, _, _| Err(io::Error::other("not media")),
+    listen: |path, stream, rate| {
+        if path.file_stem().is_some_and(|n| n == "silent") {
+            return Err(idn_common::code::Code::Unsupported.io(NO_SOUND));
+        }
+        let mut left = match stream {
+            0 => rate as usize * 3 / 2,
+            1 => rate as usize / 2,
+            _ => {
+                let why = "stream: the file has 2 of sound, numbered from 0";
+                return Err(idn_common::code::Code::BadRequest.io(why));
+            }
+        };
+        Ok(Box::new(move |out: &mut [f32]| {
+            let n = left.min(out.len());
+            left -= n;
+            Ok(n)
+        }))
+    },
+};
+
+/// With a media worker an MP3, a video and an Ogg that isn't Opus have their sound from it;
+/// a WAV and an Ogg Opus file are read by the library as before. A file without sound fails
+/// its job, saying so with its code.
+#[test]
+fn what_the_library_doesnt_decode_the_worker_does() {
+    let r = rig("lib-transcripts-worker");
+    r.s.transcripts.stand_in.set(STAND_INS).unwrap();
+    let mut vorbis = b"OggS\0\x02".to_vec();
+    vorbis.resize(28, 0);
+    vorbis.extend_from_slice(b"\x01vorbis");
+    vorbis.resize(80, 0);
+    let opus = opus_bytes(48_000);
+    let files: [(&str, &[u8], (u32, usize)); 6] = [
+        ("song.mp3", b"ID3 a song", (16_000, 24_000)),
+        ("memo.M4A", b"a memo", (16_000, 24_000)),
+        ("clip.mp4", b"a video", (16_000, 24_000)),
+        ("hymn.ogg", &vorbis, (16_000, 24_000)),
+        ("odd.wav", b"RIFF....WAVEjunk", (16_000, 24_000)),
+        ("psalm.opus", &opus, (48_000, 48_000)),
+    ];
+    let read_of = |id: &str| {
+        made(&r.s, &ask(&r.s, "transcribe", json!({"id": id})).unwrap());
+        let label = format!("library:{id}");
+        let read = r.fake.0.read.lock_ok();
+        read.iter().find(|x| x.0 == label).map(|x| (x.1, x.2))
+    };
+    for (name, bytes, read) in files {
+        let id = add(&r.base, &r.s, name, bytes);
+        assert_eq!(read_of(&id), Some(read), "{name}");
+        assert_eq!(r.s.item(&id).unwrap().transcripts, ["en"], "{name}");
+    }
+    assert_eq!(read_of(&r.item), Some((48_000, 48_000)));
+
+    let silent = add(&r.base, &r.s, "silent.mov", b"a silent video");
+    let a = ask(&r.s, "transcribe", json!({"id": silent})).unwrap();
+    let j = ended(&r.s, job_of(&a));
+    assert_eq!(j.state, JobState::Failed);
+    let v = jobs::job_json(&j);
+    assert_eq!(v["error"], json!(format!("its sound: {NO_SOUND}")));
+    assert_eq!(v["code"], "unsupported");
+}
+
+/// The file of item `id`'s sound track `k`'s transcript.
+fn track_file(r: &Rig, id: &str, k: usize) -> PathBuf {
+    item_file(r, &format!("{id}.track-{k}"), "en")
+}
+
+/// What was found of item `id`'s file as it is now: `facts`.
+fn found(r: &Rig, id: &str, facts: Value) {
+    let e = r.s.index.lock_ok().get(id).cloned().unwrap();
+    let mut known = r.s.known.facts.lock_ok();
+    known.insert(id.to_owned(), (e.size, e.mtime, facts));
+}
+
+/// A video's second sound track has a transcript of its own beside the first's: made, read,
+/// listed, searched, told and removed apart; no track named, or 0, is the first, kept where
+/// an item's is. Read again from the disk.
+#[test]
+fn a_videos_sound_tracks_each_have_their_own() {
+    let r = rig("lib-transcripts-sound-tracks");
+    r.s.transcripts.stand_in.set(STAND_INS).unwrap();
+    let id = add(&r.base, &r.s, "service.mkv", b"two languages");
+    found(
+        &r,
+        &id,
+        json!({"audio_tracks": 2, "sound_tracks": [
+            {"language": "eng", "title": null}, {"language": "spa", "title": "Interpreter"}]}),
+    );
+    r.fake.say(
+        &format!("library:{id}/track 1"),
+        &[(0, 400, "hola a todos")],
+    );
+    made(&r.s, &ask(&r.s, "transcribe", json!({"id": id})).unwrap());
+    let second = json!({"id": id, "track": 1});
+    let e = ask(&r.s, "transcript", second.clone()).unwrap_err();
+    assert!(e.contains("no transcript"), "the first's isn't it: {e}");
+    let a = ask(&r.s, "transcribe", second.clone()).unwrap();
+    assert_eq!((&a["track"], &a["job"]["track"]), (&json!(1), &json!(1)));
+    made(&r.s, &a);
+    assert!(item_file(&r, &id, "en").is_file() && track_file(&r, &id, 1).is_file());
+    let read = r.fake.0.read.lock_ok().clone();
+    assert_eq!(
+        read,
+        [
+            (format!("library:{id}"), 16_000, 24_000),
+            (format!("library:{id}/track 1"), 16_000, 8_000),
+        ]
+    );
+    let text = |v: Value| ask(&r.s, "transcript", v).unwrap()["transcript"]["text"].clone();
+    assert_eq!(text(json!({"id": id})), "hello world");
+    assert_eq!(text(json!({"id": id, "track": 0})), "hello world");
+    assert_eq!(text(json!({"id": id, "track": "1"})), "hola a todos");
+    let kept = ask(&r.s, "transcribe", json!({"id": id, "track": 0})).unwrap();
+    assert!(kept["job"].is_null(), "0 is the first, kept already");
+
+    // Listed: the first's as the item's, each track's in its place.
+    let it = r.s.item(&id).unwrap();
+    assert_eq!(
+        (it.audio_tracks, &it.transcripts[..]),
+        (Some(2), &["en".to_owned()][..])
+    );
+    let v = it.to_json();
+    assert_eq!(
+        v["sound_tracks"],
+        json!([{"language": "eng", "title": null, "transcripts": ["en"]},
+            {"language": "spa", "title": "Interpreter", "transcripts": ["en"]}])
+    );
+    assert_eq!(
+        crate::Item::from_json(&v).unwrap().sound_tracks,
+        it.sound_tracks
+    );
+    let hits = ask(
+        &r.s,
+        "transcript_search",
+        json!({"text": "hola", "in": "items"}),
+    )
+    .unwrap();
+    assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(hits["hits"][0]["track"], 1);
+    let (ch, _, _) = r.s.changes(0, Duration::ZERO);
+    assert!(ch.iter().any(|c| {
+        c.kind == "transcript"
+            && c.detail
+                .as_ref()
+                .is_some_and(|d| d["track"] == 1 && d["state"] == "done")
+    }));
+
+    // Read from the disk again.
+    r.s.transcripts_tidy();
+    assert_eq!(r.s.transcripts.parts_of(&id), [Part::Item, Part::Stream(1)]);
+    // One removed, the other stays; then all of them.
+    let gone = ask(&r.s, "transcript_remove", second.clone()).unwrap();
+    assert_eq!(gone["removed"], json!([{"track": 1, "language": "en"}]));
+    assert!(item_file(&r, &id, "en").is_file() && !track_file(&r, &id, 1).exists());
+    made(&r.s, &ask(&r.s, "transcribe", second).unwrap());
+    let gone = ask(&r.s, "transcript_remove", json!({"id": id, "track": "all"})).unwrap();
+    assert_eq!(
+        gone["removed"],
+        json!([{"language": "en"}, {"track": 1, "language": "en"}])
+    );
+    assert!(!item_file(&r, &id, "en").exists() && !track_file(&r, &id, 1).exists());
+}
+
+/// A sound track the file hasn't is refused, saying how many it has, once that is known of
+/// these very bytes; else its job fails with what the worker says.
+#[test]
+fn a_sound_track_the_file_hasnt_is_refused() {
+    let r = rig("lib-transcripts-no-track");
+    r.s.transcripts.stand_in.set(STAND_INS).unwrap();
+    let id = add(&r.base, &r.s, "service.mp4", b"two languages");
+    let third = json!({"id": id, "track": 2});
+    let j = ended(
+        &r.s,
+        job_of(&ask(&r.s, "transcribe", third.clone()).unwrap()),
+    );
+    assert_eq!(j.state, JobState::Failed);
+    let why = j.error.unwrap_or_default();
+    assert!(why.contains("the file has 2 of sound"), "{why}");
+    found(&r, &id, json!({"audio_tracks": 2}));
+    let e = ask(&r.s, "transcribe", third).unwrap_err();
+    assert!(e.contains("no sound track 2 in the file (it has 2,"), "{e}");
+    let code = idn_common::code::Refusal::from(e).code;
+    assert_eq!(code, idn_common::code::Code::BadRequest);
+    // Facts of the file as it was before say nothing of this one.
+    r.s.known
+        .facts
+        .lock_ok()
+        .insert(id.clone(), (1, 1, json!({"audio_tracks": 1})));
+    let a = ask(&r.s, "transcribe", json!({"id": id, "track": 1})).unwrap();
+    made(&r.s, &a);
+    // (An Ogg Opus file is read by the library itself: one sound track.)
+    let opus = add(&r.base, &r.s, "psalm.opus", &opus_bytes(4800));
+    let e = ask(&r.s, "transcribe", json!({"id": opus, "track": 1})).unwrap_err();
+    assert!(e.contains("it has 1,"), "{e}");
+    made(
+        &r.s,
+        &ask(&r.s, "transcribe", json!({"id": opus, "track": 0})).unwrap(),
+    );
+}
+
+/// Every sound track's transcript goes with its item: into the trash and back, and gone once
+/// the item's bytes are replaced or it has left the trash for good.
+#[test]
+fn sound_tracks_transcripts_go_with_their_item() {
+    let r = rig("lib-transcripts-tracks-gone");
+    r.s.transcripts.stand_in.set(STAND_INS).unwrap();
+    let id = add(&r.base, &r.s, "service.mkv", b"two languages");
+    let both = json!({"subjects": [{"id": id}, {"id": id, "track": 1}]});
+    let make = || {
+        let a = ask(&r.s, "transcribe", both.clone()).unwrap();
+        assert_eq!(a["queued"].as_array().unwrap().len(), 2, "{a}");
+        for j in a["queued"].as_array().unwrap() {
+            made(&r.s, &json!({ "job": j }));
+        }
+    };
+    let there = || [item_file(&r, &id, "en"), track_file(&r, &id, 1)].map(|f| f.exists());
+    make();
+    r.s.delete(&id, "test", None).unwrap();
+    r.s.transcripts_tidy();
+    assert_eq!(there(), [true, true], "kept for the trash's days");
+    r.s.restore(&id).unwrap();
+    let listed = r.s.item(&id).unwrap().sound_tracks;
+    let langs: Vec<_> = listed.iter().map(|t| t.transcripts.len()).collect();
+    assert_eq!(langs, [1, 1], "listed though how many it has isn't known");
+
+    let new = r.base.join("new.mkv");
+    std::fs::write(&new, b"another service, in two languages").unwrap();
+    r.s.replace_from(&id, &new, crate::merge::Rev::default(), "test")
+        .unwrap();
+    assert!(ask(&r.s, "transcript", json!({"id": id, "track": 1})).is_err());
+    assert!(r.s.item(&id).unwrap().sound_tracks.is_empty());
+    r.s.transcripts_tidy();
+    assert_eq!(there(), [false, false]);
+
+    make();
+    r.s.delete(&id, "test", None).unwrap();
+    {
+        let mut ix = r.s.index.lock_ok();
+        ix.trash.get_mut(&id).unwrap().at = 1;
+        ix.purge_trash();
+    }
+    r.s.transcripts_tidy();
+    assert_eq!(there(), [false, false]);
+}
+
+/// How a file is read: by the library itself where it can, without looking for a worker.
+#[test]
+fn the_worker_is_asked_for_only_when_needed() {
+    let d = idn_common::testing::TempDir::new("lib-transcripts-way");
+    let file = |name: &str, bytes: &[u8]| {
+        let p = d.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    };
+    let never = || -> Result<MediaTools, String> { panic!("no worker is needed") };
+    let wav = file("a.wav", &wav_bytes(16_000, 1.0));
+    let way = sound::way_of("Sunday/a.WAV", &wav, never);
+    assert_eq!(way, Ok((sound::Format::Wav, Some(1000))));
+    let opus = file("a.opus", &opus_bytes(4800));
+    let way = sound::way_of("a.opus", &opus, never);
+    assert_eq!(way, Ok((sound::Format::OggOpus, None)));
+    let odd = file("b.wav", b"RIFF....WAVEjunk");
+    for (path, file) in [("b.wav", &odd), ("b.mp3", &odd), ("b.mkv", &odd)] {
+        let way = sound::way_of(path, file, || Ok(STAND_INS));
+        assert_eq!(way, Ok((sound::Format::Worker, None)), "{path}");
+        let e = sound::way_of(path, file, || Err("no media worker: none".into()));
+        assert!(e.unwrap_err().ends_with(": no media worker: none"));
+    }
 }
 
 /// An item's transcripts go with it: not given while it is in the trash, back with it,

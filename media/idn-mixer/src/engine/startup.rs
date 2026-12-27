@@ -176,11 +176,7 @@ pub(super) fn shared(
         SNAPSHOT_ORDER_FILE,
         load_state(dir, SNAPSHOT_ORDER_FILE, |b| serde_json::from_slice(b).ok()),
     );
-    let presets = taken(
-        &mut unread,
-        PRESETS_FILE,
-        load_state(dir, PRESETS_FILE, |b| serde_json::from_slice(b).ok()),
-    );
+    let presets = taken(&mut unread, PRESETS_FILE, load_presets(dir));
     let switchers = held(
         &mut unread,
         SWITCHERS_FILE,
@@ -189,7 +185,8 @@ pub(super) fn shared(
     files.set_aside(aside_before, state_files::StateFiles::aside_in(dir));
     Arc::new(Shared {
         rate,
-        desk: Mutex::new(desk),
+        said: desk.said(),
+        desk: BoostMutex::new(desk),
         editing: Mutex::new(()),
         version: idn_common::sync::Version::at(1),
         state_text: Mutex::new(None),
@@ -224,8 +221,8 @@ pub(super) fn shared(
         .with_retry(cfg.plugin_retry.0, cfg.plugin_retry.1),
         syncing: Mutex::new(()),
         card_out: Arc::default(),
-        card_time: Mutex::new(None),
-        clock_source: Mutex::new(("own", 0.0)),
+        card_time: BoostMutex::new(None),
+        clock_source: BoostMutex::new(("own", 0.0)),
         paced_by_site: AtomicBool::new(false),
         arrivals: Arc::default(),
         net_audio: Mutex::new(None),
@@ -251,7 +248,7 @@ pub(super) fn shared(
         site_origins: Mutex::new((None, std::collections::HashMap::new())),
         ring_subs: Mutex::new((None, Vec::new())),
         afv: Mutex::default(),
-        recorder: Mutex::new(None),
+        recorder: BoostMutex::new(None),
         recording_busy: std::sync::atomic::AtomicUsize::new(0),
         channels_saved: std::sync::atomic::AtomicUsize::new(
             cfg.state_dir
@@ -262,9 +259,9 @@ pub(super) fn shared(
         places: recording::Places::new(cfg.library.clone()),
         restart_wanted: AtomicBool::new(false),
         round_trip_last: Mutex::new(None),
-        soundcheck: Mutex::new(None),
-        live: Mutex::new(Vec::new()),
-        player: Mutex::new(None),
+        soundcheck: BoostMutex::new(None),
+        live: BoostMutex::new(Vec::new()),
+        player: BoostMutex::new(None),
         x32: Mutex::default(),
         iem,
         iem_meter_hz: std::sync::atomic::AtomicU32::new(iem_meter_hz),
@@ -282,6 +279,7 @@ pub(super) fn shared(
         edits: Default::default(),
         feedback: Mutex::new(crate::feedback::Watch::new(rate)),
         osc: Default::default(),
+        late_node: late_node::LateNode::new(&cfg),
         cfg,
     })
 }
@@ -290,7 +288,7 @@ pub(super) fn shared(
 /// follow and their state noted for the status.
 pub(super) fn cards(shared: &Arc<Shared>, input: &Arc<Mixer>) -> Option<Cards> {
     let cards = (shared.cfg.card_in.is_some() || shared.cfg.card_out.is_some()).then(|| {
-        let block = shared.desk.lock_ok().block();
+        let block = shared.said.block();
         Cards::start(
             shared.cfg.card_in.clone(),
             shared.cfg.card_out.clone(),
@@ -316,7 +314,7 @@ pub(super) fn router(
     let Some(node) = &shared.cfg.node else {
         return Ok(None);
     };
-    let labels = input_labels(shared.desk.lock_ok().settings(), inputs);
+    let labels = input_labels(&shared.said.settings(), inputs);
     let rx = Arc::new(AudioReceiver::register_as(
         node,
         &shared.cfg.name,

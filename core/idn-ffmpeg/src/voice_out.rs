@@ -38,6 +38,38 @@ pub const OUT_MAX_MS: u32 = 300;
 /// A talker idle this long is forgotten (its decoder with it).
 const FORGET: Duration = Duration::from_secs(30);
 
+/// How late a wait in the socket ends: it is counted in the system's ticks (1 to 4 ms, the
+/// wait rounded up), so it is ended that much before the next block, and the rest slept
+/// precisely.
+struct Ticks {
+    late: Duration,
+}
+
+impl Ticks {
+    const MOST: Duration = Duration::from_millis(5);
+
+    fn new() -> Ticks {
+        Ticks {
+            late: Duration::from_millis(2),
+        }
+    }
+
+    /// How long to wait in the socket with the next block `left` away; `None`: it is too
+    /// near for that.
+    fn wait(&self, left: Duration) -> Option<Duration> {
+        left.checked_sub(self.late)
+            .filter(|w| *w >= Duration::from_millis(1))
+    }
+
+    /// A wait of `asked` that nothing ended took `took`: followed an eighth at a time.
+    fn took(&mut self, asked: Duration, took: Duration) {
+        let late = took
+            .saturating_sub(asked)
+            .clamp(Duration::from_millis(1), Ticks::MOST);
+        self.late = (self.late * 7 + late) / 8;
+    }
+}
+
 /// A talker and when it last sent.
 struct Heard {
     talker: Talker,
@@ -164,7 +196,12 @@ pub fn run(url: &str, token: &str, name: &str, stop: &AtomicBool) -> io::Result<
     let mut feed = Feed::connect(url, token)?;
     let publisher = Publisher::new(PublisherConfig::default())?;
     let out = Output::new(&publisher, OutputConfig::new(name))?;
+    // (Little work a block, and it always sleeps: real-time where that is allowed at once.)
+    let real_time = idn_common::rt::audio_this_thread_quick();
     let r = serve(&mut feed, &out, stop);
+    if real_time {
+        idn_common::rt::normal_this_thread();
+    }
     if out.send_metadata(&talkers_xml(&[])).is_ok() {
         std::thread::sleep(FAREWELL);
     }
@@ -206,15 +243,34 @@ fn serve(feed: &mut Feed, out: &Output, stop: &AtomicBool) -> io::Result<()> {
     // When the next block is due: one frame after the last, by the clock.
     let mut due = Instant::now();
     let mut pinged = Instant::now();
+    let mut ticks = Ticks::new();
+    // Whether the socket was read since the last block: it is once a block at least.
+    let mut read = false;
     while !stop.load(Ordering::Relaxed) {
         let period = Duration::from_millis(u64::from(frame));
-        // Plain WebSocket: woken by a packet, or when the next block is due (at least
-        // 1 ms: a zero timeout is refused); not every few ms in between.
-        feed.set_wait(
-            due.saturating_duration_since(Instant::now())
-                .clamp(Duration::from_millis(1), period),
-        )?;
-        match feed.recv()? {
+        // Plain WebSocket: woken by a packet, or shortly before the next block is due (at
+        // least 1 ms: a zero timeout is refused); not every few ms in between. Then slept
+        // until it is due, to well under a millisecond.
+        let left = due.saturating_duration_since(Instant::now());
+        let wait = match ticks.wait(left) {
+            Some(w) => Some(w.min(period)),
+            None if !read => Some(Duration::from_millis(1)),
+            None => None,
+        };
+        let event = if let Some(w) = wait {
+            read = true;
+            feed.set_wait(w)?;
+            let from = Instant::now();
+            let e = feed.recv()?;
+            if e == Event::Nothing {
+                ticks.took(w, from.elapsed());
+            }
+            e
+        } else {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            Event::Nothing
+        };
+        match event {
             // Sound, either packet length (the browser's 20 ms beside 10 ms clients): each
             // packet says its own.
             Event::Sound(b) => {
@@ -282,6 +338,7 @@ fn serve(feed: &mut Feed, out: &Output, stop: &AtomicBool) -> io::Result<()> {
         // concealed or silent when it has none) summed at unity, through the limiter, sent.
         if Instant::now() >= due {
             due += period;
+            read = false;
             let n = 48 * frame as usize;
             let (mut l, mut r) = (vec![0f32; n], vec![0f32; n]);
             for t in talkers.values_mut() {
@@ -304,6 +361,30 @@ fn serve(feed: &mut Feed, out: &Output, stop: &AtomicBool) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The wait in the socket ends before the block by as much as such waits end late, a
+    /// millisecond to five, and isn't begun with less than a millisecond of it left.
+    #[test]
+    fn the_socket_s_wait_ends_before_the_block() {
+        let ms = Duration::from_millis;
+        let mut t = Ticks::new();
+        assert_eq!(t.wait(ms(10)), Some(ms(8)));
+        assert_eq!(t.wait(ms(2)), None);
+        assert_eq!(t.wait(Duration::ZERO), None);
+        for _ in 0..100 {
+            t.took(ms(8), ms(12));
+        }
+        let w = t.wait(ms(10)).unwrap();
+        assert!(w >= ms(6) && w < ms(7), "{w:?}");
+        for _ in 0..100 {
+            t.took(ms(8), ms(500));
+        }
+        assert!(t.wait(ms(10)).unwrap() >= ms(5), "five at most");
+        for _ in 0..100 {
+            t.took(ms(8), ms(8));
+        }
+        assert!(t.wait(ms(10)).unwrap() <= ms(9), "one at least");
+    }
 
     /// The element: names and ids escaped, no `id` where a talker has none, nobody as an
     /// empty one, and never past the limit.

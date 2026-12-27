@@ -517,17 +517,9 @@ fn pipelined_frames_come_one_behind() {
     assert_eq!(f, *pics[0]);
 }
 
-/// A compositor made again on the first one's device (the frame clock started again after
-/// a panic, a lab check) composes a picture kept on that device, made for the first one:
-/// a compositor on a device of its own can't (its bind group refers to a buffer its
-/// device doesn't have).
-#[test]
-fn a_compositor_made_again_takes_the_first_ones_gpu_pictures() {
-    let _one = crate::GPU_TESTS.lock_ok();
-    let (w, h) = (640, 360);
-    let Some(first) = gpu(w, h) else { return };
-    let (seed, hand) = (first.seed(), first.hand_in());
-    let want = pattern(w, h, 4);
+/// `want` (4:2:2) kept on `hand`'s device, as an input keeps its pictures.
+fn kept_on(hand: &idn_open_protocol::gpu::GpuHandIn, want: &Frame) -> Frame {
+    let (w, h) = (want.width, want.height);
     let cw = Frame::chroma_width(w);
     let (planes, size) = idn_open_protocol::gpu::slot_layout(&[
         (w as u32, h as u32),
@@ -554,6 +546,25 @@ fn a_compositor_made_again_takes_the_first_ones_gpu_pictures() {
         .unwrap()
         .copy_from_slice(&bytes);
     buffer.unmap();
+    let picture = idn_open_protocol::gpu::GpuPicture {
+        buffer: Arc::new(buffer),
+        planes,
+    };
+    Frame::on_gpu(picture, hand.clone(), Arc::default())
+}
+
+/// A compositor made again on the first one's device (the frame clock started again after
+/// a panic, a lab check) composes a picture kept on that device, made for the first one:
+/// a compositor on a device of its own has to read it back first (its bind group can't
+/// refer to a buffer its device doesn't have).
+#[test]
+fn a_compositor_made_again_takes_the_first_ones_gpu_pictures() {
+    let _one = crate::GPU_TESTS.lock_ok();
+    let (w, h) = (640, 360);
+    let Some(first) = gpu(w, h) else { return };
+    let (seed, hand) = (first.seed(), first.hand_in());
+    let want = pattern(w, h, 4);
+    let pic = Arc::new(kept_on(&hand, &want));
     // The first compositor gone, as with the clock thread that panicked.
     drop(first);
     // By the engine's own path (as its clock makes it after a restart); one whose GPU
@@ -561,14 +572,6 @@ fn a_compositor_made_again_takes_the_first_ones_gpu_pictures() {
     let seed = Ok(seed);
     let mut again = crate::engine::gpu_from(Some(&seed), None, w, h).unwrap();
     assert!(crate::engine::gpu_from(Some(&Err("failed".into())), None, w, h).is_err());
-    let pic = Arc::new(Frame::on_gpu(
-        idn_open_protocol::gpu::GpuPicture {
-            buffer: Arc::new(buffer),
-            planes,
-        },
-        hand,
-        Arc::default(),
-    ));
     let scene = Scene {
         width: w,
         height: h,
@@ -584,6 +587,38 @@ fn a_compositor_made_again_takes_the_first_ones_gpu_pictures() {
         0,
         "the picture on the first device composed"
     );
+}
+
+/// A compositor on a new device (the GPU made again after it failed) takes what the sources
+/// still show from before: a picture kept on the other device, read back (its buffer failed
+/// the new device), and one here in 4:2:0, as the CPU compositor kept it, put up as 4:2:2.
+#[test]
+fn a_compositor_on_a_new_device_takes_the_pictures_from_before() {
+    let _one = crate::GPU_TESTS.lock_ok();
+    let (w, h) = (640, 360);
+    let (Some(first), Some(mut again)) = (gpu(w, h), gpu(w, h)) else {
+        return;
+    };
+    let want = pattern(w, h, 4);
+    let there = kept_on(&first.hand_in(), &want);
+    let halved = want.clone().into_420();
+    let doubled = halved.clone().into_422();
+    for (pic, want, what) in [
+        (there, &want, "on the other device"),
+        (halved, &doubled, "4:2:0 in memory"),
+    ] {
+        let scene = Scene {
+            width: w,
+            height: h,
+            program: Layer::fitted(Arc::new(pic), w, h),
+            transition: None,
+            ftb: 0.0,
+            pattern: None,
+            stinger: None,
+        };
+        let out = again.compose(&scene).unwrap();
+        assert_eq!(max_diff(&out, want), 0, "{what}");
+    }
 }
 
 /// Composed in 4:2:0 (§S.2a): every transition is the 4:2:2 composite with each pair of

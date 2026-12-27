@@ -1,6 +1,6 @@
 //! Streams in (R.12; the switcher's stream inputs, idn-switcher.md §S.22): an RTMP server
 //! that a sender pushes to, and an HLS stream paced by its own times rather than handed
-//! on a segment at a time. Uses the `ffmpeg` and `python3` commands to make the streams.
+//! on a segment at a time. Uses the `ffmpeg` command to make the streams.
 
 use crate::common;
 use common::free_port;
@@ -174,6 +174,44 @@ fn an_rtmp_server_listens_again_after_a_silent_pusher() {
     );
 }
 
+/// The files of `dir` over HTTP until the program ends: the port, open already.
+fn serve_files(dir: &std::path::Path) -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let dir = dir.to_owned();
+    std::thread::spawn(move || {
+        for s in l.incoming().map_while(Result::ok) {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s);
+                let mut ask = String::new();
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if ask.is_empty() {
+                        ask = line.clone();
+                    }
+                    line.clear();
+                }
+                let name = ask.split(' ').nth(1).unwrap_or("/").trim_start_matches('/');
+                let (status, body) = match std::fs::read(dir.join(name)) {
+                    Ok(b) => ("200 OK", b),
+                    Err(_) => ("404 Not Found", Vec::new()),
+                };
+                let head = format!(
+                    "HTTP/1.0 {status}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let mut s = r.into_inner();
+                let _ = s
+                    .write_all(head.as_bytes())
+                    .and_then(|()| s.write_all(&body));
+            });
+        }
+    });
+    port
+}
+
 #[test]
 fn hls_is_paced_by_its_own_times() {
     let ff = Arc::new(Ffmpeg::probe());
@@ -208,23 +246,7 @@ fn hls_is_paced_by_its_own_times() {
         .map(|s| s.success())
         .unwrap_or(false);
     assert!(ok, "ffmpeg made the HLS stream");
-    let port = free_port();
-    let _server = Child(
-        std::process::Command::new("python3")
-            .args([
-                "-m",
-                "http.server",
-                &port.to_string(),
-                "--bind",
-                "127.0.0.1",
-            ])
-            .current_dir(&dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("python3"),
-    );
-    std::thread::sleep(Duration::from_millis(700));
+    let port = serve_files(&dir);
     let p = publisher();
     let ingest = Ingest::start(
         &p,

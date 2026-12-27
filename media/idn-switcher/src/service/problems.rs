@@ -16,7 +16,7 @@
 //!   [`STREAM_IN_DOWN`]), the same with `over`; a problem of level `info` for one never
 //!   received yet.
 //! - Compositing: `gpu_failed` (a problem only): the GPU failed, the switcher composes on
-//!   the CPU until it starts again.
+//!   the CPU until the GPU, tried again after a while, composes again.
 //! - PTZ: `camera_unreachable`, and the same with `over` once it answers.
 //! - Sound: `desk_link_lost` (a desk whose feed is taken stopped answering), `desk_link`
 //!   (back). `sound_card_lost` (a problem only): the program's or the monitor's sound card
@@ -30,7 +30,7 @@
 //!   tried again.
 //! - Saved inputs: `input_not_restored` (a problem only): one that couldn't be made (at the
 //!   start, or from a setup); kept in the saved inputs and tried again every 30 s, and
-//!   once a Node is there.
+//!   once a Node is there. Not one that only waits for its sender.
 //! - The switcher's own files: `state_not_saved` (a problem only): one couldn't be written
 //!   (a full disk), so a restart brings back what was saved before; until it is saved.
 //! - The service's threads: `thread_failed` (`part`: which): one stopped on an error and is
@@ -40,6 +40,8 @@
 //! - Streams and recordings (streams.rs): `stream_auth_expired`, `stream_failed`,
 //!   `dropped_frames`. Problems only: `stream_trouble` (what its health alert said, while it
 //!   lasts) and `disk_low` (a recording's disk almost full).
+//! - The inputs' own recordings (give_way.rs): `iso_reduced` (they take fewer pictures, so
+//!   that the program keeps up), `iso_restored` (a step back, `over` with the last).
 
 use super::setups::setting_name;
 use super::{Service, hide_in_text};
@@ -450,7 +452,7 @@ pub fn problems(st: &Value) -> Vec<Value> {
             "gpu_failed",
             "warning",
             &format!(
-                "the GPU failed: the switcher composes on the CPU until it starts again ({error})"
+                "the GPU failed: the switcher composes on the CPU until the GPU works again ({error})"
             ),
             json!({"error": error}),
         ));
@@ -525,6 +527,8 @@ impl Service {
         out.extend(self.failed_threads());
         out.extend(self.watcher.lock_ok().problems());
         out.extend(stream_problems(s));
+        #[cfg(feature = "ffmpeg")]
+        out.extend(self.streams.iso_reduced_problem());
         out.extend(watched_problems(s, &self.streams.watch.lock_ok()));
         out
     }
@@ -555,11 +559,13 @@ impl Service {
             .collect()
     }
 
-    /// The saved inputs still to be made, as problems (§S.37).
+    /// The saved inputs still to be made, as problems (§S.37). (Not one that only waits for
+    /// its sender: nothing is wrong with it.)
     pub(super) fn unrestored_problems(&self) -> Vec<Value> {
         let waiting = self.unrestored.lock_ok().clone();
         waiting
             .iter()
+            .filter(|u| u.error != super::WAITS_FOR_SENDER)
             .filter_map(|u| {
                 let label = hide_in_text(&self.sw.label_of(u.id)?, &u.saved);
                 Some(problem(
@@ -602,11 +608,15 @@ fn refused_or_stopped(d: &Value) -> Option<Value> {
 }
 
 /// A problem's fields `f` with the stream or recording `d` of the state it is about:
-/// `destination`, its id there, and `saved`, the saved destination it was started from.
+/// `destination`, its id there, `saved`, the saved destination it was started from, and
+/// `iso`, the input it records on its own.
 fn of_stream(d: &Value, mut f: Value) -> Value {
     f["destination"] = d["id"].clone();
     if d["saved"].is_string() {
         f["saved"] = d["saved"].clone();
+    }
+    if d["iso"].is_number() {
+        f["iso"] = d["iso"].clone();
     }
     f
 }
@@ -1029,6 +1039,18 @@ mod tests {
             p.iter().map(|x| s(x, "problem")).collect(),
             p.first().map_or("", |x| s(x, "text")),
         )
+    }
+
+    /// An input's own recording that failed says which input.
+    #[test]
+    fn a_failed_iso_says_its_input() {
+        let st = json!({"streams": [
+            {"id": 4, "name": "cam.mp4", "state": "failed", "error": "disk full", "iso": 2},
+            {"id": 5, "name": "all.mp4", "state": "failed", "error": "disk full", "iso": null}]});
+        let p = stream_problems(&st);
+        assert_eq!(p[0]["problem"], "stream_failed");
+        assert_eq!(p[0]["iso"], 2);
+        assert!(p[1].get("iso").is_none());
     }
 
     /// A stream refused, one stopped for good; one that runs or tries again is no problem.

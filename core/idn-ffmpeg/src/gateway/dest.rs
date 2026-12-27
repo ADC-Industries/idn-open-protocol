@@ -6,19 +6,23 @@ use super::*;
 
 impl Dest {
     /// A destination with a new id (adaptive down to `adaptive` Mbit/s from `target`
-    /// bit/s, sent from `via`), a file written as `settings` say.
+    /// bit/s, sent from `via`), a file written as `settings` say, its timecode counted from
+    /// `starts`.
     pub(super) fn new(
         dest: Destination,
         adaptive: Option<f64>,
         via: Option<IpAddr>,
         target: u64,
         settings: &StreamSettings,
+        starts: &StartClock,
     ) -> Arc<Dest> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let counting = dest.is_file().then(|| starts.counting());
         let d = Arc::new(Dest {
             id,
             target: dest,
+            counting,
             queue: Mutex::default(),
             file_buffer: (settings.file_buffer_mb as usize).saturating_mul(1_000_000),
             file_finish: settings.file_finish,
@@ -40,6 +44,7 @@ impl Dest {
                 sent_kbps: 0,
                 lag_ms: 0,
                 via,
+                start: None,
             }),
             stop: AtomicBool::new(false),
             need_key: AtomicBool::new(false),
@@ -295,6 +300,67 @@ impl Dest {
         }
     }
 
+    /// The sound tracks past the first it carries: a recording every one, a stream (RTMP/SRT)
+    /// none.
+    fn extra_tracks(&self, streams: &Streams) -> usize {
+        if self.target.is_file() {
+            streams.extra_audio.len()
+        } else {
+            0
+        }
+    }
+
+    /// Its file or connection `url` opened for `streams`, with `tags` as its metadata.
+    fn open_mux(
+        &self,
+        url: &str,
+        streams: &Streams,
+        tags: &[(&'static str, String)],
+    ) -> io::Result<Muxer> {
+        let atb = (1, streams.audio_rate as i32);
+        let sound = |params| StreamSpec {
+            params,
+            time_base: atb,
+            frame_rate: None,
+        };
+        let mut specs = vec![
+            StreamSpec {
+                params: &streams.video,
+                time_base: VIDEO_TB,
+                frame_rate: Some(streams.frame_rate)
+                    .filter(|r| self.target.is_file() && r.0 > 0 && r.1 > 0),
+            },
+            sound(&streams.audio),
+        ];
+        let n_extra = self.extra_tracks(streams);
+        specs.extend(streams.extra_audio[..n_extra].iter().map(sound));
+        let mut options = self.target.options(self.via);
+        // An adaptive RTMP stream: about a second of it in the system's send buffer, at
+        // least 1 MB (Linux lets it grow to several MB, seconds of a slow upload
+        // unseen before the rate could follow).
+        if let (Some(a), Destination::Rtmp(_)) = (&self.adapt, &self.target) {
+            let bytes = (a.lock_ok().target / 8).max(1 << 20);
+            options.push(("send_buffer_size", bytes.to_string()));
+        }
+        let options: Vec<(&str, &str)> = options.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let tags: Vec<(String, String)> = tags
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect();
+        let about = crate::mux::About {
+            tags: &tags,
+            ..Default::default()
+        };
+        Muxer::open_described(
+            self.target.format(),
+            url,
+            &specs,
+            &options,
+            self.io_wait(),
+            &about,
+        )
+    }
+
     pub(super) fn write_loop(&self, g: &Group) {
         // Failed connections in a row: the wait before the next try (G4: back on air soon).
         let mut failures = 0usize;
@@ -326,55 +392,25 @@ impl Dest {
                 self.set(State::Connecting);
             }
             first = false;
-            // A recording takes every sound track; a stream (RTMP/SRT) the first only.
-            let atb = (1, streams.audio_rate as i32);
-            let n_extra = if self.target.is_file() {
-                streams.extra_audio.len()
-            } else {
-                0
+            let n_extra = self.extra_tracks(&streams);
+            // A connection is opened now, a file with its first picture: its header says when
+            // that is.
+            let mut out = Out {
+                mux: None,
+                dest: self,
+                streams: &streams,
+                taken: &mut taken,
             };
-            let mut specs = vec![
-                StreamSpec {
-                    params: &streams.video,
-                    time_base: VIDEO_TB,
-                },
-                StreamSpec {
-                    params: &streams.audio,
-                    time_base: atb,
-                },
-            ];
-            specs.extend(streams.extra_audio[..n_extra].iter().map(|p| StreamSpec {
-                params: p,
-                time_base: atb,
-            }));
-            let mut options = self.target.options(self.via);
-            // An adaptive RTMP stream: about a second of it in the system's send buffer, at
-            // least 1 MB (Linux lets it grow to several MB, seconds of a slow upload
-            // unseen before the rate could follow).
-            if let (Some(a), Destination::Rtmp(_)) = (&self.adapt, &self.target) {
-                let bytes = (a.lock_ok().target / 8).max(1 << 20);
-                options.push(("send_buffer_size", bytes.to_string()));
+            if !self.target.is_file()
+                && let Err(e) = out.open(None)
+            {
+                let msg = e.to_string();
+                log(&format!("gateway {}: {msg}", self.target.describe()));
+                self.set(State::Retrying(msg));
+                self.sleep(retry_after(failures));
+                failures += 1;
+                continue;
             }
-            let options: Vec<(&str, &str)> =
-                options.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let mux = self.url(&mut taken).and_then(|url| {
-                Muxer::open(self.target.format(), &url, &specs, &options, self.io_wait())
-            });
-            let mut mux = match mux {
-                Ok(m) => m,
-                Err(e) => {
-                    let msg = e.to_string();
-                    log(&format!("gateway {}: {msg}", self.target.describe()));
-                    if self.target.is_file() {
-                        self.failed(msg);
-                        return;
-                    }
-                    self.set(State::Retrying(msg));
-                    self.sleep(retry_after(failures));
-                    failures += 1;
-                    continue;
-                }
-            };
             let (mut part, mut next) = match carry {
                 // The next part of a split recording starts on the packet that ended the
                 // last one, those queued since kept.
@@ -453,10 +489,6 @@ impl Dest {
                     s: self.split_s.load(Ordering::Relaxed),
                     mb: self.split_mb.load(Ordering::Relaxed),
                 };
-                let mut out = Out {
-                    mux: &mut mux,
-                    dest: self,
-                };
                 match part.take(p, self.target.is_file(), at, g.expects_sound(), &mut out) {
                     Ok(Took::Done) => {}
                     Ok(Took::Started) => {
@@ -475,7 +507,14 @@ impl Dest {
                 }
             };
             // The trailer: a recording is complete, or it failed.
-            match r.and_then(|()| self.end(mux)) {
+            let r = r.and_then(|()| {
+                // Stopped before its first picture: an empty file, but one that opens.
+                if out.mux.is_none() && self.stopping(g) && self.part.load(Ordering::Relaxed) == 0 {
+                    out.open(None)?;
+                }
+                out.mux.take().map_or(Ok(()), |m| self.end(m))
+            });
+            match r {
                 Ok(()) if self.stopping(g) && split.is_none() => {
                     self.finish();
                     return;
@@ -506,8 +545,34 @@ impl Dest {
 
 /// A part's packets into the muxer, counted in the destination's status.
 struct Out<'a> {
-    mux: &'a mut Muxer,
+    /// The open file or connection.
+    mux: Option<Muxer>,
     dest: &'a Dest,
+    streams: &'a Streams,
+    /// The file of the part being written, past the first ([`Dest::url`]).
+    taken: &'a mut Option<(u64, PathBuf)>,
+}
+
+impl Out<'_> {
+    /// Opens the file or connection, a file with what it says of its start.
+    fn open(&mut self, start: Option<&FileStart>) -> io::Result<()> {
+        let url = self.dest.url(self.taken)?;
+        let mut tags = start.map_or(Vec::new(), |s| self.dest.target.tags(s));
+        let mut opened = self.dest.open_mux(&url, self.streams, &tags);
+        // A muxer that won't have the timecode: the recording is worth more.
+        if let Err(e) = &opened
+            && tags.iter().any(|t| t.0 == "timecode")
+        {
+            log(&format!(
+                "gateway {}: {e}: opened again without its timecode",
+                self.dest.target.describe()
+            ));
+            tags.retain(|t| t.0 != "timecode");
+            opened = self.dest.open_mux(&url, self.streams, &tags);
+        }
+        self.mux = Some(opened?);
+        Ok(())
+    }
 }
 
 impl Sink for Out<'_> {
@@ -520,10 +585,26 @@ impl Sink for Out<'_> {
         tb: (i32, i32),
         key: bool,
     ) -> io::Result<()> {
-        self.mux
+        let mux = self.mux.as_mut();
+        mux.ok_or_else(|| io::Error::other("written before it was opened"))?
             .write(stream, data, pts, length, tb, key, self.dest.io_wait())?;
         self.dest.status.lock_ok().bytes += data.len() as u64;
         self.dest.metered();
+        Ok(())
+    }
+
+    fn start(&mut self, key: &Pkt) -> io::Result<()> {
+        // (A connection is open by now, and so is a file that goes on after a pause.)
+        if self.mux.is_some() {
+            return Ok(());
+        }
+        let counting = self.dest.counting.as_ref();
+        let start = counting.map(|c| c.start(key.stamp, self.streams.frame_rate));
+        self.open(start.as_ref())?;
+        let mut st = self.dest.status.lock_ok();
+        if st.start.is_none() {
+            st.start = start;
+        }
         Ok(())
     }
 }
@@ -554,6 +635,7 @@ mod offer_tests {
             data: vec![0; 1000],
             pts: 0,
             key: false,
+            stamp: 0,
         })
     }
 
@@ -590,7 +672,14 @@ mod offer_tests {
     #[test]
     fn only_a_live_destinations_overflow_asks_for_a_keyframe() {
         let stream = Destination::Rtmp("rtmp://127.0.0.1/live/key".into());
-        let d = Dest::new(stream, None, None, 6_000_000, &StreamSettings::default());
+        let d = Dest::new(
+            stream,
+            None,
+            None,
+            6_000_000,
+            &StreamSettings::default(),
+            &StartClock::default(),
+        );
         // Connecting: what piles up is cleared quietly (cleared again when it connects).
         assert!((0..MAX_QUEUED * 2).all(|_| !d.offer(pkt())));
         assert_eq!(d.status().dropped, 0);
@@ -610,6 +699,9 @@ mod end_tests {
     use super::*;
     use crate::mux::AacEncoder;
 
+    /// 2030-01-02T10:00:00.5Z, 100 ns.
+    const STAMP: i64 = (1_893_542_400 + 36_000) * 10_000_000 + 5_000_000;
+
     fn pkt(video: bool) -> Arc<Pkt> {
         Arc::new(Pkt {
             made: Instant::now(),
@@ -618,6 +710,7 @@ mod end_tests {
             data: vec![0; 64],
             pts: 0,
             key: true,
+            stamp: STAMP,
         })
     }
 
@@ -635,6 +728,7 @@ mod end_tests {
             audio: aac.parameters().unwrap(),
             extra_audio: Vec::new(),
             audio_rate: 48_000,
+            frame_rate: (30, 1),
             version: 1,
         }));
         let (d2, g2) = (d.clone(), g.clone());
@@ -699,6 +793,43 @@ mod end_tests {
             assert!(std::fs::metadata(&p).unwrap().len() > 0, "{}", p.display());
         }
         assert_eq!(d.status().bytes, 4 * 64);
+    }
+
+    /// A recording says when its first picture was, once that came, and so does its file.
+    #[test]
+    fn a_recording_says_when_it_starts() {
+        let dir = idn_common::testing::TempDir::new("gateway-start");
+        let path = dir.join("cam.mp4");
+        let d = testing::recording(path.clone(), &StreamSettings::default());
+        let Some((_g, writer)) = writing(&d) else {
+            return;
+        };
+        assert_eq!(d.status().start, None);
+        d.offer(pkt(false));
+        d.offer(pkt(true));
+        wait(|| d.status().start.is_some() || d.ended());
+        let start = d.status().start.expect("started");
+        assert_eq!(start.utc(3), "2030-01-02T10:00:00.500Z");
+        assert!(start.timecode.ends_with(":00:15"), "{}", start.timecode);
+        assert_eq!(stop(&d, writer), State::Done);
+        // (The `date` tag; which atoms the muxer makes is its own business.)
+        let file = std::fs::read(&path).unwrap();
+        let said = b"2030-01-02T10:00:00.500Z";
+        assert!(file.windows(said.len()).any(|w| w == said));
+    }
+
+    /// Stopped before its first picture: a file with nothing in it, but one that opens.
+    #[test]
+    fn a_recording_without_a_picture_is_an_empty_file() {
+        let dir = idn_common::testing::TempDir::new("gateway-no-picture");
+        let path = dir.join("cam.mp4");
+        let d = testing::recording(path.clone(), &StreamSettings::default());
+        let Some((_g, writer)) = writing(&d) else {
+            return;
+        };
+        assert_eq!(stop(&d, writer), State::Done);
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        assert_eq!(d.status().start, None);
     }
 
     /// A file that has a part's name already (an earlier recording's) is left as it is: the

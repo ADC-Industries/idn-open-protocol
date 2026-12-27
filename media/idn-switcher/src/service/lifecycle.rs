@@ -146,6 +146,7 @@ impl Service {
         api.start_show_follow().map_err(no_thread)?;
         api.keep_saved().map_err(no_thread)?;
         api.keep_monitor_card().map_err(no_thread)?;
+        api.keep_files_held().map_err(no_thread)?;
         api.keep_retrying(retry_asked).map_err(no_thread)?;
         #[cfg(feature = "ffmpeg")]
         api.start_stream_watch().map_err(no_thread)?;
@@ -491,7 +492,12 @@ impl Streams {
     /// pictures and sound for as long as the service runs.
     fn make(sw: &Switcher, mk: &Makings, events: Arc<idn_web::problems::Events>) -> Streams {
         #[cfg(feature = "ffmpeg")]
-        let gateway = Arc::new(idn_ffmpeg::gateway::Gateway::new(mk.ff.clone()));
+        let starts: Arc<idn_ffmpeg::gateway::StartClock> = Arc::default();
+        #[cfg(feature = "ffmpeg")]
+        let gateway = Arc::new(idn_ffmpeg::gateway::Gateway::with_start_clock(
+            mk.ff.clone(),
+            starts.clone(),
+        ));
         // The program's sound rate, known before its first sound.
         #[cfg(feature = "ffmpeg")]
         gateway.set_rate(sw.rate());
@@ -509,9 +515,13 @@ impl Streams {
             #[cfg(feature = "ffmpeg")]
             ff: mk.ff.clone(),
             #[cfg(feature = "ffmpeg")]
+            starts,
+            #[cfg(feature = "ffmpeg")]
             isos: Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(feature = "ffmpeg")]
             stopped: Mutex::default(),
+            #[cfg(feature = "ffmpeg")]
+            give_way: Mutex::default(),
             version: Mutex::new(0),
             pairs: Mutex::default(),
             records: Mutex::default(),
@@ -526,6 +536,7 @@ impl Streams {
             own_files: mk.own_files.clone(),
             recordings: mk.recordings.clone(),
             places: Mutex::default(),
+            settings: Mutex::default(),
             recorded: Mutex::default(),
             look: Default::default(),
             marks: Default::default(),
@@ -566,6 +577,7 @@ impl Media {
                 trying: Arc::default(),
                 asking: Arc::default(),
                 opening: Arc::default(),
+                held: Default::default(),
             }),
             #[cfg(feature = "ffmpeg")]
             lists: Mutex::default(),
@@ -593,6 +605,8 @@ impl Service {
     pub(super) fn watch_problems(&self) {
         let st = self.sw.state();
         let now = Instant::now();
+        #[cfg(feature = "ffmpeg")]
+        self.share_load(&st, now);
         let listed = self.sw.listed_sources();
         let media = self.media.state();
         let evs = {

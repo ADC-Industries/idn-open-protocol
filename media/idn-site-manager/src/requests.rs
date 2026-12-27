@@ -405,13 +405,10 @@ impl State {
         match crate::backups::make(&self.dir, &backup_skip(), &pass) {
             Ok(b) => {
                 self.log(&format!("panel: backup downloaded from {}", r.peer));
-                let t = idn_open_protocol::localtime::now();
                 let name = format!(
-                    "site-backup-{}-{:04}{:02}{:02}.idnsite",
+                    "site-backup-{}-{}.idnsite",
                     idn_open_protocol::discovery::hostname().to_lowercase(),
-                    t.year,
-                    t.month,
-                    t.day
+                    idn_open_protocol::localtime::now().day_stamp()
                 );
                 Response::ok("application/octet-stream", b).with(
                     "Content-Disposition",

@@ -142,7 +142,7 @@ pub fn receiver(
                 } else {
                     b.latency_ms.map(|l| l.max(floor_ms))
                 });
-                lanes.lock_ok().play(&b, follow, || {
+                RoutedLanes::play_in(&lanes, &b, follow, || {
                     Some(
                         m.lane(&LaneConfig {
                             latency_ms: b
@@ -178,6 +178,65 @@ pub struct Counts {
     pub peak: AtomicU32,
     /// The transmit channels a desk on this machine has now ([`Claim::word`]; 0: no desk).
     pub desk: AtomicU64,
+    /// The largest packet the lead is counted for, once one made it longer (0 before), and
+    /// that lead, samples: for the program to say ([`Said`]).
+    pub fpp: AtomicUsize,
+    pub lead: AtomicUsize,
+}
+
+/// What of the writer's news was said last: the desk that has the channels, and the lead.
+/// Said by the program's own loop: the writing thread, which plays, prints nothing.
+#[derive(Default)]
+pub struct Said {
+    desk: Option<Claim>,
+    fpp: usize,
+}
+
+impl Said {
+    /// What changed since, said.
+    pub fn say(&mut self, counts: &Counts, tx: usize) {
+        for line in self.lines(counts, tx) {
+            println!("{line}");
+        }
+    }
+
+    fn lines(&mut self, counts: &Counts, tx: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        let desk = Claim::of_word(counts.desk.load(Ordering::Relaxed));
+        if desk != self.desk {
+            self.desk = desk;
+            lines.push(match desk {
+                None => {
+                    "the desk left; IDN's routes play on all channels to the network again".into()
+                }
+                Some(k) if k.channels().len() >= tx && k.first == 0 => format!(
+                    "a desk on this machine plays to the network directly on all {tx} channels; IDN's routes to the receiver wait"
+                ),
+                Some(k) => format!(
+                    "a desk on this machine plays to the network directly on channels {k} of {tx}; IDN's routes keep the others"
+                ),
+            });
+        }
+        // (`fpp` is stored last.)
+        let fpp = counts.fpp.load(Ordering::Acquire);
+        if fpp != self.fpp {
+            self.fpp = fpp;
+            lines.push(format!(
+                "a receiver asked for packets of {fpp} samples: writing {:.1} ms ahead from now on",
+                counts.lead.load(Ordering::Relaxed) as f64 * 1000.0 / f64::from(rate())
+            ));
+        }
+        lines
+    }
+}
+
+/// The moment (monotonic, ns) the block that goes to media time `w` was due: when the clock
+/// came to `lead` before its end. `now`: the media time now and the moment its sample began
+/// ([`SiteClock::sample_now`]).
+fn due_at(w: usize, lead: usize, now: (u64, i64)) -> i64 {
+    let due = w.wrapping_add(block()).wrapping_sub(lead);
+    let behind = (now.0 as usize).wrapping_sub(due) as isize as i64;
+    now.1 - behind * 1_000_000_000 / i64::from(rate())
 }
 
 /// The transmit channels a desk has: those it claims; `None` while no desk writes (a desk
@@ -285,14 +344,14 @@ pub fn spawn(
             let mut written: Option<usize> = None;
             let mut lead_now = lead(0);
             let mut desk = DeskWatch::new(rings.desk_beats());
-            // The desk's channels as last said (a desk can come back with others).
-            let mut said: Option<Claim> = None;
             while !stop.load(Ordering::Relaxed) {
                 let wait = match (clock.now(), written) {
                     (Some(now), Some(w)) => {
                         let due = w.wrapping_add(block()).wrapping_sub(lead_now) as u64;
-                        Duration::from_nanos(due.saturating_sub(now) * 1_000_000_000 / u64::from(rate()))
-                            .clamp(Duration::from_micros(50), Duration::from_millis(2))
+                        Duration::from_nanos(
+                            due.saturating_sub(now) * 1_000_000_000 / u64::from(rate()),
+                        )
+                        .clamp(Duration::from_micros(50), Duration::from_millis(2))
                     }
                     _ => Duration::from_millis(1),
                 };
@@ -300,43 +359,33 @@ pub fn spawn(
                 let fpp = max_fpp.load(Ordering::Acquire);
                 rings.set_packet(fpp.max(FPP_USUAL));
                 if desk.look(rings.desk_beats(), std::time::Instant::now()) == Some(false) {
-                    println!("the desk left; IDN's routes play on all channels to the network again");
                     // From the clock again, all channels silent around it.
                     written = None;
-                    said = None;
                 }
                 // Read at every wake (one word): a desk started again with other outputs
                 // moves its claim without its beat ever stopping.
                 let taken = desks_channels(rings, desk.there);
-                counts.desk.store(taken.map_or(0, |k| k.word()), Ordering::Relaxed);
-                if let Some(k) = taken.filter(|k| said != Some(*k)) {
-                    said = Some(k);
-                    if k.channels().len() >= tx && k.first == 0 {
-                        println!(
-                            "a desk on this machine plays to the network directly on all {tx} channels; IDN's routes to the receiver wait"
-                        );
-                    } else {
-                        println!(
-                            "a desk on this machine plays to the network directly on channels {k} of {tx}; IDN's routes keep the others"
-                        );
-                    }
-                }
-                let Some(now) = clock.now() else {
+                counts
+                    .desk
+                    .store(taken.map_or(0, |k| k.word()), Ordering::Relaxed);
+                let Some(began) = clock.sample_now() else {
                     // No clock: the mixer still runs (its lanes don't pile up).
                     mixer.set_site_paced(false);
                     mixer.fill_planar(&mut planes);
                     continue;
                 };
+                let now = began.0;
                 // Its blocks taken at the media clock, site time × rate (§C.4).
                 mixer.set_site_paced(true);
                 if lead(fpp) > lead_now {
                     lead_now = lead(fpp);
                     mixer.set_output_delay(output_delay(lead_now, receivers_latency));
-                    floor.store(lane_floor_ms(lead_now, receivers_latency), Ordering::Relaxed);
-                    println!(
-                        "a receiver asked for packets of {fpp} samples: writing {:.1} ms ahead from now on",
-                        lead_now as f64 * 1000.0 / f64::from(rate())
+                    floor.store(
+                        lane_floor_ms(lead_now, receivers_latency),
+                        Ordering::Relaxed,
                     );
+                    counts.lead.store(lead_now, Ordering::Relaxed);
+                    counts.fpp.store(fpp, Ordering::Release);
                 }
                 let target = (now as usize).wrapping_add(lead_now);
                 let blocks = match plan(target, written, lead_now) {
@@ -364,7 +413,9 @@ pub fn spawn(
                 // pile up).
                 let all = taken.is_some_and(|k| (0..tx).all(|c| k.has(c)));
                 for _ in 0..blocks {
-                    mixer.fill_planar(&mut planes);
+                    // (With the moment it was due, as a desk says it: this thread's own late
+                    // wakes aren't the sound's lateness.)
+                    mixer.fill_planar_at(&mut planes, due_at(w, lead_now, began));
                     if all {
                         w = w.wrapping_add(block());
                         continue;
@@ -519,6 +570,39 @@ mod tests {
         // A lane never under the output delay (rounded up), a block and 4 ms.
         assert_eq!(lane_floor_ms(176, 96), 5 + 1 + 4);
         assert!(lane_floor_ms(400, 480) as u128 > output_delay(400, 480).as_millis());
+    }
+
+    /// A block is due when the clock is the lead before its end, however late it is taken,
+    /// and the blocks of one wake a block apart.
+    #[test]
+    fn a_block_s_moment_is_when_it_was_due() {
+        let (l, w) = (lead(32), 10_000_000usize);
+        let at = (w + block() - l) as u64;
+        assert_eq!(due_at(w, l, (at, 5_000_000_000)), 5_000_000_000);
+        // Woken 24 samples (half a millisecond) late.
+        assert_eq!(due_at(w, l, (at + 24, 5_000_500_000)), 5_000_000_000);
+        // The next one of the same wake.
+        assert_eq!(due_at(w + block(), l, (at, 5_000_000_000)), 5_001_000_000);
+    }
+
+    /// The writer's news in words, once each.
+    #[test]
+    fn what_the_writer_did_is_said_once() {
+        let (c, mut s) = (Counts::default(), Said::default());
+        assert!(s.lines(&c, 8).is_empty());
+        let word = |first, count| Claim { first, count }.word();
+        c.desk.store(word(3, 2), Ordering::Relaxed);
+        assert!(s.lines(&c, 8)[0].contains("of 8"));
+        assert!(s.lines(&c, 8).is_empty());
+        c.desk.store(word(0, 8), Ordering::Relaxed);
+        assert!(s.lines(&c, 8)[0].contains("all 8 channels"));
+        c.desk.store(0, Ordering::Relaxed);
+        c.lead.store(400, Ordering::Relaxed);
+        c.fpp.store(256, Ordering::Release);
+        let l = s.lines(&c, 8);
+        assert!(l[0].starts_with("the desk left"));
+        assert!(l[1].contains("256 samples: writing 8.3 ms"), "{l:?}");
+        assert!(s.lines(&c, 8).is_empty());
     }
 
     #[test]

@@ -700,4 +700,253 @@ mod tests {
         hidden_for_viewer(&mut plain);
         assert!(plain.get("payload_hidden").is_none(), "{plain}");
     }
+
+    /// Every route of the table asks its caller's role itself: with no key or token it is
+    /// 401, and 403 for each role below the one the table gives, before anything is looked
+    /// up or done; so are a machine's display API and a screen session that controls. A
+    /// caller of the least role isn't refused for its role.
+    #[test]
+    fn every_route_refuses_a_role_below_its_own() {
+        use crate::link::server::{Config, OffSite, SidecarOptions};
+        use idn_open_protocol::trust::token::Scope;
+        use tungstenite::client::IntoClientRequest as _;
+        let d = idn_common::testing::TempDir::new("idn-sm-http-roles");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        // (An application's endpoint: it has every route, the storage locations' too.)
+        let (sm, port, stop, served) = rt.block_on(async {
+            let sm = SiteManager::start(Config {
+                data_dir: d.join("site"),
+                endpoint: Some(SidecarOptions {
+                    revocations_first: false,
+                    voice: false,
+                    messaging: None,
+                    voice_https: Some(None),
+                }),
+                off_site: OffSite {
+                    stun: Vec::new(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let api = router_with(sm.clone(), "the-key".into(), false);
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let (stop, served) = serve(l, api);
+            (sm, port, stop, served)
+        });
+        let token = |scope: Scope| {
+            let engine = crate::tokens::SITE_API;
+            sm.authority()
+                .issue_token("app:x", "app:x", engine, "*", scope, 600)
+                .unwrap()
+                .0
+        };
+        let (viewer, operator) = (token(Scope::Read), token(Scope::Control));
+        let auth = |t: &str| ("Authorization".to_owned(), format!("Bearer {t}"));
+        let call = |method: &str, path: &str, t: &str, body: &serde_json::Value| {
+            let sent = (method != "GET").then(|| body.to_string());
+            let (status, out) = idn_web::httpc::request(
+                method,
+                &format!("http://127.0.0.1:{port}{path}"),
+                &[auth(t), ("Content-Type".into(), "application/json".into())],
+                sent.as_deref().map(str::as_bytes),
+                false,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+            (status, v["error"].as_str().unwrap_or_default().to_owned())
+        };
+        // (A WebSocket's request: refused before it is one.)
+        let socket = |path: &str, t: &str| {
+            let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut req = format!("ws://127.0.0.1:{port}{path}")
+                .into_client_request()
+                .unwrap();
+            req.headers_mut()
+                .insert("authorization", format!("Bearer {t}").parse().unwrap());
+            match tungstenite::client(req, tcp) {
+                Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r))) => {
+                    r.status().as_u16()
+                }
+                Ok(_) => 101,
+                Err(e) => panic!("{path}: {e}"),
+            }
+        };
+        // What each handler reads as its body, so the answer is the role's and not the body's.
+        let body = |method: &str, name: &str| match (method, name) {
+            (_, "tags" | "request_answer" | "remote_access") => serde_json::json!({}),
+            ("POST", "user") => serde_json::json!({"name": "x"}),
+            ("POST", "update") => serde_json::json!({"product": "x", "version": "1.0.0"}),
+            _ => serde_json::json!({
+                "id": "x", "name": "x", "file": "x", "text": "x", "type": "x", "topic": "t",
+                "payload": "x", "path": "/nowhere", "status": "ok", "pinned": false,
+                "keys": [], "fingerprints": []
+            }),
+        };
+        let why = "your role can't do that";
+        for (name, door) in crate::ops::link_doors() {
+            // (A number wherever a path has a part to fill in: some are.)
+            let path: Vec<&str> = door
+                .1
+                .split('/')
+                .map(|p| if p.starts_with('{') { "7" } else { p })
+                .collect();
+            let (method, path, b) = (door.0, path.join("/"), body(door.0, name));
+            let told = format!("{name}: {method} {path}");
+            if name == "streams" {
+                assert_eq!(socket(&path, ""), 401, "{told}");
+                assert_eq!(socket(&path, &viewer), 403, "{told}");
+                assert_ne!(socket(&path, &operator), 403, "{told}");
+                continue;
+            }
+            assert_eq!(call(method, &path, "", &b).0, 401, "{told}");
+            for (role, t) in [
+                (Role::Viewer, viewer.as_str()),
+                (Role::Operator, operator.as_str()),
+            ] {
+                let (status, e) = call(method, &path, t, &b);
+                if role < door.2 {
+                    assert_eq!(
+                        (status, e.as_str()),
+                        (403, why),
+                        "{told}, a {}",
+                        role.as_str()
+                    );
+                } else {
+                    assert!(status != 401 && e != why, "{told}, a {}", role.as_str());
+                }
+            }
+        }
+        let none = serde_json::json!({});
+        for (path, b) in [
+            ("/api/machines/7/display/api/v1/info", none.clone()),
+            (
+                "/api/machines/7/screen",
+                serde_json::json!({"control": true}),
+            ),
+        ] {
+            assert_eq!(call("POST", path, "", &b).0, 401, "{path}");
+            let refused = call("POST", path, &viewer, &b);
+            assert_eq!(refused, (403, why.to_owned()), "{path}");
+            assert_ne!(call("POST", path, &operator, &b).1, why, "{path}");
+        }
+        // The event stream is the application's own key's.
+        for t in ["", viewer.as_str(), operator.as_str()] {
+            assert_eq!(socket("/api/stream", t), 401);
+        }
+        assert_eq!(socket("/api/stream", "the-key"), 101);
+        rt.block_on(async {
+            let within = Duration::from_secs(4);
+            let _ = tokio::time::timeout(within, sm.shutdown()).await;
+            let _ = stop.send(true);
+            let _ = tokio::time::timeout(within, served).await;
+        });
+    }
+
+    /// The setup checker reads the reach status by the names it is given out with: each
+    /// field it goes by comes through, whether all is well or nothing is.
+    #[test]
+    fn the_setup_checker_reads_the_reach_status() {
+        use crate::link::server::{Reach, Reached};
+        use idn_doctor::{Group, Options, Report, SiteSource, Status, ids};
+        let run = |reach: &Reach,
+                   ddns: &crate::link::ddns::Status,
+                   tunnel: &crate::link::tunnel::Status|
+         -> Report {
+            let status = serde_json::json!({"reach": reach, "ddns": ddns, "tunnel": tunnel});
+            idn_doctor::run(&Options {
+                groups: Some(vec![Group::OffSite]),
+                use_node: false,
+                site: Some(SiteSource::Status(status)),
+                door_timeout: std::time::Duration::from_millis(50),
+                ..Options::default()
+            })
+        };
+        let said = |r: &Report, id: &str, subject: Option<&str>| {
+            let c = r.check(id, subject).unwrap_or_else(|| panic!("no {id}"));
+            (c.status, c.explanation.clone())
+        };
+        // (Every address on this machine, with nothing at it: the checker tries them.)
+        let mut reach = Reach {
+            quic: true,
+            public: vec!["127.0.0.1:1".into()],
+            stun: vec!["stun.example:3478".into()],
+            learned: Some("[::1]:2".parse().unwrap()),
+            learned_ms: 1,
+            learned_v4: Some("127.0.0.1:3".parse().unwrap()),
+            learned_v4_ms: 1,
+            portmap: true,
+            mapped: Some("127.0.0.1:4".into()),
+            mapped_via: Some(idn_nat::portmap::Via::NatPmp),
+            mapped_until_ms: 1,
+            ..Reach::default()
+        };
+        reach.services.machine_link = Reached::Yes;
+        reach.services.voice = Reached::ViaWebsocket;
+        let mut ddns = crate::link::ddns::Status {
+            provider: "duckdns".into(),
+            hosts: vec!["site.example.com".into()],
+            address: Some("127.0.0.1".into()),
+            updated_ms: Some(1),
+            ..Default::default()
+        };
+        let mut tunnel = crate::link::tunnel::Status::default();
+        tunnel.mode = "token".into();
+        tunnel.address = Some("wss://link.example.com/idn/link".into());
+        tunnel.connected = true;
+        let r = run(&reach, &ddns, &tunnel);
+        let f = r.facts.off_site.as_ref().expect("the off-site facts");
+        assert!(f.quic);
+        assert_eq!(f.learned.as_deref(), Some("[::1]:2"));
+        assert_eq!(f.learned_v4.as_deref(), Some("127.0.0.1:3"));
+        assert_eq!(f.forwarded, ["127.0.0.1:1"]);
+        assert_eq!(f.mapped.as_deref(), Some("127.0.0.1:4"));
+        assert_eq!(f.mapped_via.as_deref(), Some("nat-pmp"));
+        assert_eq!(f.tunnel_connected, Some(true));
+        assert_eq!(f.ddns_address.as_deref(), Some("127.0.0.1"));
+        let (st, why) = said(&r, ids::OFFSITE_TUNNEL, None);
+        assert_eq!(st, Status::Ok, "{why}");
+        assert!(why.contains("token") && why.contains("wss://link.example.com"));
+        for (service, want) in [
+            ("machine_link", Status::Ok),
+            ("voice", Status::Warning),
+            ("site_media", Status::Failed),
+        ] {
+            let (st, why) = said(&r, ids::OFFSITE_SERVICE, Some(service));
+            assert_eq!(st, want, "{service}: {why}");
+        }
+
+        // What went wrong comes through in its own words.
+        reach.public.clear();
+        reach.mapped = None;
+        reach.portmap_error = Some("the router refused".into());
+        reach.stun_error = Some("no answer from STUN".into());
+        reach.site_media.on = true;
+        reach.site_media.error = Some("no encoder".into());
+        ddns.error = Some("wrong token".into());
+        tunnel.connected = false;
+        tunnel.restarts = 2;
+        tunnel.error = Some("no such tunnel".into());
+        let r = run(&reach, &ddns, &tunnel);
+        for (id, subject, words) in [
+            (ids::OFFSITE_PUBLIC, None, "no answer from STUN"),
+            (ids::OFFSITE_PORT, None, "the router refused"),
+            (ids::OFFSITE_DDNS, None, "site.example.com: wrong token"),
+            (ids::OFFSITE_TUNNEL, None, "no such tunnel"),
+            (ids::OFFSITE_TUNNEL, None, "2 times"),
+            (ids::OFFSITE_SERVICE, Some("site_media"), "no encoder"),
+        ] {
+            let (st, why) = said(&r, id, subject);
+            assert_ne!(st, Status::Ok, "{id}: {why}");
+            assert!(why.contains(words), "{id}: {why}");
+        }
+    }
 }

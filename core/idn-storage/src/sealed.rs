@@ -139,4 +139,14 @@ mod tests {
         assert!(key.is_dir());
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// A sign-in sealed before opens: its form (the nonce, the sealed bytes and their tag, in
+    /// base64) and its cipher are kept, or every location asks for its sign-in again.
+    #[test]
+    fn a_sign_in_sealed_before_opens() {
+        let sealed = Sealed::with(&[7; 32]);
+        let kept = "AQIDBAUGBwgJCgsMv3Y/3nnI1O2NFDqnaWoxRbeZiQaj3g==";
+        assert_eq!(sealed.open(kept).unwrap(), b"secret");
+        assert!(Sealed::with(&[8; 32]).open(kept).is_err());
+    }
 }

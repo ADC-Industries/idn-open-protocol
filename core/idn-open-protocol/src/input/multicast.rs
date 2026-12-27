@@ -151,11 +151,11 @@ impl Worker {
         let received = Instant::now();
         match f.kind {
             kind::VIDEO => {
-                self.stat(|s| *s.via.entry("video via multicast".into()).or_default() += 1);
+                self.queue.via.add("video", "multicast");
                 self.on_video(f, "multicast", received)
             }
             kind::AUDIO => {
-                self.stat(|s| *s.via.entry("audio via multicast".into()).or_default() += 1);
+                self.queue.via.add("audio", "multicast");
                 self.on_audio(f, "multicast", received)
             }
             _ => {}

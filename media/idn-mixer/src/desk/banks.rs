@@ -53,7 +53,7 @@ impl Desk {
                 }
             }
             // A ducker's key (its sound before the fader and mute keys it) and the
-            // analyzer's channel keep their bank running, as a tap does.
+            // analyzer's channels keep their bank running, as a tap does.
             for d in self.settings.duckers.iter().filter(|d| d.on) {
                 for (x, k) in t.iter_mut().zip(&d.keys) {
                     *x |= *k;
@@ -100,7 +100,7 @@ impl Desk {
                 let l = s.lead_of(i);
                 if self.rest.tapped.1[i]
                     || self.rest.tapped.1.get(l).is_some_and(|t| *t)
-                    || self.metering.analyze == Some(i)
+                    || self.metering.analyzers.listens(i)
                     || s.channels[l].solo
                     || talk == Some(i)
                     || self.inserts.chains.contains_key(&channel_chain(l))
@@ -129,13 +129,9 @@ impl Desk {
                     let st = &mut self.chans.strips[i];
                     st.start_afresh(&s.channels[s.lead_of(i)], hz);
                     st.fade_in = channel_fade(hz);
-                    // Its suppressor kept, not made again on the clock thread (
-                    // two sinc converters and the suppressor's state a channel, in
-                    // one block); what it still holds is waited out, silent.
-                    if st.nr_on && st.denoise.is_some() {
-                        st.nr_gain = 0.0;
-                        st.nr_wait = denoise_wait(hz);
-                    }
+                    // (Its suppressor too, not made again on the clock thread: two sinc
+                    // converters and the network's state a channel, in one block. What it
+                    // still holds isn't heard.)
                 }
                 if !rests {
                     self.rest.rested_muted[i] = false;

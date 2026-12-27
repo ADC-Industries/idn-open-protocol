@@ -16,10 +16,10 @@ impl Channel {
             let mut conns = self.conns.lock_ok();
             let list = conns.get_mut(fp).map(std::mem::take).unwrap_or_default();
             let mut kept = Vec::new();
-            for c in list {
+            for mut c in list {
                 let open = c.conn.is_open();
                 // Still trusted? A CRL received since may revoke the peer (§E.10.6).
-                let valid = anchor.as_ref().is_some_and(|a| a.verify(&c.cert).is_ok());
+                let valid = anchor.as_ref().is_some_and(|a| c.cert.still_good(a));
                 if open && !valid {
                     c.conn.close(3, b"revoked");
                 }
@@ -267,7 +267,7 @@ impl Channel {
     }
 
     /// The peer's identity from its certificate, checked against the CA and the CRL.
-    fn identify(&self, conn: &Wire) -> io::Result<(Peer, Vec<u8>)> {
+    fn identify(&self, conn: &Wire) -> io::Result<(Peer, Checked)> {
         let cert = conn
             .peer_cert()
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no certificate"))?;
@@ -275,7 +275,8 @@ impl Channel {
             .enrollment
             .creds()
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "not enrolled"))?;
-        let info = creds.anchor.verify(&cert)?;
+        let cert = Checked::new(&creds.anchor, cert)?;
+        let info = cert.info().clone();
         let peer = Peer {
             fingerprint: info.fingerprint,
             name: info.name,
@@ -288,7 +289,7 @@ impl Channel {
     /// the same endpoint of a device, the one opened by the lower fingerprint stays
     /// (§E.12.3); connections to its other endpoints (a program's beside its IDN Node's)
     /// stay beside it.
-    fn register(&self, conn: Wire, peer: Peer, cert: Vec<u8>, outgoing: bool) -> Wire {
+    fn register(&self, conn: Wire, peer: Peer, cert: Checked, outgoing: bool) -> Wire {
         // (The same endpoint over QUIC or TCP: one port number, §E.12.8.)
         let port = conn.port();
         let mut conns = self.conns.lock_ok();
@@ -575,7 +576,8 @@ pub(super) fn is_idle(last_used: Instant, transfers: usize) -> bool {
 }
 
 /// Closes connections idle for [`IDLE_CLOSE`], and those to devices a newer CRL
-/// revokes (checked every second, §E.10.6); keeps its TLS with the certificate held.
+/// revokes (looked at every second, §E.10.6: each certificate's serial in the CRL; its
+/// signature was checked as the connection came); keeps its TLS with the certificate held.
 pub(super) async fn reaper(ch: Weak<Channel>) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -584,8 +586,8 @@ pub(super) async fn reaper(ch: Weak<Channel>) {
         let anchor = ch.enrollment.creds().map(|c| c.anchor.clone());
         let mut conns = ch.conns.lock_ok();
         for list in conns.values_mut() {
-            list.retain(|c| {
-                let revoked = anchor.as_ref().is_none_or(|a| a.verify(&c.cert).is_err());
+            list.retain_mut(|c| {
+                let revoked = anchor.as_ref().is_none_or(|a| !c.cert.still_good(a));
                 let idle = is_idle(*c.last_used.lock_ok(), c.transfers.load(Ordering::Relaxed));
                 if revoked {
                     c.conn.close(3, b"revoked");

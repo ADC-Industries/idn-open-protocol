@@ -413,3 +413,114 @@ fn the_codes_by_status_are_the_engine_s() {
         assert_eq!(code, crate::Code::of_status(status).as_str(), "{status}");
     }
 }
+
+/// The interfaces no test here compares with the engine's: a new one is compared, or put here
+/// with the ones that wait for it.
+const NOT_COMPARED: &[&str] = &[
+    "ClosingMessage",
+    "CompatChangedEvent",
+    "DeadLetterEvent",
+    "EndpointInfo",
+    "ErrorMessage",
+    "EventMessage",
+    "FileLimits",
+    "InboxLimits",
+    "InboxMachine",
+    "KeptFile",
+    "LinkLimits",
+    "LinkTestLeg",
+    "MachineSqlQuery",
+    "Monitor",
+    "RawAnswer",
+    "Release",
+    "ReportedValue",
+    "RequestEvent",
+    "Revocation",
+    "ScreenStarted",
+    "StorageHealth",
+    "StorageLocation",
+    "StorageLocationSettings",
+    "StorageRemoteChange",
+    "VoiceInfo",
+    "VoiceRecordingsOptions",
+    "VoiceTranscriptsOptions",
+    "WaitingLan",
+    "WaitingProgram",
+    "WaitingToken",
+];
+
+/// Every interface of index.d.ts is compared in a test, but those named above.
+#[test]
+fn every_interface_is_compared_or_named() {
+    let here = include_str!("dts.rs");
+    let list = here.find("const NOT_COMPARED").expect("the list");
+    let after = list + here[list..].find("];").expect("its end");
+    let tests = [
+        &here[..list],
+        &here[after..],
+        include_str!("link/server/broker_side.rs"),
+        include_str!("link/server/sidecar/snapshot.rs"),
+        include_str!("link/server/dead_letters.rs"),
+    ];
+    let text = without_comments(&dts());
+    let left: BTreeSet<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("export interface "))
+        .filter_map(|l| l.split([' ', '<', '{']).next())
+        .filter(|name| {
+            let quoted = format!("\"{name}\"");
+            !tests.iter().any(|t| t.contains(&quoted))
+        })
+        .collect();
+    assert_eq!(left, NOT_COMPARED.iter().copied().collect());
+}
+
+/// Every request `index.js` makes is a route of the engine's: its method and its path, a part
+/// filled in wherever the route has one. (One that isn't was a method answering 404, seen at
+/// its first call.)
+#[test]
+fn index_js_calls_only_routes_there_are() {
+    /// `path` with `{}` for each part filled in (`${…}` in the one, `{name}` in the other),
+    /// and without a query.
+    fn shape(path: &str) -> String {
+        let path = path.split("${query(").next().unwrap_or("");
+        let mut out = String::new();
+        let mut rest = path;
+        while let Some(at) = rest.find('{') {
+            out.push_str(rest[..at].trim_end_matches('$'));
+            out.push_str("{}");
+            rest = rest[at..].find('}').map_or("", |end| &rest[at + end + 1..]);
+        }
+        out + rest
+    }
+    let js = of_the_binding("index.js");
+    let routes: BTreeSet<String> = crate::ops::link_doors()
+        .map(|(_, d)| format!("{} {}", d.0, shape(d.1)))
+        .collect();
+    let mut asked = 0;
+    for call in ["this.request(", "this.#native.storageRequest("] {
+        for (at, _) in js.match_indices(call) {
+            let args = js[at + call.len()..].trim_start();
+            let Some((method, rest)) = args.strip_prefix('\'').and_then(|a| a.split_once("',"))
+            else {
+                panic!("a request without its method: {}", &args[..40]);
+            };
+            let rest = rest.trim_start();
+            let path = match rest.chars().next() {
+                Some(q @ ('\'' | '`')) => rest[1..].split(q).next(),
+                // (Put together in the line above.)
+                _ => {
+                    let name = rest.split([',', ')']).next().unwrap_or("");
+                    let made = format!("const {name} = `");
+                    js[..at]
+                        .rfind(&made)
+                        .and_then(|i| js[i + made.len()..].split('`').next())
+                }
+            };
+            let asks = format!("{method} {}", shape(path.expect("the request's path")));
+            assert!(routes.contains(&asks), "{asks}");
+            asked += 1;
+        }
+    }
+    assert!(asked >= 60, "only {asked} requests found");
+}

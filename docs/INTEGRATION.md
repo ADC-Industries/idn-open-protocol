@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.55-Beta90`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.56-Beta91`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -387,6 +387,12 @@ for s in gw.status() { /* target (key hidden), Live / Retrying(why) / …, bytes
   `gw.remove(id)` finishes a recording
   properly (complete file). MP4 recordings are fragmented: a crash loses only the last
   couple of seconds.
+- **When a file starts.** A recording's `creation_time` and timecode, and
+  `DestinationStatus::start`, are its first picture's `TappedFrame::timestamp`. Give the gateways
+  whose recordings belong together one `StartClock` (`Gateway::with_start_clock(ff, clock)`):
+  their timecodes then differ by exactly the frames between them. `StartClock::set_base` takes
+  local time (`TimecodeBase::TimeOfDay`, the default) or UTC. The file is opened with its first
+  picture, so one that can't be is `State::Failed` then, not an error of `add`.
 - **When something fails.** A destination whose video encoder is lost is
   `State::Retrying("no encoder")`, live ones too, until pictures come again (the log has
   the reason). A recording waits for a slow disk with up to
@@ -650,6 +656,23 @@ let left = Input::open(InputConfig {
   screens) each have their own delay. Give every display of a group the same setting.
 - `Auto` finds the smallest delay all displays of the group need, through their sender;
   `Frames(n)` and `Millis(ms)` fix it.
+- With `Auto`, displays of a group fed by several programs or machines agree on one delay,
+  the largest any of them needs, through the IDN Node, and between machines through the
+  Site Manager (a program connected with `Node::connect` takes part by itself). Without a
+  Node only the displays of one program agree; without a Site Manager only the programs
+  of one machine. Group names are therefore site-wide: use
+  one name only for displays that belong together. Several machines in step also need
+  comparable time stamps (the site clock on each sender). On the wire:
+  - a sending program tells its Node `<sync_needs><group name="stage" need_ms="42.5"/>…`
+    (forgotten after 15 s without a new one, or as it disconnects), and is told
+    `<sync_floors><group name="stage" ms="50"/>…` when a floor changes, or asks with
+    `<sync_floors/>`: the delay each group has at least on this machine;
+  - the Node's status and its report to the site carry, for each group (at most 64),
+    `<sync_group name="stage" need_ms="42.5" floor_ms="50"/>`: the largest need among its
+    programs, and the floor the site set (each left out when there is none);
+  - the Site Manager sets a floor with `<sync_floor group="stage" ms="50"/>` inside
+    `idn_node_set` (`ms` empty clears it; not kept over a restart of the Node, the site
+    sends it again).
 - The input hands each frame over at its presentation time: show what you get at your
   next refresh. Frames that are late anyway are dropped (`stats().sync.late`) so the
   display stays in step.
@@ -687,8 +710,8 @@ With site trust set up (§5), the operator can set the IDN options once at the D
 Server, for the whole site, for one device, or for one output or input, instead of on
 each machine: the link on or off, encryption required, the multicast mode, per-frame
 streams, changed regions, compressed video policy, sync groups and delays, adaptation
-and its floor, transfer caps, gateway defaults, the listing port. The keys are listed in
-the spec (§E.20.3).
+and its floor, transfer caps, gateway defaults, the listing port. The keys are in the
+table at the end of this section.
 
 **Local wins.** The library never applies site options by itself. Your enrolled device
 receives the site's document; you ask for the view that applies to an output or input
@@ -733,6 +756,56 @@ at the next session, the channel caps at once.
 Program`, `unset …`. From an application embedding the server: `Authority::set_option`.
 From elsewhere: the Site Manager's API.
 
+**The keys.** The value of a key below marked "checked" is refused when it hasn't that form
+(the error names the form). **A key nobody knows is not refused**: it may be one of a newer
+device's, so it is kept and sent to every device, and does nothing there. The authority and
+each device say one in their logs, once ("the key … isn't known here"). Take the keys from
+this table (in code: `trust::options::known_keys()`), letter for letter, and read `options` after a `set`. "Where" is what reads the
+key; it can be set there or anywhere above it (an output or input, over its device, over the
+site). An unset key leaves each program its own setting.
+
+| Key | Where | Value (checked) | What it does |
+|---|---|---|---|
+| `link.enabled` | device, input | `true`, `false` | The IDN link offered by a publisher, and used by an input |
+| `listing.enabled` | device | `true`, `false` | The publisher's listing port |
+| `secure.require` | device | `true`, `false` | Unencrypted peers refused (followed live, see above) |
+| `quality` | output | 1 to 100 | The picture quality |
+| `frames.enabled` | output, input | `true`, `false` | One stream per frame |
+| `regions.enabled` | output, input | `true`, `false` | Only the changed regions of a picture sent |
+| `adapt.enabled` | output | `true`, `false` | Quality lowered while a receiver has trouble |
+| `adapt.floor` | output | 1 to 100 | The lowest quality that goes to |
+| `adapt.loss_pct` | output | number, % (over 100: 100) | Loss above which it is lowered |
+| `mcast.mode` | output | `off`, `plain`, `encrypted`, `per-receiver` | Multicast, and how it is protected |
+| `mcast.signed` | output | `true`, `false` | Multicast packets signed (with multicast on) |
+| `mcast.key_interval_s` | output | 60 to 86400, seconds | How often the multicast key changes |
+| `codec.policy` | output | `offer`, `auto`, `force` | When compressed video is sent, for an output that has an encoder |
+| `codec.codecs` | output | list: `h264,hevc` | For your program to read: `apply_site` leaves the encoder to it |
+| `codec.use` | input | `never`, `allow`, `prefer` | Compressed video taken, for an input that has a decoder |
+| `codec.prefer` | input | list: `hevc,h264` | Which codec first |
+| `sync.group` | input | up to 64 characters; empty: none | The sync group it plays in |
+| `sync.delay` | input | `auto`, `frames:N`, `ms:N` | That group's delay (with a group) |
+| `channel.max_rate_mbps` | device | number, or `off` | The cap of file transfers, Mbit/s |
+| `channel.trouble` | device | `per-device`, `all`, `off` | Which transfers slow down while live video has trouble |
+| `gateway.codec` | device | `h264`, `hevc` | Streams and recordings: the codec |
+| `gateway.video_mbps` | device | number | The same: the picture's rate, Mbit/s |
+| `gateway.audio_kbps` | device | number | The same: the sound's rate, kbit/s |
+| `gateway.keyframe_s` | device | number, seconds | The same: the time between key frames |
+| `gateway.cut_stops` | device | `true`, `false` | The same: a stop of the output taken out of the time line |
+| `gateway.file_buffer_mb` | device | number, from 1 | The most a recording holds in memory while its disk is slow |
+| `gateway.file_finish_s` | device | number, seconds | How long writing a recording's end may take |
+| `audio.rate` | device | `44100`, `48000`, `96000` | The sample rate of the Node's sound programs; a machine's own setting wins |
+| `update.track` | device | `stable`, `beta` | Which releases the machine is offered |
+| `join.mode` | site only | `approval`, `code_or_approval`, `code_and_approval` | How machines join the site |
+| `remote.unattended` | device | `true`, `false` | Remote control of the machine with nobody there to allow it |
+| `sitelink.mode` | device | `remote`, `off` | `remote`: the device is a remote site's link end: it relays its campus's joins |
+
+These are read too, but their values are **not checked** when they are set:
+
+| Key | Where | Value | What it does |
+|---|---|---|---|
+| `tokens.not_before.<id>` | site only | Unix seconds | A user's access tokens from before then refused; set by the Site Manager |
+| `tokens.revoked.<jti>` | site only | Unix seconds | One access token refused; set by the Site Manager |
+
 **Access tokens.** The same site key signs access tokens for the media engines
 (idn-site-manager.md §SM.3.5): `Authority::issue_token(user, name, engine, machine, scope, ttl)`
 gives `idn1.…` (12 hours at most), and `idn_web::TokenCheck::builder(audience)` (crate
@@ -757,8 +830,10 @@ presents it with the site CA after it while the machine is in a site, else the p
 self-signed certificate; it looks again on every connection. A client pins the site CA
 **and the machine** it means to reach: `Anchor::lan_client_config(fingerprint)` makes that
 TLS client (`fingerprint`: the machine's in the site's list), and
-`idn_pin::Pin::new(..).certificate(ca).machine(fingerprint)` is the check alone, for a
-client without the rest of IDN. The CA: `Authority::ca_der()` / `ca_pem()`, the Site
+`idn_pin::Pin::new(..).certificate(ca).machine(KeyFingerprint::parse(fingerprint)…)` is the
+check alone, for a client without the rest of IDN. (A machine's fingerprint is the SHA-256 of
+its **key**, `KeyFingerprint`; what one pins of a server alone, `Pin::sha256`, is the SHA-256
+of its whole **certificate**, `CertFingerprint`: neither is taken for the other.) The CA: `Authority::ca_der()` / `ca_pem()`, the Site
 Manager's `GET /api/v1/site_ca`. The site CA alone, with an ordinary verifier, is not
 enough where a token or a password is sent: the names in a certificate are the machine's own
 word, so another machine of the site can have a valid one with the same names.
@@ -956,10 +1031,44 @@ settings (or that program's own options) say nothing: they are for a program you
   The library has no FFmpeg and no codec library. FFmpeg is used only by the `idn-ffmpeg`
   crate and what is built on it: the switcher (recording, streaming, media inputs), an
   OBS plugin built on `idn-obs`, the Node's per-user helper (remote support's screen capture), and the
-  `idn-codec` program.
+  `idn-codec` program, which is the media worker too (the desk's MP3, Opus and FLAC exports, and
+  a library's file details, thumbnails and preview copies, in a process of their own).
 - `quinn-proto` is vendored in `vendor/quinn-proto` with one small patch: NDI-Compatible
   QUIC never changes keys, so quinn's routine first key update is skipped for it (see
   `vendor/README.md`). Re-apply the patch when updating quinn.
+- **Repeat IDN's `[patch.crates-io]` in your own workspace.** Four outside crates are
+  swapped for changed copies by that section of IDN's root `Cargo.toml`: `quinn-proto`
+  (above), `cpal` (an ALSA patch), `rubato` (one patch) and `whisper-rs-sys` (four
+  patches); `vendor/README.md` says what each is. What a build without them is like:
+  QUIC with an NDI-Compatible device can change keys soon after its start, which such
+  devices aren't known to accept (IDN's own encrypted connections are the same either
+  way); on Linux, sound taken from a card at a very small fixed buffer (1 to 3 ms) loses
+  pieces whenever its reading thread is a block late; the resampler takes more processor
+  on a desk with many channels, with the same sound; whisper on Windows needs a C++
+  runtime file beside the program, a GPU build doesn't start on a machine without a
+  graphics driver, and live captions take several times the processor. Cargo reads `[patch]` only from the
+  root of the workspace being built: an application whose own workspace depends on IDN's
+  crates takes the unchanged crates from crates.io, without a message, unless its root
+  `Cargo.toml` has the section too. Where IDN's crates are git dependencies, name the
+  same repository and the same tag (another tag makes Cargo fetch IDN twice):
+
+  ```toml
+  [patch.crates-io]
+  quinn-proto = { git = "https://github.com/ADC-Industries/idn-open-protocol", tag = "THE-TAG-YOU-PIN" }
+  cpal = { git = "https://github.com/ADC-Industries/idn-open-protocol", tag = "THE-TAG-YOU-PIN" }
+  whisper-rs-sys = { git = "https://github.com/ADC-Industries/idn-open-protocol", tag = "THE-TAG-YOU-PIN" }
+  rubato = { git = "https://github.com/ADC-Industries/idn-open-protocol", tag = "THE-TAG-YOU-PIN" }
+  ```
+
+  Where they are path dependencies, `{ path = "path/to/idn/vendor/quinn-proto" }` and so
+  on. The tag moves with your other IDN pins, and every workspace of yours that builds
+  IDN's crates needs the section. `cargo tree -i quinn-proto` (and the same for the other
+  three) shows which one a build has: the changed copy is named with the repository or
+  its folder, the unchanged one with its version alone. Cargo warns "patch … was not used
+  in the crate graph" when a lock file keeps the registry's: `cargo update -p quinn-proto
+  -p cpal -p rubato -p whisper-rs-sys` moves it. A build inside IDN's own workspace, and
+  the release's Node.js package, have the changed copies. The site clock's library
+  (`third-party/statime`) is a path dependency and needs nothing.
 - Licence: MIT OR Apache-2.0, at your option (the same as the host), copyright ADC Industries.
 
 ## 9. A box nobody sits at: components, Node services, and mixing live on a Dante-compatible network

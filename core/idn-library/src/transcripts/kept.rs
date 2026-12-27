@@ -1,5 +1,6 @@
 //! Where transcripts are kept, and what is kept, in memory: an item's in the library's
-//! meta folder, a recording's in its own folder.
+//! meta folder (each sound track of a file with several its own), a recording's in its own
+//! folder.
 
 use super::{Part, Subject, Transcript, language_form};
 use crate::META_DIR;
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The folder in the library's [`META_DIR`] that holds its items' transcripts
-/// (`ID.LANG.json`).
+/// (`ID.LANG.json`; of a sound track after the file's first, `ID.track-K.LANG.json`).
 pub const ITEMS_DIR: &str = "transcripts";
 /// The folder in a recording's folder that holds its transcripts (`mix.LANG.json`,
 /// `track-K.LANG.json`).
@@ -79,10 +80,12 @@ pub(crate) enum Place {
     Recording(PathBuf),
 }
 
-/// A transcript's file's name before its language: the item's id, `mix` or `track-K`.
+/// A transcript's file's name before its language: the item's id, `ID.track-K` for a sound
+/// track after its first, `mix` or `track-K`.
 fn stem(s: &Subject) -> String {
     match s.part {
         Part::Item => s.id.clone(),
+        Part::Stream(k) => format!("{}.{TRACK}{k}", s.id),
         Part::Mix => "mix".into(),
         Part::Track(k) => format!("{TRACK}{k}"),
     }
@@ -92,6 +95,26 @@ fn stem(s: &Subject) -> String {
 fn parse(name: &str) -> Option<(&str, &str)> {
     let (stem, lang) = name.strip_suffix(ENDING)?.rsplit_once('.')?;
     (!stem.is_empty() && language_form(lang)).then_some((stem, lang))
+}
+
+/// `track-K`'s `K`.
+fn track_number(name: &str) -> Option<usize> {
+    name.strip_prefix(TRACK)
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse().ok())
+}
+
+/// An item's transcript's stem as its id and part: `ID`, or `ID.track-K` (`K` from 1: the
+/// first sound track is the item's own).
+fn item_part(stem: &str) -> Option<(&str, Part)> {
+    let (id, part) = match stem.split_once('.') {
+        None => (stem, Part::Item),
+        Some((id, track)) => {
+            let k = track_number(track).filter(|k| (1..crate::SOUND_TRACKS_MOST).contains(k))?;
+            (id, Part::Stream(k))
+        }
+    };
+    crate::index::is_id(id).then_some((id, part))
 }
 
 /// The file of subject `s`'s transcript in `lang`, kept at `place` (the library at
@@ -171,11 +194,7 @@ pub(crate) fn read_recording(folder: &Path) -> RecordingKept {
         };
         let part = if stem == "mix" {
             Part::Mix
-        } else if let Some(n) = stem
-            .strip_prefix(TRACK)
-            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|n| n.parse().ok())
-        {
+        } else if let Some(n) = track_number(stem) {
             Part::Track(n)
         } else {
             continue;
@@ -200,32 +219,37 @@ pub(crate) fn read_recording(folder: &Path) -> RecordingKept {
 /// a look at the disk but a recording's transcripts' folder's time.
 #[derive(Debug, Default)]
 pub(crate) struct Kept {
-    items: BTreeMap<String, BTreeMap<String, Stamp>>,
+    items: BTreeMap<String, BTreeMap<Part, BTreeMap<String, Stamp>>>,
     recordings: BTreeMap<String, RecordingKept>,
 }
 
 impl Kept {
-    /// Item `id`'s languages (made of its bytes as they are `now`, when given).
-    pub(crate) fn item(&self, id: &str, now: Option<&Stamp>) -> Vec<String> {
+    /// Item `id`'s languages by part, its first sound track's and each other's (made of its
+    /// bytes as they are `now`).
+    pub(crate) fn item(&self, id: &str, now: &Stamp) -> BTreeMap<Part, Vec<String>> {
         self.items
             .get(id)
             .into_iter()
             .flatten()
-            .filter(|(_, st)| now.is_none_or(|n| st.matches(n)))
-            .map(|(l, _)| l.clone())
+            .map(|(p, l)| (*p, of_bytes(l, Some(now))))
+            .filter(|(_, l)| !l.is_empty())
             .collect()
     }
 
     /// Subject `s`'s languages (made of its sound as it is `now`, when given).
     pub(crate) fn languages(&self, s: &Subject, now: Option<&Of>) -> Vec<String> {
         match s.part {
-            Part::Item => self.item(
-                &s.id,
-                match now {
+            Part::Item | Part::Stream(_) => {
+                let now = match now {
                     Some(Of::Bytes(b)) => Some(b),
                     _ => None,
-                },
-            ),
+                };
+                self.items
+                    .get(&s.id)
+                    .and_then(|i| i.get(&s.part))
+                    .map(|l| of_bytes(l, now))
+                    .unwrap_or_default()
+            }
             p => self
                 .recordings
                 .get(&s.id)
@@ -262,15 +286,18 @@ impl Kept {
             .collect()
     }
 
-    /// Recording `id`'s parts with a transcript kept, of whatever sound.
+    /// The parts of item or recording `id` with a transcript kept, of whatever sound.
     pub(crate) fn parts(&self, id: &str) -> Vec<Part> {
-        self.recordings
+        let tracks = self.items.get(id).into_iter().flatten();
+        let tracks = tracks.filter(|(_, l)| !l.is_empty()).map(|(p, _)| *p);
+        let recording = self
+            .recordings
             .get(id)
             .into_iter()
             .flat_map(|r| r.parts.iter())
             .filter(|(_, l)| !l.is_empty())
-            .map(|(p, _)| *p)
-            .collect()
+            .map(|(p, _)| *p);
+        tracks.chain(recording).collect()
     }
 
     /// Recording `id`'s transcripts' folder as it was when they were read.
@@ -285,14 +312,15 @@ impl Kept {
 
     /// Every subject with a transcript kept.
     pub(crate) fn subjects(&self) -> Vec<Subject> {
-        let items = self
-            .items
-            .iter()
-            .filter(|(_, l)| !l.is_empty())
-            .map(|(id, _)| Subject {
-                id: id.clone(),
-                part: Part::Item,
-            });
+        let items = self.items.iter().flat_map(|(id, parts)| {
+            parts
+                .iter()
+                .filter(|(_, l)| !l.is_empty())
+                .map(move |(p, _)| Subject {
+                    id: id.clone(),
+                    part: *p,
+                })
+        });
         let recordings = self.recordings.iter().flat_map(|(id, r)| {
             r.parts
                 .iter()
@@ -336,13 +364,15 @@ impl Kept {
     /// Subject `s`'s transcript in `lang` kept (made of `of`).
     pub(crate) fn add(&mut self, s: &Subject, lang: &str, of: Option<Of>) {
         match (s.part, of) {
-            (Part::Item, Some(Of::Bytes(st))) => {
+            (Part::Item | Part::Stream(_), Some(Of::Bytes(st))) => {
                 self.items
                     .entry(s.id.clone())
                     .or_default()
+                    .entry(s.part)
+                    .or_default()
                     .insert(lang.to_owned(), st);
             }
-            (Part::Item, _) => {}
+            (Part::Item | Part::Stream(_), _) => {}
             (p, of) => {
                 let sound = match of {
                     Some(Of::Sound(k)) => Some(k),
@@ -362,10 +392,15 @@ impl Kept {
     /// Subject `s`'s transcript in `lang` no longer kept.
     pub(crate) fn remove(&mut self, s: &Subject, lang: &str) {
         match s.part {
-            Part::Item => {
-                if let Some(l) = self.items.get_mut(&s.id) {
-                    l.remove(lang);
-                    if l.is_empty() {
+            Part::Item | Part::Stream(_) => {
+                if let Some(parts) = self.items.get_mut(&s.id) {
+                    if let Some(l) = parts.get_mut(&s.part) {
+                        l.remove(lang);
+                        if l.is_empty() {
+                            parts.remove(&s.part);
+                        }
+                    }
+                    if parts.is_empty() {
                         self.items.remove(&s.id);
                     }
                 }
@@ -398,12 +433,12 @@ impl Kept {
         let dir = lib.join(META_DIR).join(ITEMS_DIR);
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let Some((id, lang)) = parse(&name) else {
+            let Some((stem, lang)) = parse(&name) else {
                 continue;
             };
-            if !crate::index::is_id(id) {
+            let Some((id, part)) = item_part(stem) else {
                 continue;
-            }
+            };
             let path = e.path();
             let now = stamps.get(id);
             if now.is_none() && !trash.contains(id) {
@@ -424,7 +459,7 @@ impl Kept {
             }
             let s = Subject {
                 id: id.to_owned(),
-                part: Part::Item,
+                part,
             };
             k.add(&s, lang, Some(Of::Bytes(stamp)));
         }
@@ -433,6 +468,14 @@ impl Kept {
         }
         (k, gone)
     }
+}
+
+/// The languages of `kept` made of the bytes `now` (none given: all).
+fn of_bytes(kept: &BTreeMap<String, Stamp>, now: Option<&Stamp>) -> Vec<String> {
+    kept.iter()
+        .filter(|(_, st)| now.is_none_or(|n| st.matches(n)))
+        .map(|(l, _)| l.clone())
+        .collect()
 }
 
 /// Whether a transcript made of sound `of` (none: not said) is of the sound `now` (none:

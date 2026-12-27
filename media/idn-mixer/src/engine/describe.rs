@@ -6,7 +6,8 @@
 
 use crate::desk::{
     AUX, BUS_STRIPS, BUTTONS, DCA, DUCKERS, EQ_BANDS, FX, GROUPS, MATRIX, MATRIX_SOURCES,
-    MUTE_GROUPS, OUTPUTS, Settings, bus_strip, matrix_source_names,
+    MUTE_GROUPS, OUTPUTS, Settings, bus_denoise_latency, bus_strip, channels_denoise_latency,
+    matrix_source_names,
 };
 use serde_json::{Value, json};
 
@@ -253,15 +254,19 @@ pub(super) fn describe(v: &mut Value, s: &Settings) {
     let block_ms = block * 1000.0 / rate;
     let load = v["block_ms"].as_f64().unwrap_or(0.0) / block_ms * 100.0;
     v["dsp_load_pct"] = json!(load.clamp(0.0, 100.0).round() as u32);
-    let denoise = (0..s.channels.len())
-        .any(|i| v["active"][i].as_bool().unwrap_or(false) && s.channels[s.lead_of(i)].denoise);
-    let denoise_ms = if denoise {
-        idn_dsp::denoise::latency(rate as u32) as f64 * 1000.0 / rate
-    } else {
-        0.0
-    };
+    let denoise = channels_denoise_latency(s, rate as u32, |i| {
+        v["active"][i].as_bool().unwrap_or(false)
+    });
+    let denoise_ms = denoise as f64 * 1000.0 / rate;
     let latency = block_ms + v["plugins"]["latency_ms"].as_f64().unwrap_or(0.0) + denoise_ms;
     v["latency_ms"] = json!((latency * 100.0).round() / 100.0);
+    // How much later than that each bus is by its own noise suppression.
+    for strip in v["strips"].as_array_mut().into_iter().flatten() {
+        if let Some(k) = strip["bus_strip"].as_u64() {
+            let late = bus_denoise_latency(s, k as usize, rate as u32) as f64 * 1000.0 / rate;
+            strip["denoise_ms"] = json!((late * 100.0).round() / 100.0);
+        }
+    }
     // Settings that take effect from the desk's next start, differing from how it runs.
     let mut restart = Vec::new();
     let fixed = v["rate_fixed"].as_bool().unwrap_or(false);

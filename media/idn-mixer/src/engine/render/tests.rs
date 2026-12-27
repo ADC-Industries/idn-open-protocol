@@ -166,14 +166,19 @@ fn an_export_to_a_loudness_target() {
 /// encoder's input are two files, and nothing but the result is left.
 #[test]
 fn a_coded_export_to_a_loudness_target() {
-    if idn_common::paths::find_program("ffmpeg", true).is_none() {
-        idn_common::testing::skip("ffmpeg", "no ffmpeg here");
-        return;
-    }
     let root = TempDir::new("mixer-offline-lufs-coded");
     let (dir, _) = recording(root.path(), "Evening", 48_000);
     let c = offline(root.path(), &dir, None);
-    for format in ["flac", "mp3", "opus"] {
+    for format in [
+        Format::Flac,
+        Format::Mp3 { kbps: 192 },
+        Format::Opus { kbps: 128 },
+    ] {
+        if let Err(e) = idn_common::media_worker::can_make(format.encoder().unwrap()) {
+            idn_common::testing::skip("ffmpeg", e);
+            continue;
+        }
+        let format = format.ext();
         let ask = json!({"what": "main", "name": format, "format": format,
             "loudness": {"lufs": -16, "true_peak": -1}});
         let done = ended(&c, &c.render(&ask).unwrap());
@@ -194,15 +199,37 @@ fn a_coded_export_to_a_loudness_target() {
     }
 }
 
+/// A track whose file isn't in the recording's folder is left out of an export, which says
+/// so (`missing`); a whole recording's export says nothing of it.
+#[test]
+fn an_export_names_the_tracks_it_didnt_find() {
+    let root = TempDir::new("mixer-offline-missing");
+    let (dir, _) = recording(root.path(), "Morning", 48_000);
+    let c = offline(root.path(), &dir, None);
+    let ask = json!({"to": 0.5, "what": ["main"]});
+    let whole = ended(&c, &c.render(&ask).unwrap());
+    assert_eq!(whole["ok"], true, "{whole}");
+    assert!(whole["missing"].is_null(), "{whole}");
+    drop(c);
+    std::fs::remove_file(dir.join("02 Keys.wav")).unwrap();
+    let c = offline(root.path(), &dir, None);
+    let part = ended(&c, &c.render(&ask).unwrap());
+    assert_eq!(part["ok"], true, "{part}");
+    assert_eq!(part["missing"], json!(["02 Keys.wav"]), "{part}");
+}
+
 /// What can't be exported is refused when asked, with the reason; a live desk makes no
 /// exports.
 #[test]
 fn exports_refused() {
     let root = TempDir::new("mixer-offline-refused");
     let (dir, _) = recording(root.path(), "Morning", 48_000);
+    // (Another recording, at another rate than the desk's.)
+    recording(root.path(), "Evening", 44_100);
     let c = offline(root.path(), &dir, None);
     for (ask, word) in [
         (json!({"recording": "Nowhere"}), "Nowhere"),
+        (json!({"recording": "Evening"}), "44100 Hz"),
         (json!({"recording": "../x"}), "folder name"),
         (json!({"what": "everything"}), "what"),
         // (This desk has no media library to store it in.)

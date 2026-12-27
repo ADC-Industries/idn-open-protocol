@@ -8,7 +8,8 @@
 //! program's ([`compat`]), running helper programs, started again when they stop
 //! ([`supervisor`]), where IDN's programs are ([`paths`]), the speech-to-text models offered
 //! ([`speech`]), the log of who listened to what as the library and Voice keep and give it
-//! ([`listened`]), and owned tokio runtimes
+//! ([`listened`]), media files read and made in a program of their own ([`media_worker`]),
+//! and owned tokio runtimes
 //! (`runtime`, feature `tokio`), and the guard that keeps a panic of ours from ending the
 //! program that called us ([`entry`]). Only the standard library, the system's own interfaces
 //! and serde_json (saved files): nothing here is worth a heavy dependency. `STYLE.md`
@@ -33,6 +34,7 @@ pub mod jpeg;
 pub mod listened;
 pub mod log;
 pub mod machine;
+pub mod media_worker;
 pub mod memory;
 pub mod module;
 pub mod net;

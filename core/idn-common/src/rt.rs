@@ -65,6 +65,26 @@ pub fn background_this_thread() {
     }
 }
 
+/// This whole process at the lowest priority a program may ask for without privileges, for
+/// a helper program that does background work only. Called first of all, before it starts a
+/// thread: on Unix `nice` 19, which the threads started after it have too; on Windows the
+/// priority class below normal.
+pub fn background_this_process() {
+    #[cfg(unix)]
+    // SAFETY: a plain call about this process (Linux: this thread, the only one yet).
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
+    #[cfg(windows)]
+    // SAFETY: the current process's pseudo-handle and a documented class.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+        };
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
 /// Very small floats as zero on the calling thread (flush-to-zero and denormals-are-zero):
 /// filters and envelopes decaying after silence otherwise run through denormals, many
 /// times slower, and plugins expect the host to have set it.

@@ -839,6 +839,13 @@ pub fn desk_file(file: &str) -> bool {
     mix_file(file) || edit_file(file)
 }
 
+/// Whether `file`, by its path in a recording, is its manifest or something people made in it:
+/// its markers, a mix version, an edit list or its history. (Anything else but its sound is
+/// made again from these: waveforms, the thumbnail.)
+pub(crate) fn kept_file(file: &str) -> bool {
+    file == SESSION || file == MARKERS || desk_file(file)
+}
+
 /// The newest of an edit list's history file's `text` in at most `most` bytes, a history
 /// of its own: the oldest steps left out until it fits (all of it when it fits as it
 /// is). The file is lines of JSON, read in order: `{"step": …}` adds a step after the

@@ -473,6 +473,11 @@ fn connect() -> std::io::Result<Arc<Node>> {
     })
 }
 
+/// How long a command waits for the answer to a change the Node saves first: its file is on
+/// the disk before the answer, which takes many seconds while the disk is very busy. (Given
+/// up after the usual 5 s, a change was said to have failed and was made all the same.)
+const SAVED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn sites() -> std::io::Result<()> {
     let e = connect()?.request(Element::new("sites"))?;
     let a = |k: &str| e.attr(k).unwrap_or("").to_owned();
@@ -584,6 +589,18 @@ fn enrolment_line(s: &Element, via: &str, link_up: bool) -> String {
         "no_authority" => "the Discovery Server is not a site authority".to_owned(),
         "error" => format!("error: {}", a("error")),
         other => other.to_owned(),
+    }
+}
+
+/// The line of a displays' sync group (`<sync_group>` in the status): what this machine's
+/// sending programs need for it, and the delay the site holds it at.
+fn sync_group_line(g: &Element) -> String {
+    let name = g.attr("name").unwrap_or("?");
+    match (g.attr("need_ms"), g.attr("floor_ms")) {
+        (Some(n), Some(f)) => format!("{name}: needs {n} ms here, held at {f} ms by the site"),
+        (Some(n), None) => format!("{name}: needs {n} ms here"),
+        (None, Some(f)) => format!("{name}: held at {f} ms by the site"),
+        (None, None) => name.to_owned(),
     }
 }
 
@@ -780,6 +797,9 @@ fn status() -> std::io::Result<()> {
                  equipment keeps its own time (two time domains; idn-clock.md §C.7)"
             );
         }
+    }
+    for g in s.children_named("sync_group") {
+        println!("  in step:     {}", sync_group_line(g));
     }
     if s.attr("approve_programs") == Some("true") {
         println!("  approval:    new programs wait for approval");
@@ -1107,7 +1127,7 @@ fn route(mut args: idn_open_protocol::cli::Args) -> std::io::Result<()> {
         let t = ch(args.next(), "TX_CH")?;
         e = e.with_attr("tx", &tx).with_attr("tx_ch", &t.to_string());
     }
-    connect()?.request(e)?;
+    connect()?.request_for(e, SAVED_WITHIN)?;
     println!("ok");
     Ok(())
 }
@@ -1250,7 +1270,7 @@ fn set(args: idn_open_protocol::cli::Args) -> std::io::Result<()> {
     if !any {
         return Err(std::io::Error::other("nothing to set"));
     }
-    connect()?.request(e)?;
+    connect()?.request_for(e, SAVED_WITHIN)?;
     println!("ok");
     Ok(())
 }
@@ -1280,6 +1300,24 @@ mod tests {
             idn_common::ports::SITE_MANAGER_QUIC
         );
         assert!(super::USAGE.contains(&ports), "usage lacks {ports}");
+    }
+
+    /// A sync group's line names what the machine needs and what the site holds it at.
+    #[test]
+    fn a_sync_groups_line_tells_its_need_and_its_floor() {
+        use super::{Element, sync_group_line};
+        let g = Element::new("sync_group").with_attr("name", "stage");
+        assert_eq!(sync_group_line(&g), "stage");
+        let g = g.with_attr("need_ms", "42.5");
+        assert_eq!(sync_group_line(&g), "stage: needs 42.5 ms here");
+        assert_eq!(
+            sync_group_line(&g.with_attr("floor_ms", "50")),
+            "stage: needs 42.5 ms here, held at 50 ms by the site"
+        );
+        let g = Element::new("sync_group")
+            .with_attr("name", "lobby")
+            .with_attr("floor_ms", "20");
+        assert_eq!(sync_group_line(&g), "lobby: held at 20 ms by the site");
     }
 
     /// A join that waits to be admitted is told, and why it ended when refused; none

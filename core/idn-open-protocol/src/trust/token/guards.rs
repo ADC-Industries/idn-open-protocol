@@ -182,7 +182,16 @@ fn every_program_guards_itself_as_its_row_says() {
         .collect();
     let mut wrong = Vec::new();
     let mut tokens = 0;
-    for (path, text) in sources(&root) {
+    let all = sources(&root);
+    // Every folder of the table is read: one that moved would otherwise go unlooked at.
+    for dir in GUARDS.iter().flat_map(|(_, dirs)| *dirs) {
+        assert!(
+            all.iter()
+                .any(|(p, text)| p.starts_with(root.join(dir)) && !text.is_empty()),
+            "no sources in {dir}"
+        );
+    }
+    for (path, text) in all {
         let at = path
             .strip_prefix(&root)
             .unwrap_or(&path)

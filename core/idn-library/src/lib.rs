@@ -40,11 +40,12 @@ pub mod stream;
 pub mod transcripts;
 
 pub use archive::{
-    ARCHIVE_FOLDER, ARCHIVED, ArchiveSettings, ArchivedSource, BUCKET_UNREACHABLE, Bucket,
+    ARCHIVE_FOLDER, ARCHIVED, ArchiveSettings, ArchivedSource, BUCKET_UNREACHABLE, Bucket, Hold,
     RESTORING, restoring_progress,
 };
 pub use index::{
-    ArchivedFile, ExpectedBack, FontNames, Protected, Replaced, Rights, Set, SetEntry, SetFolder,
+    ArchivedFile, ExpectedBack, FontNames, Marks, Protected, Replaced, Rights, Set, SetEntry,
+    SetFolder,
 };
 pub use merge::Rev;
 pub use play::PlaySettings;
@@ -74,8 +75,8 @@ mod upload;
 pub use calls::{Job, job_from_json};
 use catalog::*;
 pub use catalog::{
-    Attachment, Catalog, Change, Coming, Item, kind_of, read_meta, safe_file_name, safe_name,
-    take_endings, thumb_file,
+    Attachment, Catalog, Change, Cloud, CloudFailed, Coming, HeldBy, Item, SoundTrack, kind_of,
+    read_meta, safe_file_name, safe_name, take_endings, thumb_file,
 };
 pub(crate) use catalog::{THUMBS_DIR, id_hash};
 use reach::*;

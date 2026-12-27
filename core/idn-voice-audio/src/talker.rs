@@ -27,6 +27,8 @@ pub const SPLICE_EVERY: u32 = 4;
 pub const SILENT_RMS: f32 = 0.003;
 /// Silent frames skipped in one go at most.
 pub const SKIP_MAX: usize = 4;
+/// Packets played that wait to be freed at most ([`Talker::swap_spent`]).
+pub const SPENT_ROOM: usize = 32;
 
 /// A handset conceals a stall this long before going quiet, ms (Opus's concealment fades
 /// anyway).
@@ -92,6 +94,18 @@ pub struct Talker {
     heard: bool,
     spare: [Vec<f32>; 2],
     since_splice: u32,
+    /// Packets played, for the thread that puts them in to free: room for [`SPENT_ROOM`],
+    /// never grown (past it they are freed as they are played).
+    spent: Vec<Vec<u8>>,
+}
+
+/// The packet of `p`, played, into `spent` while there is room.
+fn done(p: Pop, spent: &mut Vec<Vec<u8>>) {
+    if let Pop::Play(b) | Pop::Lost(Some(b)) = p
+        && spent.len() < SPENT_ROOM
+    {
+        spent.push(b);
+    }
 }
 
 /// The output channels in use of a frame.
@@ -132,13 +146,13 @@ fn decode(
     };
     let got = if stereo_out {
         let [l, r] = &mut *out;
-        dec.decode_stereo(packet, fec, len, l, r)
+        dec.decode_stereo_quiet(packet, fec, len, l, r)
     } else {
         out[0].resize(len, 0.0);
-        dec.decode_mono(packet, fec, &mut out[0])
+        dec.decode_mono_quiet(packet, fec, &mut out[0])
     };
     // (A packet that doesn't decode: quiet for its frame.)
-    if got.is_err() || out[0].is_empty() {
+    if !got || out[0].is_empty() {
         return silence(out);
     }
     true
@@ -179,7 +193,16 @@ impl Talker {
             heard: false,
             spare: [Vec::new(), Vec::new()],
             since_splice: SPLICE_EVERY,
+            spent: Vec::with_capacity(SPENT_ROOM),
         })
+    }
+
+    /// The packets played, for `empty` (an empty list with [`SPENT_ROOM`]): a program that
+    /// plays on a sound card's thread takes them with each packet it puts in, and frees
+    /// them with its own lock let go.
+    pub fn swap_spent(&mut self, empty: &mut Vec<Vec<u8>>) {
+        debug_assert!(empty.is_empty() && empty.capacity() >= SPENT_ROOM);
+        std::mem::swap(&mut self.spent, empty);
     }
 
     pub fn jitter(&self) -> &Jitter {
@@ -217,14 +240,16 @@ impl Talker {
     fn pop_into_spare(&mut self) -> bool {
         let p = self.jitter.pop();
         let c = self.stall_conceal();
-        decode(
+        let sound = decode(
             &mut self.dec,
             self.stereo_out,
             self.unit,
             c,
             &p,
             &mut self.spare,
-        )
+        );
+        done(p, &mut self.spent);
+        sound
     }
 
     fn splice_spare(&mut self) {
@@ -251,6 +276,7 @@ impl Talker {
             &p,
             &mut self.pcm,
         );
+        done(p, &mut self.spent);
         let fade = (self.policy.fade_ms * SAMPLES_PER_MS) as usize;
         let chans = if self.stereo_out { 2 } else { 1 };
         if fade > 0 && self.heard && !was {
@@ -306,14 +332,16 @@ impl Talker {
             && skipped < SKIP_MAX
         {
             let p = self.jitter.pop();
-            if !decode(
+            let sound = decode(
                 &mut self.dec,
                 self.stereo_out,
                 self.unit,
                 conceal,
                 &p,
                 &mut self.pcm,
-            ) {
+            );
+            done(p, &mut self.spent);
+            if !sound {
                 self.heard = false;
                 return;
             }
@@ -427,6 +455,22 @@ mod tests {
         send(&mut t, &mut seq);
         t.mix_into(&mut [&mut l[..], &mut r[..]], 1.0);
         assert!(level(&l, &r) > 0.1, "rms {}", level(&l, &r));
+    }
+
+    /// Packets played are kept for the thread that puts them in, in a list whose room never
+    /// grows.
+    #[test]
+    fn packets_played_are_given_back() {
+        let mut t = desk_talker();
+        let (mut l, mut r) = (vec![0f32; 960], vec![0f32; 960]);
+        for (k, p) in tone_packets(SPENT_ROOM + 20).into_iter().enumerate() {
+            t.push(k as u32, p);
+            t.mix_into(&mut [&mut l[..], &mut r[..]], 1.0);
+        }
+        let mut mine = Vec::with_capacity(SPENT_ROOM);
+        t.swap_spent(&mut mine);
+        assert_eq!(mine.len(), SPENT_ROOM, "full, not grown");
+        assert!(t.spent.is_empty() && t.spent.capacity() >= SPENT_ROOM);
     }
 
     /// A lost packet in the middle of a talk is concealed (sound, not a hole), and a talk's

@@ -291,8 +291,7 @@ impl SiteManager {
         if all.iter().any(|m| m.fingerprint == name) {
             return;
         }
-        let mut same = all.iter().filter(|m| !m.revoked && m.name == name);
-        if let (Some(m), None) = (same.next(), same.next()) {
+        if let [m] = &called(&all, name)[..] {
             self.keep_name(name, &m.fingerprint);
             self.save_names();
         }
@@ -638,10 +637,11 @@ impl SiteManager {
         stream::refuse(s, status, why).await;
     }
 
-    /// A relay's target machine, by fingerprint (exactly) or by name: its fingerprint while
-    /// it is linked, else why not. A name resolves only when exactly one machine record that
+    /// A relay's target machine, by fingerprint (exactly), by name or, of several with one
+    /// name, by `NAME (start of its fingerprint)`: its fingerprint while it is linked, else
+    /// why not. A name resolves only when exactly one machine record that
     /// isn't revoked (online or not) has it: names are the machines' own, so two with the
-    /// same one are refused rather than guessed between. The machine a name was first found
+    /// same one are refused, and named, rather than guessed between. The machine a name was first found
     /// to be stays the relay's ([`State::named`]), whatever other machine takes the name.
     fn machine_named(&self, name: &str) -> Result<String, Refusal> {
         if self.0.online.lock_ok().contains_key(name) {
@@ -654,33 +654,80 @@ impl SiteManager {
         if all.iter().any(|m| m.fingerprint == name) {
             return Err(Code::MachineOffline.why(format_args!("{name}: not linked now")));
         }
-        let mut same = all.into_iter().filter(|m| match &named {
-            Some(fp) => !m.revoked && m.fingerprint == *fp,
-            None => !m.revoked && m.name == name,
-        });
-        match (same.next(), same.next()) {
-            (None, _) if named.is_some() => Err(Code::NotFound.why(format_args!(
+        let same: Vec<&Machine> = match &named {
+            Some(fp) => (all.iter())
+                .filter(|m| !m.revoked && m.fingerprint == *fp)
+                .collect(),
+            None => called(&all, name),
+        };
+        match &same[..] {
+            [] if named.is_some() => Err(Code::NotFound.why(format_args!(
                 "{name}: the machine it was is gone from the site; set the relay again, by the \
                  new machine's fingerprint"
             ))),
-            (None, _) => Err(Code::NotFound.why(format_args!("{name}: no such machine"))),
-            (Some(_), Some(_)) => Err(Code::Conflict.why(format_args!(
-                "{name}: more than one machine has this name: use its fingerprint"
+            [] => Err(Code::NotFound.why(format_args!("{name}: no such machine"))),
+            [_, _, ..] => Err(Code::Conflict.why(format_args!(
+                "{name}: {} machines have this name: {}: use one of these, or its fingerprint",
+                same.len(),
+                told_apart(&same)
             ))),
-            (Some(m), None) => {
+            [m] => {
                 if self.keep_name(name, &m.fingerprint) {
                     // (Off the runtime's workers: a commit.)
                     let me = self.clone();
                     self.0.rt.spawn_blocking(move || me.save_names());
                 }
                 if self.0.online.lock_ok().contains_key(&m.fingerprint) {
-                    Ok(m.fingerprint)
+                    Ok(m.fingerprint.clone())
                 } else {
                     Err(Code::MachineOffline.why(format_args!("{name}: not linked now")))
                 }
             }
         }
     }
+}
+
+/// The characters of a fingerprint that tell machines of one name apart, at least.
+const FP_START: usize = 6;
+
+/// The machines `name` is, of `all` but the revoked ones: those of that name; with none, the
+/// one it is written of as `NAME (start of its fingerprint)`.
+fn called<'a>(all: &'a [Machine], name: &str) -> Vec<&'a Machine> {
+    let named = |f: &dyn Fn(&Machine) -> bool| -> Vec<&'a Machine> {
+        all.iter().filter(|m| !m.revoked && f(m)).collect()
+    };
+    let same = named(&|m| m.name == name);
+    if !same.is_empty() {
+        return same;
+    }
+    let one = name
+        .strip_suffix(')')
+        .and_then(|n| n.rsplit_once(" ("))
+        .filter(|(_, start)| start.len() >= FP_START);
+    let Some((name, start)) = one else {
+        return Vec::new();
+    };
+    let start = start.to_ascii_lowercase();
+    named(&|m| m.name == name && m.fingerprint.starts_with(&start))
+}
+
+/// Machines of one name as [`called`] takes each: with as much of their fingerprints as
+/// tells them apart; the first few of many.
+fn told_apart(same: &[&Machine]) -> String {
+    const SAID: usize = 8;
+    let start = |m: &Machine, n: usize| m.fingerprint.chars().take(n).collect::<String>();
+    let apart = |n: usize| {
+        let starts: std::collections::BTreeSet<_> = same.iter().map(|m| start(m, n)).collect();
+        starts.len() == same.len()
+    };
+    let n = (FP_START..64).find(|n| apart(*n)).unwrap_or(64);
+    let mut list: Vec<String> = (same.iter().take(SAID))
+        .map(|m| format!("{} ({})", m.name, start(m, n)))
+        .collect();
+    if same.len() > SAID {
+        list.push("…".into());
+    }
+    list.join(", ")
 }
 
 fn svc_known(services: &[Service], name: &str) -> bool {
@@ -783,6 +830,38 @@ mod tests {
         sm.relay_streams("remote.preview", Some(("STAGE", "remote.preview")))
             .unwrap();
         assert_eq!(code(), Code::MachineOffline, "the one of that name now");
+        sm.shutdown().await;
+    }
+
+    /// Of two machines with one name neither is guessed: both are said, each as it can be
+    /// asked for, and asked for so each is the one meant.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn machines_of_one_name_are_told_apart() {
+        let d = idn_common::testing::TempDir::new("idn-sm-relay-same-name");
+        let sm = site(&d).await;
+        let (one, two) = ("a1".repeat(32), format!("a1a1a1b2{}", "0".repeat(56)));
+        for fp in [&one, &two] {
+            sm.record_at_link(fp, &serde_json::json!({ "name": "STAGE" }))
+                .unwrap();
+        }
+        let why = sm.machine_named("STAGE").unwrap_err();
+        assert_eq!(why.code, Code::Conflict);
+        for name in ["STAGE (a1a1a1a)", "STAGE (a1a1a1b)"] {
+            assert!(why.text.contains(name), "{}", why.text);
+            assert_eq!(
+                sm.machine_named(name).unwrap_err().code,
+                Code::MachineOffline
+            );
+        }
+        let named = |n: &str| sm.0.streams.named.lock_ok().get(n).cloned();
+        assert_eq!(named("STAGE (a1a1a1b)"), Some(two));
+        assert_eq!(named("STAGE"), None);
+        // Too little of it, or another's: no machine.
+        for name in ["STAGE (a1a1)", "STAGE (ffffff)", "BOOTH (a1a1a1a)"] {
+            assert_eq!(sm.machine_named(name).unwrap_err().code, Code::NotFound);
+        }
+        let both = sm.machine_named("STAGE (a1a1a1)").unwrap_err();
+        assert_eq!(both.code, Code::Conflict);
         sm.shutdown().await;
     }
 

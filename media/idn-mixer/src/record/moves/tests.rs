@@ -114,6 +114,7 @@ fn a_plugins_state_is_a_mark() {
         name: "Comp".into(),
         bypass: false,
         state: "QUJD".repeat(1000).into(),
+        sleep_when_silent: None,
     });
     let mut b = a.clone();
     b.channels[1].inserts[0].state = "REVG".repeat(1000).into();

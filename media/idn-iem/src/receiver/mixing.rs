@@ -292,6 +292,9 @@ pub(crate) struct Engine {
     out: Vec<f32>,
     pos: usize,
     spare: Vec<f32>,
+    /// Frames played, given back to the jitter buffer with its next pull (two at most: a
+    /// splice's), so none is freed on the audio thread.
+    pub played: Vec<Frame>,
     /// The last frame played: its desk time, flags and when.
     pub last: Option<(u64, u8, std::time::Instant)>,
     /// Samples of the last frame (for concealing at the same length).
@@ -304,7 +307,17 @@ pub(crate) struct Engine {
 /// The output meter's ballistics, as the desk's meters for the phones.
 pub(super) const OUTPUT_METER_S: f32 = crate::levels::METER_TIME_S;
 
+/// Room for frames played: those of one pull, and of one whose buffer had no room.
+const PLAYED_ROOM: usize = 4;
+
 impl Engine {
+    /// A frame played, kept until the next pull (with no room for it: freed here).
+    fn done(&mut self, f: Frame) {
+        if self.played.len() < PLAYED_ROOM {
+            self.played.push(f);
+        }
+    }
+
     pub fn new() -> Engine {
         Engine {
             decoders: Vec::new(),
@@ -315,6 +328,7 @@ impl Engine {
             out: Vec::new(),
             pos: 0,
             spare: Vec::new(),
+            played: Vec::with_capacity(PLAYED_ROOM),
             last: None,
             samples: crate::FRAME_SAMPLES,
             level: [(0.0, 0.0); 2],
@@ -383,6 +397,7 @@ impl Engine {
                 let mut out = std::mem::take(&mut self.out);
                 self.mix(Some(&f), &mut out, true);
                 self.out = out;
+                self.done(f);
             }
             Pop::Lost | Pop::Stall => {
                 let mut out = std::mem::take(&mut self.out);
@@ -407,6 +422,8 @@ impl Engine {
                 out.truncate(n);
                 self.out = out;
                 self.spare = spare;
+                self.done(a);
+                self.done(b);
             }
         }
         self.measure();
@@ -723,5 +740,42 @@ mod tests {
         .unwrap();
         assert_eq!((c.lead(), c.side), (3, Some(Side::L)));
         assert_eq!(Channel::from_json(&c.to_json()).unwrap(), c);
+    }
+
+    /// Channels that add up to more than full scale come out of the engine bent softly
+    /// under it.
+    #[test]
+    fn channels_over_full_scale_are_played_under_it() {
+        const FRAME: usize = crate::FRAME_SAMPLES;
+        let tone: Vec<f32> = (0..FRAME * 40)
+            .map(|i| 0.6 * (2.0 * std::f32::consts::PI * 400.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut enc = crate::codec::Encoder::new(FRAME, crate::BITRATE).unwrap();
+        let mut h = Handover::default();
+        let mut e = Engine::new();
+        // (Both on the left whole, one of them on the right at half.)
+        h.offer(Arc::new(Compiled {
+            chans: vec![(1, 1.0, 0.5), (2, 1.0, 0.0)],
+        }));
+        e.take(&mut h);
+        let mut peaks = [0f32; 2];
+        for (k, pcm) in tone.chunks(FRAME).enumerate() {
+            let packet = enc.encode(pcm).unwrap().to_vec();
+            let mut f = Frame::default();
+            f.samples = FRAME;
+            f.entries = vec![(1, packet.clone()), (2, packet)];
+            let mut f = Some(f);
+            let mut out = vec![0f32; FRAME * 2];
+            e.render(&mut out, |_| f.take().map_or(Pop::Silence, Pop::Play));
+            // (Past the coding's start.)
+            if k >= 10 {
+                for (i, v) in out.iter().enumerate() {
+                    peaks[i % 2] = peaks[i % 2].max(v.abs());
+                }
+            }
+        }
+        // 1.2 would be the sum on the left; 0.3 on the right is left as it is.
+        assert!(peaks[0] > 0.95 && peaks[0] < 1.0, "{peaks:?}");
+        assert!((peaks[1] - 0.3).abs() < 0.05, "{peaks:?}");
     }
 }

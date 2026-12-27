@@ -17,12 +17,13 @@ impl Command {
             Command::Matrix { .. } => "matrix",
             Command::Fx { .. } => "fx",
             Command::MuteGroup { .. } => "mute_group",
-            Command::Talkback { .. } => "talkback",
+            Command::Talkback(_) => "talkback",
             Command::Button { .. } => "button",
             Command::Press { .. } => "press",
             Command::ClearSolo {} => "clear_solo",
             Command::LoudnessReset {} => "loudness_reset",
             Command::FeedbackClear { .. } => "feedback_clear",
+            Command::DenoiseLearn { .. } => "denoise_learn",
             Command::RecordStart { .. } => "record_start",
             Command::RecordStop {} => "record_stop",
             Command::RecordMarker { .. } => "record_marker",
@@ -43,7 +44,7 @@ impl Command {
             Command::MixOpen { .. } => "mix_open",
             Command::MixDelete { .. } => "mix_delete",
             Command::MixStore { .. } => "mix_store",
-            Command::Edit { .. } => "edit",
+            Command::Edit(_) => "edit",
             Command::EditOpen { .. } => "edit_open",
             Command::EditGet { .. } => "edit_get",
             Command::EditUndo { .. } => "edit_undo",
@@ -56,7 +57,7 @@ impl Command {
             Command::Soundcheck { .. } => "soundcheck",
             Command::SoundcheckTransport(_) => "soundcheck_transport",
             Command::SoundcheckLoop { .. } => "soundcheck_loop",
-            Command::Render { .. } => "render",
+            Command::Render(_) => "render",
             Command::RenderCancel { .. } => "render_cancel",
             Command::SoundcheckLive { .. } => "soundcheck_live",
             Command::PlayerLoad { .. } => "player_load",
@@ -69,7 +70,7 @@ impl Command {
             Command::PlayerCountIn { .. } => "player_count_in",
             Command::PlayerPatch { .. } => "player_patch",
             Command::Output { .. } => "output",
-            Command::Desk { .. } => "desk",
+            Command::Desk(_) => "desk",
             Command::Preamp { .. } => "preamp",
             Command::PresetSave { .. } => "preset_save",
             Command::PresetLoad { .. } => "preset_load",
@@ -194,33 +195,18 @@ impl Console {
 
     /// Talks on talkback or stops.
     pub fn set_talkback(&self, on: bool) -> Result<(), String> {
-        self.run(Command::Talkback {
-            channel: None,
+        self.run(Command::Talkback(TalkbackPatch {
             on: Some(on),
-            level: None,
-            aux: None,
-            dim_main: None,
-            to_iem: None,
-            main: None,
-            iem_mixes: None,
-            iem_db: None,
-            iem_dim_db: None,
-        })
+            ..Default::default()
+        }))
     }
 
     /// Talks on talkback to these IEM mixes' phones only (empty: every mix), or stops.
     pub fn set_talkback_to_mixes(&self, on: bool, mixes: &[&str]) -> Result<(), String> {
-        self.run(Command::Talkback {
-            channel: None,
+        self.run(Command::Talkback(TalkbackPatch {
             on: Some(on),
-            level: None,
-            aux: None,
-            dim_main: None,
-            to_iem: None,
-            main: None,
             iem_mixes: Some(mixes.iter().map(|m| (*m).to_owned()).collect()),
-            iem_db: None,
-            iem_dim_db: None,
-        })
+            ..Default::default()
+        }))
     }
 }

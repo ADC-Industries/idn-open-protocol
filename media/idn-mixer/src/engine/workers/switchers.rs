@@ -12,16 +12,26 @@ pub(in crate::engine) fn watch_switcher(sh: &Arc<Shared>) {
     let mut again: Option<(String, Reopen)> = None;
     let mut current: Option<(String, Input)> = None;
     let mut heard: Option<Instant> = None;
+    // Opened without the Node's encryption, which hadn't answered.
+    let mut waited = sh.late_node.waits();
     let forget = |sh: &Shared| {
-        sh.desk.lock_ok().set_on_air(None);
+        // (What was on air before freed with the desk let go.)
+        let old = sh.desk.lock_ok().set_on_air(None);
+        drop(old);
         let mut st = sh.afv.lock_ok();
         if st.connected {
             *st = AfvStatus::default();
         }
     };
     while !sh.stop.load(Ordering::Relaxed) {
-        let afv = sh.desk.lock_ok().settings().afv.clone();
+        let afv = sh.said.settings().afv.clone();
         let want = (afv.on && !afv.switcher.is_empty()).then_some(afv.switcher);
+        if waited && !sh.late_node.waits() {
+            // (Opened again, with it.)
+            waited = false;
+            current = None;
+            again = None;
+        }
         if current.as_ref().map(|(n, _)| n) != want.as_ref() {
             current = None;
             heard = None;
@@ -37,7 +47,7 @@ pub(in crate::engine) fn watch_switcher(sh: &Arc<Shared>) {
             if let Some(name) = want {
                 let cfg = InputConfig {
                     receiver_name: sh.cfg.name.clone(),
-                    secure: sh.cfg.secure.clone(),
+                    secure: late_node::secure(sh),
                     discovery_server: sh.cfg.discovery_server.clone(),
                     receive_video: false,
                     audio_channels: Some(Vec::new()),
@@ -172,13 +182,13 @@ pub(in crate::engine) fn watch_switcher_outputs(sh: &Arc<Shared>) {
         // Inputs a channel uses (its input, or its backup); and those of channels on the
         // desk now (placed, by a route once or by hand: not for a switcher's output).
         let (used, on_desk): (Vec<usize>, Vec<u16>) = {
-            let d = sh.desk.lock_ok();
+            let s = sh.said.settings();
             let inputs_of = |i: usize, c: &crate::desk::Channel| {
                 [c.source.unwrap_or(i + 1), c.input_b]
                     .into_iter()
                     .filter(|&k| k > 0)
             };
-            let chans = &d.settings().channels;
+            let chans = &s.channels;
             (
                 chans
                     .iter()

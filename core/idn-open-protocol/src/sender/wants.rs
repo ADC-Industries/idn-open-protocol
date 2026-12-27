@@ -219,7 +219,9 @@ impl Sender {
         if self.tap_wants_but(|_| false) {
             return Some("a tap (recording or stream)".into());
         }
-        self.clients.lock_ok().iter().find_map(|c| {
+        // (Looked at with the list let go: every block sent needs it.)
+        let clients = self.clients.lock_ok().clone();
+        clients.iter().find_map(|c| {
             let sh = &c.shared;
             if !c.takes_video() {
                 return None;
@@ -239,9 +241,14 @@ impl Sender {
     /// Monitoring snapshot: receivers, encryption, skips, tally and totals.
     pub fn status(&self) -> SenderStatus {
         let mut st = SenderStatus::default();
-        let clients = self.clients.lock_ok();
-        st.skipped = self.totals.skipped_for_gone.load(Ordering::Relaxed)
-            + clients.iter().map(ClientSlot::skipped).sum::<u64>();
+        // (Looked at with the list let go: every block sent needs it. The total of those
+        // that went is read with it: none is counted twice.)
+        let (gone, clients) = {
+            let clients = self.clients.lock_ok();
+            let gone = self.totals.skipped_for_gone.load(Ordering::Relaxed);
+            (gone, clients.clone())
+        };
+        st.skipped = gone + clients.iter().map(ClientSlot::skipped).sum::<u64>();
         for c in clients.iter().filter(|c| c.counted()) {
             st.receivers += 1;
             let on_ring = c.shared.machine_ok.lock_ok().is_some();

@@ -36,6 +36,7 @@ use idn_common::code::{Code, Refusal};
 use idn_common::epoch::secs as now;
 use idn_common::sync::LockOk as _;
 use idn_library::server::LibraryServer;
+use idn_rclone::place::Entry;
 use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -693,7 +694,8 @@ impl Runner {
     ) -> Result<PathBuf, Refusal> {
         let (tell, told) = std::sync::mpsc::channel();
         let (machine, into) = (machine.to_owned(), into.to_owned());
-        self.0
+        let (_, round) = self
+            .0
             .start(What::SiteBackup, false, None, move |me, _, stop, _| {
                 let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let as_of = as_of.as_deref();
@@ -707,8 +709,13 @@ impl Runner {
                 });
                 Value::Null
             })?;
-        told.recv()
-            .unwrap_or_else(|_| Err(Code::Internal.why("the fetch ended before its end")))
+        let got = told
+            .recv()
+            .unwrap_or_else(|_| Err(Code::Internal.why("the fetch ended before its end")));
+        // (Its answer is sent before its place is free: a call made right after this one
+        // was refused as busy now and then.)
+        self.0.wait_ended(round, Duration::from_secs(5));
+        got
     }
 
     /// The items `ids` of the library being restored fetched before the others, in that
@@ -1144,8 +1151,9 @@ fn growing_recordings(job: &Job) -> Vec<String> {
 
 /// What is done before each job's run: what a restore here still owes stays as it is in
 /// the copy, which the job then says (the run fails when that can't be read or is damaged); a
-/// library's index written beside it as JSON; a switcher's recordings left out when the library is set so; the recordings being
-/// made, a library's or a program's own, left to a later run; so is
+/// library's index written beside it as JSON, and its files that are in its bucket alone told
+/// from lost ones by it; a switcher's recordings left out when the library is set so; the
+/// recordings being made, a library's or a program's own, left to a later run; so is
 /// what the program says ([`Program::leave_out`]).
 fn before_run(dir: &Path, program: Arc<dyn Program>) -> BeforeRun {
     let dir = dir.to_owned();
@@ -1153,6 +1161,7 @@ fn before_run(dir: &Path, program: Arc<dyn Program>) -> BeforeRun {
         let owed = engine::owed_file(&dir, &j.name);
         let mut rules = engine::owed_rules(&owed)?;
         rules.extend(program.leave_out(&j.name));
+        let mut in_bucket = Vec::new();
         if j.name == backup::LIBRARY_JOB {
             let index = idn_library::index::readable_index(&j.source);
             if index
@@ -1161,6 +1170,14 @@ fn before_run(dir: &Path, program: Arc<dyn Program>) -> BeforeRun {
             {
                 rules.extend(idn_library::recording::switcher_excludes());
             }
+            if let Ok(text) = &index {
+                let files = idn_library::index::files_in_bucket(text).into_iter();
+                in_bucket.extend(files.map(|(path, size, modified)| Entry {
+                    path,
+                    size,
+                    modified,
+                }));
+            }
             backup::put_readable_index(&j.source, index);
             rules.extend(idn_library::recording::growing_excludes(&j.source));
         }
@@ -1168,6 +1185,7 @@ fn before_run(dir: &Path, program: Arc<dyn Program>) -> BeforeRun {
         Ok(LeftOut {
             rules,
             warning: engine::owed_warning(&owed),
+            in_bucket,
         })
     })
 }

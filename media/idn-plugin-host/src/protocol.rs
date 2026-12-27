@@ -1,12 +1,27 @@
 //! The pipe between the desk and `idn-plugin-host`: frames of a 4-byte little-endian
 //! length, a kind byte and a payload. Kind 1: a JSON object (control requests, with an
-//! `id`, and their answers). Kind 2: audio, the inputs of a block or its results.
+//! `id`, and their answers). Kind 2: audio, the inputs of a block or its results. Kind 6: a
+//! request for a chain, its number (4 bytes) and whether it makes (1) or removes (2) it
+//! before the JSON: passed to the chain's thread, which looks into it.
+//!
+//! A JSON message can be megabytes (a plugin's state). Past [`PART_BYTES`] it goes in parts
+//! of that size (kind 4, the last one kind 5: the message's kind byte and payload in
+//! pieces), and sound goes between them ([`Outgoing`], [`Frames`]): a block never waits for
+//! a whole state, so it may come before a request sent ahead of it. JSON stays in order.
 //!
 //! Requests (`cmd`; scanning for plugins is a run of its own, `--scan`):
 //! - `chain` `{"chain", "channels", "rate", "block", "plugins": [{"key", "state"}]}` →
-//!   `{"latency", "plugins": [{"name", "params": […]}]}`: creates (or replaces) a chain of
+//!   `{"latency", "tails", "plugins": [{"name", "params": […]}]}`: creates (or replaces) a chain of
 //!   plugins run in series; `state` is a plugin's saved state (base64), optional. One that
-//!   can't be loaded: `{"error", "index"}`, its place in the chain.
+//!   can't be loaded: `{"error", "index"}`, its place in the chain, and no chain. With
+//!   `"leave_out": true` the chain is made without it: its place stays, empty (the sound
+//!   passes it, it adds no latency), and the answer has `"failed": [{"index", "error"}]`. A
+//!   plugin given as `{"empty": true}` is left out without being tried (nor told).
+//! - `fit` `{"chain", "index", "key", "state", "bypass", "within_ms"}` → `{"latency", "plugin":
+//!   {"name", "params"}}`: loads a plugin into an empty place while the chain plays, and
+//!   fades it in; refused where there is a plugin. One that took longer than `within_ms` to
+//!   load isn't put in. What asks something of an empty place (`params`, `set`, `state`,
+//!   `load`, `editor`) is refused; `bypass` is kept for the plugin to come.
 //! - `remove` `{"chain"}`.
 //! - `params` `{"chain", "index"}` → `{"params": [{"id", "name", "min", "max", "default",
 //!   "value", "text"}]}`.
@@ -14,7 +29,9 @@
 //! - `state` `{"chain", "index"}` → `{"state": base64}` (empty: it keeps none); one the
 //!   plugin couldn't save is `{"error"}`.
 //! - `load` `{"chain", "index", "state"}`, `bypass` `{"chain", "index", "on"}`, `latency`
-//!   `{"chain"}` → `{"latency"}`; `levels` `{"chain"}` → `{"levels"}`.
+//!   `{"chain"}` → `{"latency", "tails"}`; `levels` `{"chain"}` → `{"levels"}`. `tails`:
+//!   for each plugin in order how long it sounds on after its input went silent, samples
+//!   (4294967295: for ever), null where it reports none.
 //! - `editor` `{"chain", "index", "parent"?, "title"?}` → `{"open", "platform", "window"}`:
 //!   shows the plugin's own interface in a window of the host's, inside the application's
 //!   window `parent` (`x11:ID`, `hwnd:ID`) or as a window of its own (titled `title`).
@@ -32,6 +49,12 @@
 //! counted; the host tries it again after 5 s, then twice as long each time up to a
 //! minute) and `{"event": "plugin_running", "chain", "index"}` (a later restart of it
 //! worked: it plays again).
+//!
+//! A plugin that is bypassed, or put in a chain that plays (`fit`, a restart done), isn't
+//! switched from one sample to the next: its sound and the passing one change places over
+//! 20 ms. A plugin with latency has the passing sound delayed by as much meanwhile, so that
+//! the two are lined up, and the sound moves onto that delay (off it) over 2 ms: such a
+//! change takes the latency and 22 ms. The answer's `latency` is the one after the change.
 //!
 //! A plugin that asks to be restarted (its latency or ports changed) is stopped and
 //! started by the host, its chain playing on without it meanwhile; `latency` then answers
@@ -52,7 +75,9 @@
 //! which plugin did it.
 
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::sync::mpsc::Receiver;
 
 /// One chain's audio in a block: planar, `channels` × `frames` samples.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +100,8 @@ impl ChainAudio {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
     Json(Value),
+    /// A JSON message in its frame's bytes already ([`made`]); read, it comes as `Json`.
+    Made(Vec<u8>),
     Audio {
         seq: u64,
         chains: Vec<ChainAudio>,
@@ -281,8 +308,16 @@ const MAX_FRAME: usize = 64 << 20;
 const JSON: u8 = 1;
 const AUDIO: u8 = 2;
 const AUDIO_SHM: u8 = 3;
+const PART: u8 = 4;
+const LAST_PART: u8 = 5;
+const CHAIN: u8 = 6;
 
-/// A JSON message's bytes, for [`write_json`]. Over what the other side reads, an error in
+/// A JSON message longer than this goes in parts of it: about 5 µs of a pipe.
+pub const PART_BYTES: usize = 16 << 10;
+/// A message put together from its parts, at most: [`json_bytes`]'s most and its head.
+const WHOLE_MOST: usize = MAX_FRAME + 16;
+
+/// A JSON message's bytes, for [`made`]. Over what the other side reads, an error in
 /// its place (the same request's): it was written anyway, the reader took it for a broken
 /// pipe, and the host was restarted over and over.
 pub fn json_bytes(v: &Value) -> io::Result<Vec<u8>> {
@@ -299,9 +334,112 @@ pub fn json_bytes(v: &Value) -> io::Result<Vec<u8>> {
     serde_json::to_vec(&e).map_err(io::Error::other)
 }
 
-/// Writes a JSON message made into bytes already ([`json_bytes`]).
-pub fn write_json(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    write_frame(w, JSON, bytes)
+/// A JSON message made into its frame's bytes by whoever sends it: a plugin's state can be
+/// megabytes, and the thread that writes is real-time.
+pub fn made(v: &Value) -> io::Result<Msg> {
+    let json = json_bytes(v)?;
+    let mut f = Vec::with_capacity(json.len() + 6);
+    match (v["cmd"].as_str(), v["chain"].as_u64()) {
+        (Some(cmd), Some(chain)) => {
+            f.push(CHAIN);
+            f.extend_from_slice(&(chain as u32).to_le_bytes());
+            f.push(match cmd {
+                "chain" => 1,
+                "remove" => 2,
+                _ => 0,
+            });
+        }
+        _ => f.push(JSON),
+    }
+    f.extend_from_slice(&json);
+    Ok(Msg::Made(f))
+}
+
+/// Writes a message made already ([`made`]), in parts when it is long; `between` them,
+/// what else is to go.
+fn write_made<W: Write>(
+    w: &mut W,
+    f: &[u8],
+    mut between: impl FnMut(&mut W) -> io::Result<()>,
+) -> io::Result<()> {
+    if f.len() <= PART_BYTES {
+        let (&kind, p) = f
+            .split_first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty message"))?;
+        return write_frame(w, kind, p);
+    }
+    let mut parts = f.chunks(PART_BYTES).peekable();
+    while let Some(p) = parts.next() {
+        let kind = if parts.peek().is_some() {
+            PART
+        } else {
+            LAST_PART
+        };
+        write_frame(w, kind, p)?;
+        between(w)?;
+    }
+    Ok(())
+}
+
+/// The writing end of the pipe: messages in order, but sound before the rest of a long JSON
+/// message, and before the JSON that waits behind it.
+pub struct Outgoing<W: Write> {
+    w: W,
+    /// JSON taken off the queue while a long message was written, for after it.
+    later: VecDeque<Msg>,
+}
+
+/// JSON messages kept in [`Outgoing`] at most (more stay in the queue).
+const LATER_MOST: usize = 256;
+
+impl<W: Write> Outgoing<W> {
+    pub fn new(w: W) -> Self {
+        Outgoing {
+            w,
+            later: VecDeque::with_capacity(LATER_MOST),
+        }
+    }
+
+    /// Writes what comes on `rx` until its senders are gone, or the pipe fails.
+    pub fn run(&mut self, rx: &Receiver<Msg>) -> io::Result<()> {
+        loop {
+            let m = match self.later.pop_front() {
+                Some(m) => m,
+                None => match rx.recv() {
+                    Ok(m) => m,
+                    Err(_) => return Ok(()),
+                },
+            };
+            let Outgoing { w, later } = self;
+            match &m {
+                Msg::Made(f) => write_made(w, f, |w| sound_first(w, rx, later))?,
+                m => write_msg(w, m)?,
+            }
+            w.flush()?;
+            if !later.is_empty() {
+                sound_first(w, rx, later)?;
+            }
+        }
+    }
+}
+
+/// The sound that waits on `rx`, written now; JSON among it kept in `later`.
+fn sound_first(
+    w: &mut impl Write,
+    rx: &Receiver<Msg>,
+    later: &mut VecDeque<Msg>,
+) -> io::Result<()> {
+    while later.len() < LATER_MOST {
+        match rx.try_recv() {
+            Ok(m @ (Msg::Audio { .. } | Msg::AudioShm { .. })) => {
+                write_msg(w, &m)?;
+                w.flush()?;
+            }
+            Ok(m) => later.push_back(m),
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 fn write_frame(w: &mut impl Write, kind: u8, p: &[u8]) -> io::Result<()> {
@@ -319,7 +457,8 @@ fn write_frame(w: &mut impl Write, kind: u8, p: &[u8]) -> io::Result<()> {
 pub fn write_msg(w: &mut impl Write, m: &Msg) -> io::Result<()> {
     let mut p = Vec::new();
     match m {
-        Msg::Json(v) => write_json(w, &json_bytes(v)?),
+        Msg::Json(v) => write_msg(w, &made(v)?),
+        Msg::Made(f) => write_made(w, f, |_| Ok(())),
         Msg::Audio { seq, chains } => {
             put_chains(&mut p, *seq, chains);
             write_frame(w, AUDIO, &p)
@@ -339,13 +478,34 @@ pub fn write_msg(w: &mut impl Write, m: &Msg) -> io::Result<()> {
     }
 }
 
+/// What a request for a chain says before its JSON ([`RawFrame::for_chain`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForChain {
+    pub chain: u32,
+    /// It makes the chain (`chain`), or takes it away (`remove`).
+    pub makes: bool,
+    pub removes: bool,
+}
+
 /// A frame as read, not looked into yet: its kind's byte, then what it holds.
 pub struct RawFrame(Vec<u8>);
 
 impl RawFrame {
     /// A JSON message: it can be megabytes (a plugin's state), which takes a while to parse.
     pub fn is_json(&self) -> bool {
-        self.0.first() == Some(&JSON)
+        matches!(self.0.first(), Some(&(JSON | CHAIN)))
+    }
+
+    /// The chain it is a request for, if it is one.
+    pub fn for_chain(&self) -> Option<ForChain> {
+        match self.0.get(..6)? {
+            &[CHAIN, a, b, c, d, what] => Some(ForChain {
+                chain: u32::from_le_bytes([a, b, c, d]),
+                makes: what == 1,
+                removes: what == 2,
+            }),
+            _ => None,
+        }
     }
 
     /// The message in it.
@@ -355,6 +515,9 @@ impl RawFrame {
         match kind {
             JSON => Ok(Msg::Json(
                 serde_json::from_slice(p).map_err(io::Error::other)?,
+            )),
+            CHAIN => Ok(Msg::Json(
+                serde_json::from_slice(p.get(5..).ok_or_else(bad)?).map_err(io::Error::other)?,
             )),
             AUDIO => {
                 let (seq, chains) = parse_chains(p)?;
@@ -377,8 +540,37 @@ impl RawFrame {
     }
 }
 
-/// The next frame, whole.
-pub fn read_frame(r: &mut impl Read) -> io::Result<RawFrame> {
+/// The reading end of the pipe: a message in parts is put together, the sound between them
+/// given as it comes.
+#[derive(Default)]
+pub struct Frames {
+    partial: Vec<u8>,
+}
+
+impl Frames {
+    /// The next message, whole.
+    pub fn next(&mut self, r: &mut impl Read) -> io::Result<RawFrame> {
+        loop {
+            let f = read_frame(r)?;
+            let Some((&kind @ (PART | LAST_PART), p)) = f.0.split_first() else {
+                return Ok(f);
+            };
+            if self.partial.len() + p.len() > WHOLE_MOST {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a message too large",
+                ));
+            }
+            self.partial.extend_from_slice(p);
+            if kind == LAST_PART {
+                return Ok(RawFrame(std::mem::take(&mut self.partial)));
+            }
+        }
+    }
+}
+
+/// The next frame of the pipe: a message, or a part of one.
+fn read_frame(r: &mut impl Read) -> io::Result<RawFrame> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
@@ -391,8 +583,10 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<RawFrame> {
     Ok(RawFrame(idn_common::body::read(r, len)?))
 }
 
-pub fn read_msg(r: &mut impl Read) -> io::Result<Msg> {
-    read_frame(r)?.parse()
+/// The next message (nothing between a long one's parts).
+#[cfg(test)]
+fn read_msg(r: &mut impl Read) -> io::Result<Msg> {
+    Frames::default().next(r)?.parse()
 }
 
 #[cfg(test)]
@@ -525,7 +719,7 @@ mod tests {
     fn json_goes_as_bytes_made_beforehand() {
         let v = serde_json::json!({"id": 4, "cmd": "state"});
         let mut buf = Vec::new();
-        write_json(&mut buf, &json_bytes(&v).unwrap()).unwrap();
+        write_msg(&mut buf, &made(&v).unwrap()).unwrap();
         write_msg(
             &mut buf,
             &Msg::AudioShm {
@@ -545,6 +739,43 @@ mod tests {
         let e: Value = serde_json::from_slice(&json_bytes(&large).unwrap()).unwrap();
         assert_eq!(e["id"], 5);
         assert!(e["error"].is_string());
+    }
+
+    /// A plugin's state goes in parts with the sound that comes meanwhile between them, and
+    /// comes out whole; the JSON behind it stays behind it.
+    #[test]
+    fn sound_goes_between_the_parts_of_a_long_message() {
+        let state = serde_json::json!({"cmd": "load", "chain": 7, "state": "x".repeat(100_000)});
+        let after = serde_json::json!({"cmd": "remove", "chain": 7});
+        let sound = Msg::AudioShm {
+            seq: 4,
+            slot: 1,
+            len: 64,
+            within_us: 0,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(made(&state).unwrap()).unwrap();
+        tx.send(made(&after).unwrap()).unwrap();
+        tx.send(sound.clone()).unwrap();
+        drop(tx);
+        let mut buf = Vec::new();
+        Outgoing::new(&mut buf).run(&rx).unwrap();
+        let (mut r, mut frames) = (&buf[..], Frames::default());
+        assert_eq!(frames.next(&mut r).unwrap().parse().unwrap(), sound);
+        let f = frames.next(&mut r).unwrap();
+        let head = |makes, removes| {
+            Some(ForChain {
+                chain: 7,
+                makes,
+                removes,
+            })
+        };
+        assert_eq!(f.for_chain(), head(false, false));
+        assert_eq!(f.parse().unwrap(), Msg::Json(state));
+        let f = frames.next(&mut r).unwrap();
+        assert_eq!(f.for_chain(), head(false, true));
+        assert_eq!(f.parse().unwrap(), Msg::Json(after));
+        assert!(frames.next(&mut r).is_err(), "end");
     }
 
     /// What comes over the pipe is never trusted: random bytes, every truncation of real

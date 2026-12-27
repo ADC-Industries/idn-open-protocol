@@ -918,6 +918,7 @@ fn a_job_is_copied_through_rclone_one_file_a_call() {
             &d.join("work"),
             &plan,
             &plan.jobs[0],
+            Vec::new(),
             "media",
             stamp,
             &state,
@@ -983,6 +984,7 @@ fn what_a_run_leaves_out_is_said() {
     let left = LeftOut {
         rules: vec!["/b.txt".into()],
         warning: "a file is owed".into(),
+        ..Default::default()
     };
     let b = begun(&d, all_day(&d), Arc::new(move |_: &Job| Ok(left.clone())));
     let job = || b.status()["jobs"][0].clone();

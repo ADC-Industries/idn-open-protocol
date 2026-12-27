@@ -332,6 +332,13 @@ impl LinkClient {
         })
     }
 
+    /// The datagrams received on the connection so far, keep-alives and acknowledgements
+    /// included: one that doesn't move for well over [`KEEP_ALIVE`] has no sender behind it,
+    /// or no way to it.
+    pub(crate) fn heard(&self) -> u64 {
+        self.conn.stats().udp_rx.datagrams
+    }
+
     /// Per-frame streams (§E.13.2): frames dropped because a newer one was delivered
     /// first.
     pub fn late_frames(&self) -> u64 {

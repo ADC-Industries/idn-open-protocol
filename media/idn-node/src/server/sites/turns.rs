@@ -366,6 +366,37 @@ impl NodeCore {
         }
     }
 
+    /// While the active site's Site Manager has been out of reach for 10 s at an address
+    /// kept as numbers: looked for on the network every 30 s, and followed to the address
+    /// it announces now ([`Self::follow_lan`]). `unreachable` as
+    /// [`Self::auto_switch_turn`] keeps it.
+    pub(in crate::server) fn follow_turn(
+        &self,
+        next_look: &mut Instant,
+        unreachable: Option<Instant>,
+    ) {
+        let Some(since) = unreachable else {
+            return;
+        };
+        let s = self.settings();
+        let numbers = s
+            .server
+            .as_deref()
+            .is_some_and(|a| kept_numbers(a).is_some());
+        if s.site.is_none()
+            || !numbers
+            || since.elapsed() < Duration::from_secs(10)
+            || Instant::now() < *next_look
+            || self.runs_own_site_now(&s)
+        {
+            return;
+        }
+        *next_look = Instant::now() + Duration::from_secs(30);
+        let found = idn_open_protocol::discovery::site::find_sites(Duration::from_secs(2));
+        self.note_seen(&found);
+        self.follow_lan(&found);
+    }
+
     /// Notes the sites found on the network (for the list's `found`).
     pub(in crate::server) fn note_seen(
         &self,

@@ -164,6 +164,9 @@ impl Index {
         if self.switcher_recordings_out {
             v["backup_switcher_recordings"] = json!(false);
         }
+        if self.uploads_held {
+            v["uploads_held"] = json!(true);
+        }
         v
     }
 
@@ -175,6 +178,7 @@ impl Index {
             .with(&v["previews"])
             .unwrap_or_default();
         self.switcher_recordings_out = v["backup_switcher_recordings"] == false;
+        self.uploads_held = v["uploads_held"] == true;
         self.roots = v["roots"]
             .as_object()
             .into_iter()
@@ -377,6 +381,9 @@ impl Index {
         if self.take(&e.id).is_some_and(|was| was.path != e.path) {
             e.sha_here = false;
         }
+        // (A copy of other bytes in the bucket is the item's no more.)
+        let stale = Self::without_stale_copy(&mut e);
+        let id = e.id.clone();
         if let Some(to) = &e.attached_to {
             self.attached
                 .entry(to.clone())
@@ -394,6 +401,10 @@ impl Index {
                 .insert(e.id.clone());
         }
         self.items.insert(e.id.clone(), e);
+        if let Some(a) = stale {
+            self.let_go_of_copy(&a, &id);
+        }
+        self.recount(&id);
     }
 
     /// Takes item `id` out of the items and the lookups.
@@ -406,6 +417,7 @@ impl Index {
         if let Some(sha) = &e.sha256 {
             unlink(&mut self.shas, sha, id);
         }
+        self.recount(id);
         Some(e)
     }
 
@@ -444,7 +456,9 @@ impl Index {
         rights: Option<Rights>,
     ) {
         self.seq += 1;
-        if kind == "set_changed" {
+        if kind != "set_changed" {
+            self.recount(id);
+        } else {
             // (Kept apart too, for catching up.)
             self.set_events.push_back(Change {
                 seq: self.seq,

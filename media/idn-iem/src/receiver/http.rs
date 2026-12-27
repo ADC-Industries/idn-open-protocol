@@ -5,7 +5,7 @@
 //! authorities: a desk on a church LAN has none.
 
 use super::{Error, Trust};
-use idn_pin::Pin;
+use idn_pin::{CertFingerprint, KeyFingerprint, Pin};
 use rustls::pki_types::ServerName;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -437,13 +437,18 @@ fn pinned(
                 "machine: only with the site CA pinned".into(),
             ));
         };
-        return Ok(Pin::new(provider).certificate(der.clone()).machine(fp));
+        return Ok(Pin::new(provider)
+            .certificate(der.clone())
+            .machine(KeyFingerprint::from_bytes(fp)));
     }
     Ok(match trust {
         Trust::Certificate(der) => Pin::new(provider).certificate(der.clone()),
-        Trust::Sha256(fp) => Pin::new(provider).sha256(parse_fingerprint(fp).ok_or_else(|| {
-            Error::Config("fingerprint: SHA-256, 64 hex digits (colons allowed)".into())
-        })?),
+        Trust::Sha256(fp) => {
+            let fp = parse_fingerprint(fp).ok_or_else(|| {
+                Error::Config("fingerprint: SHA-256, 64 hex digits (colons allowed)".into())
+            })?;
+            Pin::new(provider).sha256(CertFingerprint::from_bytes(fp))
+        }
     })
 }
 

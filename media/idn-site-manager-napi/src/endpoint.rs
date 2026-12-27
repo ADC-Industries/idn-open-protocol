@@ -918,8 +918,8 @@ impl NativeEndpoint {
     /// Within 10 s. The endpoint is closed and of no more use whatever it resolves to.
     /// `{closed}` is about its databases (its store, its broker's, Voice's; files or
     /// Postgres): `true` once all of them are let go of, so an endpoint can be opened on the
-    /// same data dir (or schema) at once; `false` when something still held one at the end of
-    /// the time: it is let go of a little later, or as the process ends. A database that
+    /// same data dir (or schema) at once; `false` when something still held one 9 s after the
+    /// call (the log says what): it is let go of a little later, or as the process ends. A database that
     /// refuses connections or doesn't answer is let go of all the same. `late`
     /// too when something ran past its 4 s and was cut: `engine` (its own stop: links
     /// may not have been told, work in progress not finished, the folder's last changes not
@@ -955,43 +955,41 @@ impl NativeEndpoint {
         // step) ends with it, and with them the last handles to the engine.
         let rt = inner.rt.lock_ok().take();
         let probe = inner.probe.lock_ok().take();
-        let closed = tokio::task::spawn_blocking(move || {
+        let held = tokio::task::spawn_blocking(move || {
             if let Some(rt) = rt {
                 rt.shutdown_timeout(Duration::from_secs(1));
             }
             // (The probe sees the Site Manager gone and each of its databases closed to
-            // the end, wherever the last of it was let go. Voice tries what waits for its
-            // store for 2 s more: with a database that refused every connection, half a
-            // second here ended just before that did.)
-            let closed = probe.is_none_or(|p| {
-                let now = std::time::Instant::now();
-                let until = (now + LET_GO_MOST)
-                    .min(began + CLOSE_BY)
-                    .max(now + LET_GO_LEAST);
+            // the end, wherever the last of it was let go. On a very slow disk that is
+            // seconds after the runtime's end: a wait of its own, shorter than what the
+            // close had left, answered that they were held.)
+            let held = probe.and_then(|p| {
+                let until = (began + CLOSE_BY).max(std::time::Instant::now() + LET_GO_LEAST);
                 while !p.is_closed() && std::time::Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                p.is_closed()
+                let still = p.still_open();
+                (!still.is_none()).then(|| still.to_string())
             });
             // What the endpoint held, freed now, given back to the system: the
             // allocator keeps freed memory resident in the arenas of the threads that
             // used it (the runtime's, the database's), which have ended. (Here, off the
             // event loop: it walks every arena.)
             idn_common::memory::trim();
-            closed
+            held
         })
         .await
-        .unwrap_or_else(|e| {
-            inner.log(&format!("idn endpoint: closing: {e}"));
-            false
-        });
+        .unwrap_or_else(|e| Some(format!("not known what ({e})")));
         inner.phase.store(CLOSED, Ordering::Release);
-        let answer = CloseAnswer { closed, late };
+        let answer = CloseAnswer {
+            closed: held.is_none(),
+            late,
+        };
         inner.close_done.send_replace(Some(answer.clone()));
-        if !closed {
-            inner.log(
-                "idn endpoint: closed with the database still open: it is checked at the next start",
-            );
+        if let Some(held) = held {
+            inner.log(&format!(
+                "idn endpoint: closed with something still open, checked at the next start: {held}"
+            ));
         }
         Ok(answer.json())
     }
@@ -1000,12 +998,10 @@ impl NativeEndpoint {
 /// The most a close waits for the engine's own stop, and then for its link server's.
 const STOP_MOST: Duration = Duration::from_secs(4);
 
-/// How long a close waits for the databases to be let go of once the runtime has ended:
-/// this long at most, not past [`CLOSE_BY`] from its beginning, but at least
-/// [`LET_GO_LEAST`].
-const LET_GO_MOST: Duration = Duration::from_secs(3);
-const LET_GO_LEAST: Duration = Duration::from_millis(500);
+/// Until when, from its beginning, a close waits for the databases to be let go of once the
+/// runtime has ended, and how long it waits for them at least.
 const CLOSE_BY: Duration = Duration::from_secs(9);
+const LET_GO_LEAST: Duration = Duration::from_millis(500);
 
 /// What `late` says when the state folder's last changes didn't all reach the store.
 const FILES: &str = "files";

@@ -944,6 +944,51 @@ fn a_small_16_bit_source_is_coded_apart_for_the_proxy_and_the_full_receiver() {
     );
 }
 
+/// A sound block goes into its ring while a picture is being written into the other one: it
+/// waits for no picture's copy.
+#[test]
+fn sound_goes_in_while_a_picture_is_copied() {
+    let cache = EncodeCache::default();
+    let _user = super::RingUse::new(&cache.machine, false);
+    let picture = halves(40, 200, 41, 201);
+    let sound = Arc::new(MediaFrame {
+        audio: crate::samples::Samples::share(vec![vec![0.5; 96]]),
+        sample_rate: 48_000,
+        ..Default::default()
+    });
+    cache.machine.number(&picture);
+    cache.machine.number(&sound);
+    let mut during = None;
+    let mut fill = |planes: &mut [&mut [u8]]| {
+        during = Some(cache.machine.sound(&sound));
+        planes.iter_mut().for_each(|p| p.fill(7));
+        true
+    };
+    let at = cache.machine.picture_by(&picture, Some(&mut fill));
+    assert!(matches!(at, super::InRing::At(_)), "{at:?}");
+    assert!(matches!(during, Some(super::InRing::At(_))), "{during:?}");
+    // The same picture for another receiver: the one there.
+    assert_eq!(cache.machine.picture(&picture), at);
+}
+
+/// The last receiver gone while a picture is copied: its rings with it, and the picture
+/// isn't counted as in the next ones.
+#[test]
+fn a_picture_copied_as_the_last_receiver_goes_is_in_no_ring() {
+    let cache = EncodeCache::default();
+    let mut user = Some(super::RingUse::new(&cache.machine, false));
+    let picture = halves(40, 200, 41, 201);
+    cache.machine.number(&picture);
+    let mut fill = |_: &mut [&mut [u8]]| {
+        drop(user.take());
+        true
+    };
+    let at = cache.machine.picture_by(&picture, Some(&mut fill));
+    assert_eq!(at, super::InRing::No);
+    let m = cache.machine.rings.lock_ok();
+    assert!(m.pic.is_none() && m.pictures_written.is_empty());
+}
+
 /// A 16-bit source in this machine's picture ring (§E.26): its 8-bit planes alone while no
 /// receiver wants more, the 16-bit ones beside them while one does.
 #[test]

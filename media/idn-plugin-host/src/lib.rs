@@ -20,7 +20,7 @@ pub mod protocol;
 
 pub use program::{main, main_with};
 
-use protocol::{ChainAudio, Msg, RawFrame, json_bytes, read_frame, write_json, write_msg};
+use protocol::{ChainAudio, Frames, Msg, Outgoing, RawFrame, made};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader, BufWriter, Write};
@@ -221,7 +221,7 @@ pub fn host_program_at(program: PathBuf) -> Helper {
 /// A running plugin host.
 pub struct Host {
     child: Mutex<Child>,
-    out: SyncSender<Out>,
+    out: SyncSender<Msg>,
     pending: Arc<Mutex<HashMap<u64, Sender<Value>>>>,
     /// Audio results by block number (the last few), and a signal when one arrives.
     results: Results,
@@ -239,13 +239,6 @@ pub struct Host {
     /// Blocks' results the desk is done with ([`Host::recycle`]), back to the reader to
     /// be filled again.
     spent: SyncSender<Vec<ChainAudio>>,
-}
-
-/// A message on its way to the host. JSON is made into bytes by whoever sends it: a
-/// plugin's state can be megabytes, and the thread that writes is real-time.
-enum Out {
-    Sound(Msg),
-    Json(Vec<u8>),
 }
 
 type Results = Arc<(Mutex<BTreeMap<u64, Vec<ChainAudio>>>, Condvar)>;
@@ -310,7 +303,7 @@ impl Host {
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let alive = Arc::new(AtomicBool::new(true));
-        let (tx, rx) = sync_channel::<Out>(OUT_MSGS);
+        let (tx, rx) = sync_channel::<Msg>(OUT_MSGS);
         spawn_writer(stdin, rx, alive.clone())?;
         let pending: Arc<Mutex<HashMap<u64, Sender<Value>>>> = Arc::default();
         let results: Results = Arc::default();
@@ -356,9 +349,10 @@ impl Host {
                     // pipe for each; JSON is parsed on a thread of its own, above.)
                     idn_common::rt::audio_this_thread();
                     let mut r = BufReader::new(stdout);
+                    let mut frames = Frames::default();
                     // Kept between blocks.
                     let mut b: Vec<u8> = Vec::new();
-                    while let Ok(frame) = read_frame(&mut r) {
+                    while let Ok(frame) = frames.next(&mut r) {
                         if frame.is_json() {
                             // (Its thread gone: a message it couldn't read.)
                             if answers.send(frame).is_err() {
@@ -367,8 +361,8 @@ impl Host {
                             continue;
                         }
                         match frame.parse() {
-                            // (Taken above.)
-                            Ok(Msg::Json(_)) => {}
+                            // (Taken above; never read as made.)
+                            Ok(Msg::Json(_) | Msg::Made(_)) => {}
                             Ok(Msg::Audio { seq, chains }) => keep(&results, seq, chains),
                             // In the shared memory: read out at once (the slot comes round
                             // again in SHM_SLOTS blocks), kept only if its stamp is this
@@ -496,7 +490,7 @@ impl Host {
     pub fn request_told(&self, mut v: Value, timeout: Duration) -> Result<Value, Refused> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         v["id"] = json!(id);
-        let bytes = json_bytes(&v).map_err(|e| Refused::from(e.to_string().as_str()))?;
+        let message = made(&v).map_err(|e| Refused::from(e.to_string().as_str()))?;
         let (tx, rx) = channel();
         self.pending.lock_ok().insert(id, tx);
         // Checked once the request is listed: the reader marks the host gone and then
@@ -508,7 +502,7 @@ impl Host {
             return Err(Refused::from("the plugin host isn't running"));
         }
         // (Never waiting for room: a host that stopped reading would hold the caller.)
-        if let Err(e) = self.out.try_send(Out::Json(bytes)) {
+        if let Err(e) = self.out.try_send(message) {
             self.pending.lock_ok().remove(&id);
             return Err(Refused::from(match e {
                 TrySendError::Full(_) => "the plugin host isn't keeping up",
@@ -543,8 +537,8 @@ impl Host {
         if let Some(o) = v.as_object_mut() {
             o.remove("id");
         }
-        if let Ok(b) = json_bytes(&v) {
-            let _ = self.out.try_send(Out::Json(b));
+        if let Ok(m) = made(&v) {
+            let _ = self.out.try_send(m);
         }
     }
 
@@ -570,7 +564,7 @@ impl Host {
             protocol::put_chains(&mut b, seq, chains);
             let slot = (seq % protocol::SHM_SLOTS as u64) as usize;
             if protocol::shm_put(r, protocol::shm_inputs(slot), seq, &b) {
-                let _ = self.out.try_send(Out::Sound(Msg::AudioShm {
+                let _ = self.out.try_send(Msg::AudioShm {
                     seq,
                     slot: slot as u32,
                     len: b.len() as u32,
@@ -578,14 +572,14 @@ impl Host {
                     within_us: within.map_or(0, |w| {
                         u32::try_from(w.as_micros()).unwrap_or(u32::MAX).max(1)
                     }),
-                }));
+                });
                 return;
             }
         }
-        let _ = self.out.try_send(Out::Sound(Msg::Audio {
+        let _ = self.out.try_send(Msg::Audio {
             seq,
             chains: chains.to_vec(),
-        }));
+        });
     }
 
     /// A block's results, read and done with, handed back: the reader fills them again
@@ -641,22 +635,14 @@ fn host_command(program: &Helper) -> Command {
     c
 }
 
-fn spawn_writer(stdin: ChildStdin, rx: Receiver<Out>, alive: Arc<AtomicBool>) -> io::Result<()> {
+fn spawn_writer(stdin: ChildStdin, rx: Receiver<Msg>, alive: Arc<AtomicBool>) -> io::Result<()> {
     std::thread::Builder::new()
         .name("idn-plugins-tx".into())
         .spawn(move || {
             // Every block's notice goes through here: real-time, as the reader's thread.
             idn_common::rt::audio_this_thread();
-            let mut w = BufWriter::new(stdin);
-            while let Ok(m) = rx.recv() {
-                let written = match &m {
-                    Out::Sound(m) => write_msg(&mut w, m),
-                    Out::Json(b) => write_json(&mut w, b),
-                };
-                if written.and_then(|()| w.flush()).is_err() {
-                    alive.store(false, Ordering::Relaxed);
-                    return;
-                }
+            if Outgoing::new(BufWriter::new(stdin)).run(&rx).is_err() {
+                alive.store(false, Ordering::Relaxed);
             }
         })?;
     Ok(())

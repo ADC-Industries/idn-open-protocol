@@ -72,4 +72,18 @@ mod tests {
         assert_eq!(obscured_same("potato"), obscured_same("potato"));
         assert_ne!(obscured_same("potato"), obscured_same("tomato"));
     }
+
+    /// The text rclone itself reads: made apart from this code, from its published key and
+    /// form. (Another key or form would fail every place with a password at its first use.)
+    #[test]
+    fn rclone_reads_what_is_obscured() {
+        assert_eq!(
+            with_start([b'a'; 16], "potato"),
+            "YWFhYWFhYWFhYWFhYWFhYXMaGgIlEQ"
+        );
+        assert_eq!(
+            with_start([b'b'; 16], "potato"),
+            "YmJiYmJiYmJiYmJiYmJiYp3gcEWbAw"
+        );
+    }
 }

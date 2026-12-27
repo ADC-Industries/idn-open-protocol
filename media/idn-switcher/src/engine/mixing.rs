@@ -497,7 +497,10 @@ pub(super) fn scene_worker(shared: &std::sync::Weak<Shared>, mut drawer: SceneDr
         for (slot, ms) in sh.clock.scene_parts.iter().zip(drawer.timing) {
             slot.store((ms * 1000.0) as u64, Ordering::Relaxed);
         }
-        if let Some(e) = drawer.failed.take() {
+        // (Not of a run that is over: the GPU made since draws them.)
+        if let Some(e) = drawer.failed.take()
+            && sh.clock.clock_runs.load(Ordering::Relaxed) == run
+        {
             let mut c = sh.comp.compositor.lock_ok();
             if let Some(at) = c.find(" · scenes on the GPU") {
                 c.truncate(at);

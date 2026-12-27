@@ -34,6 +34,652 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.56-Beta91] — 2026-12-27 (pre-release)
+
+### Added
+
+- **`SamplePool::refill`**: a shared channel filled again in place while nothing else holds it. A sound
+  card's capture (the desk, the switcher) uses it, and takes no lock and no memory for a block that is
+  only read.
+- **`shutdown::file_size_limit_is_an_error`** (Unix): a file at the program's size limit is a write
+  error, not the program's end. The `idn mixer` program does this at its start.
+- **`idn_common::rt::background_this_process`**: this process at the lowest priority.
+- **Switcher: recordings say when they start, so an editor lines them up.** Every file (the program's,
+  an input's own, a mix's, each part of a split one) has its first picture's time as `creation_time` and
+  as a non-drop timecode, both from the program frame that picture belongs to: the timecodes of two
+  recordings differ by exactly the frames between them. The state has `streams[].start_utc` and
+  `streams[].start_timecode` once the first picture came. The command `recordings` takes `timecode`:
+  `time_of_day` (local time, the default) or `utc`, in the state as `recordings.timecode`. Rust, in
+  `idn_ffmpeg::gateway`: `StartClock`, `FileStart`, `TimecodeBase`, `Gateway::with_start_clock` and
+  `DestinationStatus::start`.
+- **Switcher: the inputs' own recordings give way first.** While the program's outputs, streams or
+  recordings can't keep up for 2 s, they take every second picture, then none; back a step for each 20 s
+  without trouble. Their sound and timing stay. Events `iso_reduced` and `iso_restored`, the problem
+  `iso_reduced`, `streams[].reduced`; the command `recordings` takes `iso_gives_way` (default true),
+  `iso_gives_way_after_s` and `iso_back_after_s`. They also have a quarter of the others' write buffer.
+  Rust: `InputTap::set_level`, `InputTap::skipped_pictures`, `TapLevel`.
+- **Switcher: `stream_failed` of an input's own recording** says which: `iso` and `input_label` (as does
+  its `dropped_frames`; the problems have `iso`).
+- **Switcher: the state says how a desk's sound is lined up**: `audio.desk_sound` (`late_ms`, `held_ms`,
+  `short_ms` for the program's and each mix's feed) and `inputs[].delay` (`desk_late_ms`,
+  `desk_short_ms`).
+- **`idn_ffmpeg::player`**: `MediaFile::open_until` opens a file or an address until a flag is set, and
+  `waits_for_caller` says whether an address is one this side listens at.
+- **Desk: noise suppression on every bus** (`denoise`, `denoise_amount`, `denoise_kind` on `bus`,
+  `group`, `matrix` and `fx`): the stream's mix cleaned without the room hearing it later. Only that bus
+  is later, by `latency.bus_denoise_ms` in the state (and `denoise_ms` in its entry of `strips`); an
+  export lines it up again.
+- **Desk: a noise suppression with little delay** (`denoise_kind: "low_delay"`, on channels and buses):
+  5.3 ms instead of 20, for the room; steady noise (fans, hum, hiss) down by up to 24 dB. Noise that
+  gets louder is followed in about a second, and what is left of the noise doesn't ring. Learn the
+  room before using it on music (`denoise_learn`): without that a held note with harmonics is turned
+  down after 2 to 3 s. Library: `idn_dsp::low_delay::LowDelay`.
+- **Desk: the room learned for the low-delay noise suppression**
+  (`denoise_learn {channel | bus | group | matrix | fx, step: "start" | "stop" | "clear"}`): what is
+  heard between start and stop is the noise, steady whistles too. Kept with the strip's settings
+  (`denoise_print`: restarts, snapshots, presets); the state's `strips` say `learned` and `learning`.
+  Library: `Command::DenoiseLearn`, `Console::learn_room`, `LowDelay::learn_start` / `learn_stop` /
+  `set_print`, `low_delay::Print`.
+- **Desk: each output's receivers are told how late the desk's own processing makes it** (noise
+  suppression on channels and buses, plugins), when it changes and every 2 s:
+  `<idn_late ms="0,20,5.33"/>`. In the state `latency.outputs_late_ms`. Rust: `Desk::outputs_late`,
+  `switchers::late_xml`.
+- **Desk: `plugin_failed` says what is out** (`scope`, in the event, the problem and the state's
+  `plugins.errors`): `plugin`, that plugin alone, the strip's others running; `strip`, the whole strip
+  playing without its plugins; absent where every plugin still runs.
+- **Desk: a strip can play without a plugin that can't be loaded**
+  (`desk {"plugins_run_without_failed": true}`, false by default; kept with the desk): the strip's other
+  plugins run, that one alone is out (`scope` `plugin`) and joins them, while they play, once it loads.
+  By default the whole strip plays without its plugins until all of them load, as before.
+- **Desk: plugins on a silent strip stop being run**, which saves the plugin host's work. A strip's
+  chain sleeps after 10 s of silence (or its plugins' tails when longer) and once it gives nothing
+  either, and runs again from the first block with sound, in its place in time. Only where every plugin
+  of the chain may: one that reports a tail (VST3, CLAP) once it is over; one that reports none always
+  runs unless marked. The command `insert` takes `op: "sleep"` with `index` and `when_silent` (true,
+  false, null), in the insert as `sleep_when_silent`. `desk {"plugins_sleep": false}` turns it off,
+  `{"plugins_sleep_after_s": 10}` is the time (1–3600 s). In the state `plugins.asleep`. Rust:
+  `Insert::sleep_when_silent`, `Settings::plugins_sleep`, `Settings::plugins_sleep_after_s`,
+  `InsertOp::Sleep`, `Desk::set_sleepers`, `Desk::sleeping`.
+- **Plugin host: `chain` takes `leave_out`** (a plugin that can't be loaded leaves its place empty and
+  is listed in `failed`) **and `fit`** puts a plugin in an empty place of a chain that plays.
+- **Plugin host: a chain's plugins tell their tails** (`tails` in the answers to `chain` and `latency`).
+- **Desk: a recording says that it ended, and why as a code**: the state's `record` and `record_stop`'s
+  answer have `ended` and `code` (`disk_full`, `disk_gone`, `no_permission`, `file_too_large`,
+  `gap_too_long`, `other`), and so has the event and problem `recorder_failed` (`code`).
+- **Desk: the recording's status has `position_s`**, the place on the desk's clock a marker set now
+  gets. It moves with every block; `seconds` stays what the files hold, which can stand still for a
+  moment behind a slow disk.
+- **Desk: `disk_low` before a recording starts**: while nothing records, the disk the next recording
+  goes to is looked at every 10 s, with the same levels (`folder` empty, `path` the recordings' folder).
+- **Library: an item can be in both places.** An item's bytes are in one of three places: only on the PC
+  (`local`), on the PC and in the archive's store, the same bytes (`both`), or only in the store
+  (`cloud`, what `archived` has always meant). Every item has a new object `cloud`:
+  `{"state", "moving", "done", "total", "waiting", "failed", "verified"}` (Rust: `Item::cloud`, `Cloud`,
+  `CloudFailed`); the catalog takes a filter `cloud: "local" | "both" | "cloud"` beside `archived`.
+- **Library: `archive_status` has `totals`**:
+  `{"local": {"items", "bytes"}, "both": {…}, "cloud": {…}, "droppable_bytes"}`, kept up to date as
+  items change.
+- **Library: `archive_copy`** (`{"id"}` or `{"folder"}`) sends a copy of items to the archive's store
+  and keeps their files (`copied` event); **`archive_forget_copy`** deletes those copies again
+  (`copy_forgotten`). `archive_restore` takes `keep` (the copy stays in the store, the item is in both
+  places). Rust: `LibraryServer::archive_copy`, `archive_forget_copy`, `Library::archive_copy`,
+  `archive_forget_copy`, `archive_restore_keeping`.
+- **Library: archive settings** `keep_copy_on_restore` (off), `verify_before_drop` (on) and
+  `drop_needs_content_check` (on), with `IDN_LIBRARY_ARCHIVE_KEEP_COPY_ON_RESTORE`,
+  `_VERIFY_BEFORE_DROP` and `_DROP_NEEDS_CONTENT_CHECK` for the IDN Node's library.
+- **Library: archive setting `drop_idle`** (60 s; `IDN_LIBRARY_ARCHIVE_DROP_IDLE_S`): how long an item
+  must have gone unread through the library before its file may go.
+- **Library: codes for what the archive does**: `cloud`, `no_such_item`, `pinned`, `sign_in_refused`,
+  `store_full`, `store_unreachable`, `copy_missing`, `copy_differs`, `copy_unverified`, `cancelled`,
+  `refused_by_store` and `failed`; an `archive_failed` event, the item's `cloud.failed` and each entry
+  of an archive call's `skipped` carry one as `code`.
+- **Library: what is sent to the archive's store is checked by its content** before the item is in both
+  places, or its file goes, and `cloud.verified` says how: an S3 store is given each file's SHA-256 to
+  check and keep (`sha256`; a store that refuses it: the MD5 its tag is, `md5`), a folder or an SMB
+  share is read back (`sha256`), another service gives the hash it keeps (`md5`, `sha1`, `sha256`), and
+  where none of these can be, `size`.
+- **Library: restores run beside uploads.** The archive has two threads: one brings items back, one
+  sends. An upload rests while there are restores and goes on afterwards (an S3 store: from the parts it
+  has; another place: from the file it was at; nothing half sent ever looks whole). `archive_status` has
+  `up` and `down`, each `{"queued", "running"}`.
+- **Library: `archive_order`** (`{"ids"}`) sets which archived items come back first, also ahead of the
+  one under way, which goes on later from what it has; **`archive_cancel`** (`{"id"}` or `{"folder"}`)
+  gives up jobs (`archive_failed` with the code `cancelled` for one under way);
+  **`archive_hold_uploads`** (`{"on"}`) keeps anything from being sent until it is let go on, also over
+  a restart (`uploads_held` in the status). Rust: the same names on `LibraryServer` and `Library`,
+  `archive_cancel_folder`.
+- **Library: holds.** A program that uses an item's file from its path takes a hold first, and the file
+  stays until the last hold on it is released: in Rust `LibraryServer::hold(id, why)` gives a `Hold`
+  (`Hold::path()`, released when dropped); as requests `hold` (`{"id", "why"}` → `{"hold", "path"}`,
+  refused with `cloud`, `busy` or `no_such_item`) and `release`. A program's holds end as it disconnects
+  from the IDN Node (`LibraryServer::local_of`, `program_gone` for another host), a machine's of the
+  site once nothing was heard from it for 3 minutes. An item lists them as `held_by` (`Item::held_by`,
+  `HeldBy`).
+- **Library: rules for a library whose home is the cloud**, each a setting of its own and off by
+  default: `copy_after_min` (a copy of each item is sent that many minutes after it came in or last
+  changed; `copy_kinds`: which kinds, all but `recording` by default) and `free_min_gb` (while the
+  library's disk has less free, files of items in both places are removed, the longest unread first;
+  nothing is sent for it, and a pinned item, one in use or one marked is left). `after_days` archives an
+  item in both places without an upload. For the IDN Node's library:
+  `IDN_LIBRARY_ARCHIVE_COPY_AFTER_MIN`, `_COPY_KINDS`, `_FREE_MIN_GB`.
+- **Library: a new PC after the old one died.** An item in both places whose file isn't in the library's
+  folder is only in the cloud (`archived` with `file_gone`; said once for all of them in
+  `archive_status`'s new `problems`, `files_gone`), never while the disk its file was on is away. A
+  restore from a backup sets each such item by what it put back, also when it is cut short; run again it
+  fetches the files it still owes, and those items are in both places. **`archive_take_over`** (an
+  administrator's; `{"taken": N}`; an audit line in the log) makes the objects of items restored from
+  another library's copy this library's own, to be deleted with them: only for when that library is gone
+  for good, there is no undo. Rust: `LibraryServer::archive_take_over`, `archived_from_copy`,
+  `Library::archive_take_over`.
+- **S3 client** (`idn-s3`): `Client::put_file_checked` (the SHA-256 given for the store to check; an
+  upload in parts that was stopped goes on from its parts), `check_file`, `withdraw`, `Begun`, `Stored`.
+  **Places** (`idn-rclone`): `PutAs::check`, `Place::check_kept`, `Place::forget_put`, `Sent`, `Found`;
+  `Opened::check` (`idn-storage`).
+- **Transcripts of MP3, M4A/AAC and other sound files, and of a video's sound.**
+  `idn.library.transcribe` takes every sound and video item; what the library doesn't decode itself (all
+  but WAV and Ogg Opus) is decoded by the media worker, a piece at a time. The segments' times are from
+  the file's start, also where a video's sound starts later than its picture. Without a media worker
+  these are refused with `no_media_worker`; WAV, Ogg Opus and recordings go on without one. A file
+  without sound is refused with `unsupported`.
+- **Transcripts of any sound track of a file with several.** `idn.library.transcribe`, `transcript` and
+  `transcript_remove` take `track` for a sound item or a video too: which of its sound tracks, from 0;
+  none is the first, kept where it was. Each has its transcript of its own (`ID.track-K.LANG.json`),
+  listed, searched, told in the events (`track`), and gone with its item as the first's is;
+  `"track": "all"` removes them all. A track the file hasn't is refused with `bad_request`, saying how
+  many it has.
+- **An item's `sound_tracks`** (`Item::sound_tracks`, `SoundTrack`): of a file with more than one, each
+  one's `language` and `title` as the file says them, and the languages it has transcripts in. A
+  prober's facts, the media worker's among them, tell them as `sound_tracks`.
+- **A library transcript job, and its events, have the `code`** of their `error` when it has one.
+- **`Transcript::later`**: a part's transcript put on its file's own time.
+- **The media worker**: a library's file details, thumbnails and preview copies, and the desk's MP3,
+  Opus and FLAC exports, are made with FFmpeg in a process of their own, one a job, at the lowest
+  priority. A file that crashes a decoder is a failed file, never the end of the program that asked; the
+  worker is killed at its time limit or when the job is given up, and ends by itself, taking its
+  unfinished file with it, when that program dies.
+  - `idn_common::media_worker` is the asking side, with no FFmpeg: `set_program` (which program is the
+    worker), `ready`, `facts`, `thumbnail`, `can_copy`, `copy`, `can_make`, `SoundWriter`.
+  - `idn_ffmpeg::media::worker` is the worker's: `main_with(args)` and `main()`, a call a host puts in
+    an executable of its own.
+  - `idn-codec media-worker` is one, found in IDN's programs folder (never on the `PATH`): a host that
+    already builds and ships `idn-codec` has the worker with nothing more to do.
+  - The switch **`IDN_MEDIA_WORKER`** names another program.
+  - The code **`no_media_worker`**: no worker, or a program that isn't one. Encoded exports are refused
+    with it, and the states of an export, of a library's previews and thumbnails, IDN Data's `problems`
+    and its answer to `thumb` say it; WAV exports and everything else go on.
+  - Its protocol is version 2. A worker of another version is refused with `no_media_worker`: ship
+    `idn-codec` (or your own worker) with the libraries it came with.
+- **`idn_common::media_worker::SoundReader`, `Listen`, `listen`**: any file's sound from the media
+  worker as mono samples at a chosen rate (8 to 192 kHz), all of it or a part (`from_ms`, `to_ms`), of a
+  chosen sound stream; read as it is decoded, ended by a stop flag. It is an
+  `idn_voice_audio::transcribe::Pcm`.
+- **`idn_ffmpeg::media::library`** (`facts`, `thumbnail`, `copy`, `can_copy`, `listen`) and
+  **`idn_ffmpeg::media::SoundWriter`** (`SoundFormat`, `SoundAbout`, `SoundChapter`, `can_make_sound`):
+  the same work in the calling process, on low-priority threads of its own. A crash inside a decoder
+  ends that process: the worker is the way IDN uses them.
+- **`idn_library::proxy::make::set_tools`, `MediaTools`**: other functions for a library than the
+  worker's, `listen` among them. It, `media_worker::listen` and `media::library::listen` take the sound
+  stream's number, from 0, before the rate.
+- **Sync groups fed by several programs or machines agree on one delay** in automatic mode. A program
+  connected to its IDN Node tells it what its receivers need in each `Auto` group (`sync_needs`) and takes
+  the group's floor from it (`sync_floors`): the group's delay is the larger of the two. The Node reports
+  its groups to the site (`<sync_group name need_ms floor_ms/>`, in its status too; `idn-node status` prints a line for each), and the Site Manager
+  sets the largest need among the machines of a group on each of them (`<sync_floor group ms/>` inside
+  `idn_node_set`): a rise at once, a fall once it has held for 10 s. Rust: `sync::set_site_floors`,
+  `sync::needs_now`, `sync::MAX_GROUPS`, the messages in `node::sync_groups` (`needs_element`, `needs_of`,
+  `floors_element`, `floors_of`), `node::routing::picture_group_floors`; for a Site Manager:
+  `Authority::sync_floor_node`.
+- **Desk: a soundcheck whose files are read too late says so.** On a slow or busy disk (or a busy machine), blocks not read in
+  time play as silence; they were only counted (`soundcheck.underruns` in the state). They are now the
+  event and problem `soundcheck_late` (a warning; `recording`, `underruns`, `new`), until 30 s pass without
+  another or the soundcheck is stopped, with a line in the desk's log when it begins and when it is over.
+  Waiting for the first block after loading, or after a place is asked for, is no longer counted as one.
+  Rust: `record::Soundcheck::underruns`.
+- **`node::clock::is_ptp_grandmaster`**: whether a grandmaster is the one this machine follows.
+- **Codes** `cloud`, `no_such_item`, `pinned`, `sign_in_refused`, `store_full`,
+  `store_unreachable`, `copy_missing`, `copy_differs`, `copy_unverified`, `cancelled`,
+  `refused_by_store` and `failed`; an `archive_failed` event, the item's `cloud.failed` and each
+  entry of an archive call's `skipped` carry one as `code`.
+- **`idn_mixer::desk::Said`, `Desk::said`**: a desk's settings, sizes, plugin latency and meters, read
+  without the desk (from any thread, while another runs its blocks). `Desk::scope_into`, a channel's
+  scope into a list of the caller's; `Soundcheck::status_later`.
+- **`idn_common::sync::BoostMutex`**: a mutex that on Linux lends its holder the priority of the
+  highest thread waiting for it.
+- **`idn_ffmpeg::media::library::listen`**: the same sound in the calling process.
+- A transcript job, and its events, have the `code` of their `error` when it has one.
+
+### Changed
+
+- **Breaking: a `Router`'s handler is called by every transmitter's thread at once** (`Router::start`
+  takes `impl Fn(RouterEvent) + Send + Sync`, no longer an `FnMut`). Each transmitter's events still
+  come one at a time and in their order, from its own thread; those of different transmitters come at
+  the same time, and a `Gone` comes once that transmitter's thread has ended. What a handler shares
+  between transmitters it guards itself. (One lock of the router's around the handler served every
+  transmitter: a route's thread put aside by the system while it held it kept every route's sound
+  waiting.)
+- **Breaking, `idn_open_protocol::trust::pki`: `fingerprint` is `key_fingerprint`.** The SHA-256 of a
+  public key, the name of a machine, a device or a site CA. New: `key_fingerprint_in` (of the key in a
+  certificate) and `certificate_spki`.
+- **Breaking, `idn_pin`: the two kinds of fingerprint are two types.** `CertFingerprint` is a whole
+  certificate's SHA-256 (what a server with its own certificate is pinned by, written `AA:BB:…`), and
+  `KeyFingerprint` a public key's (what a site knows a machine by, 64 lower-case hex digits).
+  `Pin::sha256` takes the first and `Pin::machine` the second, each in place of `[u8; 32]`; both types
+  have `parse` and `from_bytes`. What is pinned, and how it is written, is unchanged. INTEGRATION.md.
+- **Breaking, `idn-switcher`: `Command::Recordings`** has all its fields as `Option`; the command
+  `recordings` keeps what isn't given, and answers `recordings` too.
+- **Breaking, `idn-mixer`: the typed commands with many keys take a struct.** `Command::Desk`,
+  `Talkback`, `Render` and `Edit` hold a `DeskPatch`, `TalkbackPatch`, `RenderAsk` and `EditStep`
+  (`idn_mixer::engine::typed`), each with a `Default`: write
+  `Command::Desk(DeskPatch { block: Some(64), ..Default::default() })`. `Command` is `non_exhaustive`: a
+  `match` on it needs a `_` arm. A command added later, or a key added to one of these four, no longer breaks such a program (the
+  other commands keep their fields in line: a key added to one of those still does). The
+  JSON of the commands is unchanged; in their JSON schema these four bodies are under `$defs`.
+- **Breaking: the desk's analyser (`GET spectrum`) listens to several channels at once**, up to 4
+  (`desk::ANALYZERS`), each with its own samples, until not asked for in 5 s (`desk::ANALYZER_KEEP_S`);
+  one more takes the place of the one asked for longest ago. A request is refused (409 `conflict`) only
+  when its channel's place was taken before its sound was in. (With one analyser, two panels on
+  different channels took it from each other.) Rust: `Desk::scope` takes the channel and gives `None`
+  for one not listened to; `Desk::analyzed` is gone.
+- **Breaking, desk: `Desk::denoisers_needed` gives `DenoiserNeed`s** (channels and buses, each kind),
+  and `Prepared::denoise` holds `MadeDenoiser`s; the state's `latency.denoise_ms` counts only channels
+  in use.
+- **Breaking, plugin kit: a source's sound has a sink of its own** (`SoundSink`, from
+  `SourceSink::sound`; `SourceSink::audio` is gone). It is called on another thread than the pictures,
+  at the same time, so the work on a picture no longer holds up the sound. A host that is behind misses
+  the oldest pictures waiting (at most 8 wait), counted in the source's last log line.
+- **Breaking: `idn_mixer::render::finish`**: `Job` has no `ffmpeg`; `Stream::open` takes no `Watch`, and
+  `Stream::write` and `close` take the cancel flag. `Format::encoder` (what the worker makes of it) in
+  place of `Format::encoded`.
+- **Breaking: `LibraryServer::archive_restore` takes `keep: Option<bool>`** (`None`: as the settings
+  say). An archive's `Bucket` has a new method `check`, a `Place` `check_kept` (both with a default that
+  looks at the size alone).
+- **Breaking: an asked `archive` leaves an item that is pinned** (`pinned`)**, held by a program or read
+  through the library in the last `drop_idle`** (`in_use`): it was archived all the same. `archive_copy`
+  takes them.
+- **Breaking: `archive_stop` answers `{"stopped": [ids], "dropped": [ids]}`** (it was one id and a
+  number: two jobs may be under way now), and a job it stops tells `archive_failed` with the code
+  `cancelled`.
+- **Breaking, library: `marks` says which ids it doesn't know.** `idn.library.marks` answers
+  `{"count", "unknown": [ids]}`; the others are marked. Rust: `Library::marks` and
+  `LibraryServer::marks` return `idn_library::Marks { count, unknown }`.
+- **Breaking: no FFmpeg program is needed on the `PATH` any more, but for IDN Data's video downloads.**
+  `ffmpeg` and `ffprobe` are no longer started for exports, file details, thumbnails and preview copies;
+  only yt-dlp still starts them (it joins a video and its sound).
+- **Breaking: `idn-codec` is needed for those**, in IDN's programs folder, where `ffmpeg` and `ffprobe`
+  were: a machine with a desk or a library and no `idn-codec` (or worker of the host's own) has WAV
+  exports only, and no file details, thumbnails or preview copies. `idn`, `idn-mixer`, `idn-data` and
+  `idn-library` link no FFmpeg, as before.
+- **Breaking: `ffmpeg_not_found` is the downloads' code alone**; elsewhere it is `no_media_worker`. IDN
+  Data's `problems` names a missing `ffmpeg` or `ffprobe` only while yt-dlp is there. An export in a
+  format the worker's FFmpeg has no encoder for is refused naming the encoder.
+- **Breaking, `idn_voice::model`: `fingerprint_text` is `cert_fingerprint_text`.**
+- **`idn_open_protocol::diag::free_room`**: the bytes free on a disk, `None` for one that doesn't say.
+  **`localtime::LocalTime::day_stamp`**: the day in a file's name.
+- **`idn_common::fsutil`**: new `copied_instead`, `other_disk` and `sync_folder_of`, the library's rule
+  for what is moved by a copy, now the desk's as well.
+- **Inside**: one copy each of time stamps, the clock's offset, growing waits, float samples as integers
+  and what the browser's two recording players do alike (`src/transport.js`, a new file of
+  `@adc-industries/idn-voice-web`: a server that hands its files out one at a time serves it too). What
+  they do is unchanged.
+- **`idn_pin` reads certificates for the other libraries.** New: `signature_algorithm`,
+  `pem_certificates` and `ChainOnly` (the chain checked, the name not). The Postgres store's `verify-ca`
+  uses them.
+- **A site's certificates are issued in one place and their signatures checked in one place**, for
+  devices and for machines' HTTPS ports; a session with the site's authority is opened by one piece of
+  code, whether the program or its IDN Node holds the key. What is accepted is unchanged.
+- **Switcher: `audio.delay_ms` is the wait of a desk's sound without the desk's own processing.** What
+  the desk says it is late is taken off it. If you made `delay_ms` shorter by the desk's figure by hand,
+  set it back.
+- **Switcher: a changed `delay_ms` moves a desk's sound with a crossfade** (it was started afresh, with
+  a gap). The delay is no longer in the `target_ms` of a routed sound's lane.
+- **Switcher: `add_input` with a `file` at an address the switcher listens at** (`tcp://…?listen=1`)
+  answers once it listens, not when a sender has come. The input is in the state at once, its `source`
+  `{"waiting": "waiting for its sender"}`, and is made in that place when the sender comes. A program
+  that took the answer as "the sender is here" looks at the input's `source` instead.
+- **Switcher: a recording's file is opened with its first picture**, as its header says when that was. A
+  file that can't be opened is said then, not as the destination is added; one stopped before any
+  picture is still a file that opens, with nothing in it.
+- **Switcher: the library's files its inputs are made from are held** (files, lists' items, slideshows'
+  and titles' pictures) in the library this machine's Node serves, until no input uses them: `archive`
+  is refused for them with `in_use`, and `held_by` says "the switcher has it loaded". The file of a
+  list's next clip could be removed while the list was open. The problem `thread_failed` has the part
+  `library`.
+- **Plugins come in and go out over 20 ms**: a plugin bypassed or brought back changes places with the
+  passing sound without a click (it was switched between two blocks), and one that was started again
+  comes back so. For a plugin with latency the two are lined up first.
+- **IDN's own VST3 plugins report an endless tail**: they carry live sound, so they are never put to
+  sleep.
+- **Library: `archive` of an item in both places sends nothing.** Its file is compared with what was
+  sent, its object looked at, and only then the file goes. A file changed since is sent as it is now; an
+  object that is gone or another is said (`copy_missing`, `copy_differs`) and the item sent again; a
+  file with other bytes but the same size and time (a bad disk) is left with its copy.
+- **Library: a file put back by hand at an archived item's place.** The item's own file (the same size
+  and SHA-256; a recording: all its sound files) puts the item in both places, nothing fetched (its
+  object was deleted). A file with other bytes is a new item once it was left as it is for a minute (it
+  was at the first look: an item's own large file being copied back became a second item); the archived
+  item stays `cloud`, with its object, and is moved beside it.
+- **Library: a recording's manifest, markers, edit lists and mix versions go to the archive's store with
+  its sound**, as they are when it is sent. They stay in its folder too. A recording's upload has these
+  objects more, and a recording in both places whose folder was deleted is brought back whole; one whose
+  manifest is in neither place is not brought back, and its objects stay. Rust:
+  `index::Archived::small`.
+- **Library: an item whose copy could be checked by its size alone keeps its file** when it is archived
+  (`copy_unverified`), unless `drop_needs_content_check` is off.
+- **Library: a restore looks at the free space first**, also of a disk mounted in the library's folder,
+  and fails with `no_room` before anything is fetched.
+- **Library: an archive call for an id that is no item is refused with the code `no_such_item`.**
+- **Library: the archive's rules leave an item whose job failed or was given up alone** for `rule_every`
+  (an hour); a file whose bytes are in the store already goes before any upload.
+- **Library: what a program that ended in the middle of an archive job left** (parts of an upload in the
+  store, bytes fetched of an item not back yet) is cleared once a day when nothing has come to it for a
+  day.
+- **Preview copies** have a constant frame rate (a variable one is evened out, at most 120 a second) and
+  no B-frames; interlaced video is deinterlaced by IDN's own code.
+- **A thumbnail asked for past a video's end** is its last picture.
+- **Site Manager: a stop that leaves something open says what.** The log names the Site Manager itself
+  and each database (`site store`, `broker`, `Voice`), of the program and of the Node.js binding's
+  `close()`; and it says when Voice or the audit's writer hadn't ended in its time. Rust:
+  `sidecar::Closed::still_open`, `StillOpen`.
+- **A sync group of a program connected to an IDN Node comes down with its floor**: when the receiver
+  that needed the most leaves, the delay falls once the Node has taken that need out of the floor (about
+  a second; with several machines once the site lets the floor fall), so that every program and machine
+  of the group comes down together. Without an IDN Node there is no floor, and nothing changes.
+- Sync group names are site-wide: two machines using the same group name for displays in
+  automatic mode now share one delay.
+- **Plugin kit: a source's sound has a sink of its own** (`SoundSink`, from `SourceSink::sound`;
+  `SourceSink::audio` is gone). It is called on another thread than the pictures, at the same time, so
+  the work on a picture no longer holds up the sound. A host that is behind misses the oldest pictures
+  waiting (at most 8 wait), counted in the source's last log line.
+- **Desk: `Desk::denoisers_needed` gives `DenoiserNeed`s** (channels and buses, each kind), and
+  `Prepared::denoise` holds `MadeDenoiser`s; the state's `latency.denoise_ms` counts only channels in
+  use.
+- **Library: an archived item's own file put back at its place by hand** (the same size and
+  SHA-256; a recording: all its sound files) puts the item in both places, nothing fetched. Its
+  object was deleted.
+- **Breaking: another file put at an archived item's place is that item, changed**, once it was
+  left as it is for a minute: the item is only here with the new bytes and the object is deleted,
+  as for a file changed in the folder. It was a new item, and the archived one was moved beside it
+  (it still is for a folder made there).
+- **Library: a restore's objects are noted to be deleted in the write that says the item is
+  back**: a program that ended between the two left them in the store for good.
+- **Mixer: panels no longer hold the desk to read it.** The meters, the settings and the sizes are
+  published by the desk as they change (the meters each block) and read from there; what only the desk
+  knows is copied out in one short hold, and the JSON made after.
+- **`idn_mixer::card::CardOutLane` is an `Arc<BoostMutex<…>>`.**
+- **Breaking: the media worker's protocol is version 2.** A worker of the version before is refused with
+  `no_media_worker`: ship `idn-codec` (or your own worker) with the libraries it came with.
+- **Breaking, `idn_library::proxy::make::MediaTools`** has one more function, `listen`.
+
+### Removed
+
+- **Breaking: `idn_common::cmd::{run_until, Ran, gently}`, `idn_common::supervisor::spawn_owned_as_is`,
+  `idn_common::ffmpeg::Program::not_started`**: nothing starts an encoder's program any more.
+  `idn_common::ffmpeg::with_code` is `idn_common::code::with_code`: the code an `error`'s text stands
+  for, put beside it.
+- **Breaking: `idn_mixer::render::finish::{Watch, WatchEnd}`**.
+- **Breaking: `idn_library::proxy::make::{ffmpeg_here, ffmpeg_missing}`**, the arguments of its
+  `can_make` and `can_thumb`, and the third argument of `no_thumbnail`.
+- **Recordings: a file is opened with its first picture**, as its header says when that was. A file
+  that can't be opened is said then, not as the destination is added; one stopped before any picture is
+  still a file that opens, with nothing in it.
+- **`SwitcherConfig::gpu_retry`**: how long after the compositor's GPU failed it is tried again, and the
+  longest such wait (60 s and 30 minutes; a first wait of zero: never).
+
+### Fixed
+
+- **`RoutedLanes::play_in`** plays a routed block on lanes kept in a mutex and holds the mutex only to
+  find or make the lane: the push is made with it let go. The sound card receiver, the ASIO driver, the
+  switcher, the network audio device, the plugins' return and a host plugin's routed input use it, so
+  one route's push no longer waits for another's.
+- **A program's block clock formats no log line on its own thread**: the desk's clock, and any other
+  program's paced as it is, leaves what it follows, a step of site time and its other notices as they
+  are, and the thread that writes the log makes the words. (The lines were made, and their memory taken,
+  on the sound's own thread at the moments it was late.)
+- **The site clock is read without waiting**: the desk's clock, the lanes and the senders read its
+  mapping and its grandmaster several times a block, and a new one being taken in while something else
+  read it slowly held them all up. New: `node::clock::is_ptp_grandmaster`, whether a grandmaster is the
+  one this machine follows, compared without a copy; the AES67 receiver uses it.
+- **A lane's buffer keeps its reserved room** when its first block or a new channel comes, and silence
+  goes in front of it in one go: it was grown and filled step by step while the sound card's thread was
+  kept out of it.
+- **A sound card driver that stops and runs again is asked for real-time scheduling on its new thread**
+  (only the first thread was), and the pause isn't counted as its longest wait. A device that calls far
+  faster than its rate (one with no clock) is put back to normal priority. Windows: the thread that
+  takes one program's sound asks for real-time scheduling too.
+- **An output's sound for programs on the same machine waits for no picture**: a picture is copied into
+  its ring with the sound's ring free (sound blocks and pictures shared one lock for the whole copy).
+- **`Sender::status` and `needs_pictures` hold up no block being sent**: they look at the receivers with
+  the list let go.
+- **An input counts each message without taking memory** (`InputStats::via` is made when it is asked
+  for).
+- **`idn-aoip`: packets go out closer to their moment**: the sending thread's sleep is counted from the
+  time after its work, not before it. The receiving thread always sleeps a little, also under a flood;
+  it reads the time once it holds the flows; a stopped flow's socket is closed with nothing waiting for
+  it; neither thread allocates at each wake.
+- **`idn-aoip`: the thread that writes IDN's routes for the network tells the mixer when each block was
+  due**, as the desk does, so its own late wakes aren't taken for the sound's lateness; its lines (a
+  desk came or left, a longer lead) are printed by the program's main thread. The site clock it reads is
+  written only when it changes.
+- **Files played (`FilePlayer`, `ListPlayer`) hand their sound and pictures over on a thread of their
+  own**: a read that takes long (a network share, a disk waking up) or a slow decode no longer holds
+  back what is already decoded, about 300 ms of it. Order, times and what is read ahead are as before.
+- **`media::convert`: a full-range RGB source kept its contrast.** It was narrowed to video levels
+  twice.
+- **Open connections between machines no longer have the peer's certificate signature checked every
+  second.** It is checked as the connection comes and again when the site's CA changes. The revocation
+  list is still looked at every second, and a revoked machine's connections still close at once.
+- **Site options: a key nothing knows is said once in the log**, at the authority and on each machine
+  (it was taken without a word, so a misspelt one went unnoticed); it is kept and does nothing.
+  `remote.unattended` (`true`, `false`) and `sitelink.mode` (`off`, `remote`) are checked when set.
+  INTEGRATION.md §5a lists every key with its values, where it is read and what it does (they were only
+  in the protocol's text). Rust: `trust::options::known_keys()`.
+- **Switcher: back on the GPU after it failed.** After one error of the GPU (a driver's reset, a frame
+  it took too long for) the switcher composed on the CPU until it was started again. It now makes a
+  compositor on a new device after a minute, then at waits that double up to half an hour, on a thread
+  of its own while the CPU composes, and takes it between two frames once it has composed a picture: the
+  program, the scenes, the mixes and the inputs' filters are made there again, and the problem
+  `gpu_failed` ends with the first frame that comes out. The outputs, the preview output and the inputs
+  go on from memory until the switcher starts again. The program is a frame later from then on, as it
+  always is on the GPU: no frame of it and none of its sound is left out, but what plays it live with
+  less than a frame in hand may have a gap at that moment. New: `SwitcherConfig::gpu_retry`, the first
+  wait and the longest (60 s and 30 minutes; a first wait of zero: never).
+- **Switcher: after the GPU failed, a mix's recording could stay without pictures**, as the mix was
+  still drawn on that GPU and left there; it is drawn on the CPU then.
+- **Switcher: an input's own recording had its sound ahead of its pictures** by the input's picture
+  delay (and without its sound delay): the pictures were held and the sound went in as it came. Both are
+  held alike now.
+- **Switcher: `streams[].skipped_pictures` of an input's own recording** counts the pictures left out
+  before its encoder, too (they were counted nowhere).
+- **Switcher: a picture the frame synchroniser held carried that wait in its time**, so the program's
+  sound was stamped up to a frame and a half too early in recordings, streams and for receivers that
+  line sound and pictures up by their times. A held picture's time now moves by its input's delay alone.
+- **Switcher: a mix's own feed is stamped by itself.** It had the program's sound's offset from the
+  picture: off by a camera's sound buffer, or by the program's noise suppression.
+- **A desk's sound was late against the picture** in the switcher's program, mixes, streams and
+  recordings, by 20 ms or 5.3 ms on a bus with noise suppression, as were all of the desk's outputs with
+  plugins or a channel's noise suppression. It is lined up now.
+- **Switcher: a sound card used as an input never waits for the program's frame clock**: its blocks go
+  to the lane through a short queue and a thread of its own; blocks that don't fit are counted as
+  `dropped` in the card's status.
+- **Switcher: the wait for a file input's sender ends** when the input is removed, another setup is
+  loaded or the switcher stops, and the port is free then. It went on until a sender came, and held the
+  caller of `add_input`, or the undo of a removal, with it. A saved input that only waits for its sender
+  is no longer said as the problem `input_not_restored`.
+- **Switcher: removing a file or list input whose share doesn't answer** takes about a second at most
+  (it took 5 to 16 s): its player ends by itself.
+- **Windows: the virtual camera's error** names the file that has to be registered, `idn_camera.dll` (it
+  named one that doesn't exist).
+- **Desk: its IDN outputs, endpoints and IEM flow take the IDN Node's encryption** when the Node
+  answers after the desk's start: they took no receiver until the desk was started again. The `idn
+  mixer` program does it by itself; a host calls `Console::take_encryption` while
+  `Console::waits_for_node` says so.
+- **Desk: noise suppression switched on or off leaves no gap**: it crossfades over 10 ms with the sound
+  as it came (the channel was silent for 40 ms), and a change of `denoise_amount` is ramped (it was a
+  step).
+- **Desk: wired receivers of the in-ear output keep their sound when a channel is marked or unmarked.**
+  The output `<desk> IEM` stays for as long as any channel is marked, and goes on with the new list over
+  the connections there are, its labels following; it was made again, about a second of silence for each
+  receiver. A receiver that takes channels by their place in the list hears what is at that place now,
+  as it did after reconnecting.
+- **Desk: one channel preset that can't be read left the desk without any.** Each preset is read on its
+  own now, as the snapshots are: the others stay on the desk, and the file as it was is kept beside it.
+- **Desk: a plugin whose latency grows holds up no block**: the longer line-up delays are made with the
+  desk let go and swapped in (`Desk::rings_wanted`, `set_plugins_in`, `set_chains_in`; **breaking**: the
+  last replaces `set_chains`).
+- **A plugin's large state holds up no block**: states of megabytes go between the desk and its plugin
+  host in parts, with the sound's blocks between them, and the host's thread that hands blocks to the
+  chains no longer reads through them (each chain's own thread does).
+- **Desk: ending a touch no longer waits for the disk.** `moves_record {"on": false}`
+  (`Console::moves_record`) is answered at once and the moves are written after it; it took 2 to 15 s on
+  a very slow disk. The state has `moves.saving`, true until they are on the disk; what reads or changes
+  the recording's moves, opens an edit list on it, moves it or exports it waits for them. Moves that
+  can't be written are no longer the command's error: they are `moves_failed`, kept and tried again, as
+  before.
+- **Desk: a recording that ended at an error counts what its files hold**: `seconds` and `bytes` went by
+  what was handed to the files, more than reached the disk, and `running_s` went on counting. The track
+  files' headers are put right at the error, not only at `record_stop`, so a desk that ends before that
+  leaves them true.
+- **Desk: recordings left unfinished in its own folder are put right as it starts**: the track files'
+  headers say what the files hold and the growing mark goes, looked at again 65 s later for a mark still
+  fresh at the start. It was done only when the desk opened one, so a copy made before that was read
+  short. (The library does it for its own recordings.)
+- **Desk: the problem `disk_low` says what is free now**: it kept the numbers of the moment its level
+  changed. A disk that doesn't say its size (0 of 0, as some shares) isn't taken for a full one.
+- **Desk: a recording is copied to its new place only when that is on another disk.** On one disk a
+  refused move (on Windows, a file of the recording is open in another program) is the answer, with
+  nothing changed. (The whole recording was copied there, and could be left in both places.)
+- **Desk: a recording moved to a share that can't sync a folder** is moved. (The copy was given up, or
+  left in both places.)
+- **Library: a restore's objects are noted to be deleted in the write that says the item is back**: a
+  program that ended between the two left them in the store for good.
+- **Library, IDN Data, media between Nodes, restores: a disk that says 0 bytes of 0** (some shares do)
+  isn't taken for a full one: uploads, preview copies, downloads and files back from the archive were
+  refused there, and the archive's rule for a full disk ran for nothing.
+- **Downloads: a finished file's name is on the disk when it is said to be there.** (A power cut right
+  after could lose it.)
+- **Site Manager: a machine's values and messages came to MQTT clients again and again while the disk
+  was full** (messages at every try, values after about a minute), and a value twice to a kept session
+  after it. Each is handed over once, when it can be stored.
+- **Site Manager: a stream to a machine by a name two machines have** is still refused, and now says
+  which machines; `NAME (start of its fingerprint)` names one of them.
+- **A new machine's Node on a full disk waits for room**, saying so in the log, and starts then; it
+  ended, and the service stayed off after a few tries. A program that hosts the Node still gets the
+  error (`no_room`).
+- **A machine reached over its link alone delivers its crash reports** (`GET /api/v1/reports`); it kept
+  them for ever. They go as the alerts do: once, kept until the Site Manager has them. Of a report over
+  256 KB its last 256 KB go, as before. Rust: `idn_link::crash::KIND`, `Authority::take_crash_report`.
+- **Voice: a talk to one person is started off the server's own threads** (it reads the store), so a
+  slow disk doesn't hold back other people's sound; and sound sent as datagrams goes out with the
+  server's lock let go, not under it for every listener in turn.
+- **Voice: after an outage as long as the hold (30 s by default) the oldest half second of a talk was
+  lost**, on the talker's side and for a listener who was away: the hold ran out while the link was
+  still coming back. The handset, the browser library and the server now keep 5 s more than the set
+  time, so an outage up to the set time loses nothing.
+- **In-ear receivers and handsets free no memory on the sound output's thread**: frames and packets
+  played, and talkers quiet for long, go back to the thread that puts them in; a damaged packet makes no
+  error text there (`Decoder::decode_mono_quiet`, `decode_stereo_quiet`, `Talker::swap_spent`).
+- **`idn-codec voice-out` sends its blocks on time**: it waited in the socket until each was due, which
+  ends up to a few milliseconds late; now the wait ends before that and the rest is slept precisely.
+- **Node.js binding: `close()` waits for the databases until 9 s after the call.** It gave up 3 s after
+  the engine's end: on a very slow disk it answered `closed: false` at about 6 s for databases that were
+  let go of a moment later.
+- **idn-iem's C header says that the event callback must be short and never block** (it runs on the
+  thread that takes the sound off the network).
+- **Docs: the virtual camera on Linux.** LINUX-COMPONENTS.md §10: the kernel module, loading it at each
+  start, the rights it needs, Secure Boot.
+- **The list of environment switches no longer names a file of a build machine.**
+- **The library's cloud backup refused to run after many items were archived** (more than
+  `hold_back_percent` of its files gone, "is its disk there?"). Files that are in the library's bucket
+  alone aren't counted as gone any more; the others are, as before, and the error says both numbers. The
+  archived items' files still go to the backup's `removed`. Rust: `LeftOut::in_bucket`,
+  `idn_library::index::files_in_bucket`.
+- **An item a program held for a long time was archived by the rules as soon as the hold ended**: its last
+  use was from before the hold. A hold is a use of the item now, when it is given and as long as it lasts.
+- **A site backup fetched from a destination right after another** (`Runner::site_backup`) was refused
+  as busy now and then: the first one answered before its place was free. It answers once it is.
+- **Docs: the site's option keys.** INTEGRATION.md §5a lists every key with its values, where it is read
+  and what it does, and says that a key nobody knows is kept and does nothing (they were only in the
+  protocol's text, so a misspelt one went unnoticed).
+- **A sound card's capture takes no lock and no memory for a block that is only read** (the desk, the
+  switcher): `SamplePool::refill` fills the same buffer again.
+- **Mixer: a plugin whose latency grows holds up no block**: the longer line-up delays are made with the
+  desk let go and swapped in (`Desk::rings_wanted`, `set_plugins_in`, `set_chains_in`; the last replaces
+  `set_chains`).
+- **Mixer: a late block (a click at small blocks) while panels or commands read the desk.** The clock
+  waited for the desk behind a thread of normal priority that the system had put aside. On Linux the
+  locks the clock waits for (the desk, the recorder, the soundcheck, the track player, the spare
+  buffers of the musicians' mixes) and the output thread's (the card) now lend their holder the clock's
+  priority.
+- **A busy disk holds up fewer of an IDN Node's and a Site Manager's answers.** While a change of the
+  Node's settings or routes was written to the disk (seconds on a very busy one), every other request, the
+  report to the site and the panel waited for it, as did whoever read the site's options while a machine
+  kept new ones; and on the Site Manager every machine connecting while a site option was saved. They now
+  go on with what is in force until the change is saved. A change is still answered only once it is on the
+  disk.
+- **`idn-node route` and `idn-node set` wait up to 60 s for their answer** (5 s before): on a very busy disk
+  they said that the Node did not answer in time, and the change was made all the same.
+- **A source whose program was killed and started again is received again sooner over the IDN link.** A
+  killed program says no goodbye, and the receiver noticed only by the link's idle timeout, 6 to 7 s later,
+  before it looked for the source again. Now a link silent for 1.5 s has its source's port asked (a TCP
+  connection, once a second at most): when the source's machine refuses it, the program is gone, the
+  session ends and the usual retries start. A source that can't be reached at all, or whose port still
+  answers, is given up by the idle timeout as before. Pictures and sound alike.
+- The audio router writes a log line when a routed transmitter is lost and when it is back
+  (`routing: NAME: lost (reason)`, `routing: NAME: back`): a route that went and came back left no
+  trace in the receiving program's log.
+- **A machine joining a site whose server answered no join within 2 s asks again after 3 s**, then
+  6, 12, 24 and every 30 s (it waited 30 s from the first time: a Site Manager slow for a moment,
+  its disk busy, left the machine out of its site for half a minute).
+- `InsertOp` (the desk's typed plugin-chain change) is `#[non_exhaustive]`, like `Command`: a
+  `match` over it needs a `_` arm, and a kind added later breaks no program.
+- ASIO driver: a rate it does not offer is refused with the rates it has (44.1, 48 or 96 kHz); the text and
+  the README named 88.2 kHz, which was never offered.
+- Site Manager: the `dead_letter` event carries its machine's `fingerprint` and `name`, as an item
+  does. It had the machine's topic alone: the name was looked up by a field the event never had.
+- Remote screen through the desktop helper: after a picture dropped on a slow uplink, the pictures that
+  build on it are dropped too, up to the next keyframe. They were sent: the viewer's picture smeared
+  for up to 2 s.
+- **A new source no longer silences the others it is mixed with.** A receiver that adapts its latency
+  holds all its sources at the largest need among them. A source newly routed starts on a guess for its
+  path (64 ms through a tunnel) and comes down to what it measures after a few seconds; when it then ran
+  dry once in its first half minute, it went back to its guess and took every other source of the
+  receiver there with it: 40 to 50 ms of silence on all of them, and minutes to come down again. Beside
+  sources that have measured their paths, a new one is now raised as any source that runs dry (a step,
+  or what was short), and neither its guess, nor one late block in its first seconds, nor an early
+  underrun raises the others. A source alone on its receiver goes back to its guess as before.
+- **No short dips in a source that holds little sound.** When the sound card came for a block at the
+  moment the receiving thread held a source's buffer, it played the copy kept for that; a source holding
+  under two of the card's blocks has less than one block in that copy, so the end of the block was
+  silence (a dip of 1 to 3 ms, the sound that much later, counted in `held_silent` only), again and
+  again as its lateness was worked off. The card now looks again for a moment before it gives up (a
+  tenth of its block, 0.2 ms at most, for all its sources together); a buffer held longer than that is
+  silence as before. `idn-audio recv` shows `held silent N` at the end of a source's status line once
+  there were any.
+- **Files played: the measured decoder is saved off the player's thread.** The choice between the GPU's
+  decoder and software is kept in a file that is synced to the disk, and that was done on the thread that
+  plays: on a busy disk a file's pictures and sound stopped for as long, a few seconds into the first
+  play of a kind of file, and a pause or seek asked meanwhile waited (the status said `playing`).
+- **Transcripts: a part starts at its first word.** Where a sound starts with quiet, or has a long
+  pause, whisper starts the part in the quiet (the first one at 0): a caption made of it came up seconds
+  before the speech. A part now starts 0.2 s before its first sound at most. Its end and its words are
+  as before.
+- **Node: a Site Manager whose machine was given a new address is followed.** A Node kept the address
+  its site was first found at: after the network gave the Site Manager's machine another, the Node stayed
+  "unreachable" though it saw the announcement. Now, while the active site's Site Manager hasn't been
+  reached for 10 s at an address kept as numbers (with or without its port), the Node looks for it on the network every 30 s and
+  goes to the one other address the site is announced at; the log names both. Who answers there is
+  checked by the site's CA as before. An address kept as a name is looked up at each connection, as
+  before.
+- **Docs: an application's own workspace must repeat `[patch.crates-io]`.** INTEGRATION.md §8 says so
+  and gives the section: Cargo reads it only from the workspace being built, so an application that
+  depends on IDN's crates from its own workspace took the unchanged `quinn-proto`, `cpal`, `rubato` and
+  `whisper-rs-sys` from crates.io, without a message.
+- **The Node.js package carries `NOTICE`**, the list of the outside code in it (it had the two licence
+  files alone).
+- **`NOTICE` names libopus** (the Opus codec, BSD-3-Clause, built into what codes or plays Opus), and
+  its licence text goes with the zips' `LICENSE.txt`, the Android libraries and the Node.js package
+  (`NOTICE-libopus.txt`).
+
 ## [v0.4.55-Beta90] — 2026-12-26 (pre-release)
 
 ### Added

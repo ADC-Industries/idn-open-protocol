@@ -607,7 +607,7 @@ fn test_prober() -> Prober {
     })
 }
 
-/// A stand-in for ffmpeg: writes "copy", or fails as told, or (`hold`) waits until it
+/// A stand-in for the copies' maker: writes "copy", or fails as told, or (`hold`) waits until it
 /// is told to stop; counts its runs.
 struct StandIn {
     runs: Arc<AtomicU64>,
@@ -971,56 +971,48 @@ fn hosted_copies_wait_retry_and_stop_at_close() {
     assert!(s.request(&peer, kinds::PROXY, long.as_bytes()).is_none());
 }
 
-/// Without ffmpeg on this machine (or as if it had none): turning copies on says which
-/// program is missing, and so do the settings; none is attempted.
+/// In a program without a media worker: turning copies on says so, and so do the settings,
+/// with its code; none is attempted, and nothing is done in this process instead.
 #[test]
-fn a_missing_ffmpeg_is_named_when_copies_are_turned_on() {
-    let base = idn_common::testing::TempDir::new("lib-host-copies-noff");
+fn copies_need_a_media_worker() {
+    let base = idn_common::testing::TempDir::new("lib-host-copies-none");
     let dir = base.join("library");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Talk.mp4"), b"a long talk").unwrap();
     let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
-    s.work.no_programs.store(true, Ordering::Relaxed);
     s.set_prober(test_prober());
     let e = s.make_previews(true).unwrap_err();
-    assert!(
-        e.starts_with("ffmpeg not found: looked for in IDN's programs folder"),
-        "{e}"
-    );
+    assert!(e.starts_with("no media worker: "), "{e}");
     assert_eq!(s.preview_maker(), Some(Err(e.clone())));
     let p = s.space()["previews"].clone();
     assert_eq!(
         (p["made_here"].as_bool(), p["error"].as_str()),
         (Some(true), Some(e.as_str()))
     );
-    assert_eq!(p["code"], "ffmpeg_not_found");
+    assert_eq!(p["code"], "no_media_worker");
     probed_all(&s);
     std::thread::sleep(Duration::from_millis(1500));
     let id = s.id_of("Talk.mp4").unwrap();
     assert!(proxy_of(&s, &id).is_null());
-    // Thumbnails the same: the program named, and none attempted.
+    // Thumbnails the same: none attempted.
     let e = s.make_thumbnails(true).unwrap_err();
-    assert!(
-        e.starts_with("ffmpeg not found: looked for in IDN's programs folder"),
-        "{e}"
-    );
+    assert!(e.starts_with("no media worker: "), "{e}");
     assert_eq!(s.thumbnail_maker(), Some(Err(e.clone())));
     assert_eq!(
         s.space()["thumbnails"],
-        json!({"made_here": true, "error": e, "code": "ffmpeg_not_found"})
+        json!({"made_here": true, "error": e, "code": "no_media_worker"})
     );
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!s.item(&id).unwrap().thumb);
     assert!(s.known.facts.lock_ok()[&id].2["thumb"].is_null());
-    // Asked for: why there is none, by the same text (its code is known from it).
+    // Asked for: why there is none (its code is known from the text).
     let Some(Reply::Error(said)) = s.request(&peer(), kinds::THUMB, id.as_bytes()) else {
-        panic!("a thumbnail without ffmpeg")
+        panic!("a thumbnail made with nothing")
     };
     assert_eq!(said, format!("no thumbnail: {e}"));
-    assert_eq!(idn_common::ffmpeg::code_of(&said), Some("ffmpeg_not_found"));
 }
 
-/// A stand-in for ffmpeg's thumbnails: writes "jpeg"; counts its runs.
+/// A stand-in for the thumbnails' maker: writes "jpeg"; counts its runs.
 fn thumb_stand_in(s: &LibraryServer) -> Arc<AtomicU64> {
     let runs = Arc::new(AtomicU64::new(0));
     let r = runs.clone();
@@ -1664,6 +1656,7 @@ fn a_copy_s_side_files_come_back_with_their_items() {
     let there = [
         words(&a),
         words(&b),
+        words(&format!("{a}.track-1")),
         picture(&a),
         picture(&c),
         picture("0000000000000000"),
@@ -1680,7 +1673,7 @@ fn a_copy_s_side_files_come_back_with_their_items() {
     ] {
         assert!(!LibraryServer::is_side_file(not), "{not}");
     }
-    let want: Vec<(String, String)> = [&there[0], &there[2], &there[5]]
+    let want: Vec<(String, String)> = [&there[0], &there[2], &there[3], &there[6]]
         .into_iter()
         .map(|p| (p.clone(), p.clone()))
         .chain([(
@@ -1835,7 +1828,7 @@ fn a_copy_s_archived_items_come_back_archived() {
         e.starts_with(crate::BUCKET_UNREACHABLE) && e.contains("no bucket set"),
         "{e}"
     );
-    let e = s.archive_restore(Some(old), None).unwrap_err();
+    let e = s.archive_restore(Some(old), None, None).unwrap_err();
     assert!(e.contains("no bucket set"), "{e}");
 }
 
@@ -2616,7 +2609,10 @@ fn a_hosts_direct_calls_wait_for_the_librarys_disk() {
         ("pin", s.pin(&id, true).err()),
         ("protect", s.protect(&id, true, "ann").err()),
         ("archive", s.archive(Some(&id), None).err()),
-        ("archive_restore", s.archive_restore(Some(&id), None).err()),
+        (
+            "archive_restore",
+            s.archive_restore(Some(&id), None, None).err(),
+        ),
         ("archive_rule_now", s.archive_rule_now().err()),
         ("check_start", s.check_start().err()),
         ("recording_put", s.recording_put(&peer, put).err()),
@@ -2655,7 +2651,17 @@ fn a_hosts_direct_calls_wait_for_the_librarys_disk() {
     std::fs::rename(&away, &dir).unwrap();
     s.rescan();
     s.set_trash_days(3).unwrap();
-    assert_eq!(s.marks("show", "add", ids), Ok(1));
+    assert_eq!(s.marks("show", "add", ids).unwrap().count, 1);
+    // Ids no item has are said, the others marked all the same.
+    let some = ["made-up".to_owned(), id.to_string()];
+    for how in ["add", "set"] {
+        let m = s.marks("show", how, &some).unwrap();
+        assert_eq!((m.count, &m.unknown[..]), (1, &some[..1]), "{how}");
+    }
+    let m = s.marks("show", "remove", &some[..1]).unwrap();
+    assert_eq!((m.count, &m.unknown[..]), (1, &some[..1]));
+    let a = s.marks("nobody", "add", &some[..1]).unwrap();
+    assert_eq!((a.count, a.unknown.len()), (0, 1));
     assert_eq!(s.take_sets(&copy, false), Ok(1));
     s.set_info(&id, "After", &[]).unwrap();
     assert_eq!(Index::load(&dir).unwrap().get(&id).unwrap().title, "After");
@@ -3521,7 +3527,8 @@ fn changes_wait_for_an_indexed_folder_that_is_away() {
         // The rest goes on, and what names none of its items anew.
         s.set_info(&own, "Own", &[]).unwrap();
         s.set_info(&d, "Disk", &[]).unwrap();
-        assert_eq!(s.marks("show", "set", &[own.clone(), d.clone()]), Ok(2));
+        let m = s.marks("show", "set", &[own.clone(), d.clone()]).unwrap();
+        assert_eq!((m.count, m.unknown.len()), (2, 0));
         s.rescan();
         assert_eq!(s.item(&x).unwrap().title, "Before");
         assert_eq!(std::fs::read_dir(&nas).unwrap().count(), 0);

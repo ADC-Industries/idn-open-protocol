@@ -260,6 +260,9 @@ impl MachineRings {
         let Some(number) = self.number_of(f) else {
             return InRing::Stale;
         };
+        // The pictures one after another; `rings` only to look and to note, not for the
+        // copy (a sound block waited for a whole picture).
+        let _putting = self.putting.lock_ok();
         let mut m = self.rings.lock_ok();
         if let Some(&(_, seq)) = m.pictures_written.iter().find(|e| e.0 == number) {
             return InRing::At(seq);
@@ -281,15 +284,20 @@ impl MachineRings {
                 && crate::machine::slot_can_hold(eight + crate::machine::precise_bytes(v))
         });
         let need = eight + precise.map_or(0, crate::machine::precise_bytes);
-        if m.pic.as_ref().is_none_or(|r| !r.fits(need)) {
-            let Ok(r) =
-                crate::machine::Ring::create("idn-machine-p", need, crate::machine::PIC_SLOTS)
-            else {
-                return InRing::No;
-            };
-            m.pic = Some(Arc::new(r));
-            m.generation += 1;
-        }
+        let (ring, new) = match m.pic.clone().filter(|r| r.fits(need)) {
+            Some(r) => (r, false),
+            // A larger one, made with the rings free too.
+            None => {
+                drop(m);
+                let Ok(r) =
+                    crate::machine::Ring::create("idn-machine-p", need, crate::machine::PIC_SLOTS)
+                else {
+                    return InRing::No;
+                };
+                m = self.rings.lock_ok();
+                (Arc::new(r), true)
+            }
+        };
         let Some(control) = m.control() else {
             return InRing::No;
         };
@@ -301,6 +309,12 @@ impl MachineRings {
         let gpu_only = gpu.is_some() && m.cpu_takers == 0 && precise.is_none();
         // No samples to write for those that read them here (a picture on the GPU only).
         if fill.is_none() && f.samples_missing() && !gpu_only {
+            if new {
+                // (Offered all the same: a receiver reading it is what makes the samples
+                // wanted.)
+                m.pic = Some(ring);
+                m.generation += 1;
+            }
             return InRing::No;
         }
         m.pic_seq += 1;
@@ -319,11 +333,22 @@ impl MachineRings {
             gpu,
             gpu_only,
         };
-        let ring = m.pic.as_ref().expect("made above");
+        drop(m);
         let put = match fill {
-            Some(fill) => crate::machine::put_picture_filled(ring, seq, &parts, fill),
-            None => crate::machine::put_picture(ring, seq, &parts),
+            Some(fill) => crate::machine::put_picture_filled(&ring, seq, &parts, fill),
+            None => crate::machine::put_picture(&ring, seq, &parts),
         };
+        let mut m = self.rings.lock_ok();
+        // (The numbers began again: the last receiver went meanwhile, and the rings with
+        // it. Nothing else counts pictures while this one is put in.)
+        if m.pic_seq != seq {
+            return InRing::No;
+        }
+        // A new ring is there for the receivers from its first picture on.
+        if new {
+            m.pic = Some(ring);
+            m.generation += 1;
+        }
         if !put {
             return InRing::No;
         }

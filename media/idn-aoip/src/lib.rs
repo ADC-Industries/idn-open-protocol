@@ -364,12 +364,15 @@ fn beat_source(
     let beat_sound = ring_sound.clone();
     Arc::new(move || {
         let usable = beat_clock.followed();
-        let slots: Vec<u32> = beat_engine
-            .rx
-            .lock_ok()
-            .values()
-            .map(|r| r.most_late.swap(0, Ordering::Relaxed) as u32)
-            .collect();
+        // (Room for them before the engine's lock.)
+        let mut slots: Vec<u32> = Vec::with_capacity(256);
+        slots.extend(
+            beat_engine
+                .rx
+                .lock_ok()
+                .values()
+                .map(|r| r.most_late.swap(0, Ordering::Relaxed) as u32),
+        );
         let (tx_levels, rx_levels) = beat_sound.take_levels();
         Beat {
             clock_ppb: usable.then_some(0),
@@ -489,16 +492,16 @@ fn tx_starter(
             return;
         }
         max_fpp.fetch_max(usize::from(f.fpp), Ordering::Release);
-        engine.tx.lock_ok().insert(
-            (i + 1) as u16,
-            TxRun::new(
-                SocketAddr::from(f.to),
-                f.channels.clone(),
-                f.bytes,
-                f.fpp,
-                f.multicast,
-            ),
+        // (Made before the engine's lock, one it replaces let go after it.)
+        let run = TxRun::new(
+            SocketAddr::from(f.to),
+            f.channels.clone(),
+            f.bytes,
+            f.fpp,
+            f.multicast,
         );
+        let old = engine.tx.lock_ok().insert((i + 1) as u16, run);
+        drop(old);
     }
 }
 
@@ -700,6 +703,7 @@ fn watch(
     let mut save_said: Option<String> = None;
     // The routes the desk's channels leave out, as last said (R.33; `None`: no desk).
     let mut routes_said: Option<Vec<idn_open_protocol::node::routing::Route>> = None;
+    let mut out_said = from_idn::Said::default();
     while !stop.load(Ordering::Relaxed) {
         match ev_rx.recv_timeout(Duration::from_millis(200)) {
             Ok(ev) => on_event(ev, start_tx, engine, groups, wake_tx, &mut save_due),
@@ -711,6 +715,7 @@ fn watch(
         expire_flows(engine, server);
         // A route to a channel the desk has is left out while it does: said once each time
         // that list changes (not each block).
+        out_said.say(out_counts, args.tx);
         say_routes(idn_receiver, out_counts, &mut routes_said);
         if save_due.is_some_and(|t| Instant::now() >= t) {
             save_due = save_with_origin(server, state_file, idn_out, &mut save_said)

@@ -108,9 +108,7 @@ pub(crate) fn relevel_step(
                     ring.moved += 1;
                 } else {
                     fade_in_front(ring, rw, fade, fade_left);
-                    for _ in 0..n * rw {
-                        ring.push_front(0.0);
-                    }
+                    pad_front(ring, n * rw);
                     ring.padded += n as u64;
                 }
             }
@@ -297,9 +295,7 @@ pub(crate) fn servo_second(
                             stats.lock_ok().dropped_ms += gone;
                         } else {
                             fade_in_front(&mut ring, rw, fade, fade_left);
-                            for _ in 0..n {
-                                ring.push_front(0.0);
-                            }
+                            pad_front(&mut ring, n);
                             ring.padded += (n / rw.max(1)) as u64;
                         }
                         *hold_until = Some(now + Duration::from_secs(2));

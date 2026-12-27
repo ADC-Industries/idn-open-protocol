@@ -21,7 +21,8 @@ postgres = [
 
 [dependencies]
 idn-common = { path = "../idn-common" }
-# The TLS provider and the accept-any verifier (`prefer`/`require`), shared.
+# The TLS provider, the verifiers of `prefer`/`require` and `verify-ca`, and what is read of
+# a certificate, shared.
 idn-pin = { path = "../idn-pin" }
 # Random names for a snapshot's folder while it is written.
 idn-open-protocol = { path = "../idn-open-protocol" }

@@ -79,12 +79,33 @@ fn an_adapting_lane_follows_its_path_both_ways() {
 fn a_mixers_adapting_lanes_hold_one_target() {
     let g = SyncGroup::default();
     let t0 = Instant::now();
-    assert_eq!(g.publish(1, 3.0, t0), 3.0);
-    assert_eq!(g.publish(2, 9.0, t0), 9.0);
-    assert_eq!(g.publish(1, 3.0, t0), 9.0, "lane 1 holds lane 2's need");
-    assert_eq!(g.publish(2, 4.0, t0), 4.0, "lane 2 better: both come down");
+    let say = |id, ms, at| g.publish(id, ms, true, at).group_ms;
+    assert_eq!(say(1, 3.0, t0), 3.0);
+    assert_eq!(say(2, 9.0, t0), 9.0);
+    assert_eq!(say(1, 3.0, t0), 9.0, "lane 1 holds lane 2's need");
+    assert_eq!(say(2, 4.0, t0), 4.0, "lane 2 better: both come down");
     let later = t0 + SYNC_FORGET + Duration::from_millis(1);
-    assert_eq!(g.publish(1, 2.0, later), 2.0, "lane 2 gone: forgotten");
+    assert_eq!(say(1, 2.0, later), 2.0, "lane 2 gone: forgotten");
+}
+
+/// A lane hears what the group's other lanes need by their measured paths: not its own
+/// need, not that of a lane still on its start guess, not one forgotten.
+#[test]
+fn a_lane_hears_what_the_measured_others_need() {
+    let g = SyncGroup::default();
+    let t0 = Instant::now();
+    assert_eq!(g.publish(1, 30.0, false, t0).others_ms, None);
+    assert_eq!(
+        g.publish(2, 9.0, true, t0).others_ms,
+        None,
+        "lane 1 only guesses"
+    );
+    let said = g.publish(1, 30.0, false, t0);
+    assert_eq!((said.group_ms, said.others_ms), (30.0, Some(9.0)));
+    assert_eq!(g.publish(3, 12.0, true, t0).others_ms, Some(9.0));
+    assert_eq!(g.publish(2, 9.0, true, t0).others_ms, Some(12.0));
+    let later = t0 + SYNC_FORGET + Duration::from_millis(1);
+    assert_eq!(g.publish(1, 30.0, false, later).others_ms, None);
 }
 /// A latency brought down while playing gets a resampler with chunks to match (it kept
 /// those of its first latency, 10 ms of them at a 5 ms latency), the same stream going on
@@ -718,12 +739,107 @@ fn a_target_that_ran_dry_is_held_above_it() {
 #[test]
 fn an_underrun_raises_the_groups_target() {
     let mut l = Fed::new(12.0);
-    l.shared.sync.publish(77, 20.0, l.t0);
+    l.shared.sync.publish(77, 20.0, true, l.t0);
     l.run(1000);
     assert_eq!(l.inner.group_ms, 20.0);
     l.dry(0);
     assert!((l.inner.auto_ms - 22.0).abs() < 1e-6);
     assert!((l.inner.group_ms - 22.0).abs() < 1e-6);
+}
+
+impl Fed {
+    /// A new lane on a start guess of 60 ms, its path not measured yet, beside a lane
+    /// that has measured its own and holds 16.
+    fn new_beside_16() -> Fed {
+        let mut l = Fed::new(60.0);
+        l.inner.measured = false;
+        l.other_says_16();
+        l
+    }
+
+    /// The group's other lane, heard again (a lane is forgotten after 5 s).
+    fn other_says_16(&self) {
+        self.shared.sync.publish(77, 16.0, true, self.now());
+    }
+
+    /// The largest the group needed over `ms` more of blocks on time.
+    fn most_needed_in(&mut self, ms: u64) -> f64 {
+        let mut most: f64 = 0.0;
+        for _ in 0..ms / 2 {
+            self.run(2);
+            self.other_says_16();
+            most = most.max(self.shared.sync.need(self.now()).unwrap_or(0.0));
+        }
+        most
+    }
+}
+
+/// A new lane beside lanes that have measured their paths, dry once soon after its first
+/// settling: a step from where the group plays, as for any lane, not back to its start
+/// guess (the whole group went there with it: 48 ms of silence on every lane, at a
+/// tunnel's 64). Alone, back to the guess as before.
+#[test]
+fn a_new_lane_that_runs_dry_does_not_raise_its_group_to_its_guess() {
+    let mut l = Fed::new_beside_16();
+    assert_eq!(l.most_needed_in(1500), 16.0);
+    assert!(l.inner.measured && l.inner.settled_from.is_some());
+    assert!(l.inner.auto_ms < 16.0, "settled: {} ms", l.inner.auto_ms);
+    l.dry(0);
+    assert!((l.inner.auto_ms - 18.0).abs() < 1e-6, "{}", l.inner.auto_ms);
+    assert!(
+        (l.inner.group_ms - 18.0).abs() < 1e-6,
+        "{}",
+        l.inner.group_ms
+    );
+    // (Alone.)
+    let mut l = Fed::new(60.0);
+    l.inner.measured = false;
+    l.run(1500);
+    assert!(l.inner.auto_ms < 16.0, "settled: {} ms", l.inner.auto_ms);
+    l.dry(0);
+    assert_eq!(l.inner.auto_ms, 60.0);
+}
+
+/// Dry before its arrivals have been measured at all: its step is on its guess, still its
+/// own, and the group stays where its measured lanes hold it.
+#[test]
+fn a_new_lane_dry_before_any_measure_keeps_its_guess_to_itself() {
+    let mut l = Fed::new_beside_16();
+    assert_eq!(l.most_needed_in(400), 16.0);
+    assert!((l.dry(0) - 2.0).abs() < 1e-6);
+    assert!(!l.inner.measured);
+    assert!((l.inner.group_ms - 62.0).abs() < 1e-6, "its own target");
+    assert_eq!(l.most_needed_in(700), 16.0);
+    // (Nor is what it has seen so far, one late block, the group's need.)
+    l.late(18);
+    l.other_says_16();
+    assert!(!l.inner.measured);
+    assert_eq!(l.shared.sync.need(l.now()), Some(16.0));
+}
+
+/// One late block in a new lane's first seconds, later than the group's lanes hold for:
+/// the group is not raised for it, neither while the lane says what it has seen so far nor
+/// by its first settling (that takes the latest block of its seconds alone). Late like
+/// that in a second second, the rule for a rise holds as for any lane.
+#[test]
+fn one_late_block_of_a_new_lane_does_not_raise_its_group() {
+    let mut l = Fed::new_beside_16();
+    assert_eq!(l.most_needed_in(990), 16.0);
+    // (18 ms late: 22.1 ms to hold, a fifth more and 0.5 ms.)
+    l.late(18);
+    l.other_says_16();
+    assert_eq!(l.shared.sync.need(l.now()), Some(16.0));
+    assert_eq!(l.most_needed_in(400), 16.0);
+    assert!(l.inner.measured, "settled");
+    assert_eq!(l.inner.auto_ms, 16.0);
+    // (In the next second again.)
+    assert_eq!(l.most_needed_in(580), 16.0);
+    l.late(18);
+    assert!(
+        (l.inner.auto_ms - 22.1).abs() < 0.01,
+        "{} ms",
+        l.inner.auto_ms
+    );
 }
 
 /// An underrun by a little is made good at once, what was measured with its margin; one by
@@ -841,7 +957,7 @@ fn the_highest_level_it_ran_dry_at_is_kept() {
     assert_eq!(l.inner.dry.map(|d| d.0), Some(22.0));
     // A lane playing at its group's target, far above its own: not its path's level.
     let mut l = Fed::new(4.0);
-    l.shared.sync.publish(77, 40.0, l.t0);
+    l.shared.sync.publish(77, 40.0, true, l.t0);
     l.run(1500);
     l.dry(0);
     assert!(l.inner.dry.is_none());

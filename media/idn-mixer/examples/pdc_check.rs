@@ -66,7 +66,7 @@ fn main() {
         // As the engine does four times a second: the latency the plugins know now.
         if b % 125 == 100 && plugins.poll_latency() {
             println!("latency now known at block {b}: {:?}", plugins.chains());
-            desk.set_chains(plugins.chains());
+            desk.set_chains_in(plugins.chains(), &mut Default::default());
         }
         let mut x = vec![0.0; BLOCK];
         if b == 200 {

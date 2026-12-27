@@ -97,10 +97,19 @@ pub(crate) fn repeat_front(ring: &mut VecDeque<f32>, n: usize, dev_ch: usize, fa
         let t = (i / dev_ch + 1) as f32 / (f + 1) as f32;
         *s = first[n * dev_ch + i] * (1.0 - t) + *s * t;
     }
-    for &v in first[..n * dev_ch].iter().rev() {
-        ring.push_front(v);
+    pad_front(ring, n * dev_ch);
+    for (s, &v) in ring.iter_mut().zip(&first[..n * dev_ch]) {
+        *s = v;
     }
     true
+}
+
+/// Puts `n` samples of silence before the ring's front, in one go (a sample at a time, up
+/// to 2 s of them kept the callback out of the ring).
+pub(crate) fn pad_front(ring: &mut VecDeque<f32>, n: usize) {
+    ring.reserve(n);
+    ring.resize(ring.len() + n, 0.0);
+    ring.rotate_right(n);
 }
 
 /// Fades channels `chans` of the interleaved ring out over its last `frames` frames (or
@@ -197,6 +206,22 @@ pub(crate) fn pad_quiet(
 #[cfg(test)]
 mod repeat_tests {
     use std::collections::VecDeque;
+
+    /// Silence put in front, what the ring held after it as it was, wherever its storage
+    /// begins.
+    #[test]
+    fn silence_goes_in_front_in_one_go() {
+        for turned in [0, 3] {
+            let mut ring: VecDeque<f32> = VecDeque::with_capacity(8);
+            ring.extend([9.0; 3].iter().take(turned));
+            ring.drain(..turned);
+            ring.extend([1.0, 2.0, 3.0, 4.0, 5.0]);
+            super::pad_front(&mut ring, 2);
+            assert_eq!(ring, [0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+            super::pad_front(&mut ring, 0);
+            assert_eq!(ring.len(), 7);
+        }
+    }
 
     /// A ring made longer at its front holds sound all through: nothing silent, no step
     /// larger than the sound's own, the sound after the join as it was.

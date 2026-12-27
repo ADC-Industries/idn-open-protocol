@@ -87,6 +87,9 @@ impl NodeCore {
         for a in self.audio_elements() {
             e = e.with_child(a);
         }
+        for g in self.sync_group_elements() {
+            e = e.with_child(g);
+        }
         for x in self.service_elements() {
             e = e.with_child(x);
         }

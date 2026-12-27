@@ -10,4 +10,5 @@ mod end_to_end;
 mod gateway;
 mod hardware;
 mod ingest;
+mod media_worker;
 mod player;

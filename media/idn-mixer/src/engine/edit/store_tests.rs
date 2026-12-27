@@ -579,6 +579,7 @@ fn a_touch_under_way_moves_with_a_ripple() {
         "ripple": "all"}]);
     c.edit_ops(&cut, None, None, None).unwrap();
     c.moves_record(false).unwrap();
+    crate::engine::moves::touches_written(&c.shared, &dir);
     let v = Version::load(&local, "podcast", RATE).unwrap().unwrap();
     assert_eq!(v.edit.as_deref(), Some("cut"));
     let sets: Vec<u64> = v

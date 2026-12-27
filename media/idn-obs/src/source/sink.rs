@@ -1,4 +1,4 @@
-//! Where the kit's receiving thread hands a source's pictures and sound: OBS's async
+//! Where the kit's threads hand a source's pictures and sound: OBS's async
 //! video and audio (`obs_source_output_video`, `obs_source_output_audio`), or the GPU
 //! view's textures for "IDN Source (GPU)".
 
@@ -8,17 +8,29 @@ use crate::ffi;
 use crate::gpu_view::GpuView;
 use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
 use idn_open_protocol::shq::Picture;
-use idn_plugin_kit::{AudioFrame, FrameFormat, Range, SourceSink, ToneMap, VideoFrame};
+use idn_plugin_kit::{AudioFrame, FrameFormat, Range, SoundSink, SourceSink, ToneMap, VideoFrame};
 use std::sync::Arc;
 
-/// One OBS source as the kit's sink. Lives on the receiving thread, which `destroy`
-/// joins before OBS frees the source.
+/// One OBS source as the kit's sink. Lives on the picture thread, which `destroy` joins
+/// before OBS frees the source.
 pub(super) struct ObsSink {
     source: SourcePtr,
     /// "IDN Source (GPU)"'s view; `None` for "IDN Source".
     gpu: Option<Arc<GpuView>>,
     /// OBS's colour matrix for what is handed over.
     params: ColorParams,
+}
+
+/// The source's sound; lives on the receiving thread, joined the same.
+struct ObsSound(SourcePtr);
+
+impl SoundSink for ObsSound {
+    /// A block of sound handed to OBS: its channels in OBS's speaker layout for their
+    /// count.
+    fn audio(&mut self, a: &AudioFrame<'_>) {
+        // SAFETY: the source lives until `destroy`, which waits for this thread first.
+        unsafe { audio::output(self.0, a) };
+    }
 }
 
 impl ObsSink {
@@ -64,11 +76,8 @@ impl SourceSink for ObsSink {
         unsafe { ffi::obs_source_output_video(self.source.0, &frame) };
     }
 
-    /// A block of sound handed to OBS: its channels in OBS's speaker layout for their
-    /// count.
-    fn audio(&mut self, a: &AudioFrame<'_>) {
-        // SAFETY: the source as above.
-        unsafe { audio::output(self.source, a) };
+    fn sound(&self) -> Box<dyn SoundSink> {
+        Box::new(ObsSound(self.source))
     }
 
     fn gpu(&self) -> Option<GpuHandIn> {

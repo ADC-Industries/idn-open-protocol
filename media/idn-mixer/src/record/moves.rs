@@ -35,7 +35,7 @@ pub const ANSWER_MAX: usize = 5000;
 pub const PLUGIN_STATE: &str = "plugin_state";
 /// The settings that are not part of a mix: kept with the desk, the IEM mixes, the
 /// headphones and how solo is heard.
-pub const NOT_MIX: [&str; 22] = [
+pub const NOT_MIX: [&str; 25] = [
     "x32",
     "clock",
     "clock_device",
@@ -49,6 +49,9 @@ pub const NOT_MIX: [&str; 22] = [
     "osc_client_keep_s",
     "behind_ms",
     "record_gap_max_s",
+    "plugins_run_without_failed",
+    "plugins_sleep",
+    "plugins_sleep_after_s",
     "player_patch",
     "auto_park",
     "iem_control",
@@ -482,7 +485,8 @@ pub fn change(before: &Settings, after: &Settings) -> Option<Value> {
         auto_park block rate outputs automix duckers afv output_delay x32 clock clock_device
         endpoints iem_mixes iem_control iem_meter_hz includes_iem feedback player_patch
         record_format recordings_place edit_history_max edit_cut_fade_ms osc_client_keep_s
-        behind_ms record_gap_max_s
+        behind_ms record_gap_max_s plugins_run_without_failed plugins_sleep
+        plugins_sleep_after_s
     );
     if d.is_empty() {
         return None;

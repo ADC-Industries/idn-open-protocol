@@ -35,7 +35,8 @@
 //! A run is held back (it fails, and the copy stays whole as it was) when the folder here
 //! has no files while its copy has some, or, with a copy of [`HOLD_BACK_MIN_FILES`] files
 //! or more, has none of those or lost more than [`Plan::hold_back_percent`] of them since:
-//! a disk that isn't mounted leaves an empty folder in its place. A file
+//! a disk that isn't mounted leaves an empty folder in its place. Files a library has in its
+//! bucket alone aren't counted as gone ([`LeftOut::in_bucket`]). A file
 //! whose name a copy can't keep is passed over, the others copied, and named in the
 //! job's `warning`.
 //!
@@ -59,7 +60,7 @@ use crate::{Location, Remote, Storage};
 use idn_common::code::{Code, Refusal};
 use idn_common::epoch::still_to_come;
 use idn_common::sync::LockOk as _;
-use idn_rclone::place::{Place, told, trouble, wait_unless_stopped};
+use idn_rclone::place::{Entry, Place, told, trouble, wait_unless_stopped};
 use idn_storage::Opened;
 use serde_json::{Value, json};
 use std::io;
@@ -366,6 +367,9 @@ pub struct LeftOut {
     pub rules: Vec<String>,
     /// What of it is to be done about, for the job's [`JobState::warning`] ("" nothing).
     pub warning: String,
+    /// The files gone from the job's folder on purpose, each as it was there (a library's that
+    /// are in its bucket alone): they leave the copy, and the run isn't held back for them.
+    pub in_bucket: Vec<Entry>,
 }
 
 /// What a program does before each job's run (the readable index of a library): what to leave
@@ -1070,8 +1074,10 @@ fn run(
         };
         // (This run's own rules beside the job's; never run without them.)
         let mut job = plan.jobs[i].clone();
+        let mut in_bucket = Vec::new();
         let ready = (**before)(&job).map(|left| {
             job.exclude.extend(left.rules);
+            in_bucket = left.in_bucket;
             left.warning
         });
         let job = &job;
@@ -1097,6 +1103,7 @@ fn run(
                 work,
                 plan,
                 job,
+                in_bucket,
                 &folders[i],
                 &stamp,
                 state,
@@ -1338,8 +1345,8 @@ fn readable(dir: &Path) -> Result<(), Fail> {
 }
 
 /// One folder copied ([`own::sync`]), until done, failed, stopped or out of its hours.
-/// `copies`: what its store copies itself. `cap`: the location's limit now, for people. What
-/// it passed over is the warning it ends with ("" nothing).
+/// `in_bucket`: see [`LeftOut::in_bucket`]. `copies`: what its store copies itself. `cap`: the
+/// location's limit now, for people. What it passed over is the warning it ends with ("" nothing).
 #[allow(clippy::too_many_arguments)]
 fn copy(
     place: &dyn Place,
@@ -1349,6 +1356,7 @@ fn copy(
     work: &Path,
     plan: &Plan,
     job: &Job,
+    in_bucket: Vec<Entry>,
     folder: &str,
     stamp: &str,
     state: &Shared,
@@ -1361,7 +1369,7 @@ fn copy(
     let remote = &plan.location.remote;
     remote.mounted().map_err(Fail::Failed)?;
     let base = plan.job_path(folder);
-    let filter = own::Filter::new(&job.exclude);
+    let filter = own::Filter::new(&job.exclude).with_in_bucket(in_bucket);
     let mut sent = own::Sent::load(&sent_file(work, remote, &base));
     // Why it was ended at a look, and the file on its way then.
     let mut why: Option<Fail> = None;

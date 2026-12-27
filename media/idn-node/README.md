@@ -225,7 +225,8 @@ takes no releases.
 
 **Logs and crash reports**: every IDN program keeps a log (`logs/` in its state
 directory) and writes a crash report if it crashes. The Node collects them and, in a
-site, sends crash reports to the Site Manager by itself; the Site Manager lists them
+site, sends crash reports to the Site Manager by itself (over the machine's link when it is
+away from the site's network; of a report over 256 KB, its last 256 KB); the Site Manager lists them
 (in the embedding application, through its API) and asks any machine for its logs, to read or download.
 They stay on the site's own server.
 

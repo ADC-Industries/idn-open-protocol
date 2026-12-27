@@ -247,6 +247,26 @@ impl Authority {
         )
     }
 
+    /// Sets (or with `None` clears) the site's floor for a displays' sync group on the IDN
+    /// Node `fingerprint` (idn-extensions.md §E.14), and waits up to `timeout` for its
+    /// answer.
+    pub fn sync_floor_node(
+        &self,
+        fingerprint: &str,
+        group: &str,
+        ms: Option<u32>,
+        timeout: Duration,
+    ) -> io::Result<Element> {
+        let f = Element::new("sync_floor")
+            .with_attr("group", group)
+            .with_attr("ms", &ms.map(|m| m.to_string()).unwrap_or_default());
+        self.node_set(
+            fingerprint,
+            Element::new("idn_node_set").with_child(f),
+            timeout,
+        )
+    }
+
     /// Sends an update (or a rollback) to the IDN Node `fingerprint` (idn-site-manager.md §SM.9):
     /// `<update …/>` or `<rollback/>`, inside `idn_node_set`; its answer.
     pub fn update_node(
@@ -418,11 +438,7 @@ impl Authority {
                 r.attr("error").unwrap_or("the Node refused"),
             ));
         }
-        let t = idn_open_protocol::localtime::now();
-        let stamp = format!(
-            "{:04}{:02}{:02}-{:02}{:02}{:02}",
-            t.year, t.month, t.day, t.hour, t.minute, t.second
-        );
+        let stamp = idn_open_protocol::localtime::now().file_stamp();
         let dev = self.0.dir.join("node-logs").join(fingerprint);
         let dir = dev.join(&stamp);
         std::fs::create_dir_all(&dir)?;

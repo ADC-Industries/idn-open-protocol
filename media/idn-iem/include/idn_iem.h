@@ -119,7 +119,9 @@ char *idn_iem_meters_json(const IdnIemReceiver *h);
 /* The next event, waiting up to timeout_ms; NULL for none. Every event with its fields:
    README.md, "Events". */
 char *idn_iem_next_event(const IdnIemReceiver *h, uint32_t timeout_ms);
-/* Events to cb instead (on the library's threads); NULL back to the queue. On return the
+/* Events to cb instead, on the library's threads, mostly the one that takes the sound off
+   the network: keep it short and never block in it (hand the event to a thread of the
+   app's), or the sound that comes meanwhile is late. NULL: back to the queue. On return the
    callback replaced is no longer running and won't be called again (calls in flight on
    other threads are waited for), so its user pointer may be freed; called from within an
    event callback it doesn't wait (the old one may still run on another thread). */

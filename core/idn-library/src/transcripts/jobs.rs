@@ -4,6 +4,7 @@
 
 use super::kept::{Kept, Of};
 use super::{NO_TRANSCRIBER, Part, Subject, Transcript, TranscriptSettings};
+use crate::proxy::make::{self, MediaTools};
 use crate::server::LibraryServer;
 use idn_common::sync::{LockOk as _, RwLockOk as _};
 use idn_voice_audio::transcribe::queue::{Keeper, Order, Queue, Sound};
@@ -25,14 +26,15 @@ pub(crate) struct Asked {
 pub(crate) type Job = idn_voice_audio::transcribe::queue::Job<Asked>;
 
 /// Job `j` as the requests give it: `{"job", "id", "track"?, "language", "model", "state",
-/// "progress", "text", "error", "by", "queued_ms", "started_ms", "ended_ms"}`.
+/// "progress", "text", "error", "code"?, "by", "queued_ms", "started_ms", "ended_ms"}`
+/// (`code`: the error's, when its text tells one: `no_media_worker`, `unsupported`).
 pub(crate) fn job_json(j: &Job) -> Value {
     let mut v = j.to_json();
     v["id"] = json!(j.subject.subject.id);
     if let Some(t) = j.subject.subject.part.track_json() {
         v["track"] = t;
     }
-    v
+    idn_common::code::with_code(v)
 }
 
 /// The library's transcript jobs and the transcriber they go to, its settings and the
@@ -42,6 +44,9 @@ pub(crate) struct Transcripts {
     settings: RwLock<TranscriptSettings>,
     /// What is kept, in memory ([`Kept`]). Never held while the index is taken.
     pub(crate) kept: Mutex<Kept>,
+    /// A test's own tools, in place of the program's.
+    #[cfg(test)]
+    pub(crate) stand_in: OnceLock<MediaTools>,
 }
 
 impl Transcripts {
@@ -50,7 +55,20 @@ impl Transcripts {
             jobs: Queue::new(OfLibrary::default()),
             settings: RwLock::new(TranscriptSettings::default()),
             kept: Mutex::default(),
+            #[cfg(test)]
+            stand_in: OnceLock::new(),
         }
+    }
+
+    /// What reads the files the library doesn't decode itself: the program's tools, the
+    /// media worker unless it gave others; why there is nothing to (its text tells its
+    /// code).
+    pub(crate) fn tools(&self) -> Result<MediaTools, String> {
+        #[cfg(test)]
+        if let Some(t) = self.stand_in.get() {
+            return Ok(*t);
+        }
+        make::can_thumb().map(|()| *make::tools())
     }
 
     /// The library it belongs to (once, as it opens).
@@ -71,7 +89,7 @@ impl Transcripts {
         self.kept.lock_ok().languages(s, now)
     }
 
-    /// Recording `id`'s parts with a transcript kept (of whatever sound).
+    /// The parts of item or recording `id` with a transcript kept (of whatever sound).
     pub(crate) fn parts_of(&self, id: &str) -> Vec<Part> {
         self.kept.lock_ok().parts(id)
     }
@@ -130,14 +148,14 @@ impl Keeper for OfLibrary {
 
     /// A job's state told on the changes feed as a `transcript` event about its item:
     /// `{"kind": "transcript", "id", "job", "track"?, "language", "model", "state",
-    /// "progress", "error", "by"}`.
+    /// "progress", "error", "code"?, "by"}`.
     fn tell(&self, j: &Job) {
         let Some(lib) = self.lib() else { return };
         let of = &j.subject.subject;
-        let mut detail = json!({
+        let mut detail = idn_common::code::with_code(json!({
             "job": j.job, "language": j.language, "model": j.model,
             "state": j.state.name(), "progress": j.progress, "error": j.error, "by": j.by,
-        });
+        }));
         if let Some(t) = of.part.track_json() {
             detail["track"] = t;
         }

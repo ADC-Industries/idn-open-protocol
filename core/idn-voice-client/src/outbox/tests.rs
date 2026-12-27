@@ -546,3 +546,18 @@ fn commands_of_the_shared_cases() {
         }
     }
 }
+
+#[test]
+fn the_hold_has_a_margin_for_the_reconnect() {
+    assert_eq!(Outbox::held_for(30), 35);
+    assert_eq!(Outbox::held_for(0), 0, "nothing held stays nothing held");
+    assert_eq!(Outbox::held_for(u64::MAX), u64::MAX);
+    // 30 s of talk waiting through an outage, and the second the reconnect takes: all
+    // of it still there.
+    let mut o = Outbox::new(Outbox::held_for(30), 20);
+    let t = on(&mut o, ON);
+    for n in 0..(31_000 / 20) {
+        o.push(snd(t, n as u8));
+    }
+    assert_eq!((o.held(), o.dropped), (31_000 / 20, 0));
+}

@@ -1,10 +1,11 @@
 //! A bucket of an S3-compatible store, or a folder in one, as a place ([`S3Place`]), through
 //! IDN's own S3 client.
 
-use super::{Entry, PassedOver, Place, PutAs, Trouble, told, top_kept};
+use super::{Entry, Found, PassedOver, Place, PutAs, Sent, Trouble, told, top_kept};
 use crate::Remote;
 use crate::path::{is_path, join};
 use idn_common::sync::LockOk as _;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -36,6 +37,8 @@ pub struct S3Place {
     prefix: String,
     /// When the store last refused to remove a file that was to be moved.
     refused: Arc<Mutex<Option<Instant>>>,
+    /// The uploads in parts to go on from ([`PutAs::check`]), by their keys.
+    begun: Arc<Mutex<BTreeMap<String, idn_s3::Begun>>>,
     at_once: usize,
 }
 
@@ -101,6 +104,7 @@ impl S3Place {
             client,
             prefix: prefix.trim_matches('/').to_owned(),
             refused: Arc::default(),
+            begun: Arc::default(),
             at_once: at_once_set(),
         }
     }
@@ -222,6 +226,17 @@ impl Place for S3Place {
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
         let key = self.key(path)?;
+        if with.check {
+            let mut begun = self.begun.lock_ok().remove(&key);
+            let kind = with.content_type;
+            let put = self
+                .client
+                .put_file_checked(&key, from, kind, &mut begun, moved);
+            if let Some(b) = begun {
+                self.begun.lock_ok().insert(key, b);
+            }
+            return put;
+        }
         if with.sum {
             self.client
                 .put_file_with_sum(&key, from, with.content_type, moved)
@@ -386,6 +401,32 @@ impl Place for S3Place {
         Ok(head.and_then(|h| h.sha256))
     }
 
+    fn check_kept(
+        &self,
+        path: &str,
+        sent: &Sent<'_>,
+        read: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<Found> {
+        // (Only the file here is read for it.)
+        let (key, mut go_on) = (self.key(path)?, || read(0));
+        let stored = self
+            .client
+            .check_file(&key, sent.from, sent.size, sent.sha256, &mut go_on)?;
+        Ok(match stored {
+            idn_s3::Stored::Same(by) => Found::Same(by.to_owned()),
+            idn_s3::Stored::SameSize => Found::SameSize,
+            idn_s3::Stored::Other => Found::Differs,
+            idn_s3::Stored::NotThere => Found::NotThere,
+        })
+    }
+
+    fn forget_put(&self, path: &str) {
+        if let Ok(key) = self.key(path) {
+            let mut begun = self.begun.lock_ok().remove(&key);
+            self.client.withdraw(&mut begun);
+        }
+    }
+
     fn read_range(&self, path: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
         self.client.get_range(&self.key(path)?, start, len)
     }
@@ -405,7 +446,6 @@ impl Place for S3Place {
 mod tests {
     use super::super::trouble;
     use super::*;
-    use std::collections::BTreeMap;
     use std::io::{BufRead as _, Read as _, Write as _};
 
     /// How a [`store`] takes the objects put into it (not its own copies).

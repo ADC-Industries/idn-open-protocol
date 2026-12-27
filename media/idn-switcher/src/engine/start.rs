@@ -275,6 +275,10 @@ fn new_shared(
             #[cfg(feature = "gpu")]
             gpu_seed: Mutex::new(None),
             #[cfg(feature = "gpu")]
+            gpu_again: Mutex::new(Again::new(cfg.gpu_retry)),
+            #[cfg(feature = "gpu")]
+            gpu_lost: AtomicBool::new(false),
+            #[cfg(feature = "gpu")]
             gpu_filters: Arc::default(),
             views_on_gpu: AtomicBool::new(false),
             mixes_on_gpu: AtomicBool::new(false),
@@ -295,7 +299,7 @@ fn new_shared(
         routing: RoutingParts {
             routed: Arc::default(),
             routed_on: Arc::new(AtomicBool::new(false)),
-            routed_delay: Arc::default(),
+            desk_late: Arc::default(),
             router: Mutex::new(None),
             receiver: Mutex::new(None),
             routed_mixer: Mixer::new(rate, FEED_CHANNELS as u16, "switcher routed"),
@@ -574,11 +578,11 @@ fn start_routing(
         }
     };
     *shared.routing.receiver.lock_ok() = Some(rx.clone());
-    let (lanes, on, mixer, delay) = (
+    let (lanes, on, mixer, late) = (
         shared.routing.routed.clone(),
         shared.routing.routed_on.clone(),
         shared.routing.routed_mixer.clone(),
-        shared.routing.routed_delay.clone(),
+        shared.routing.desk_late.clone(),
     );
     // In line with the site's other receivers of its sources (§A.14).
     rx.attach_mixer(&mixer);
@@ -590,22 +594,19 @@ fn start_routing(
         RouterConfig::default(),
         move |ev| match ev {
             RouterEvent::Block(b) => {
-                let mut l = lanes.lock_ok();
                 if !on.load(Ordering::Relaxed) {
-                    l.clear();
+                    lanes.lock_ok().clear();
                     return;
                 }
                 // Its own, unless the site sets the receiver's (§A.12). Adapting to the
                 // path (R.30), from its start (at most the switcher's own), in line with
-                // its other sources; a stream delay is held on top of that (the site's
-                // latency, too, plus the delay). (Held at the switcher's buffer plus the
-                // delay, 80 ms of delay added 51–60: the lane had adapted to more than
-                // the buffer.)
-                let d = delay.load(Ordering::Relaxed);
+                // its other sources. The delay asked for the sound is not the lane's: each
+                // pair of the receiver is held back after the lanes, by its own desk mix's
+                // lateness (`ProgramSound::frame`).
                 // (Its sender's pacing is told too: paced by the site clock, as a desk may be,
                 // while the frame clock is, the lane passes through after two steady
                 // seconds, `set_site_paced`, §C.4.)
-                l.play(&b, Follow::Site(b.latency_ms.map(|m| m + d)), || {
+                RoutedLanes::play_in(&lanes, &b, Follow::Site(b.latency_ms), || {
                     Some(
                         mixer.lane(&LaneConfig {
                             latency_ms: b
@@ -613,7 +614,6 @@ fn start_routing(
                                 .unwrap_or(b.path.start_ms().min(SOUND_BUFFER_MS)),
                             max_correction_ppm: 1000.0,
                             adaptive: true,
-                            extra_ms: d,
                             ..Default::default()
                         }),
                     )
@@ -621,6 +621,13 @@ fn start_routing(
             }
             RouterEvent::Gone(tx) => {
                 lanes.lock_ok().gone(tx);
+                late.lock_ok().remove(tx);
+            }
+            // A desk says how late its own processing has each of its channels.
+            RouterEvent::Metadata { tx, xml } => {
+                if let Some(ms) = parse_late(xml) {
+                    late.lock_ok().insert(tx.to_owned(), ms);
+                }
             }
             // Identify (not announced: this router leaves `identify` off) and later events.
             _ => {}

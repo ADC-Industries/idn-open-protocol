@@ -99,7 +99,7 @@ impl Worker {
                     match &m.gpu {
                         Some((slots, control)) => {
                             if let Some(g) = copy_from_gpu_ring(slots, control, &sh) {
-                                return self.machine_gpu_picture(sh, g, "video via machine (GPU)");
+                                return self.machine_gpu_picture(sh, g, "machine (GPU)");
                             }
                             if sh.gpu_only {
                                 self.stat(|s| s.video_dropped += 1);
@@ -132,9 +132,7 @@ impl Worker {
                     self.log("<- media: pictures from shared memory go straight to the GPU");
                 }
                 match got {
-                    Some((sh, Some(g))) => {
-                        self.machine_gpu_picture(sh, g, "video via machine (upload)")
-                    }
+                    Some((sh, Some(g))) => self.machine_gpu_picture(sh, g, "machine (upload)"),
                     Some((sh, None)) => self.machine_picture(sh),
                     None => self.stat(|s| s.video_dropped += 1),
                 }
@@ -218,10 +216,8 @@ impl Worker {
             self.session.source.last_via = "machine"; // sound only
         }
         self.session.source.last_audio = Some(ah.clone());
-        self.stat(|s| {
-            s.audio += 1;
-            *s.via.entry("audio via machine".into()).or_default() += 1;
-        });
+        self.stat(|s| s.audio += 1);
+        self.queue.via.add("audio", "machine");
         let ts = ah.timestamp;
         let ev = InputEvent::Audio(AudioIn::pooled(
             ah,
@@ -252,7 +248,7 @@ impl Worker {
                 self.session.machine.as_ref().and_then(|m| m.gpu.as_ref())
         {
             match copy_from_gpu_ring(slots, control, &sh) {
-                Some(g) => return self.machine_gpu_picture(sh, g, "video via machine (GPU)"),
+                Some(g) => return self.machine_gpu_picture(sh, g, "machine (GPU)"),
                 None if sh.gpu_only => {
                     self.stat(|s| s.video_dropped += 1);
                     return;
@@ -269,10 +265,8 @@ impl Worker {
         }
         let vh = sh.header();
         self.session.source.last_via = "machine";
-        self.stat(|s| {
-            s.video += 1;
-            *s.via.entry("video via machine".into()).or_default() += 1;
-        });
+        self.stat(|s| s.video += 1);
+        self.queue.via.add("video", "machine");
         self.show(vh, sh.picture(), "machine", Instant::now());
     }
 
@@ -291,10 +285,8 @@ impl Worker {
         self.collect_ahead(true); // as for a picture in memory
         let vh = sh.header();
         self.session.source.last_via = "machine";
-        self.stat(|s| {
-            s.video += 1;
-            *s.via.entry(via.into()).or_default() += 1;
-        });
+        self.stat(|s| s.video += 1);
+        self.queue.via.add("video", via);
         self.session.source.next_gpu = Some(g);
         let mut picture = sh.picture();
         picture.planes.iter_mut().for_each(|p| p.data.clear());

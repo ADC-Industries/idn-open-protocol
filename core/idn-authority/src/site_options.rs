@@ -44,21 +44,22 @@ impl Authority {
         let mut kept = store.load()?;
         if let Some(doc) = &mut kept {
             doc.name_devices(|fp| self.device_name(fp));
+            doc.warn_unknown();
         }
         let pushed = {
+            let _one_at_a_time = self.0.saving_options.lock_ok();
             // (Its version against the document held now, which may have changed meanwhile.)
+            let held = self.options();
+            let kept = kept.filter(|doc| doc.version >= held.version);
+            if kept.is_none() {
+                store.save(&held)?;
+            }
             let mut st = self.0.options.lock_ok();
-            let changed = match kept {
-                Some(doc) if doc.version >= st.options.version => {
-                    let changed = doc != st.options;
-                    st.options = doc;
-                    changed
-                }
-                _ => {
-                    store.save(&st.options)?;
-                    false
-                }
-            };
+            let changed = kept.is_some_and(|doc| {
+                let changed = doc != held;
+                st.options = doc;
+                changed
+            });
             st.options_store = store;
             changed.then(|| {
                 (
@@ -91,6 +92,10 @@ impl Authority {
         f: impl FnOnce(&mut idn_open_protocol::trust::options::SiteOptions, &str) -> io::Result<u64>,
     ) -> io::Result<u64> {
         let (version, xml, online) = {
+            // One change at a time, each made from the one before and saved after it; the
+            // options themselves are free while the store writes. (They were locked: on a
+            // busy disk every machine connecting to the site waited for a change's save.)
+            let _one_at_a_time = self.0.saving_options.lock_ok();
             // The device's name beside a device scope, for the operator: its newest
             // certificate's, as everywhere else (was its oldest).
             let name = match scope {
@@ -99,12 +104,15 @@ impl Authority {
                 }
                 _ => String::new(),
             };
-            let mut st = self.0.options.lock_ok();
-            let mut o = st.options.clone();
+            let (mut o, store) = {
+                let st = self.0.options.lock_ok();
+                (st.options.clone(), st.options_store.clone())
+            };
             let version = f(&mut o, &name)?;
             // Kept first (whole or not at all: a cut-off file stopped the authority's next
             // start), then taken and pushed: a change the store refused is no change.
-            st.options_store.save(&o)?;
+            store.save(&o)?;
+            let mut st = self.0.options.lock_ok();
             st.options = o;
             (
                 version,
@@ -114,6 +122,7 @@ impl Authority {
         };
         // Pushed after releasing the lock, like the CRL.
         send_to_all(&online, &xml);
+        self.options().warn_unknown();
         Ok(version)
     }
 }

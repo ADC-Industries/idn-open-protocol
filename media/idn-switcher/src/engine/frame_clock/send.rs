@@ -84,7 +84,10 @@ impl Clock {
         // chroma the frame before (pipelined), or a direct picture uploaded 4:2:2 and sent
         // 4:2:0, goes from memory.
         #[cfg(feature = "gpu")]
-        let on_gpu = on_gpu.filter(|(_, at)| at[1].height as usize == sent.chroma_height(h));
+        let on_gpu = on_gpu
+            .filter(|(_, at)| at[1].height as usize == sent.chroma_height(h))
+            // (Nor on a GPU made after one failed: the output has none then.)
+            .filter(|_| !sh.comp.gpu_lost.load(Ordering::Relaxed));
         let mut f = planar(planes, w, h);
         f.layout = sent.fourcc();
         (f.timecode, f.timestamp) = (Some(stamps.0), Some(stamps.1));
@@ -259,7 +262,8 @@ fn send_program_picture(
 
 /// ISO recording: each tapped input's newest picture, stamped as this program frame
 /// (`stamps`: its files line up with the program's), with its own sound since the last
-/// frame (at its own rate, else the program's, `program_rate`).
+/// frame (at its own rate, else the program's, `program_rate`), held back as its pictures
+/// are.
 pub(in crate::engine) fn iso_frame(
     inputs: &BTreeMap<u32, Arc<Slot>>,
     stamps: (i64, i64),
@@ -270,20 +274,21 @@ pub(in crate::engine) fn iso_frame(
         if iso.is_empty() {
             continue;
         }
-        let audio = std::mem::take(&mut *slot.rec.iso_audio.lock_ok());
+        let (rate, audio) = slot
+            .rec
+            .sound
+            .lock_ok()
+            .due(sound_hold(slot), Instant::now());
         // No picture yet: the recording starts with the first one, and so does its sound
         // (kept until then, up to a second of older sound went with the first picture).
         let Some(pic) = slot.pics.latest.lock_ok().clone() else {
             continue;
         };
-        let rate = match slot.rec.iso_rate.load(Ordering::Relaxed) {
-            0 => program_rate,
-            r => r,
-        };
+        let rate = rate.unwrap_or(program_rate);
         // A tap that is behind skips the picture but not the sound: kept, it goes with
         // the next one (it went with the picture: gaps in the ISO's sound and drift),
         // up to 2 s.
-        iso.retain_mut(|(_, tx, carry)| {
+        iso.retain_mut(|(_, tx, carry, state)| {
             let mut sound = std::mem::take(carry);
             if sound.len() < audio.len() {
                 sound.resize(audio.len(), Vec::new());
@@ -300,6 +305,7 @@ pub(in crate::engine) fn iso_frame(
                         c.drain(..over);
                     }
                     *carry = sound;
+                    state.skip();
                     true
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,

@@ -43,6 +43,7 @@ pub mod report;
 pub mod routing;
 pub mod sites;
 pub mod status;
+pub mod sync_groups;
 pub mod video;
 
 /// The IPC major version this library speaks (§N.4.1).
@@ -460,10 +461,12 @@ impl Conn {
             };
             *slot.value.lock_ok() = Some(v);
             slot.cv.notify_all();
-        } else if id.is_none() || m.name == "idn_directory_result" {
+        } else if id.is_none() || matches!(m.name.as_str(), "idn_directory_result" | "sync_floors")
+        {
             // (The directory is asked for without waiting, `Enrollment::watch_directory`:
             // its answer carries the request's id and is the event. Dropped, a program
-            // knew only the machines that changed after it started.)
+            // knew only the machines that changed after it started. The sync groups' floors
+            // likewise: answer and pushed changes are then heard in the order sent.)
             // A matrix watches this machine's levels (meters.rs).
             if m.name == "meters" {
                 meters::wanted_for(m.attr("secs").and_then(|s| s.parse().ok()).unwrap_or(5));
@@ -899,6 +902,8 @@ impl Node {
             crate::access::use_membership(&enrollment);
             // This program's log and crash reports, for the Site Manager (§N.16).
             report_diag(&conn);
+            // The sync groups' floors, and this program's needs (§E.14.4).
+            sync_groups::join(&conn);
         }
         // The site clock, when the Node keeps one (any other answer: no clock).
         if let Ok(c) = conn.request(Element::new("clock"), REQUEST_TIMEOUT)
@@ -1216,7 +1221,7 @@ mod tests {
     }
 
     /// A connection whose messages go to `tx`; the test answers them.
-    fn test_conn(tx: tokio::sync::mpsc::UnboundedSender<String>) -> Arc<Conn> {
+    pub(super) fn test_conn(tx: tokio::sync::mpsc::UnboundedSender<String>) -> Arc<Conn> {
         Arc::new(Conn {
             endpoint: "test".into(),
             app: "test".into(),
@@ -1303,6 +1308,21 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].name, "idn_directory_result");
         assert_eq!(got[0].children.len(), 1);
+    }
+
+    /// The sync groups' floors a program asked for without waiting reach it as an event.
+    #[test]
+    fn the_sync_floors_asked_for_arrive_as_an_event() {
+        let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = test_conn(tx);
+        let (etx, events) = std::sync::mpsc::channel();
+        *conn.events.lock_ok() = Some(etx);
+        conn.send(Element::new("sync_floors"));
+        let asked = crate::xml::parse(&sent.blocking_recv().expect("the request")).expect("XML");
+        conn.dispatch(
+            Element::new("sync_floors").with_attr("id", asked.attr("id").expect("an id")),
+        );
+        assert_eq!(events.try_recv().expect("the answer").name, "sync_floors");
     }
 
     /// A Node that doesn't answer the first question after it came back is asked again: the

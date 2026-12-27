@@ -88,7 +88,7 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
     let told: crate::voice::Told = Box::new(move |now| {
         let Some(sm) = w.upgrade() else { return };
         if let Some(p) = now.ok().and_then(|v| v.store.clone()) {
-            sm.watch_database(p);
+            sm.watch_database("Voice", p);
         }
         sm.voice_is(now);
     });

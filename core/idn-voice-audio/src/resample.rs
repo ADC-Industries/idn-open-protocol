@@ -147,4 +147,33 @@ mod tests {
             }
         }
     }
+
+    /// To a sound card's own rate, below and above 48 kHz: the right number of samples, the
+    /// tone where it was and at its level.
+    #[test]
+    fn a_mix_is_made_the_sound_cards_rate() {
+        for (from, to) in [(48_000u32, 44_100u32), (48_000, 96_000), (44_100, 96_000)] {
+            let mut rs = Resampler::new(from, to);
+            let mut out = Vec::new();
+            for c in tone(1000.0, from, from as usize).chunks(441) {
+                rs.process(c, &mut out);
+            }
+            let short = i64::from(to) - out.len() as i64;
+            assert!((0..60).contains(&short), "{from} to {to}: {}", out.len());
+            // (`amp` counts at 48 kHz: the tone as it is seen from there.)
+            let whole = &out[to as usize / 10..to as usize / 10 * 9];
+            let a = amp(whole, 1000.0 * 48_000.0 / to as f32);
+            assert!((a - 0.5).abs() < 0.02, "{from} to {to}: {a}");
+        }
+    }
+
+    /// What the lower rate can't hold is taken out, not folded down into what is heard.
+    #[test]
+    fn sound_above_the_lower_rates_half_is_taken_out() {
+        let mut rs = Resampler::new(96_000, 48_000);
+        let mut out = Vec::new();
+        rs.process(&tone(36_000.0, 96_000, 96_000), &mut out);
+        let peak = out[4_800..].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 0.005, "{peak}");
+    }
 }

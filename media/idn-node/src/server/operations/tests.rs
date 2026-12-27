@@ -349,6 +349,8 @@ fn every_operation_has_its_doors() {
         "site_hold",
         "site_transmitters",
         "sites",
+        "sync_floors",
+        "sync_needs",
         "unregister",
     ];
     let words = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();

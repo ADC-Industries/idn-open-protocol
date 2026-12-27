@@ -294,6 +294,28 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
     assert_eq!(booth.routes()[0].tx, "FOH (Desk)");
     assert_eq!(booth.routes()[0].tx_ch, 3);
 
+    // 2b'. A displays' sync group's floor from the Site Manager: told to programs, in the
+    // report, and cleared.
+    let held = || {
+        let e = node.request(Element::new("sync_floors")).unwrap();
+        idn_open_protocol::node::sync_groups::floors_of(&e)
+            .get("stage")
+            .copied()
+    };
+    let set = |ms| authority.sync_floor_node(&fp, "stage", ms, Duration::from_secs(5));
+    assert_eq!(set(Some(50)).unwrap().attr("ok"), Some("true"));
+    assert_eq!(held(), Some(50.0));
+    wait_for("the floor in the report", Duration::from_secs(10), || {
+        authority.node_reports().iter().any(|r| {
+            r.fingerprint == fp
+                && r.report
+                    .children_named("sync_group")
+                    .any(|g| g.attr("name") == Some("stage") && g.attr("floor_ms") == Some("50"))
+        })
+    });
+    assert_eq!(set(None).unwrap().attr("ok"), Some("true"));
+    assert_eq!(held(), None);
+
     // 2c. A routing preset (N3, idn-routing.md §A.11): saved now, the routes changed,
     // recalled: as saved again (the extra route cleared).
     type Routes = [(u16, String, u16)];

@@ -191,6 +191,10 @@ impl Switcher {
             // Each sender's routed sound while it is taken (the program's, the mixes'
             // feeds): locked, or corrected and by how much.
             "routed_lanes": routed_lanes,
+            // Each pair with sound routed to it, lined up with the picture: how late its
+            // desk's processing has it, how long it is held back here, and what of the
+            // lateness `delay_ms` was too short to take in.
+            "desk_sound": desk_sound_json(sh, s),
             // The inputs heard (a scene's several), each at its level, loudest first.
             "heard": heard.iter().map(|&(id, g)| json!({
                 "id": id,
@@ -261,11 +265,14 @@ fn input_state(
         },
         delay: {
             let (picture_ms, sound_ms) = delays_of(i);
+            let sound = input_lined_up(i);
             let (pictures, bytes) = held_now(i);
             let mb = |b: usize| (b as f64 / 1_048_576.0 * 10.0).round() / 10.0;
             t::InputDelay {
                 picture_ms,
                 sound_ms,
+                desk_late_ms: hundredths(sound.late_ms),
+                desk_short_ms: hundredths(sound.short_ms),
                 held: pictures as u32,
                 held_mb: mb(bytes),
                 held_mb_most: mb(i.pics.held_most),

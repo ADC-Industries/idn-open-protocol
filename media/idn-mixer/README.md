@@ -31,7 +31,10 @@ desk_integration`).
 
 **State, meters and change events.** `version()` + `wait_change(after, timeout)` as the
 switcher's; `state()` and `meters()` are `serde_json::Value` snapshots (the shapes
-`GET /api/v1/state` and `/meters` return). `spectrum(n)` is a channel's analyser.
+`GET /api/v1/state` and `/meters` return). `spectrum(n)` is a channel's analyser
+(up to 4 channels at once). Panels read values the desk publishes (settings, sizes, plugin
+latency, meters) and don't hold it for them: the clock thread takes the desk every block. On
+Linux the desk's lock lends whoever holds it the clock's priority while the clock waits.
 
 **Persistence.** `ConsoleConfig::state_dir` is where snapshots are kept
 (`snapshots.json`); `None` keeps them in memory for the life of the desk. Snapshots and channel
@@ -51,6 +54,11 @@ card, instead.)
 **Plugins** run in the `idn-plugin-host` helper (`ConsoleConfig::plugin_host`, else the one
 `IDN_PLUGIN_HOST` names, else the helper beside your program); `plugin_list`, `insert`, `plugin_params`,
 `plugin_set`, `plugin_editor` and `plugin_window` drive them.
+
+**MP3, Opus and FLAC exports** are encoded by the media worker, a program of its own
+(`idn-codec`, or the one `idn_common::media_worker::set_program` or `IDN_MEDIA_WORKER` names:
+docs/HOSTING.md, section 6), so this crate links no FFmpeg. Without one they are refused
+(`no_media_worker`); WAV exports need none.
 
 ## In and out
 
@@ -123,7 +131,9 @@ idn-mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N] [--
 The desk's encryption is the machine's IDN Node's. The program waits up to 10 s for a Node
 that doesn't answer yet; without one after that it runs, with its sound cards and its API,
 but its IDN outputs take no receiver (nothing is sent unencrypted) and the state says
-`waiting_for_node`. Start it again once the Node runs (it says so when the Node answers).
+`waiting_for_node`. Once the Node answers the outputs take its encryption and let receivers
+in, with nothing interrupted; inputs from the routing matrix and the site's clock and tokens
+come when the desk starts again.
 On a machine without a Node, `--no-node` (or `IDN_NODE=off`) sends unencrypted.
 
 The API is on `http://127.0.0.1:29214/api/v1/` (the push channel `GET /api/v1/events`:
@@ -148,7 +158,21 @@ de-esser and limiter; its settings can be copied to another channel or saved as 
 preset. NR (an RNNoise-class network, built in — no plugin) takes steady noise such as
 fans, hum and air conditioning out of speech; it adds 20 ms, and while any channel has it
 on the others are delayed alike, so everything stays in line (the state's `latency_ms`
-counts it). A spectrum analyser (RTA) is available on a channel, and the main mix has its
+counts it). Its other kind, `"denoise_kind": "low_delay"`, adds 5.3 ms and turns down steady
+noise by up to 24 dB: for the room. **Teach it the room before using it on music**:
+`denoise_learn` with `"step": "start"`, some seconds with nobody speaking or playing, then
+`"stop"`. With the room learned the noise is what it learned (a hum or whistle that was on
+too), followed up and down by 6 dB, and every other sound stays however long it is held.
+Without it, it finds the noise by itself and follows one that changes within about a second,
+which suits speech; a held note with harmonics (a sung vowel, a violin, an organ chord) is then
+taken for noise after 2 to 3 s and turned down by the full amount, and only a single high tone
+that stands alone stays (one near a hum's harmonics does not).
+What it learned is kept with the strip's settings (`denoise_print`). Every bus can
+have NR too: on the stream bus it cleans the stream and leaves the room as it is, that bus
+alone being later (`latency.bus_denoise_ms`). The desk tells its receivers how late each output
+is by its processing (`latency.outputs_late_ms`), and a switcher holds the desk's sound back so
+much less: it stays with the picture. A spectrum
+analyser (RTA) is available on every channel (on up to 4 at once), and the main mix has its
 loudness (LUFS). Two channels (an odd-numbered one and the next) link into a stereo pair
 (`"link": true` on the first): the pair plays with the first's settings, the second
 keeping its own name and inputs and given the rest.
@@ -203,7 +227,7 @@ protocol on UDP 10023, from public documentation only.
   measured only while a phone reads them. The rate is `desk {"iem_meter_hz": n}`: 0, 1,
   2, 4, 5, 10 or 20 a second (default 10; 0 sends none to any phone). The phone's side is
   idn-iem's `Receiver::set_meters` / `meters`.
-- Code: `iem.rs` (mixes, the channel list), `engine/iem_link.rs` (the flow, sessions),
+- Code: `iem.rs` (mixes, the channel list), `engine/iem_link.rs` and its folder (the flow, sessions),
   `engine/iem_api.rs` (commands, description, state).
 
 ## Plugins
@@ -222,9 +246,31 @@ Plugins run in `idn-plugin-host`, a helper program next to `idn-mixer`, so one t
 crashes takes only itself down: the strips pass on dry, and the host starts again with
 the plugins as they were (states are kept about once a second, and in snapshots). One
 that can't be loaded (its file away) is tried again by itself, after 5 s and then up to a
-minute apart (`ConsoleConfig::plugin_retry`), and whenever the host starts. Plugins
+minute apart (`ConsoleConfig::plugin_retry`), and whenever the host starts. Until then the
+whole strip plays without its plugins, or, with `desk {"plugins_run_without_failed": true}`,
+without that one alone; it joins the others while they play. Plugins
 add one block (2.67 ms by default) on channels and another on buses, only while there are any, plus the
 longest chain's own latency; every strip is delayed alike, so everything stays in line.
+
+Plugins on a silent strip sleep: after 10 s without sound (below −120 dBFS), or after the
+plugins' own tails when those are longer, and once the chain has given nothing for a second
+either, the chain isn't run. It runs again from the first block with sound, which comes out
+in its place in time; the strip's delay is the same asleep and awake. A chain sleeps only
+when every plugin in it may (one bypassed doesn't count):
+
+- one that reports a tail (VST3's tail samples) may, once the tail is over; one whose tail
+  never ends always runs;
+- one that reports none always runs, as it may make sound out of silence or go on sounding
+  (a synth, a delay). A VST3 plugin that says 0 counts as reporting none: mark the ones
+  that may sleep. A CLAP plugin's tail is read at its start, and one that says 0 has none;
+- `insert {"op": "sleep", "index": 0, "when_silent": true}` marks one as safe to sleep,
+  `false` keeps it always running, `null` goes back to the tail it reports. It is the
+  insert's `sleep_when_silent`, kept with it.
+
+A change of its plugins or their values wakes a chain, and one with a plugin's own window open
+stays awake. An export runs every plugin throughout. `desk {"plugins_sleep": false}` turns it
+off (on by default), `{"plugins_sleep_after_s": 10}` is the time, 1 to 3600 s. The state's
+`plugins.asleep` lists the strips asleep.
 
 A plugin's own window opens on the mixer's computer with `plugin_window` (`channel` or
 `bus`, `index`, `open` true or false, absent: the other way round, and `parent`): without
@@ -406,8 +452,11 @@ it comes — before any processing — to its own 32-bit float WAV, one folder a
 last two seconds. Sound lost on the way (the desk's clock stalled, the disk too slow) is
 written as silence, up to `record_gap_max_s` for one gap (`desk {"record_gap_max_s": 60}`,
 1 to 3600 s, from the next recording); a longer one, as after the machine slept, ends the
-recording there: the state's `record.error` and the event `recorder_failed` say why, and
-`record_stop` closes it. A desk doesn't record while it exports, nor export while it
+recording there. So does a write that fails (a full disk, one pulled out). Either way the
+state's `record.error` and `record.code` and the event `recorder_failed` (level `error`) say
+why, `record.ended` is true, the files hold what came before with their headers true, and
+**`record_stop` must be called to close it**: until then the desk keeps it with its last
+numbers, and refuses a new `record_start`. A desk doesn't record while it exports, nor export while it
 records. Soundcheck plays a recording (or a console's own folder of WAVs) in
 place of the live inputs, with play, pause, locate and loop, so a band's mix can be made
 from Sunday's recording on Tuesday; any channel can stay live.
@@ -423,14 +472,14 @@ and levels stay). Save it as a snapshot once it sounds right.
 `GET /api/v1/state[?after=VERSION]` (long poll), `GET /api/v1/meters` (per channel
 `[in peak, in RMS, out peak, out RMS, gate GR, comp GR, limiter GR, de-esser GR]`, per output
 `[peak, RMS]`, dB, and the loudness in LUFS, EBU R128, of the main mix and of each metered bus), and `GET /api/v1/spectrum?channel=N` (a
-channel's spectrum analyser, RTA). Commands are `POST /api/v1/<command>` with
+channel's spectrum analyser, RTA; up to 4 channels at once). Commands are `POST /api/v1/<command>` with
 `X-IDN-Mixer: 1`; settings change by merge patch (arrays element by element, `null` keeps
 one):
 
 | Command | Body |
 | --- | --- |
-| `channel` | `{"n": 3, "fader": -4.5, "pan": -0.3, "delay": 8, "denoise": true, "mute": false, "eq": [null, {"gain": 3}], "comp": {"on": true}, "sends": [{"on": true, "level": -6}], "mute_groups": [true, null, …]}` |
-| `bus` | `{"bus": "main" \| 1–16, "name": "Drummer", "fader": 0, "pre": true, "stereo": false, "mute": false}` |
+| `channel` | `{"n": 3, "fader": -4.5, "pan": -0.3, "delay": 8, "denoise": true, "denoise_kind": "low_delay", "denoise_amount": 80, "mute": false, "eq": [null, {"gain": 3}], "comp": {"on": true}, "sends": [{"on": true, "level": -6}], "mute_groups": [true, null, …]}` |
+| `bus` | `{"bus": "main" \| 1–16, "name": "Drummer", "fader": 0, "pre": true, "stereo": false, "mute": false}`; noise suppression on any bus: `{"bus": "stream", "denoise": true, "denoise_kind": "speech" \| "low_delay", "denoise_amount": 100}` |
 | `group`, `matrix`, `fx` | the bus fields, addressed by family: `{"group" \| "matrix" \| "fx": N, "name": …, "fader": 0, "mute": false}` (groups 1–8, matrix 1–8, FX 1–8) |
 | `mute_group` | `{"group": 1–8, "name": "All band", "on": true}`; membership: `channel` with `"mute_groups": [true, null, …]` |
 | `talkback` | `{"channel": 2, "on": true, "level": -10, "main": true, "aux": [true, null, …]}` (push-to-talk via repeated `on`) |
@@ -445,7 +494,7 @@ one):
 | `recording_move` | `{"recording": "Sunday", "to": "library" \| "folder"}` (a finished recording, in the background; it is in the new place whole or not at all, and one cut short by a crash can be moved again) |
 | `recording_rename`, `recording_delete` | `{"recording": "Sunday", "name": "Sunday early"}`; `{"recording": "Sunday"}` (a finished recording of the desk's own folder; deleted for good). These and `recording_move` are refused while an export of the recording runs or waits |
 | `moves`, `moves_set` | `{"recording": "Sunday", "from": 60.0, "to": 90.0, "channel": 3, "control": "fader"}` (answers `{"rate", "base", "moves": [{"at", "at_s", "set"}], "truncated"}`: the desk's changes while it recorded, from its `moves.jsonl`; works while locked); `{"recording": "Sunday", "changes": [{"at_s": 61.5, "set": {"channels": {"2": {"fader": -6.0}}}}], "replace": {"from": 60.0, "to": 90.0, "channel": 3, "control": "fader"}}` (answers `{"count"}`; refused while it records; §M.35) |
-| `moves_play`, `moves_record`, `moves_ignore` | an offline desk's: `{"on": true}` plays the loaded recording's moves as the soundcheck plays and in exports (on when one is loaded); `{"on": true}` writes changes made by hand while it plays into them ("touch"; `false` writes them now); `{"channel": 3, "control": "fader", "on": true}` leaves a channel or a control to the hand (`{"on": false}`: all played again); the state's `moves` (§M.35) |
+| `moves_play`, `moves_record`, `moves_ignore` | an offline desk's: `{"on": true}` plays the loaded recording's moves as the soundcheck plays and in exports (on when one is loaded); `{"on": true}` writes changes made by hand while it plays into them ("touch"; `false` ends it, answered at once, written after); `{"channel": 3, "control": "fader", "on": true}` leaves a channel or a control to the hand (`{"on": false}`: all played again); the state's `moves` (§M.35) |
 | `mix_open`, `mix_store`, `mix_delete` | an offline desk's: `{"name": "podcast"}` opens a mix version of the loaded recording (a file `mix.podcast.jsonl` played over its recorded moves, and where the touch is written; `{}`: the recorded moves again). A version is kept **local** (on this machine only, in the desk's state folder `versions/<recording's id>/`: where a new one starts, never sent to the library) or **library** (with the recording, in its folder: the library's copy for a recording of the media library); one that exists opens where it is, a new one takes `"store": "library"` to start there. `{"recording": "Sunday", "name": "podcast", "to": "library"}` moves one (`mix_store`; refused over another of that name there unless `"replace": true`; the version open goes on in its new place; event `mix_stored`); `{"recording": "Sunday", "name": "podcast"}` deletes one wherever it is. `moves` and `moves_set` take `"version": "podcast"`; a version's change may be `{"at_s": 90.0, "release": ["channels.2.fader"]}`; the state's `moves.store` and the recordings' `mixes` (`{"name", "store"}`) say where each is (§M.36) |
 | `edit`, `edit_open`, `edit_get`, `edit_undo`, `edit_redo`, `edit_history`, `edit_copy`, `edit_rename`, `edit_delete`, `edit_store` | an offline desk's edit list of the loaded recording (cuts, moves and fades, its files never changed): `{"name": "podcast"}` opens one the recording has; `{"name": "podcast", "store": "local"}` makes `edit.podcast.json` on this machine when the recording has none (`"library"`: with the recording; answered `{"made": true}`); `{}`: none, as recorded; `{"ops": [{"op": "split", "at_s": 754.0, "lanes": "all"}], "rev": 41}` is one step (answers `{"rev", "changed", "removed", "added", "markers", "places", "description"}`); `{"steps": 1}` undoes or redoes; `{"name"?, "lanes"?, "from_s"?, "to_s"?}` reads a list or a span of it; `{"from": "podcast", "to": "clip"}` copies or renames; `{"name": "clip"}` deletes one (not the one open); `{"name": "podcast", "to": "library"}` moves one with its history between this machine and the recording (`edit_store`; event `edit_stored`). See "Clip editing" below (§M.37) |
 | `render`, `render_cancel` | `{"recording": "Sunday", "from": {"marker": 1}, "to": 1800.0, "what": ["main", {"bus": 3}, "stems", "tracks"], "format": "wav" \| "mp3" \| "opus" \| "flac", "loudness": {"lufs": -16, "true_peak": -1}, "fades": {"in_s": 0.5, "out_s": 2}, "name": "Sunday sermon", "tags": {"title": "…"}, "chapters": true, "store": "local" \| "library"}` (a mixdown, faster than real time, into a new folder; `GET /api/v1/render` tells its progress, its `running.cancelling` true once it is given up, until it has ended; events `render_done` / `render_failed`; `store`: `"local"` (default), the desk's exports folder on this machine (refused when that folder is in the media library), or `"library"`, a new folder of the media library's `Exports/`, written there once (hidden until done) with its `export.json`, where the files stay on this campus, the end's `library` saying where (`folder`, `items`), refused without a library and nothing made; a track whose file isn't there is left out, the end's `missing` naming it; a `"library"` field is refused: `store` says where; every file is the range to the sample, whatever the desk's plugins and noise suppression delay; while it runs, changes of the desk and of the recording's edit lists are refused, 409; one a crash cut short is told at the desk's next start, `render_failed` with `interrupted: true` and the `folder` of what was written); `render_cancel {"id": 3}` (§M.33) |
@@ -458,7 +507,7 @@ one):
 | `player_patch` | `{"role": "click", "channel": 2 \| null}` (kept with the desk); a channel for the ears only: `channel {"n": 2, "iem_only": true}` |
 | `copy_channel` | `{"from": 3, "n": 5}` (copies channel 3's processing to 5) |
 | `preset_save`, `preset_load` | `{"name": "Lead vocal", "n": 3}`; `preset_delete`: `{"name": …}` |
-| `insert` | `{"channel": 3 \| "bus": "main" \| 1–16 \| "stream" \| "headphones" \| "group": 1–8 \| "matrix": 1–8 \| "fx": 1–8, "op": "add", "key": "…"}`; `"op": "remove" \| "move" \| "bypass"` with `"index"` (and `"to"`, `"on"`) |
+| `insert` | `{"channel": 3 \| "bus": "main" \| 1–16 \| "stream" \| "headphones" \| "group": 1–8 \| "matrix": 1–8 \| "fx": 1–8, "op": "add", "key": "…"}`; `"op": "remove" \| "move" \| "bypass" \| "sleep"` with `"index"` (and `"to"`, `"on"`, `"when_silent"`: true, false or null) |
 | `plugin_set` | `{"channel": 3, "index": 0, "param": 7, "value": 0.5}` (or a bus, as `insert`) |
 | `plugin_window` | `{"channel": 3, "index": 0, "open": true, "parent": "x11:ID"}` (or a bus, as `insert`; `open` absent: the other way round; `parent`: `x11:ID` or `hwnd:ID`) |
 | `snapshot_save`, `snapshot_recall`, `snapshot_delete` | `{"name": "Sunday"}`; a recall can take `"scope": {"channels": [1, 2], "buses": false, "outputs": false}` (§M.15) |
@@ -466,9 +515,11 @@ one):
 | `osc_clients` | `{}`: who is on the OSC port (answers `{"port", "clients", "refused"}`, see OSC above; works while locked) (§M.38) |
 | `desk` (OSC) | `{"osc_client_keep_s": 300}` (how long a sender is remembered after its last message, 10 to 86400 s; kept with the desk) (§M.38) |
 | `desk` (clock) | `{"behind_ms": 5}` (how late a block may start before the desk counts itself behind, 0.5 to 50 ms; kept with the desk) (§M.39) |
+| `desk` (plugins) | `{"plugins_run_without_failed": true}` (a strip plays with its other plugins while one can't be loaded; false by default: without any of them); `{"plugins_sleep": true, "plugins_sleep_after_s": 10}` (a silent strip's plugins stop being run after so long, 1–3600 s; on by default); all kept with the desk (§M.6) |
 | `bus`, `group`, `matrix`, `fx` (feedback) | `{"bus": 2, "feedback": "off" \| "detect" \| "notch"}` (§M.31) |
 | `desk` (feedback) | `{"feedback": {"min_level_db": -50, "above_neighbours_db": 15, "above_average_db": 10, "harmonics_db": 25, "rise_db": 3, "persist_ms": 250, "release_ms": 1000, "notch_db": 9, "notch_max_db": 18, "notch_q": 30, "notch_hold_s": 0, "notches": 6}}` |
 | `feedback_clear` | `{}` (every bus) or a bus as `insert` names it (`{"bus": 2}`, `{"matrix": 1}`): its notches lifted, its rings ended |
+| `denoise_learn` | a strip as `insert` names it and a step: `{"channel": 3, "step": "start" \| "stop" \| "clear"}`, `{"bus": "stream", "step": "start"}`: the room learned for its `low_delay` noise suppression (what is heard between start and stop, at least 0.5 s of sound); `clear`: forgotten |
 | `switcher_feed` | `{"name": "HOST (Switcher)", "bus": "matrix:1"}` (`main`, `matrix:N`, `group:N`, `aux:N`; `null`: the switcher's own sound) (§M.18) |
 | `switcher_inputs`, `switcher_input` | `{"on": true}`; `{"name": "HOST (Switcher Monitor)", "on": false}` (§M.17) |
 

@@ -937,6 +937,17 @@ fn an_inputs_delays_hold_its_pictures_and_its_sound() {
     sw.input_delays(id, 300, 50).unwrap();
     assert_eq!((picture_hold_ms(&slot), sound()), (300, 350));
     assert_eq!(sound_latency_ms(&slot), SOUND_BUFFER_MS + 350);
+    // A desk as its source that has the sound late already: held back that much less, never
+    // below nothing, and what is left over said.
+    let desk = |us| {
+        slot.sound.desk_late_us.store(us, Ordering::Relaxed);
+        let l = input_lined_up(&slot);
+        let hold = sound_hold(&slot);
+        (sound_latency_ms(&slot) - SOUND_BUFFER_MS, hold, l.stamp())
+    };
+    assert_eq!(desk(20_000), (330, Duration::from_millis(330), 0));
+    assert_eq!(desk(400_000), (0, Duration::ZERO, 500_000));
+    assert_eq!(desk(0), (350, Duration::from_millis(350), 0));
     // A sound delay below zero: the picture waits instead.
     sw.input_delays(id, 100, -20).unwrap();
     assert_eq!(state_delay(), (Some(100), Some(-20)));
@@ -966,7 +977,9 @@ fn an_inputs_delays_hold_its_pictures_and_its_sound() {
         t0.elapsed()
     );
     assert_eq!(
-        slot.sound.picture_ts.load(Ordering::Relaxed),
+        slot.sound
+            .picture_ts
+            .load(std::sync::atomic::Ordering::Relaxed),
         1_000_000 + 1_200_000,
         "its time moved with it"
     );
@@ -1217,6 +1230,15 @@ fn placed_by_their_times_every_frame_has_the_next_picture() {
     for w in seen[6..].windows(2) {
         assert_eq!(w[0].map(|a| a + 1), w[1], "{seen:?}");
     }
+    // The wait the frame synchroniser gave a picture is not in its time: no delay was
+    // asked for, and the input's sound isn't held by it.
+    let last = seen.last().copied().flatten().unwrap();
+    assert_eq!(
+        slot.sound
+            .picture_ts
+            .load(std::sync::atomic::Ordering::Relaxed),
+        (period * last as u32).as_nanos() as i64 / 100,
+    );
 }
 
 /// Pictures of site times `ts` (ns), picked for a program at `fps`: those kept.

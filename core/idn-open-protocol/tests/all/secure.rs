@@ -214,6 +214,9 @@ fn require_on_the_receiver_refuses_plain_sources() {
     sc.require = true;
     let rx = input(&format!("127.0.0.1:{port}"), Some(sc));
     assert_eq!(videos(&rx, 3), 0);
+    // The source was there all along: a receiver that doesn't require it has its pictures.
+    let plain = input(&format!("127.0.0.1:{port}"), None);
+    assert!(videos(&plain, 2) > 10);
 }
 
 #[test]

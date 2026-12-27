@@ -94,7 +94,7 @@ impl Console {
         let hub = &self.shared.iem;
         let (chans, layout) = self.iem_channels();
         let rate = self.shared.rate;
-        let block = self.shared.desk.lock_ok().block();
+        let block = self.shared.said.block();
         let block_ms = block as f64 * 1000.0 / f64::from(rate);
         // The resampler to 48 kHz: half its 128-tap filter and a block.
         let resample_ms = if rate == idn_iem::RATE {

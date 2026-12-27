@@ -239,7 +239,7 @@ impl Voice {
         name: &LinkName,
         rt: &tokio::runtime::Handle,
     ) -> io::Result<VoiceLink> {
-        let pin = crate::model::fingerprint_text(cert_sha256)
+        let pin = crate::model::cert_fingerprint_text(cert_sha256)
             .ok_or_else(|| io::Error::other("the certificate's SHA-256 isn't one"))?;
         let port = door.local_addr()?.port();
         let mut arrivals = door.add(idn_nat::door::Service {
@@ -323,7 +323,7 @@ impl Voice {
             Some(LinkOffer {
                 port,
                 addrs: addrs(port, self.urls().iter().map(String::as_str)),
-                cert_sha256: crate::model::fingerprint_text(fp)?,
+                cert_sha256: crate::model::cert_fingerprint_text(fp)?,
                 server_name,
             })
         })

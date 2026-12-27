@@ -44,10 +44,10 @@ impl Desk {
         let mut run = std::mem::take(&mut self.rest.run_buf);
         run.clear();
         run.extend((0..n).map(|i| active[i] && !self.rest.resting[i]));
-        // Noise suppression adds two frames (20 ms): while any channel runs it, the others'
-        // input delay grows by as much, so every channel stays in line.
-        let any_denoise = any_denoise(s, |i| active[i]);
-        self.channel_inputs(input, &active, &run, any_denoise);
+        // Noise suppression takes time (the speech network 20 ms): while any channel runs
+        // it, the others wait as long, so every channel stays in line.
+        let nr_late = self.channels_late(s, |i| active[i]);
+        self.channel_inputs(input, &active, &run, nr_late);
         (active, run)
     }
 
@@ -93,7 +93,7 @@ impl Desk {
             }
             let count = if c.link && i + 1 < n { 2 } else { 1 };
             out_chains.add(
-                &self.inserts.chains,
+                &mut self.inserts,
                 channel_chain(i),
                 &self.lineup.at[i..i + count],
             );
@@ -262,7 +262,7 @@ impl Desk {
                 );
             }
             out_chains.add(
-                &self.inserts.chains,
+                &mut self.inserts,
                 GROUP_CHAIN + k as u32,
                 &self.bus.buses[group_out(k)..group_out(k) + 2],
             );
@@ -280,7 +280,7 @@ impl Desk {
                 bus_dynamics(f, &mut self.bus.fx[k], fx_out(k), &mut self.bus.buses);
             }
             out_chains.add(
-                &self.inserts.chains,
+                &mut self.inserts,
                 FX_CHAIN + k as u32,
                 &self.bus.buses[fx_out(k)..fx_out(k) + 2],
             );
@@ -328,6 +328,7 @@ impl Desk {
                     .map(|(k, (f, st))| (f, st, fx_out(k))),
             );
         for (g, st, o) in returns {
+            bus_suppress(g, st, o, &mut self.bus.buses, &mut self.chans.nr_room);
             bus_fader(g, st, o, &mut self.bus.buses, ramp, quick);
             if g.to_main {
                 let (main, rest) = self.bus.buses.split_at_mut(2);
@@ -409,13 +410,13 @@ impl Desk {
         }
         for k in 0..=AUX {
             out_chains.add(
-                &self.inserts.chains,
+                &mut self.inserts,
                 MAIN_CHAIN + k as u32,
                 &self.bus.buses[2 * k..2 * k + 2],
             );
         }
         out_chains.add(
-            &self.inserts.chains,
+            &mut self.inserts,
             STREAM_CHAIN,
             &self.bus.buses[STREAM..STREAM + 2],
         );
@@ -438,9 +439,12 @@ impl Desk {
             .run(&mut self.bus.buses[fx_out(0)..fx_out(FX)], lag);
     }
 
-    /// The main bus's fader, dim and mono; the aux and stream buses' faders.
+    /// The main bus's noise suppression, fader, dim and mono; the aux and stream buses'
+    /// noise suppression and faders.
     #[inline]
     pub(super) fn main_aux_faders(&mut self, s: &Settings, ramp: f32, quick: f32) {
+        let room = &mut self.chans.nr_room;
+        bus_suppress(&s.main, &mut self.bus.main, 0, &mut self.bus.buses, room);
         bus_fader(
             &s.main,
             &mut self.bus.main,
@@ -483,15 +487,12 @@ impl Desk {
             self.bus.main.mono = if reached { mono } else { m };
         }
         for (k, b) in s.aux.iter().enumerate() {
-            bus_fader(
-                b,
-                &mut self.bus.aux[k],
-                2 + 2 * k,
-                &mut self.bus.buses,
-                ramp,
-                quick,
-            );
+            let l = 2 + 2 * k;
+            bus_suppress(b, &mut self.bus.aux[k], l, &mut self.bus.buses, room);
+            bus_fader(b, &mut self.bus.aux[k], l, &mut self.bus.buses, ramp, quick);
         }
+        let stream = &mut self.bus.stream;
+        bus_suppress(&s.stream, stream, STREAM, &mut self.bus.buses, room);
         bus_fader(
             &s.stream,
             &mut self.bus.stream,
@@ -556,7 +557,7 @@ impl Desk {
                 bus_dynamics(m, &mut self.bus.matrix[k], o, &mut self.bus.buses);
             }
             out_chains.add(
-                &self.inserts.chains,
+                &mut self.inserts,
                 MATRIX_CHAIN + k as u32,
                 &self.bus.buses[o..o + 2],
             );
@@ -608,7 +609,7 @@ impl Desk {
             &mut self.bus.buses,
         );
         out_chains.add(
-            &self.inserts.chains,
+            &mut self.inserts,
             MONITOR_CHAIN,
             &self.bus.buses[MONITOR..MONITOR + 2],
         );
@@ -648,7 +649,10 @@ impl Desk {
         self.lineup
             .lag_rest_stream
             .run(&mut self.bus.buses[STREAM..STREAM + 2], lag);
+        let room = &mut self.chans.nr_room;
         for (k, m) in s.matrix.iter().enumerate() {
+            let (st, l) = (&mut self.bus.matrix[k], matrix_out(k));
+            bus_suppress(m, st, l, &mut self.bus.buses, room);
             bus_fader(
                 m,
                 &mut self.bus.matrix[k],
@@ -658,6 +662,8 @@ impl Desk {
                 quick,
             );
         }
+        let monitor = &mut self.bus.monitor;
+        bus_suppress(&s.monitor, monitor, MONITOR, &mut self.bus.buses, room);
         bus_fader(
             &s.monitor,
             &mut self.bus.monitor,

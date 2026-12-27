@@ -575,7 +575,9 @@ impl Service {
         for x in list {
             let files = &self.media.files;
             let opens_file = MediaFiles::opens_file(&x);
-            let put_off = if MediaFiles::opens_address(&x) || files.asks_library(&x) {
+            let put_off = if MediaFiles::listens(&x) {
+                Some(WAITS_FOR_SENDER)
+            } else if MediaFiles::opens_address(&x) || files.asks_library(&x) {
                 Some(NOT_ANSWERED)
             } else {
                 (disk_hangs && opens_file).then_some(DISK_NOT_ANSWERED)
@@ -678,8 +680,8 @@ impl Service {
     /// own, not waited for here: a server or a disk that doesn't answer or a long fetch
     /// holds up none of the others, nor the next ask.
     /// Such a thread holds neither the service nor its engine; it stops waiting for the
-    /// library soon after its input is gone or the service closed, and gives an address up
-    /// as ever. One still being tried isn't tried again meanwhile.
+    /// library, or for a sender, soon after its input is gone or the service closed, and
+    /// gives any other address up as ever. One still being tried isn't tried again meanwhile.
     pub(super) fn retry_unrestored(service: &std::sync::Weak<Self>) {
         let Some((waiting, files)) = Self::to_retry(service) else {
             return;
