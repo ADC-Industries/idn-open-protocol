@@ -396,10 +396,6 @@ people who integrate against the crate. Newest first.
 - **Library: an archived item's own file put back at its place by hand** (the same size and
   SHA-256; a recording: all its sound files) puts the item in both places, nothing fetched. Its
   object was deleted.
-- **Breaking: another file put at an archived item's place is that item, changed**, once it was
-  left as it is for a minute: the item is only here with the new bytes and the object is deleted,
-  as for a file changed in the folder. It was a new item, and the archived one was moved beside it
-  (it still is for a folder made there).
 - **Library: a restore's objects are noted to be deleted in the write that says the item is
   back**: a program that ended between the two left them in the store for good.
 - **Mixer: panels no longer hold the desk to read it.** The meters, the settings and the sizes are
